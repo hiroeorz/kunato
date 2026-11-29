@@ -302,13 +302,39 @@ async fn locked_database_does_not_wait_in_tick_or_stop_live_statistics() {
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
     collector.tick(false);
-    assert!(collector.health().storage_error.is_some());
-    assert!(collector.health().pending_minutes <= CollectorConfig::default().max_pending_minutes);
+    // A locked database is a transient condition: the writer requeues and
+    // keeps running instead of latching a storage error, live statistics
+    // stay current, and the pending backlog stays bounded.
+    let health = collector.health();
+    assert!(health.storage_error.is_none());
+    assert!(health.batch_error.is_none());
+    let writer = health.writer.expect("writer health");
+    assert_eq!(writer.state, kunato::console::WriterState::Running);
+    assert!(writer.transient_retries >= 1);
+    assert!(health.pending_minutes <= CollectorConfig::default().max_pending_minutes);
     lock.execute_batch("ROLLBACK").unwrap();
-    collector.shutdown(Duration::from_secs(1)).await.unwrap();
+
+    // Once the lock is released, the backoff retry commits the backlog. A
+    // bucket updated while its older revision was in flight stays pending
+    // until its own newer revision commits, so drain through `tick`.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        collector.tick(true);
+        if collector.health().pending_minutes == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "persistence did not recover; pending: {}",
+            collector.health().pending_minutes
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(collector.health().storage_error.is_none());
+    collector.shutdown(Duration::from_secs(2)).await.unwrap();
     let mut store = Store::open(storage).unwrap();
     let packet = history.snapshot(0).unwrap();
-    assert!(store.checkpoint(&source(&packet)).unwrap().is_none());
+    assert!(store.checkpoint(&source(&packet)).unwrap().is_some());
 }
 
 #[tokio::test]

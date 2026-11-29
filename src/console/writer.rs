@@ -78,6 +78,8 @@ pub struct Health {
     pub committed_batches: u64,
     pub replayed_batches: u64,
     pub failed_batches: u64,
+    /// Writes that hit a transient `Busy` or `OperationTimeout` and were requeued.
+    pub transient_retries: u64,
     pub oldest_pending_ms: Option<u64>,
     pub last_persisted_at_ms: Option<u64>,
     pub last_error: Option<Error>,
@@ -135,6 +137,9 @@ struct Queue {
     in_flight: usize,
     in_flight_oldest: Option<Instant>,
     bytes: usize,
+    /// Backoff before the next attempt after a transient write failure.
+    retry_at: Option<Instant>,
+    transient_delay: Duration,
     health: Health,
 }
 
@@ -204,6 +209,10 @@ pub struct Writer {
     thread: Option<JoinHandle<()>>,
 }
 
+/// First backoff after a transient write failure; doubles up to the cap below.
+const TRANSIENT_RETRY_BASE: Duration = Duration::from_millis(250);
+const TRANSIENT_RETRY_MAX: Duration = Duration::from_secs(5);
+
 impl Writer {
     pub async fn start(storage: StorageConfig, config: WriterConfig) -> Result<Self, Error> {
         storage.validate()?;
@@ -218,6 +227,7 @@ impl Writer {
             committed_batches: 0,
             replayed_batches: 0,
             failed_batches: 0,
+            transient_retries: 0,
             oldest_pending_ms: None,
             last_persisted_at_ms: None,
             last_error: None,
@@ -231,6 +241,8 @@ impl Writer {
                 in_flight: 0,
                 in_flight_oldest: None,
                 bytes: 0,
+                retry_at: None,
+                transient_delay: TRANSIENT_RETRY_BASE,
                 health,
             }),
             wake: Condvar::new(),
@@ -371,6 +383,46 @@ impl Drop for Writer {
     }
 }
 
+/// The pending batches that fit one SQLite transaction, their flush deadline,
+/// and whether the queue is already full enough to commit immediately.
+struct Grouped {
+    count: usize,
+    due: Option<Instant>,
+    threshold: bool,
+}
+
+/// Pure selection over the queue contents; the caller keeps the mutex guard.
+fn group_batches(pending: &VecDeque<Pending>, config: &WriterConfig) -> Grouped {
+    let mut records = 0_usize;
+    let mut bytes = 0_usize;
+    let mut count = 0;
+    let mut due: Option<Instant> = None;
+    for pending in pending {
+        if records + pending.batch.records > config.max_batch_records
+            || bytes + pending.batch.bytes > config.max_batch_bytes
+        {
+            break;
+        }
+        records += pending.batch.records;
+        bytes += pending.batch.bytes;
+        count += 1;
+        let delay = if pending.batch.has_events {
+            config.event_flush
+        } else {
+            config.metric_flush
+        };
+        let deadline = pending.queued_at + delay;
+        due = Some(due.map_or(deadline, |current| current.min(deadline)));
+    }
+    Grouped {
+        count,
+        due,
+        threshold: count < pending.len()
+            || records >= config.max_batch_records
+            || bytes >= config.max_batch_bytes,
+    }
+}
+
 fn run(shared: &Shared, store: &mut Store) {
     let mut last_attempt: Option<Instant> = None;
     let mut maintenance_due = Instant::now();
@@ -413,37 +465,17 @@ fn run(shared: &Shared, store: &mut Store) {
                     queue = next;
                     continue;
                 }
-                let mut records = 0_usize;
-                let mut bytes = 0_usize;
-                let mut count = 0;
-                let mut due: Option<Instant> = None;
-                for pending in &queue.pending {
-                    if records + pending.batch.records > shared.config.max_batch_records
-                        || bytes + pending.batch.bytes > shared.config.max_batch_bytes
-                    {
-                        break;
-                    }
-                    records += pending.batch.records;
-                    bytes += pending.batch.bytes;
-                    count += 1;
-                    let delay = if pending.batch.has_events {
-                        shared.config.event_flush
-                    } else {
-                        shared.config.metric_flush
-                    };
-                    let deadline = pending.queued_at + delay;
-                    due = Some(due.map_or(deadline, |current| current.min(deadline)));
-                }
-                let threshold = count < queue.pending.len()
-                    || records >= shared.config.max_batch_records
-                    || bytes >= shared.config.max_batch_bytes;
-                let mut deadline = if stopping || threshold || queue.force_flush {
+                let grouped = group_batches(&queue.pending, &shared.config);
+                let mut deadline = if stopping || grouped.threshold || queue.force_flush {
                     Instant::now()
                 } else {
-                    due.unwrap_or_else(Instant::now)
+                    grouped.due.unwrap_or_else(Instant::now)
                 };
                 if !stopping && let Some(last) = last_attempt {
                     deadline = deadline.max(last + shared.config.min_commit_interval);
+                }
+                if !stopping && let Some(retry_at) = queue.retry_at {
+                    deadline = deadline.max(retry_at);
                 }
                 let now = Instant::now();
                 if !stopping && deadline > now && maintenance_due <= now {
@@ -457,7 +489,7 @@ fn run(shared: &Shared, store: &mut Store) {
                     queue = next;
                     continue;
                 }
-                let items: Vec<_> = queue.pending.drain(..count).collect();
+                let items: Vec<_> = queue.pending.drain(..grouped.count).collect();
                 queue.in_flight = items.len();
                 queue.in_flight_oldest = items.first().map(|pending| pending.queued_at);
                 break items;
@@ -494,6 +526,7 @@ fn run(shared: &Shared, store: &mut Store) {
             continue;
         }
         // All SQLite work happens after releasing the queue mutex.
+        let queued_at: Vec<Instant> = pending.iter().map(|pending| pending.queued_at).collect();
         let (batches, completions): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .map(|pending| (pending.batch, pending.completion))
@@ -514,11 +547,10 @@ fn run(shared: &Shared, store: &mut Store) {
         let mut queue = shared.lock();
         queue.in_flight = 0;
         queue.in_flight_oldest = None;
-        for batch in &batches {
-            queue.bytes = queue.bytes.saturating_sub(batch.bytes);
-        }
         match result {
             Ok(outcomes) => {
+                queue.retry_at = None;
+                queue.transient_delay = TRANSIENT_RETRY_BASE;
                 maintenance_pending = true;
                 maintenance_due = Instant::now() + shared.config.min_commit_interval;
                 queue.health.last_persisted_at_ms = Some(
@@ -528,6 +560,9 @@ fn run(shared: &Shared, store: &mut Store) {
                         .as_millis()
                         .min(u128::from(u64::MAX)) as u64,
                 );
+                for batch in &batches {
+                    queue.bytes = queue.bytes.saturating_sub(batch.bytes);
+                }
                 for (completion, outcome) in completions.into_iter().zip(outcomes) {
                     match outcome {
                         Ok(report) => {
@@ -549,18 +584,39 @@ fn run(shared: &Shared, store: &mut Store) {
                     }
                 }
             }
+            // A lock timeout or a slow-disk operation timeout is transient: the
+            // transaction rolled back, so the batches go back to the front of
+            // the queue and are retried after a growing backoff. The writer
+            // stays running; a persistently slow store keeps failing visibly
+            // in health instead of silently stopping all persistence.
+            Err(error @ (Error::Busy | Error::OperationTimeout)) => {
+                queue.health.transient_retries = queue.health.transient_retries.saturating_add(1);
+                queue.health.last_error = Some(error);
+                queue.retry_at = Some(Instant::now() + queue.transient_delay);
+                queue.transient_delay = (queue.transient_delay * 2).min(TRANSIENT_RETRY_MAX);
+                let requeued: Vec<_> = batches
+                    .into_iter()
+                    .zip(completions)
+                    .zip(queued_at)
+                    .map(|((batch, completion), queued_at)| Pending {
+                        batch,
+                        queued_at,
+                        completion,
+                    })
+                    .collect();
+                for pending in requeued.into_iter().rev() {
+                    queue.pending.push_front(pending);
+                }
+            }
             Err(error) => {
-                shared.accepting.store(false, Ordering::Release);
-                queue.health.state = if error == Error::Capacity {
-                    WriterState::AtCapacity
-                } else {
-                    WriterState::Failed
-                };
-                queue.health.last_error = Some(error.clone());
                 queue.health.failed_batches = queue
                     .health
                     .failed_batches
                     .saturating_add(completions.len() as u64);
+                queue.health.last_error = Some(error.clone());
+                for batch in &batches {
+                    queue.bytes = queue.bytes.saturating_sub(batch.bytes);
+                }
                 for completion in completions {
                     let _ = completion.send(Err(error.clone()));
                 }
@@ -569,5 +625,106 @@ fn run(shared: &Shared, store: &mut Store) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::model::{Checkpoint, SourceIdentity, WriteBatch};
+
+    fn batch(sequence: u64) -> WriteBatch {
+        WriteBatch {
+            checkpoint: Checkpoint {
+                source: SourceIdentity {
+                    instance: "writer-test".into(),
+                    generation: "generation".into(),
+                },
+                sequence,
+                cursor: None,
+                snapshot: None,
+            },
+            events: Vec::new(),
+            metrics: Vec::new(),
+        }
+    }
+
+    fn fast_writer() -> WriterConfig {
+        WriterConfig {
+            event_flush: Duration::from_millis(1),
+            metric_flush: Duration::from_millis(1),
+            min_commit_interval: Duration::from_millis(5),
+            ..WriterConfig::default()
+        }
+    }
+
+    /// A held `BEGIN IMMEDIATE` on a second connection makes every writer
+    /// commit fail with `Busy` until the lock is released. The writer must
+    /// requeue the batch and recover instead of stopping permanently.
+    #[tokio::test]
+    async fn a_transient_busy_failure_requeues_and_recovers_instead_of_stopping() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = StorageConfig::new(temp.path().join("history"));
+        let writer = Writer::start(storage.clone(), fast_writer())
+            .await
+            .expect("writer");
+
+        let holder =
+            rusqlite::Connection::open(storage.directory.join("history.sqlite3")).expect("holder");
+        holder
+            .busy_timeout(Duration::from_millis(500))
+            .expect("busy");
+        // The writer thread may be committing its startup maintenance while
+        // the holder takes the lock; wait for that window to close.
+        let holder_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match holder.execute_batch("BEGIN IMMEDIATE") {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+                {
+                    assert!(
+                        Instant::now() < holder_deadline,
+                        "could not take the exclusive lock"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("immediate lock: {error}"),
+            }
+        }
+
+        let mut receipt = writer.try_submit(batch(1)).expect("submit");
+        writer.request_flush();
+
+        let until = Instant::now() + Duration::from_secs(10);
+        while writer.health().transient_retries == 0 {
+            assert!(Instant::now() < until, "writer never observed the lock");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let health = writer.health();
+        assert_eq!(health.state, WriterState::Running);
+        assert!(receipt.try_result().is_none(), "the outcome stays pending");
+
+        holder.execute_batch("COMMIT").expect("release");
+        receipt
+            .wait(Duration::from_secs(10))
+            .await
+            .expect("retried write");
+
+        let health = writer.health();
+        assert_eq!(health.state, WriterState::Running);
+        assert!(health.last_persisted_at_ms.is_some());
+        assert!(writer.try_submit(batch(2)).is_ok(), "admission continues");
+        writer.shutdown(Duration::from_secs(2)).await.expect("stop");
+
+        let mut store = Store::open(storage).expect("store");
+        assert_eq!(
+            store
+                .checkpoint(&batch(2).checkpoint.source)
+                .expect("checkpoint")
+                .expect("row")
+                .sequence,
+            2
+        );
     }
 }

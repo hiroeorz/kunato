@@ -211,6 +211,9 @@ struct Flight {
     receipt: Receipt,
     checkpoint: Checkpoint,
     revisions: Vec<(u64, u64)>,
+    /// Event records carried by the flight; counted as omitted if the batch
+    /// is lost, because the submit path already drained `state.events`.
+    records: u64,
 }
 struct State {
     committed_at_ms: Option<u64>,
@@ -226,6 +229,8 @@ struct State {
     event_committed: u64,
     buckets: BTreeMap<u64, MetricBucket>,
     events: Vec<EventRecord>,
+    /// Running encoded size of `events`, mirroring the WAF-side ring budget.
+    event_bytes: usize,
     metric_flight: Option<Flight>,
     event_flight: Option<Flight>,
     submitted: Instant,
@@ -310,12 +315,7 @@ impl Collector {
             .map(|(observed, committed)| observed.saturating_sub(committed));
         health.pending_minutes = self.states.iter().map(|state| state.buckets.len()).sum();
         health.pending_events = self.states.iter().map(|state| state.events.len()).sum();
-        health.pending_event_bytes = self
-            .states
-            .iter()
-            .flat_map(|state| &state.events)
-            .map(event_bytes)
-            .sum();
+        health.pending_event_bytes = self.states.iter().map(|state| state.event_bytes).sum();
         health
     }
 
@@ -409,6 +409,7 @@ impl Collector {
                     event_committed: event_baseline.map_or(0, |checkpoint| checkpoint.sequence),
                     buckets: BTreeMap::new(),
                     events: Vec::new(),
+                    event_bytes: 0,
                     metric_flight: None,
                     event_flight: None,
                     submitted: Instant::now(),
@@ -472,14 +473,9 @@ impl Collector {
             if event.sequence <= state.event_received {
                 continue;
             }
+            let bytes = event_bytes(event);
             while state.events.len() >= self.config.max_pending_events
-                || state
-                    .events
-                    .iter()
-                    .map(event_bytes)
-                    .sum::<usize>()
-                    .saturating_add(event_bytes(event))
-                    > self.config.max_event_bytes
+                || state.event_bytes.saturating_add(bytes) > self.config.max_event_bytes
             {
                 let replacement = if event.decoy.is_some() {
                     state.events.iter().position(|old| old.decoy.is_none())
@@ -487,25 +483,21 @@ impl Collector {
                     None
                 };
                 if let Some(index) = replacement {
-                    state.events.remove(index);
+                    let removed = state.events.remove(index);
+                    state.event_bytes = state.event_bytes.saturating_sub(event_bytes(&removed));
                 } else {
                     break;
                 }
                 self.health.omitted_events = self.health.omitted_events.saturating_add(1);
             }
             if state.events.len() >= self.config.max_pending_events
-                || state
-                    .events
-                    .iter()
-                    .map(event_bytes)
-                    .sum::<usize>()
-                    .saturating_add(event_bytes(event))
-                    > self.config.max_event_bytes
+                || state.event_bytes.saturating_add(bytes) > self.config.max_event_bytes
             {
                 self.health.omitted_events = self.health.omitted_events.saturating_add(1);
                 continue;
             }
             state.events.push(event.clone());
+            state.event_bytes += bytes;
         }
         state.events.sort_by_key(|event| event.sequence);
         state.event_received = state.event_received.max(packet.event_sequence);
@@ -536,14 +528,13 @@ impl Collector {
             return;
         };
         for state in &mut self.states {
-            let cursor = serde_json::json!({"omitted_metric_minutes":self.health.omitted_metric_minutes,"omitted_events":self.health.omitted_events,"source_gap":self.health.source_gap,
-                "source_omitted_events":state.source_omitted_events,"source_missed_updates":state.source_missed_updates}).to_string();
             let due = force || state.submitted.elapsed() >= self.config.persist_interval;
             if state.metric_flight.is_none() && state.sequence > state.committed && due {
+                let cursor = health_cursor(&self.health, state);
                 let checkpoint = Checkpoint {
                     source: state.source.clone(),
                     sequence: state.sequence,
-                    cursor: Some(cursor.clone()),
+                    cursor: Some(cursor),
                     snapshot: Some(CounterSnapshot {
                         observed_at_ms: state.at,
                         counters: state.counters.clone(),
@@ -564,6 +555,7 @@ impl Collector {
                                 .values()
                                 .map(|bucket| (bucket.start_ms, bucket.revision))
                                 .collect(),
+                            records: 0,
                         });
                         state.submitted = Instant::now();
                         // The collector already performed the ten-second coalescing delay.
@@ -577,10 +569,12 @@ impl Collector {
                 }
             }
             if state.event_flight.is_none() && state.event_received > state.event_committed {
+                let cursor = health_cursor(&self.health, state);
+                let records = state.events.len() as u64;
                 let checkpoint = Checkpoint {
                     source: event_source(&state.source),
                     sequence: state.event_received,
-                    cursor: Some(cursor.clone()),
+                    cursor: Some(cursor),
                     snapshot: None,
                 };
                 let batch = WriteBatch {
@@ -591,10 +585,12 @@ impl Collector {
                 match writer.try_submit(batch) {
                     Ok(receipt) => {
                         state.events.clear();
+                        state.event_bytes = 0;
                         state.event_flight = Some(Flight {
                             receipt,
                             checkpoint,
                             revisions: Vec::new(),
+                            records,
                         });
                     }
                     Err(SubmitError::Full | SubmitError::Contended) => (),
@@ -654,14 +650,23 @@ impl Collector {
                     }
                     Err(error) if batch_failure(&error) => {
                         self.health.batch_error = Some(error);
+                        // The submit path already drained the flight's events
+                        // from `state.events`, so both the lost batch and any
+                        // later arrivals are part of the omission lower bound.
                         self.health.omitted_events = self
                             .health
                             .omitted_events
+                            .saturating_add(flight.records)
                             .saturating_add(state.events.len() as u64);
                         state.events.clear();
+                        state.event_bytes = 0;
                         state.event_committed = flight.checkpoint.sequence;
                     }
-                    Err(error) => self.health.storage_error = Some(error),
+                    Err(error) => {
+                        self.health.omitted_events =
+                            self.health.omitted_events.saturating_add(flight.records);
+                        self.health.storage_error = Some(error);
+                    }
                 }
                 state.event_flight = None;
             }
@@ -748,6 +753,19 @@ fn note_gap(health: &mut CollectorHealth, from: u64, until: u64) {
     });
 }
 
+/// Admission metadata serialized into a checkpoint cursor. Built only when a
+/// flight is actually about to be submitted.
+fn health_cursor(health: &CollectorHealth, state: &State) -> String {
+    serde_json::json!({
+        "omitted_metric_minutes": health.omitted_metric_minutes,
+        "omitted_events": health.omitted_events,
+        "source_gap": health.source_gap,
+        "source_omitted_events": state.source_omitted_events,
+        "source_missed_updates": state.source_missed_updates,
+    })
+    .to_string()
+}
+
 fn event_source(source: &SourceIdentity) -> SourceIdentity {
     SourceIdentity {
         instance: format!("{}:events", source.instance),
@@ -759,19 +777,54 @@ fn event_bytes(event: &EventRecord) -> usize {
 }
 
 fn counters_decreased(old: &Counters, new: &Counters) -> bool {
-    let old = serde_json::to_value(old).unwrap_or_default();
-    let new = serde_json::to_value(new).unwrap_or_default();
-    fn regressed(old: &serde_json::Value, new: &serde_json::Value) -> bool {
-        if let Some(value) = old.as_u64() {
-            return new.as_u64().is_none_or(|current| current < value);
-        }
-        old.as_object().is_some_and(|object| {
-            object.iter().any(|(name, old)| {
-                regressed(old, new.get(name).unwrap_or(&serde_json::Value::Null))
+    fn scalar_decreased(old: Option<u64>, new: Option<u64>) -> bool {
+        old.is_some_and(|old| new.is_none_or(|new| new < old))
+    }
+    fn map_decreased<K: Ord, V: Ord>(
+        old: Option<&BTreeMap<K, V>>,
+        new: Option<&BTreeMap<K, V>>,
+    ) -> bool {
+        old.is_some_and(|old| {
+            old.iter().any(|(key, value)| {
+                new.and_then(|new| new.get(key))
+                    .is_none_or(|current| current < value)
             })
         })
     }
-    regressed(&old, &new)
+    [
+        (old.requests, new.requests),
+        (old.rejected_requests, new.rejected_requests),
+        (old.log_requests, new.log_requests),
+        (old.rule_matches, new.rule_matches),
+        (old.response_blocks, new.response_blocks),
+        (old.rate_limited_requests, new.rate_limited_requests),
+        (old.banned_requests, new.banned_requests),
+        (old.overloaded_requests, new.overloaded_requests),
+        (
+            old.upstream_connection_failures,
+            new.upstream_connection_failures,
+        ),
+        (old.upstream_timeouts, new.upstream_timeouts),
+        (
+            old.decoy_credential_use_requests,
+            new.decoy_credential_use_requests,
+        ),
+        (old.decoy_occurrence_requests, new.decoy_occurrence_requests),
+        (old.decoy_blocked_requests, new.decoy_blocked_requests),
+        (old.decoy_issued, new.decoy_issued),
+        (old.response_log_requests, new.response_log_requests),
+        (old.aborted_requests, new.aborted_requests),
+    ]
+    .into_iter()
+    .any(|(old, new)| scalar_decreased(old, new))
+        || map_decreased(
+            old.rejection_reasons.as_ref(),
+            new.rejection_reasons.as_ref(),
+        )
+        || map_decreased(
+            old.rejection_classes.as_ref(),
+            new.rejection_classes.as_ref(),
+        )
 }
 
 pub struct HttpSource {

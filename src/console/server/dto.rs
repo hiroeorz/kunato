@@ -233,6 +233,7 @@ fn writer_json(health: &crate::console::Health) -> Value {
         "committed_batches": health.committed_batches,
         "replayed_batches": health.replayed_batches,
         "failed_batches": health.failed_batches,
+        "transient_retries": health.transient_retries,
         "oldest_pending_ms": health.oldest_pending_ms,
         "last_persisted_at_ms": health.last_persisted_at_ms,
         "last_error": health.last_error.as_ref().map(ToString::to_string),
@@ -262,35 +263,45 @@ pub fn history(
         total += needed;
         encoded.push(bytes);
     }
-    let head = json!({
-        "version": 1,
-        "instance": instance,
-        "from_ms": page.from_ms,
-        "until_ms": page.until_ms,
-        "expiry_ms": page.expiry_ms,
-        "oldest_available_ms": page.oldest_available_ms,
-        "pending_minutes": page.pending_minutes,
-        "revision": page.revision,
-        "returned": encoded.len(),
-        "truncated": truncated,
-    });
-    let mut text = serde_json::to_vec(&head)?;
-    text.pop();
-    text.extend_from_slice(b",\"next_start_ms\":");
-    text.extend_from_slice(
-        serde_json::to_string(&next_start_ms)
-            .unwrap_or_else(|_| "null".to_owned())
-            .as_bytes(),
-    );
-    text.extend_from_slice(b",\"buckets\":[");
-    for (index, bucket) in encoded.iter().enumerate() {
-        if index != 0 {
-            text.push(b',');
-        }
-        text.extend_from_slice(bucket);
-    }
-    text.extend_from_slice(b"]}");
-    Ok((text, encoded.len(), truncated))
+    // The per-bucket payloads were already encoded for the budget check, so
+    // they are streamed back verbatim as pre-validated JSON.
+    let buckets: Vec<Box<serde_json::value::RawValue>> = encoded
+        .iter()
+        .map(|bytes| {
+            serde_json::value::RawValue::from_string(String::from_utf8_lossy(bytes).into_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let head = HistoryHead {
+        version: 1,
+        instance,
+        from_ms: page.from_ms,
+        until_ms: page.until_ms,
+        expiry_ms: page.expiry_ms,
+        oldest_available_ms: page.oldest_available_ms,
+        pending_minutes: page.pending_minutes,
+        revision: page.revision,
+        returned: encoded.len(),
+        truncated,
+        next_start_ms,
+        buckets,
+    };
+    Ok((serde_json::to_vec(&head)?, head.returned, head.truncated))
+}
+
+#[derive(serde::Serialize)]
+struct HistoryHead<'a> {
+    version: u32,
+    instance: &'a str,
+    from_ms: u64,
+    until_ms: u64,
+    expiry_ms: u64,
+    oldest_available_ms: Option<u64>,
+    pending_minutes: u64,
+    revision: u64,
+    returned: usize,
+    truncated: bool,
+    next_start_ms: Option<u64>,
+    buckets: Vec<Box<serde_json::value::RawValue>>,
 }
 
 pub fn correlations(page: &CorrelationPage) -> Result<Vec<u8>, serde_json::Error> {
