@@ -49,6 +49,23 @@ pub(crate) fn normalized_authority(raw: &str) -> Option<(String, Option<u16>)> {
     Some((host.host, host.port))
 }
 
+/// Whether a `Host` value names the loopback listener itself: `localhost`
+/// (in any letter case, with or without a trailing dot or port) or a
+/// loopback IP literal, optionally bracketed with a port. Shared by the
+/// loopback admin and console listeners so both accept and reject the same
+/// set of authorities, including DNS-rebinding names.
+pub fn is_loopback_authority(raw: &str) -> bool {
+    match normalized_authority(raw) {
+        Some((host, _)) => {
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        }
+        None => false,
+    }
+}
+
 /// Why a request was rejected by the host policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostViolation {

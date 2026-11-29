@@ -1781,6 +1781,14 @@ admin listener itself. The `kunato metrics`, `kunato maintenance`, and
 `kunato admin-access` clients strip terminal control and escape sequences from
 the response before printing it.
 
+The listener has no per-request authentication: binding a loopback port means
+trusting every process that can reach that socket. On a shared or multi-user
+host, any local user can read `GET /metrics` and `GET /console/snapshot`
+(including client addresses and redacted paths) and can toggle
+`PUT /maintenance/on`, so treat the admin listener as single-operator only and
+keep `admin.listen` on a loopback address that other users' processes cannot
+reach (all non-loopback addresses are rejected at validation time).
+
 `GET /metrics` returns the text exposition format. Counters cover total requests,
 BLOCK rule hits, LOG matches, rate-limit and ban decisions, behavioral
 observations and flags (`kunato_behavior_*`), global load shedding
@@ -2090,14 +2098,18 @@ console:
 - `allowed_hosts` validates the `Host` header; a missing or malformed Host gets
   `400` and an unlisted one `421`.
 - With authentication enabled, the console reads the token from `token_file`
-  and creates it with mode 0600 when missing. The file contains 64 hex
-  characters; the token is never logged. Sign in at `/login`. Sessions are
-  server-side, `HttpOnly`, `SameSite=Strict`, and live in memory for 12 hours;
-  a restart ends them. A live SSE stream revalidates its session on each
-  heartbeat and state tick, is woken when any session is revoked, and closes at
-  the session expiry, so signing out ends the telemetry feed as well as new
-  requests. Five failed attempts per address in 60 seconds return
-  `429`. Non-browser clients may send `Authorization: Bearer <token>`.
+  and creates it with mode 0600 when missing. An existing file must also be
+  owner-only: group- or world-readable credentials are rejected at startup,
+  matching the fail-closed permission checks of the SQLite store. The file
+  contains 64 hex characters; the token is never logged. Sign in at `/login`.
+  Sessions are server-side, `HttpOnly`, `SameSite=Strict`, and live in memory
+  for 12 hours; a restart ends them. A live SSE stream revalidates its session
+  on each heartbeat and state tick, is woken when any session is revoked, and
+  closes at the session expiry, so signing out ends the telemetry feed as well
+  as new requests. Five failed attempts per address in 60 seconds return
+  `429`, including wrong `Authorization: Bearer` presentations; the correct
+  token is never limited. Non-browser clients may send
+  `Authorization: Bearer <token>`.
 - `cert_file` is a PEM chain. Omit `key_file` when the private key is in the
   same file, as in the WAF ACME cache `cert.pem` (a key-and-chain bundle). The
   console never reads the ACME account key. It reloads changed certificate

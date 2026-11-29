@@ -67,6 +67,7 @@ src/
   observations/    # Partitioned optional dimensions, rankings, sketches, and runtime state
   rules/           # Category/rule model, matcher, and evaluation engine
   logs/            # `kunato log`: journalctl reader, parsing, filters, attack classes
+  query.rs         # Strict bounded query-string parsing shared by the listeners
   proxy/           # Listener, upstream client, forwarding, TLS termination, HTTP/3, WebSocket
   protection/      # DoS / DDoS detection, rate limiting, bans, behavioral signals
 blackbox/          # External black-box test driver (separate crate)

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
@@ -37,6 +37,7 @@ use crate::error::Error;
 use crate::proxy::server::drain_connections;
 use crate::proxy::{BodyExt, BoxError, ProxyBody, full_body};
 
+use super::history_store::system_time_ms;
 use super::runtime::LiveState;
 use auth::{Auth, Login, session_cookie_name};
 
@@ -292,11 +293,17 @@ async fn route(request: Request<Incoming>, connection: Connection) -> Response<P
             session_route(method, request, &connection).await
         }
         _ => {
-            if !authenticated(&connection, request.headers()) {
-                if path == "/" {
-                    return redirect("/login");
+            match authorization(&connection, request.headers()) {
+                Authorization::Allowed => {}
+                Authorization::Denied => {
+                    if path == "/" {
+                        return redirect("/login");
+                    }
+                    return error_json(StatusCode::UNAUTHORIZED, "authentication required");
                 }
-                return error_json(StatusCode::UNAUTHORIZED, "authentication required");
+                Authorization::Limited { retry_after_secs } => {
+                    return too_many(retry_after_secs);
+                }
             }
             match (method.as_str(), path.as_str()) {
                 ("GET", "/") => html(assets::INDEX),
@@ -333,7 +340,11 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
 
 fn health(connection: &Connection) -> Response<ProxyBody> {
     let state = connection.context.live.borrow().clone();
-    match dto::health(&connection.context.console, state.as_deref(), now_ms()) {
+    match dto::health(
+        &connection.context.console,
+        state.as_deref(),
+        system_time_ms(),
+    ) {
         Ok(json) => json_response(json),
         Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to encode health"),
     }
@@ -341,7 +352,11 @@ fn health(connection: &Connection) -> Response<ProxyBody> {
 
 fn edr(connection: &Connection) -> Response<ProxyBody> {
     let view = connection.context.edr.borrow().clone();
-    match dto::edr(&connection.context.console, view.as_deref(), now_ms()) {
+    match dto::edr(
+        &connection.context.console,
+        view.as_deref(),
+        system_time_ms(),
+    ) {
         Ok(json) if json.len() <= dto::MAX_EDR_BYTES => json_response(json),
         Ok(_) => error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -369,7 +384,7 @@ fn ip_info(request: Request<Incoming>, connection: &Connection) -> Response<Prox
         Err(message) => return bad_request(message),
     };
     let lookup = connection.context.asn.lookup(address);
-    match dto::ip_info(address, &lookup, now_ms()) {
+    match dto::ip_info(address, &lookup, system_time_ms()) {
         Ok(json) if json.len() <= dto::MAX_IP_INFO_BYTES => json_response(json),
         Ok(_) => error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -388,7 +403,7 @@ async fn rdap(request: Request<Incoming>, connection: &Connection) -> Response<P
         Err(message) => return bad_request(message),
     };
     let lookup = connection.context.rdap.lookup(address).await;
-    match dto::rdap(address, &lookup, now_ms()) {
+    match dto::rdap(address, &lookup, system_time_ms()) {
         Ok(json) if json.len() <= dto::MAX_RDAP_BYTES => json_response(json),
         Ok(_) => error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -652,14 +667,7 @@ async fn login(
             warn!(client = %connection.peer, "console login failed");
             error_json(StatusCode::UNAUTHORIZED, "authentication failed")
         }
-        Login::TooMany { retry_after_secs } => {
-            let mut response =
-                error_json(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
-            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
-        }
+        Login::TooMany { retry_after_secs } => too_many(retry_after_secs),
     }
 }
 
@@ -809,12 +817,15 @@ async fn stream_state(
                     debug!("console live stream closed: subscriber is not reading");
                     break;
                 }
-                match tx.try_send(Frame::data(Bytes::from_static(b": keepalive\n\n"))) {
-                    Ok(()) => blocked_since = None,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        blocked_since.get_or_insert_with(tokio::time::Instant::now);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                if matches!(
+                    admit(
+                        &tx,
+                        Frame::data(Bytes::from_static(b": keepalive\n\n")),
+                        &mut blocked_since
+                    ),
+                    Delivery::Closed
+                ) {
+                    break;
                 }
             }
             changed = live.changed() => {
@@ -877,12 +888,15 @@ fn send_state(
 ) -> bool {
     let Some(state) = live.borrow_and_update().clone() else {
         if first {
-            let payload = dto::health(console, None, now_ms()).unwrap_or_default();
+            let payload = dto::health(console, None, system_time_ms()).unwrap_or_default();
             let mut frame = Vec::with_capacity(payload.len() + 32);
             frame.extend_from_slice(b"event: pending\ndata: ");
             frame.extend_from_slice(&payload);
             frame.extend_from_slice(b"\n\n");
-            return admit(tx, Frame::data(Bytes::from(frame)), blocked_since);
+            return !matches!(
+                admit(tx, Frame::data(Bytes::from(frame)), blocked_since),
+                Delivery::Closed
+            );
         }
         return true;
     };
@@ -908,27 +922,42 @@ fn send_state(
     frame.extend_from_slice(b"\ndata: ");
     frame.extend_from_slice(&payload);
     frame.extend_from_slice(b"\n\n");
-    *last_generation = Some(generation);
-    admit(tx, Frame::data(Bytes::from(frame)), blocked_since)
+    // Mark the generation as delivered only when the frame actually left the
+    // queue; a dropped frame must keep reporting `generation_changed` on the
+    // next successful send.
+    match admit(tx, Frame::data(Bytes::from(frame)), blocked_since) {
+        Delivery::Sent => {
+            *last_generation = Some(generation);
+            true
+        }
+        Delivery::Dropped => true,
+        Delivery::Closed => false,
+    }
 }
 
 /// Try to queue one frame. A full channel drops this frame instead of growing
 /// memory or blocking collection; the next state carries absolute values.
+enum Delivery {
+    Sent,
+    Dropped,
+    Closed,
+}
+
 fn admit(
     tx: &mpsc::Sender<Frame<Bytes>>,
     frame: Frame<Bytes>,
     blocked_since: &mut Option<tokio::time::Instant>,
-) -> bool {
+) -> Delivery {
     match tx.try_send(frame) {
         Ok(()) => {
             *blocked_since = None;
-            true
+            Delivery::Sent
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
             blocked_since.get_or_insert_with(tokio::time::Instant::now);
-            true
+            Delivery::Dropped
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Closed(_)) => Delivery::Closed,
     }
 }
 
@@ -949,17 +978,47 @@ impl Body for ChannelBody {
 }
 
 fn authenticated(connection: &Connection, headers: &HeaderMap) -> bool {
+    matches!(authorization(connection, headers), Authorization::Allowed)
+}
+
+/// The result of the route-level credential check. A wrong bearer
+/// presentation is an operator-token guess, so it is charged to the same
+/// per-address limiter as failed logins and eventually answers `429`.
+enum Authorization {
+    Allowed,
+    Denied,
+    Limited { retry_after_secs: u64 },
+}
+
+fn authorization(connection: &Connection, headers: &HeaderMap) -> Authorization {
     let Some(auth) = &connection.context.auth else {
-        return true;
+        return Authorization::Allowed;
     };
     if let Some(token) = bearer(headers)
         && auth.token_matches(token.as_bytes())
     {
-        return true;
+        return Authorization::Allowed;
     }
-    let name = session_cookie_name(connection.tls);
-    session_cookie(headers, name)
+    if session_cookie(headers, session_cookie_name(connection.tls))
         .is_some_and(|session| auth.validate_session(session, Instant::now()))
+    {
+        return Authorization::Allowed;
+    }
+    if let Some(token) = bearer(headers)
+        && let Some(retry_after_secs) =
+            auth.bearer_rejected(connection.peer.ip(), token, Instant::now())
+    {
+        return Authorization::Limited { retry_after_secs };
+    }
+    Authorization::Denied
+}
+
+fn too_many(retry_after_secs: u64) -> Response<ProxyBody> {
+    let mut response = error_json(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
+    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -1022,28 +1081,9 @@ fn host_allowed(console: &Console, headers: &HeaderMap) -> Result<(), StatusCode
     match &console.allowed_hosts {
         Some(hosts) if !hosts.matches(value) => Err(StatusCode::MISDIRECTED_REQUEST),
         Some(_) => Ok(()),
-        None if loopback_host(value) => Ok(()),
+        None if crate::allowed_hosts::is_loopback_authority(value) => Ok(()),
         None => Err(StatusCode::MISDIRECTED_REQUEST),
     }
-}
-
-fn loopback_host(host: &str) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split_once(']').map(|(name, _)| name).unwrap_or(host)
-    } else {
-        host.rsplit_once(':')
-            .filter(|(name, port)| {
-                !name.contains(':')
-                    && !port.is_empty()
-                    && port.chars().all(|ch| ch.is_ascii_digit())
-            })
-            .map(|(name, _)| name)
-            .unwrap_or(host)
-    };
-    name.eq_ignore_ascii_case("localhost")
-        || name
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 fn has_request_body(headers: &HeaderMap) -> bool {
@@ -1065,31 +1105,7 @@ fn query_params<'a>(
     query: Option<&'a str>,
     allowed: &[&str],
 ) -> Result<BTreeMap<&'a str, &'a str>, String> {
-    let mut params = BTreeMap::new();
-    let Some(query) = query else {
-        return Ok(params);
-    };
-    if query.len() > MAX_QUERY_BYTES {
-        return Err("query string is too long".to_owned());
-    }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("malformed query string".to_owned());
-        };
-        if key.is_empty() || value.is_empty() {
-            return Err("query parameters must have a name and a value".to_owned());
-        }
-        if key.contains('%') || value.contains('%') {
-            return Err("percent-encoding is not supported".to_owned());
-        }
-        if !allowed.contains(&key) {
-            return Err(format!("unknown query parameter `{key}`"));
-        }
-        if params.insert(key, value).is_some() {
-            return Err(format!("duplicate query parameter `{key}`"));
-        }
-    }
-    Ok(params)
+    crate::query::strict_params(query, allowed, MAX_QUERY_BYTES)
 }
 
 fn required_u64(params: &BTreeMap<&str, &str>, name: &str) -> Result<u64, String> {
@@ -1136,13 +1152,6 @@ async fn read_body(mut body: Incoming, limit: usize) -> Result<Vec<u8>, StatusCo
         }
     }
     Ok(bytes)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn secure(mut response: Response<ProxyBody>, tls: bool) -> Response<ProxyBody> {

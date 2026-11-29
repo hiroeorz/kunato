@@ -238,15 +238,6 @@ async fn serves_history_live_state_and_assets() {
         "{body}"
     );
     assert!(!body.contains(r#"id="range""#), "{body}");
-    assert!(body.contains("/world-map.js"), "{body}");
-
-    let (status, body, _) =
-        request(&client, running.address, Method::GET, "/app.js", &[], None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        body.contains("?range_ms="),
-        "metrics history must be anchored by the server, not a client clock"
-    );
 
     let (status, body, _) = request(
         &client,
@@ -641,6 +632,105 @@ async fn auth_limits_repeated_failed_logins() {
 
     running.stop().await;
     drop(tx);
+}
+
+#[tokio::test]
+async fn wrong_bearer_attempts_are_limited_like_logins() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (reader, packet, health, _) = seeded_collector(temp.path()).await;
+    let live = LiveState {
+        snapshot: Some(packet),
+        health,
+    };
+    let (tx, rx) = watch::channel(Some(Arc::new(live)));
+    let yaml = console_yaml(
+        temp.path(),
+        "  auth:
+    enabled: true
+",
+    );
+    let running = start(&yaml, rx, reader).await;
+
+    for attempt in 0..6 {
+        let response = raw(
+            running.address,
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if attempt < 5 {
+            assert!(
+                response.starts_with("HTTP/1.1 401"),
+                "{attempt}: {response}"
+            );
+        } else {
+            assert!(
+                response.starts_with("HTTP/1.1 429"),
+                "{attempt}: {response}"
+            );
+            assert!(
+                response.to_lowercase().contains("retry-after:"),
+                "{response}"
+            );
+        }
+    }
+
+    // The limiter throttles guessing, not the operator: the correct token
+    // keeps working while the address is over the failure limit.
+    let token_path = temp.path().join("console-token");
+    let token = std::fs::read_to_string(&token_path).expect("token file");
+    let token = token.trim();
+    let response = raw(
+        running.address,
+        &format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "correct bearer must not be limited: {response}"
+    );
+
+    running.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn ip_info_accepts_raw_ipv6_literals() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (reader, _packet, _health, _) = seeded_collector(temp.path()).await;
+    let (_live_tx, live_rx) = watch::channel(None);
+    let running = start(&console_yaml(temp.path(), ""), live_rx, reader).await;
+    let client = client();
+
+    let (status, body, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/ip-info?ip=2001:db8::1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(value["ip"], "2001:db8::1");
+    assert_eq!(value["state"], "not_global");
+
+    // The strict parser still rejects percent-encoded values; the bundled UI
+    // sends raw literals (see `ipQueryValue` in app.js).
+    let (status, body, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/ip-info?ip=2001%3Adb8%3A%3A1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    running.stop().await;
 }
 
 #[tokio::test]

@@ -381,39 +381,13 @@ fn display_client(client: Option<IpAddr>) -> String {
         .unwrap_or_else(|| "*".to_owned())
 }
 
-/// Parse the small query language of the administrative access endpoints.
-/// Percent-encoding is deliberately unsupported: every accepted value (an IP
-/// address, a function name, or a duration) is plain ASCII, so an encoded value
-/// is a caller error rather than something to decode.
+/// Parse the small query language of the administrative access endpoints with
+/// the shared strict parser; see `crate::query` for the encoding contract.
 fn parse_query<'a>(
     query: Option<&'a str>,
     allowed: &[&str],
 ) -> Result<BTreeMap<&'a str, &'a str>, String> {
-    let mut params = BTreeMap::new();
-    let Some(query) = query else {
-        return Ok(params);
-    };
-    if query.len() > MAX_ADMIN_ACCESS_QUERY_BYTES {
-        return Err("query string is too long".to_owned());
-    }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("malformed query string".to_owned());
-        };
-        if key.is_empty() || value.is_empty() {
-            return Err("query parameters must have a name and a value".to_owned());
-        }
-        if key.contains('%') || value.contains('%') {
-            return Err("percent-encoding is not supported".to_owned());
-        }
-        if !allowed.contains(&key) {
-            return Err(format!("unknown query parameter `{key}`"));
-        }
-        if params.insert(key, value).is_some() {
-            return Err(format!("duplicate query parameter `{key}`"));
-        }
-    }
-    Ok(params)
+    crate::query::strict_params(query, allowed, MAX_ADMIN_ACCESS_QUERY_BYTES)
 }
 
 fn bad_request(message: impl Into<String>) -> Response<ProxyBody> {
@@ -449,27 +423,8 @@ fn has_data_plane_markers(headers: &http::HeaderMap) -> bool {
 /// still sends that name in `Host`. A missing Host is also rejected: every
 /// supported admin client is HTTP/1.1 or newer and sends one.
 fn admin_host_allowed(host: Option<&HeaderValue>) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    let Ok(host) = host.to_str() else {
-        return false;
-    };
-    let host = host.trim();
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split_once(']').map(|(name, _)| name).unwrap_or(host)
-    } else {
-        host.rsplit_once(':')
-            .filter(|(name, port)| {
-                !name.contains(':') && port.chars().all(|ch| ch.is_ascii_digit())
-            })
-            .map(|(name, _)| name)
-            .unwrap_or(host)
-    };
-    name.eq_ignore_ascii_case("localhost")
-        || name
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    host.and_then(|value| value.to_str().ok())
+        .is_some_and(crate::allowed_hosts::is_loopback_authority)
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ pub mod observations;
 mod php;
 pub mod protection;
 pub mod proxy;
+pub mod query;
 pub mod request_view;
 pub mod rules;
 pub mod rules_update;

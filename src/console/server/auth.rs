@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::watch;
-use tracing::warn;
 
 use crate::error::Error;
 
@@ -55,6 +54,22 @@ impl Auth {
 
     pub fn token_matches(&self, candidate: &[u8]) -> bool {
         constant_time_eq(&self.token, candidate)
+    }
+
+    /// Charge a rejected bearer presentation to the same per-address limiter
+    /// as failed logins, so the operator token cannot be guessed through the
+    /// API routes at line rate. Returns the `Retry-After` seconds when the
+    /// address is already over the limit.
+    pub fn bearer_rejected(&self, client: IpAddr, presented: &str, now: Instant) -> Option<u64> {
+        if self.token_matches(presented.as_bytes()) {
+            return None;
+        }
+        let mut attempts = self.lock_attempts();
+        if !attempts.allow(client, now) {
+            return Some(attempts.retry_after_secs(client, now));
+        }
+        attempts.failure(client, now);
+        None
     }
 
     pub fn login(&self, client: IpAddr, presented: &str, now: Instant) -> Login {
@@ -155,7 +170,8 @@ fn read_token(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     })?;
     let token = trim(&bytes).to_vec();
     validate_token(&token, path)?;
-    warn_token_permissions(path);
+    #[cfg(unix)]
+    enforce_token_permissions(path)?;
     Ok(Some(token))
 }
 
@@ -227,25 +243,36 @@ fn validate_token(token: &[u8], path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// The console credential grants full read access to the console; anything
+/// readable by group or other would expose it to every local user. Reject it
+/// outright, matching the fail-closed permission checks of the SQLite store.
 #[cfg(unix)]
-fn warn_token_permissions(path: &Path) {
+fn enforce_token_permissions(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Err(Error::Message(format!(
+                "failed to inspect console credential `{}`: {error}",
+                path.display()
+            )));
+        }
     };
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        warn!(
-            path = %path.display(),
-            mode = %format!("{mode:04o}"),
-            "console credential is readable by users outside its owner; install it with mode 0600"
-        );
+        return Err(Error::Message(format!(
+            "console credential `{}` is readable by users outside its owner (mode {mode:04o}); install it with mode 0600",
+            path.display()
+        )));
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn warn_token_permissions(_path: &Path) {}
+fn enforce_token_permissions(_path: &Path) -> Result<(), Error> {
+    Ok(())
+}
 
 fn random_hex(bytes: usize) -> Result<String, Error> {
     let mut buffer = vec![0u8; bytes];
@@ -440,6 +467,47 @@ mod tests {
         let path = dir.path().join("token");
         std::fs::write(&path, "a".repeat(MAX_TOKEN_BYTES + 3)).expect("write");
         assert!(Auth::load(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_world_readable_credential() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        std::fs::write(&path, format!("{}\n", "a".repeat(64))).expect("write");
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&path, permissions).expect("mode");
+        let error = Auth::load(&path).err().expect("group-readable credential");
+        assert!(
+            error
+                .to_string()
+                .contains("readable by users outside its owner"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejected_bearer_attempts_share_the_login_limiter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth = auth(dir.path());
+        let token = String::from_utf8(auth.token.clone()).expect("utf8");
+        let client = "192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        assert!(auth.bearer_rejected(client, &token, now).is_none());
+        for _ in 0..MAX_FAILURES {
+            assert!(auth.bearer_rejected(client, "wrong", now).is_none());
+        }
+        assert!(matches!(
+            auth.login(client, "wrong", now),
+            Login::TooMany { .. }
+        ));
+        assert_eq!(
+            auth.bearer_rejected(client, "wrong", now),
+            Some(ATTEMPT_WINDOW.as_secs().max(1))
+        );
     }
 
     #[test]
