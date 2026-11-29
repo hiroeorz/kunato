@@ -2496,14 +2496,28 @@ protection:
       min_dimensions: 2
       ban: 5m
 
-# Experimental local decoys, enabled in the shipped policy. Replace this example
-# origin with your public HTTPS origin. `allowed_hosts` remains optional; when
-# configured, it must accept this origin. Only this site's paths are owned.
-# BLOCK rejects credential reuse on the fake API with 403; it does not ban IPs.
+# Local decoys, enabled in the shipped policy. Replace this example origin with
+# your public HTTPS origin. `allowed_hosts` remains optional; when configured it
+# must accept this origin and any alias. Lures are served by Kunato and never
+# reach the upstream. `default_site` also answers a direct IP or an unknown Host
+# with this site; remove it for strict origin matching. Families own sensitive
+# file shapes before rule evaluation, while ghost responses replace a 404 that
+# would otherwise hide the path. BLOCK rejects a qualified credential
+# presentation on the fake API with 403; it does not ban IPs.
 decoys:
   enabled: true
   on_reuse: BLOCK
   token_ttl: 30m
+  default_site: blog
+  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
+  ghost:
+    upstream_404: true
+    rule_404: true
+  discovery:
+    robots: true
+    sitemap: true
+    security_txt: true
+  ladder: true
   issuance:
     per_minute: 60
     burst: 10

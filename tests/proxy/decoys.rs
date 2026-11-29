@@ -42,8 +42,27 @@ async fn receipts() -> (SocketAddr, Arc<AtomicUsize>) {
                     let seen = Arc::clone(&seen);
                     async move {
                         seen.fetch_add(1, Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
                         let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                        Ok::<_, Infallible>(Response::new(Full::new(bytes)))
+                        let missing = matches!(
+                            path.as_str(),
+                            "/backup.sql"
+                                | "/robots.txt"
+                                | "/.well-known/security.txt"
+                                | "/openapi.json"
+                                | "/missing"
+                                | "/hidden.sql"
+                        );
+                        let (status, body) = if path == "/sitemap.xml" {
+                            (StatusCode::OK, Bytes::from_static(b"real sitemap"))
+                        } else if missing {
+                            (StatusCode::NOT_FOUND, Bytes::from_static(b"not found"))
+                        } else {
+                            (StatusCode::OK, bytes)
+                        };
+                        let mut response = Response::new(Full::new(body));
+                        *response.status_mut() = status;
+                        Ok::<_, Infallible>(response)
                     }
                 });
                 let _ = http1::Builder::new()
@@ -130,14 +149,7 @@ async fn console_decoy_counts_survive_log_policy_and_detail_only_contains_hashes
         )
         .await
         .0;
-        assert_eq!(
-            status,
-            if block {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::UNAUTHORIZED
-            }
-        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
         request(
             running.addr,
             Method::GET,
@@ -347,7 +359,19 @@ async fn decoy_all_owned_methods_and_aliases_stay_local_and_headers_are_final() 
             "content-encoding",
             "etag",
         ] {
-            assert!(!headers.contains_key(name));
+            if name == "set-cookie" && path.contains("env") && path != "/actuator/env" {
+                let cookie = headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    cookie.starts_with("internal_session=kdt1."),
+                    "{path} planted an unexpected cookie: {cookie}"
+                );
+                assert!(!cookie.contains("injected"));
+                continue;
+            }
+            assert!(!headers.contains_key(name), "{path} missing {name}");
         }
         assert_ne!(previous, extract_token(&body));
         previous = extract_token(&body);
@@ -391,23 +415,32 @@ async fn decoy_log_mode_and_ambiguous_credentials_do_not_score_or_ban() {
             .1,
     );
     let auth = format!("Bearer {token}");
-    for headers in [
-        vec![("authorization", auth.as_str())],
-        vec![("x-api-key", token.as_str())],
-        vec![
-            ("authorization", auth.as_str()),
-            ("authorization", auth.as_str()),
-        ],
-        vec![
-            ("authorization", auth.as_str()),
-            ("x-api-key", token.as_str()),
-        ],
+    for (headers, expected) in [
+        (
+            vec![("authorization", auth.as_str())],
+            StatusCode::FORBIDDEN,
+        ),
+        (vec![("x-api-key", token.as_str())], StatusCode::FORBIDDEN),
+        (
+            vec![
+                ("authorization", auth.as_str()),
+                ("authorization", auth.as_str()),
+            ],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![
+                ("authorization", auth.as_str()),
+                ("x-api-key", token.as_str()),
+            ],
+            StatusCode::UNAUTHORIZED,
+        ),
     ] {
         assert_eq!(
             request(running.addr, Method::GET, SINK, &headers, &[])
                 .await
                 .0,
-            StatusCode::UNAUTHORIZED
+            expected
         );
     }
     assert_eq!(
@@ -660,7 +693,7 @@ async fn decoy_reload_keeps_credentials_and_quota_and_invalid_reload_keeps_polic
         )
         .await
         .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kunato.yaml");
@@ -680,7 +713,7 @@ async fn decoy_reload_keeps_credentials_and_quota_and_invalid_reload_keeps_polic
         )
         .await
         .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
@@ -1225,5 +1258,473 @@ async fn decoy_authored_and_urlencoded_content_are_observed_without_enforcement(
         0
     );
     assert_eq!(count.load(Ordering::Relaxed), 2);
+    running.stop().await;
+}
+
+fn scatter_config(upstream: SocketAddr) -> String {
+    format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+protection:
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+decoys:
+  enabled: true
+  on_reuse: LOG
+  default_site: blog
+  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
+  ghost: {{ upstream_404: true, rule_404: true }}
+  discovery: {{ robots: true, sitemap: true, security_txt: true }}
+  ladder: true
+  issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
+  sites:
+    - name: blog
+      origin: https://blog.example.test
+      sink: {SINK}
+      presets: [dotenv, git-config, wordpress-backup]
+"
+    )
+}
+
+fn scatter_hidden_rule_config(upstream: SocketAddr) -> String {
+    format!(
+        "{}categories:
+  - name: hide-test
+    action: BLOCK
+    response: {{ status: 404, body: Not Found }}
+    rules:
+      - name: hidden-sql
+        match: {{ path: '/hidden.sql' }}
+",
+        scatter_config(upstream)
+    )
+}
+
+async fn scatter_receipts() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
+                        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                        let missing = matches!(
+                            path.as_str(),
+                            "/backup.sql"
+                                | "/robots.txt"
+                                | "/.well-known/security.txt"
+                                | "/openapi.json"
+                                | "/missing"
+                                | "/hidden.sql"
+                        );
+                        let (status, body) = if path == "/sitemap.xml" {
+                            (StatusCode::OK, Bytes::from_static(b"real sitemap"))
+                        } else if missing {
+                            (StatusCode::NOT_FOUND, Bytes::from_static(b"not found"))
+                        } else {
+                            (StatusCode::OK, bytes)
+                        };
+                        let mut response = Response::new(Full::new(body));
+                        *response.status_mut() = status;
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, count)
+}
+
+#[tokio::test]
+async fn decoy_families_own_sensitive_shapes_without_a_preset() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, body, _) =
+        request(running.addr, Method::GET, "/.env.production.bak", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("INTERNAL_API_TOKEN=kdt1."));
+    let (status, body, _) = request(running.addr, Method::GET, "/.git/HEAD", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("refs/heads/"));
+    let (status, body, _) = request(running.addr, Method::GET, "/.aws/credentials", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("AKIA"));
+    let (status, body, _) = request(running.addr, Method::GET, "/.ssh/id_ed25519", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("OPENSSH PRIVATE KEY"));
+    assert_eq!(
+        request(running.addr, Method::GET, "/public/app.js", &[], &[])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_ghost_replaces_an_upstream_404_and_keeps_normal_404s() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, body, headers) = request(running.addr, Method::GET, "/backup.sql", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("CREATE TABLE api_tokens"));
+    assert!(body.contains("kdt1."));
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let (status, body, _) = request(running.addr, Method::GET, "/missing", &[], &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("kdt1."));
+    let (status, body, _) = request(running.addr, Method::GET, "/openapi.json", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"openapi\""));
+    let (status, body, _) = request(running.addr, Method::HEAD, "/backup.sql", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_discovery_only_replaces_missing_documents() {
+    let (upstream, _) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, body, _) = request(running.addr, Method::GET, "/robots.txt", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Disallow: /.env"));
+    assert!(body.contains("/_decoy/b/"));
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.well-known/security.txt",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Contact: https://blog.example.test"));
+    let (status, body, _) = request(running.addr, Method::GET, "/sitemap.xml", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "real sitemap");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_default_site_and_ladder_routes_stay_local() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("host", "203.0.113.10")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = extract_token(&body);
+    let (status, docs, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/docs",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(docs.contains("Internal API"));
+    assert!(docs.contains("storage:admin"));
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/export",
+        &[("x-api-key", &token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"buckets\""));
+    let start = docs.find("/_decoy/b/").expect("beacon");
+    let end = start
+        + docs[start..]
+            .find(|character: char| {
+                !character.is_ascii_alphanumeric()
+                    && character != '/'
+                    && character != '_'
+                    && character != '-'
+            })
+            .unwrap_or(docs.len() - start);
+    let beacon = docs[start..end].to_owned();
+    let (status, body, _) = request(running.addr, Method::GET, &beacon, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("deployment notes"));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_rule_404_is_replaced_only_when_configured() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_hidden_rule_config(upstream)).await;
+    let (status, body, _) = request(running.addr, Method::GET, "/hidden.sql", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("CREATE TABLE api_tokens"));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    let (upstream, count) = scatter_receipts().await;
+    let config = scatter_hidden_rule_config(upstream).replace("rule_404: true", "rule_404: false");
+    let running = start_kunato(&config).await;
+    let (status, _, _) = request(running.addr, Method::GET, "/hidden.sql", &[], &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_log_mode_reports_insufficient_scope_with_a_local_docs_link() {
+    let (upstream, _) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let token = extract_token(&body);
+    let (status, body, headers) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("x-api-key", &token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("insufficient_scope"));
+    assert!(body.contains("storage:admin"));
+    assert!(body.contains("/_decoy/api/v1/storage/docs"));
+    let challenge = headers
+        .get("www-authenticate")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(challenge.contains("insufficient_scope"));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_occurrence_block_is_opt_in_and_detection_keeps_it_passive() {
+    let (upstream, _) = scatter_receipts().await;
+    let config = scatter_config(upstream).replace(
+        "  on_reuse: LOG\n",
+        "  on_reuse: LOG\n  on_occurrence: BLOCK\n",
+    );
+    let running = start_kunato(&config).await;
+    let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let token = extract_token(&body);
+    let path = format!("/public?token={token}");
+    let (status, _, _) = request(running.addr, Method::GET, &path, &[], &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        running
+            .metrics
+            .decoys
+            .occurrence_blocked
+            .load(Ordering::Relaxed),
+        1
+    );
+    running.stop().await;
+
+    let (upstream, _) = scatter_receipts().await;
+    let config = scatter_config(upstream)
+        .replace(
+            "  on_reuse: LOG\n",
+            "  on_reuse: LOG\n  on_occurrence: BLOCK\n",
+        )
+        .replace("protection:", "mode: detection\nprotection:");
+    let running = start_kunato(&config).await;
+    let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let token = extract_token(&body);
+    let path = format!("/public?token={token}");
+    let (status, _, _) = request(running.addr, Method::GET, &path, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_preset_paths_are_not_reowned_by_a_family() {
+    let (upstream, count) = scatter_receipts().await;
+    let config = scatter_config(upstream)
+        .replace(
+            "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
+            "  families: [env]\n",
+        )
+        .replace(
+            "      presets: [dotenv, git-config, wordpress-backup]\n",
+            "      presets: [dotenv, git-config]\n      disabled_paths: [/.env]\n",
+        );
+    let running = start_kunato(&config).await;
+    let (status, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("kdt1."));
+    let (status, body, _) = request(running.addr, Method::GET, "/.env.production", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("kdt1."));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    running.stop().await;
+}
+
+fn extract_jwt(body: &str) -> String {
+    let start = body.find("eyJ").expect("jwt");
+    let end = body[start..]
+        .find('\n')
+        .map_or(body.len(), |offset| start + offset);
+    body[start..end].to_owned()
+}
+
+#[tokio::test]
+async fn decoy_jwt_is_native_and_recognized_on_the_sink_and_in_ordinary_traffic() {
+    let (upstream, _) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, body, headers) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("INTERNAL_API_JWT=eyJ"));
+    let jwt = extract_jwt(&body);
+    let auth = format!("Bearer {jwt}");
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("insufficient_scope"));
+    assert_eq!(running.metrics.decoys.reuse[0].load(Ordering::Relaxed), 1);
+    let path = format!("/public?token={jwt}");
+    assert_eq!(
+        request(running.addr, Method::GET, &path, &[], &[]).await.0,
+        StatusCode::OK
+    );
+    assert!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed) >= 1);
+    let (status, head_body, head_headers) =
+        request(running.addr, Method::HEAD, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(head_body.is_empty());
+    let length = headers
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .expect("GET content length");
+    assert_eq!(
+        head_headers
+            .get("content-length")
+            .and_then(|value| value.to_str().ok()),
+        Some(length.to_string().as_str())
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_webhook_trap_accepts_post_and_never_reaches_the_upstream() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert!(
+        body.contains("SLACK_WEBHOOK_URL=https://blog.example.test/_decoy/api/v1/storage/hook")
+    );
+    let (status, body, _) = request(
+        running.addr,
+        Method::POST,
+        "/_decoy/api/v1/storage/hook",
+        &[("content-type", "application/json")],
+        br#"{"text":"deployment complete"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "{\"ok\":true}\n");
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(running.metrics.decoys.scatter[5].load(Ordering::Relaxed), 1);
+    assert_eq!(
+        request(
+            running.addr,
+            Method::GET,
+            "/_decoy/api/v1/storage/hook",
+            &[],
+            &[]
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_occurrence_block_exempts_content_routes() {
+    let (upstream, _) = scatter_receipts().await;
+    let config = scatter_config(upstream)
+        .replace(
+            "  on_reuse: LOG\n",
+            "  on_reuse: LOG\n  on_occurrence: BLOCK\n",
+        )
+        .replace(
+            "protection:",
+            "content_routes:\n  - path: '^/editor(/|$)'\nprotection:",
+        );
+    let running = start_kunato(&config).await;
+    let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let token = extract_token(&body);
+    let authored = format!("{{\"text\":\"{token}\"}}");
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/editor",
+        &[("content-type", "application/json")],
+        authored.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("/public?token={token}");
+    assert_eq!(
+        request(running.addr, Method::GET, &path, &[], &[]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_dotenv_sets_a_fake_session_cookie_that_remains_observable() {
+    let (upstream, count) = scatter_receipts().await;
+    let running = start_kunato(&scatter_config(upstream)).await;
+    let (status, _, headers) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = headers
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("session cookie");
+    assert!(cookie.starts_with("internal_session=kdt1."));
+    assert!(cookie.contains("HttpOnly"));
+    let cookie = cookie.split(';').next().expect("cookie pair").to_owned();
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/public",
+        &[("cookie", &cookie)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed) >= 1);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
     running.stop().await;
 }

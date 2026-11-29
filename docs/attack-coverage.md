@@ -75,7 +75,7 @@ routes and does not change the bundled verdicts.
 
 | Attack | Status | Evidence / notes |
 | --- | --- | --- |
-| HTTP Request Smuggling | 🔶 | hyper's strict framing (rejects TE/CL conflicts and malformed chunked bodies), `embedded-http-request-in-body`, CVE signatures, black-box probes. No generic TE/CL semantics rule |
+| HTTP Request Smuggling | 🔶 | hyper's strict framing (rejects TE/CL conflicts, malformed chunked bodies, and a Transfer-Encoding on GET/HEAD), `embedded-http-request-in-body`, CVE signatures, black-box probes. No generic TE/CL semantics rule |
 | HTTP Request Splitting | 🔶 | `crlf-injection` plus embedded-HTTP inspection |
 | HTTP Response Splitting | 🔶 | Same (CRLF in headers is blocked) |
 | HTTP Parameter Pollution (HPP) | 🔶 | `parameter-pollution` blocks duplicate privilege and redirect fields, and opt-in `limits.hardening.duplicate_parameters` rejects conflicting duplicate query/form parameters and JSON keys with an allowlist for legitimate list parameters, after normalizing PHP parameter names (`.`/space/`[` to `_`). Nested parser-differential cases and duplicates inside fields the allowlist does not model remain uncovered |
@@ -308,25 +308,31 @@ are integration-tested rather than claimed as request-corpus coverage.
 
 Experimental `decoys` adds local lures and bounded recognition of returned fictional
 HTTP API credentials. It does not change the bundled class counts or verdicts:
-ordinary occurrences are LOG-only, BLOCK affects only the owned fake
-API, and it creates no source ban or behavioral score. It cannot observe AWS,
-database, or external Git credential use outside Kunato's request path.
+ordinary occurrences are passive unless the owner sets `on_occurrence: BLOCK`,
+`on_reuse: BLOCK` affects only the owned fake API, and it creates no source ban
+or behavioral score. It cannot observe AWS, database, or external Git
+credential use outside Kunato's request path.
 
-The shipped and generated configurations enable the dotenv, git-config, and
-wordpress-backup presets with `on_reuse: BLOCK`; set the site's public origin
-before use. `allowed_hosts` is optional, and a configured list must accept the
-origin. Other hosts keep normal routing when no allowlist is configured.
-Omitting `decoys` still disables it, so existing configurations do not acquire
-new routes. These defaults do not broaden the evidence into a general attack
-coverage verdict.
+The shipped and generated configurations enable shape families, ghost
+replacement of 404s, discovery documents, the fake API ladder, and
+`on_reuse: BLOCK`; set the site's public origin before use. `default_site` also
+answers a direct IP or an unknown Host with that site's lures, while
+`allowed_hosts` remains authoritative. Omitting `decoys` still disables it, so
+existing configurations do not acquire new routes. Confident families own
+sensitive path shapes before rule evaluation, so a request that would have been
+hidden by the `sensitive-files` rules now receives a local lure instead; the
+rule match is no longer recorded for that request. These defaults do not
+broaden the evidence into a general attack coverage verdict.
 
 `tests/proxy/decoys.rs` exercises cross-source correlation, HTTP/1.1/2/3,
 normal-traffic preservation, route ownership, response-header finalization,
-quotas, incomplete observation, and reload. `lab/decoy_probe.py` with
-`lab/cases/decoys.json` compares disabled/LOG/BLOCK in 23 deterministic cases,
-asserts per-case origin receipts, joins issuance/reuse by hashed token ID, and
-checks that raw and percent-encoded tokens do not appear in WAF logs. This is
-experimental mitigation/observation evidence, not proof of same-person
+quotas, incomplete observation, reload, family routes, ghost 404 replacement,
+discovery documents, the ladder, the POST webhook, native JWTs, the dotenv
+session cookie, `default_site`, and occurrence enforcement.
+`lab/decoy_probe.py` with `lab/cases/decoys.json` compares disabled/LOG/BLOCK
+and asserts per-case origin receipts, joins issuance/reuse by hashed token ID,
+and checks that raw and percent-encoded tokens do not appear in WAF logs. This
+is experimental mitigation/observation evidence, not proof of same-person
 attribution or effectiveness against adaptive AI agents. See
 [design and limits](decoy-design.md).
 

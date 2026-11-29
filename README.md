@@ -121,6 +121,21 @@ another name or an IP address (for example a health check), add it with
 `--allowed-host` or edit `/etc/kunato/kunato.yaml` (see
 [Host allowlist](docs/development.md#host-allowlist)).
 
+Local decoys are enabled by default in the generated configuration. The
+installer uses the first `--acme-domain`, or the first concrete
+`--allowed-host`, as the site's public HTTPS origin. `default_site` also
+answers a request that reaches Kunato by IP or through an unknown Host with
+that site's lures. Kunato serves fictional configuration files for sensitive
+path shapes (for example `/.env.production`, `/.git/HEAD`, and
+`/.aws/credentials`), synthesizes `robots.txt`, `sitemap.xml`, and
+`/.well-known/security.txt` only when the upstream has no such document, and
+replaces a 404 for a sensitive-looking path with a lure. Owned requests never
+reach the upstream and ordinary pages are not modified. If no public origin
+can be inferred, `kunato init` stops instead of writing a placeholder; pass
+`--decoy-origin https://host[:port]`, add `--allowed-host`, or use
+`--no-decoys`. An existing configuration that omits `decoys` stays disabled
+(see [Experimental decoys](docs/development.md#experimental-decoys)).
+
 The service starts automatically; the first start orders the certificate in
 the background, so allow a few seconds before TLS works. `kunato init` writes
 `mode: detection` for a new installation: BLOCK rules, behavioral signals, and
@@ -140,8 +155,17 @@ configuration at any time:
 systemctl status kunato
 sudo kunato log -n 50
 kunato metrics                       # metric table from :9090
+kunato metrics | grep kunato_decoy  # lures served, last issued, credential reuse
 kunato banner                        # print the logo banner again
 sudo kunato validate
+```
+
+`kunato_decoy_last_issued_timestamp_seconds` stays `0` until a lure is served;
+`kunato_decoy_scatter_total` breaks the count into family, ghost, discovery,
+docs, beacon, and webhook responses. A direct check from the public origin is:
+
+```sh
+curl -sI https://example.com/.env.production | head -n 1   # 200 from the local lure
 ```
 
 `kunato log` reads the systemd journal and adds structured filters:

@@ -1,5 +1,5 @@
 [
-  {"id":"credential", "method":"GET", "path":"/_decoy/api", "headers":{"Authorization":"Bearer {{TOKEN}}"}, "log_status":401, "block_status":403, "origin":false},
+  {"id":"credential", "method":"GET", "path":"/_decoy/api", "headers":{"Authorization":"Bearer {{TOKEN}}"}, "log_status":403, "block_status":403, "origin":false},
   {"id":"query", "method":"GET", "path":"/public?token={{TOKEN}}", "status":200, "origin":true},
   {"id":"path", "method":"GET", "path":"/public/{{TOKEN}}", "status":200, "origin":true},
   {"id":"path-once", "method":"GET", "path":"/public/{{ONCE}}", "status":200, "origin":true},

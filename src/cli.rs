@@ -366,6 +366,13 @@ pub struct InitArgs {
     /// ACME domains are added automatically; repeat the flag for more names.
     pub allowed_hosts: Vec<String>,
 
+    /// Public HTTPS origin used by the local decoys. When omitted, the first
+    /// ACME domain or allowed host is used.
+    pub decoy_origin: Option<String>,
+
+    /// Write a configuration without local decoys.
+    pub no_decoys: bool,
+
     /// Rules file refreshed by the daily updater.
     pub rules_file: PathBuf,
 
@@ -528,43 +535,45 @@ impl InitArgs {
             "    sequence: { action: BLOCK }\n",
         ));
 
-        let decoy_host = match allowed_hosts.first() {
-            Some(host) => host
-                .strip_prefix("*.")
-                .map_or_else(|| host.clone(), |suffix| format!("blog.{suffix}")),
-            None => "blog.example.com".to_owned(),
-        };
-        if crate::allowed_hosts::normalized_authority(&decoy_host).is_none() {
-            return Err(Error::Message(
-                "cannot infer a decoy origin; put a concrete host before wildcard --allowed-host entries"
-                    .to_owned(),
+        if let Some(origin) = self.decoy_origin()? {
+            out.push_str(concat!(
+                "\n# Local deception. Lures are served by Kunato and never reach the upstream;\n",
+                "# ordinary requests are not modified. `BLOCK` rejects a qualified credential\n",
+                "# presentation on the fake API with 403 and never bans the source.\n",
+                "# `default_site` also answers a direct IP or an unknown Host with this site.\n",
+                "decoys:\n",
+                "  enabled: true\n",
+                "  on_reuse: BLOCK\n",
+                "  token_ttl: 30m\n",
+                "  default_site: blog\n",
+                "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
+                "  ghost:\n",
+                "    upstream_404: true\n",
+                "    rule_404: true\n",
+                "  discovery:\n",
+                "    robots: true\n",
+                "    sitemap: true\n",
+                "    security_txt: true\n",
+                "  ladder: true\n",
+                "  issuance:\n",
+                "    per_minute: 60\n",
+                "    burst: 10\n",
+                "    per_source_per_minute: 6\n",
+                "    per_source_burst: 2\n",
+                "  sites:\n",
+                "    - name: blog\n",
+            ));
+            out.push_str(&format!("      origin: {}\n", yaml_scalar(&origin)));
+            out.push_str(concat!(
+                "      sink: /_decoy/api/v1/storage/list\n",
+                "      presets: [dotenv, git-config, wordpress-backup]\n",
+            ));
+        } else {
+            out.push_str(concat!(
+                "\n# Local decoys are disabled. Set `decoys.enabled: true` and a public\n",
+                "# HTTPS origin under `sites` to serve fictional configuration lures.\n",
             ));
         }
-        out.push_str(concat!(
-            "\n# Experimental local decoys. Only the configured origin owns these paths.\n",
-            "# The origin uses the first ACME/allowed host, or the example below when\n",
-            "# neither was supplied. Replace the example with your public HTTPS origin.\n",
-            "# BLOCK rejects credential reuse on the fake API with 403; no source ban.\n",
-            "decoys:\n",
-            "  enabled: true\n",
-            "  on_reuse: BLOCK\n",
-            "  token_ttl: 30m\n",
-            "  issuance:\n",
-            "    per_minute: 60\n",
-            "    burst: 10\n",
-            "    per_source_per_minute: 6\n",
-            "    per_source_burst: 2\n",
-            "  sites:\n",
-            "    - name: blog\n",
-        ));
-        out.push_str(&format!(
-            "      origin: {}\n",
-            yaml_scalar(&format!("https://{decoy_host}"))
-        ));
-        out.push_str(concat!(
-            "      sink: /_decoy/api/v1/storage/list\n",
-            "      presets: [dotenv, git-config, wordpress-backup]\n",
-        ));
 
         out.push_str("\nrules_update:\n");
         out.push_str("  enabled: true\n");
@@ -583,6 +592,39 @@ impl InitArgs {
         out.push_str("  jitter_percent: 10\n");
         out.push_str("  max_bytes: 1048576\n");
         Ok(out)
+    }
+
+    fn decoy_origin(&self) -> Result<Option<String>, Error> {
+        if self.no_decoys {
+            return Ok(None);
+        }
+        if let Some(origin) = &self.decoy_origin {
+            return crate::decoy::config::canonical_origin(origin)
+                .map(Some)
+                .ok_or_else(|| {
+                    Error::Message(
+                        "--decoy-origin must be an absolute https origin without a path".to_owned(),
+                    )
+                });
+        }
+        let allowed = self.render_allowed_hosts()?;
+        let Some(first) = allowed.first() else {
+            return Err(Error::Message(
+                "cannot infer a decoy origin; pass --decoy-origin or --allowed-host, or --no-decoys"
+                    .to_owned(),
+            ));
+        };
+        let host = first
+            .strip_prefix("*.")
+            .map_or_else(|| first.clone(), |suffix| format!("blog.{suffix}"));
+        crate::decoy::config::canonical_origin(&format!("https://{host}"))
+            .map(Some)
+            .ok_or_else(|| {
+                Error::Message(
+                    "cannot infer a decoy origin; pass --decoy-origin with a concrete https origin"
+                        .to_owned(),
+                )
+            })
     }
 
     fn render_allowed_hosts(&self) -> Result<Vec<String>, Error> {
@@ -649,6 +691,8 @@ mod tests {
             acme_contact: None,
             acme_staging: false,
             allowed_hosts: Vec::new(),
+            decoy_origin: Some("https://example.com".to_owned()),
+            no_decoys: false,
             rules_file: PathBuf::from(DEFAULT_RULES_FILE),
             rules_url: DEFAULT_RULES_URL.to_owned(),
             overrides_file: Some(PathBuf::from("/etc/kunato/overrides.yaml")),
@@ -710,8 +754,10 @@ mod tests {
 
     #[test]
     fn generated_and_example_configurations_enable_block_decoys() {
+        let mut generated = args();
+        generated.decoy_origin = Some("https://blog.example.com".to_owned());
         for text in [
-            args().render().expect("render"),
+            generated.render().expect("render"),
             include_str!("../rules.example.yaml").to_owned(),
         ] {
             let compiled = config::parse(&text).expect("valid shipped policy");
@@ -750,6 +796,7 @@ mod tests {
             ("[::1]:8443", "https://[::1]:8443"),
         ] {
             let mut args = args();
+            args.decoy_origin = None;
             args.allowed_hosts = vec![host.to_owned()];
             let text = args.render().expect("render");
             let compiled = config::parse(&text).expect("valid generated origin");
@@ -796,6 +843,49 @@ mod tests {
     }
 
     #[test]
+    fn generated_decoy_block_enables_scatter_features() {
+        let text = args().render().expect("render");
+        let compiled = config::parse(&text).expect("generated config must be valid");
+        assert!(compiled.decoys.enabled);
+        assert!(!compiled.decoys.families.is_empty());
+        assert!(compiled.decoys.ghost.upstream_404);
+        assert!(compiled.decoys.ghost.rule_404);
+        assert!(compiled.decoys.discovery.robots);
+        assert!(compiled.decoys.discovery.sitemap);
+        assert!(compiled.decoys.discovery.security_txt);
+        assert!(compiled.decoys.ladder);
+        assert_eq!(
+            compiled
+                .decoys
+                .default_site
+                .map(|index| compiled.decoys.sites[index].name.as_str()),
+            Some("blog")
+        );
+    }
+
+    #[test]
+    fn init_requires_a_concrete_decoy_origin() {
+        let mut generated = args();
+        generated.decoy_origin = None;
+        generated.cert_file = None;
+        generated.key_file = None;
+        let error = generated.render().expect_err("origin is required");
+        assert!(error.to_string().contains("cannot infer a decoy origin"));
+    }
+
+    #[test]
+    fn init_no_decoys_writes_a_disabled_hint() {
+        let mut generated = args();
+        generated.decoy_origin = None;
+        generated.no_decoys = true;
+        let text = generated.render().expect("render");
+        assert!(text.contains("Local decoys are disabled"));
+        assert!(!text.contains("decoys:\n  enabled: true"));
+        let compiled = config::parse(&text).expect("generated config must be valid");
+        assert!(!compiled.decoys.enabled);
+    }
+
+    #[test]
     fn renders_allowed_hosts_from_acme_and_explicit_flags() {
         let mut args = args();
         args.cert_file = None;
@@ -825,6 +915,7 @@ mod tests {
     #[test]
     fn renders_allowed_hosts_with_ports_and_ipv6() {
         let mut args = args();
+        args.decoy_origin = Some("https://example.com:8443".to_owned());
         args.allowed_hosts = vec!["example.com:8443".to_owned(), "[::1]".to_owned()];
         let text = args.render().expect("render");
         let compiled = config::parse(&text).expect("generated config must be valid");

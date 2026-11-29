@@ -17,6 +17,11 @@ use crate::proxy::{BoxError, PrefixBody, ProxyBody, settle_body_end};
 use crate::request_view::{RequestView, ResponseView};
 use crate::rules::eval;
 
+/// Marks a response produced by a response-phase rule. The ghost hook uses it
+/// to distinguish a rule-generated 404 from an upstream 404.
+#[derive(Clone, Copy)]
+pub(crate) struct RuleGenerated;
+
 pub struct Buffered {
     pub parts: http::response::Parts,
     pub prefix: Bytes,
@@ -341,10 +346,12 @@ pub(crate) async fn inspect(
             status = buffered.parts.status.as_u16(),
             "response blocked"
         );
-        return Ok(forward::block_response(
+        let mut response = forward::block_response(
             &blocked.response,
             crate::error_page::accepts_html(&request.headers),
-        ));
+        );
+        response.extensions_mut().insert(RuleGenerated);
+        return Ok(response);
     }
 
     if buffered.truncated {

@@ -296,6 +296,7 @@ fn install_with_stamps(
     let admin_access_warning = new_config.admin_access_warning();
     let decoy_warnings = new_config.decoy_warnings();
     let decoy_routes = new_config.decoy_routes();
+    let decoy_summary = new_config.decoy_summary();
     metrics.observations.configure(&new_config);
     config.store(Arc::new(new_config));
     metrics.record_operation(crate::console::measurements::Operation::ReloadSuccess);
@@ -320,6 +321,9 @@ fn install_with_stamps(
     }
     for warning in decoy_warnings {
         warn!("{warning}");
+    }
+    if let Some(summary) = decoy_summary {
+        info!("{summary}");
     }
     for route in decoy_routes {
         info!("{route}");

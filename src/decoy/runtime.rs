@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::time::Instant;
 
 use super::config::{Issuance, Verification};
-use super::token::Key;
+use super::token::{self, Invalid, Key};
 
 #[derive(Clone, Copy)]
 pub(crate) struct QuotaPolicy {
@@ -162,6 +162,18 @@ impl Runtime {
         self.key()
             .ok_or("signing key unavailable")?
             .mint(site, self.elapsed(), ttl)
+    }
+
+    pub(super) fn mint_jwt(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
+        self.key()
+            .ok_or("signing key unavailable")?
+            .mint_jwt(site, token::unix_now(), ttl)
+    }
+
+    pub(super) fn verify_jwt(&self, raw: &[u8], site: [u8; 16]) -> Result<u64, Invalid> {
+        self.key()
+            .ok_or(Invalid::Syntax)?
+            .verify_jwt(raw, site, token::unix_now())
     }
 
     #[cfg(test)]

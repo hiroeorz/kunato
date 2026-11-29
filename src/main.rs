@@ -196,6 +196,9 @@ async fn run(cli: Cli) -> Result<(), Error> {
 }
 
 fn warn_configuration(config: &CompiledConfig) {
+    if let Some(summary) = config.decoy_summary() {
+        info!("{summary}");
+    }
     for route in config.decoy_routes() {
         info!("{route}");
     }

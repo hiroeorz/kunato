@@ -2,10 +2,13 @@
 
 Date: 2026-11-10
 
-Status: First release implemented; experimental, enabled in starter configurations,
-and not yet released. The configuration requires a new binary release and is
-not distributed through managed rule updates. Source bans, simulated
-navigation, and adaptive-agent evaluations remain future work.
+Status: First release implemented; the scatter extension (shape families,
+ghost 404 replacement, discovery documents, the fake API ladder, native JWT
+lures, a POST webhook, and opt-in occurrence enforcement) is implemented in the
+working tree and enabled in starter configurations. The configuration requires
+a new binary release and is not distributed through managed rule updates.
+Source bans, a POST login trap, a static per-site canary, and adaptive-agent
+evaluations remain future work.
 
 Related documents: [next-version concept](next-version-ai-defense.md#4-use-decoys-to-obtain-evidence-of-attack-progression),
 [behavioral detection](behavioral-detection.md), and
@@ -230,7 +233,7 @@ logs and documentation rather than a fake-secret disclosure alarm.
 | Trap, issuance quota exhausted or tracking unavailable | Fixed local `404` | No |
 | Trap, nonce generation failed | Fixed local `503` | No |
 | Sink, `GET`/`HEAD`, no qualified credential | Fixed local `401` | No |
-| Sink, qualified credential, `LOG` | Same local `401` and reuse event | No |
+| Sink, qualified credential, `LOG` | Local `403` with a scope hint and reuse event (Section 16) | No |
 | Sink, qualified credential, `BLOCK` | Fixed local `403` and reuse event | No |
 | Sink, authentication verification budget unavailable | Fixed local `503` | No |
 | Sink, another method or a WebSocket upgrade | Fixed local `404` | No |
@@ -853,3 +856,189 @@ omitted-block and omitted-action schema behavior remains unchanged.
 - The loopback replay now omits `allowed_hosts` in all three modes; all 23
   cases passed against the release binary. Managed rules and their checksum
   remain unchanged and synchronized with the example's categories.
+
+## 16. Scatter extension (2026-11-29)
+
+The first release was pull-only: four exact preset paths, no discovery surface,
+and a sink that always returned `401`. The scatter extension keeps that bounded
+protocol and adds four ways for a lure to reach a probe.
+
+### 16.1 Decisions
+
+| Area | Extension decision |
+| --- | --- |
+| Coverage | Shape families own sensitive basenames and directories; exact `paths` remain |
+| Confidence | Confident families route before rules; ambiguous families only replace a 404 |
+| Ghost | `ghost.upstream_404` and `ghost.rule_404` replace a 404 with a lure for `GET`/`HEAD` |
+| Discovery | `robots.txt`, `sitemap.xml`, and `security.txt` are synthesized only on 404 |
+| Ladder | Local API docs, dummy export, a POST webhook, and an unguessable beacon |
+| Host scope | Optional `default_site` and exact per-site `aliases`; `allowed_hosts` remains first |
+| Sink | Valid `LOG` presentation becomes `403 insufficient_scope` with a local docs link |
+| Enforcement | Opt-in `on_occurrence: BLOCK` rejects a verified token outside the sink |
+| Tokens | `kdt1` plus native HS256 JWT for dotenv/kubeconfig, same process key and 16-candidate budget |
+| State | No token table; one deterministic backstory per site and derived route strings |
+| Defaults | New schema fields default off; `kunato init` and the shipped example enable them |
+
+### 16.2 Routing order
+
+```text
+maintenance / closed admin gate
+  -> exact sink, docs, export, webhook, beacon, traps
+  -> confident shape families
+  -> bounded body read and passive observation
+  -> request rules (or a rule response)
+  -> upstream response (and response rules when configured)
+  -> final 404? discovery or family lure (GET/HEAD only)
+  -> ordinary forwarding or the local response
+```
+
+The ghost hook runs after response rules so an explicit `BLOCK` is never
+silently converted. A structural rejection (`400`, `413`, and so on) is not a
+404 and is never replaced. The upstream body is dropped; HTTP/1.x closes the
+connection so an unread remainder cannot contaminate the next request.
+
+### 16.3 Families
+
+Families are a compiled-in classifier, not a user regex. `env`, `vcs`,
+`backup`, `cloud`, `ssh`, `ci`, and `history` matches are confident. `debug`,
+`api-docs`, and `*.sql` backup matches are ambiguous and only appear through a
+404 replacement. This split prevents a real application route such as
+`/downloads/report.sql` from being shadowed while still covering probes of
+`/backup.sql`.
+
+Configured `paths` take precedence at the same literal path. A family match
+uses any decoded and normalized path form, like the administrative gate. A
+path that selects different routes across forms returns the fixed local `404`
+instead of guessing.
+
+### 16.4 Backstory and templates
+
+Each site derives a deterministic fictional project, database, bucket, host,
+version, and access-key identifier from its compiled identity. Every template
+uses those values, so a `.env`, a SQL dump, a CI file, and a Git configuration
+describe the same fictional system. No state, clock, or external lookup is
+involved; a reload keeps the same story.
+
+Templates cover dotenv, Git configuration and `HEAD`, WordPress configuration,
+Spring environment JSON, AWS credentials and configuration, Docker and kube
+configuration, Terraform state, SSH configuration and a fake key, editor
+backups, SQL dumps, CI configuration, shell history, a phpinfo-style page,
+OpenAPI, robots, sitemap, security.txt, a directory listing, API docs,
+deployment notes, a login form, a storage listing, and a webhook success body.
+All rendered documents are bounded to 4096 bytes at compilation.
+
+The ladder adds `<sink-parent>/docs`, `<sink-parent>/export`,
+`<sink-parent>/hook`, and `/_decoy/b/<derived-id>`. The beacon is unguessable
+from a wordlist; a fetch records link-following rather than a direct probe. The
+docs page carries the scope hint and a second local link, the export returns
+dummy bucket data for a valid credential, and the hook accepts a POST, returns
+`{"ok":true}`, and never stores the body.
+
+Dotenv and kubeconfig lures also carry an HS256 JWT in addition to `kdt1`. The
+JWT uses the same process key, binds the site in `aud`, and uses wall-clock
+`exp` for compatibility with standard bearer-token tooling. The sink, export,
+and passive scanner accept either form, so a tool that only understands JWTs
+still reaches the fake API. JWT candidates share the 16-candidate budget and
+are redacted from path logs alongside `kdt1`. The dotenv response also sets a
+fake `internal_session` cookie with the `kdt1` value; the finalizer removes
+every other `Set-Cookie` field.
+
+### 16.5 Sink behavior
+
+| Presentation | Blocking mode | `mode: detection` |
+| --- | --- | --- |
+| Missing, ambiguous, malformed, unverifiable | `401` | `401` |
+| Valid, `on_reuse: LOG` | `403 insufficient_scope` + scope + docs | same |
+| Valid, `on_reuse: BLOCK` | `403` generic, counted blocked | `401`, counted detected |
+| Valid on the export route | `200` dummy data | `200` dummy data |
+| Valid on export under `BLOCK` | `403` | `200` |
+
+`on_occurrence: BLOCK` rejects ordinary traffic only after the observation
+finishes and only in blocking mode. A token in a query string, cookie, body,
+or unrelated endpoint therefore becomes an enforcement signal instead of a
+passive log line. The default stays `LOG`; a shared IP is never banned by this
+feature and no continuity score is created.
+
+### 16.6 Host scope
+
+`default_site` selects one enabled site when a well-formed Host matches no
+origin or alias. This covers direct IP access and unknown Hosts without
+weakening `allowed_hosts`, which still runs first and may reject the request
+with `421`. `aliases` adds exact authorities to one site but never changes the
+site identity, token scope, or rendered origin. Templates always advertise the
+configured origin, never a request header.
+
+### 16.7 Bounds and observability
+
+Families are at most 16 and aliases at most 16 per site. Ghost responses and
+discovery documents are generated only for `GET`/`HEAD` and only for a 404.
+Every response is bounded to 4096 bytes and one body finalization pass. Token
+minting still uses the existing global/source buckets and at most 16 HMAC
+attempts per request; a family lure renders a tokenless variant when issuance
+is exhausted instead of failing the request.
+
+The startup summary lists sites, families, ghost/discovery switches, ladder,
+and `default_site`; each effective route is logged. New metrics:
+
+| Metric | Meaning |
+| --- | --- |
+| `kunato_decoy_scatter_total{kind}` | `family`, `ghost`, `discovery`, `docs`, `beacon`, or `webhook` responses |
+| `kunato_decoy_last_issued_timestamp_seconds` | Unix time of the last credential minted |
+| `kunato_decoy_last_reuse_timestamp_seconds` | Unix time of the last verified presentation |
+| `kunato_decoy_occurrence_blocked_total` | Ordinary requests rejected by `on_occurrence: BLOCK` |
+
+`last_issued_timestamp_seconds = 0` after a day of traffic is the signal that
+the origin, `allowed_hosts`, or site matching needs review.
+
+### 16.8 Verification
+
+Unit tests cover family classification, backstory stability, template size
+bounds, schema validation, generated configuration, the origin-required and
+`--no-decoys` paths, and the new metrics. Integration tests in
+`tests/proxy/decoys.rs` cover family routes, upstream and rule 404
+replacement, discovery documents that must not shadow a real one, `default_site`
+with an IP Host, the docs/export/webhook/beacon routes, native JWT recognition
+on the sink and in ordinary traffic, the dotenv `internal_session` cookie,
+`insufficient_scope` in `LOG` mode, and opt-in occurrence enforcement in
+blocking and detection modes.
+
+### 16.9 Remaining work
+
+The original Phase 3 candidates remain lab-only experiments: a block-page
+breadcrumb, a fake `429`, reverse prompt injection, and tar-pit delays. They
+either need per-source state, block the async runtime, or make claims about
+agent behavior that a deterministic test cannot establish, so none is enabled
+by default. A POST login trap and a static per-site canary for high-volume
+tokenless lures are also deferred; tokenless family lures already cover the
+quota pressure that motivated the canary. Source bans remain unsupported.
+The existing claim still holds: this is bounded local deception and evidence of
+credential return, not proof of identity, intent, or effectiveness against an
+adaptive agent.
+
+### 16.10 Verification record (2026-11-30)
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt` / `cargo clippy --all-targets -- -D warnings` | Passed |
+| `./scripts/check-deny.sh` | Advisories, bans, licenses, and sources passed |
+| `cargo test --lib` | 1109 passed, 0 failed, 0 ignored |
+| `cargo test --test proxy` | 274 passed, 0 failed (HTTP/1.1, HTTP/2, HTTP/3, WebSocket) |
+| Remaining integration targets | ACME 3 ignored; console, EDR, logs, and rules-update suites all passed |
+| `./scripts/blackbox-test.sh --color never` | PASS: 823 allowed, 0 false blocks, 2407 blocked, 0 forwarded attacks, upstream accesses 823, 0 transport errors |
+| `python3 lab/decoy_probe.py --binary target/release/kunato` | 23 cases passed in disabled, LOG, and BLOCK modes |
+| `./scripts/ui-smoke.sh` | Passed (19 namespace entries) |
+
+The black-box run exposed a pre-existing stall at `GET /` with
+`Transfer-Encoding: chunked` and no body: the server waited for a chunk that a
+conforming client never sends. The request head now rejects a
+`Transfer-Encoding` on `GET` or `HEAD` with `400` before the body read, which
+also removes a smuggling and cache-poisoning shape. The black-box probe then
+completed without transport errors.
+
+The lab probe previously sent `X-Forwarded-For` to the loopback admin listener,
+which now rejects proxy headers; the metrics request no longer adds it. This is
+a test-harness correction, not a product change.
+
+No dependency, managed rule-set, or `dist/rules.yaml` change was needed. The
+configuration requires a new binary release; the daily rule updater does not
+distribute a `decoys` block.

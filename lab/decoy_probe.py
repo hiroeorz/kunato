@@ -17,12 +17,13 @@ HOST = "decoy.example.test"
 TOKEN = re.compile(r"kdt1\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-9a-f]{32}\.[0-9a-f]{32}\.[0-9a-f]{64}")
 
 
-def request(address, path, source="203.0.113.7", method="GET", headers=None):
+def request(address, path, source="203.0.113.7", method="GET", headers=None, forwarded=True):
     connection = http.client.HTTPConnection(*address, timeout=3)
+    request_headers = {"Host": HOST, "Connection": "close", **(headers or {})}
+    if forwarded:
+        request_headers["X-Forwarded-For"] = source
     try:
-        connection.request(method, path, headers={"Host": HOST,
-                           "X-Forwarded-For": source, "Connection": "close",
-                           **(headers or {})})
+        connection.request(method, path, headers=request_headers)
         response = connection.getresponse()
         body = response.read(65537)
         if len(body) > 65536:
@@ -147,7 +148,8 @@ def run_mode(binary, directory, action, cases):
                 received = case["id"] in origin.receipts
                 assert received == case["origin"], (case["id"], "origin receipt", received)
                 results.append({"id": case["id"], "status": status, "origin": received})
-            status, metrics, _ = request(addresses["admin"], "/metrics", headers={"Host": "localhost"})
+            status, metrics, _ = request(addresses["admin"], "/metrics",
+                                         headers={"Host": "localhost"}, forwarded=False)
             assert status == 200
             expected_blocked = int(action == "BLOCK")
             assert f"kunato_decoy_blocked_total {expected_blocked}\n" in metrics

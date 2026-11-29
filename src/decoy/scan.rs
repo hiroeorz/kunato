@@ -20,6 +20,12 @@ struct Cached {
     unavailable: bool,
 }
 
+struct JwtCached {
+    raw: Vec<u8>,
+    result: Option<u64>,
+    unavailable: bool,
+}
+
 struct Evidence {
     id: String,
     age: u64,
@@ -30,6 +36,7 @@ struct Evidence {
 struct State {
     remaining: usize,
     candidates: Vec<Cached>,
+    jwt_candidates: Vec<JwtCached>,
     incomplete: u8,
     contexts: u8,
     request_minute: Option<u64>,
@@ -103,7 +110,53 @@ impl State {
         (result, false)
     }
 
+    fn verify_jwt(&mut self, raw: &[u8]) -> (Option<u64>, bool) {
+        if let Some(prior) = self
+            .jwt_candidates
+            .iter()
+            .find(|prior| prior.raw.as_slice() == raw)
+        {
+            return (prior.result, prior.unavailable);
+        }
+        if self.candidates.len() + self.jwt_candidates.len() >= MAX_CANDIDATES {
+            self.incomplete(1);
+            return (None, false);
+        }
+        let mut cached = JwtCached {
+            raw: raw.to_vec(),
+            result: None,
+            unavailable: false,
+        };
+        if raw.len() > token::JWT_MAX_BYTES || !raw.starts_with(b"eyJ") {
+            return (None, false);
+        }
+        if !self.runtime.verification_quota() {
+            self.incomplete(4);
+            cached.unavailable = true;
+            self.jwt_candidates.push(cached);
+            return (None, true);
+        }
+        match self.runtime.verify_jwt(raw, self.site) {
+            Ok(age) => cached.result = Some(age),
+            Err(reason) => bump(
+                &self.metrics.decoys.invalid[match reason {
+                    Invalid::Syntax => 0,
+                    Invalid::Mac => 1,
+                    Invalid::Expired => 2,
+                    Invalid::Scope => 3,
+                }],
+            ),
+        }
+        let result = cached.result;
+        self.jwt_candidates.push(cached);
+        (result, false)
+    }
+
     fn evidence(&mut self, raw: &[u8], age: u64, location: &'static str, credential: bool) {
+        self.metrics.decoys.last_reuse.store(
+            super::metrics::now_unix(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if credential {
             self.metrics
                 .observations
@@ -143,6 +196,22 @@ impl State {
                 self.evidence(candidate, age, location, false);
             }
             start = index + 5;
+        }
+        let mut start = 0;
+        while start + 3 <= bytes.len() {
+            let Some(index) = bytes[start..].windows(3).position(|s| s == b"eyJ") else {
+                break;
+            };
+            let index = start + index;
+            let Some(end) = token::jwt_end(&bytes[index..]) else {
+                start = index + 3;
+                continue;
+            };
+            let candidate = &bytes[index..index + end];
+            if let (Some(age), _) = self.verify_jwt(candidate) {
+                self.evidence(candidate, age, location, false);
+            }
+            start = index + end;
         }
     }
 
@@ -307,6 +376,7 @@ impl Observation {
         Self(Arc::new(Mutex::new(State {
             remaining: SCAN_BYTES,
             candidates: Vec::with_capacity(MAX_CANDIDATES),
+            jwt_candidates: Vec::new(),
             incomplete: 0,
             contexts: 0,
             request_minute: crate::observations::request_minute(),
@@ -368,14 +438,35 @@ impl Observation {
         } else {
             value
         };
-        if raw.len() != TOKEN_BYTES || Parsed::parse(raw).is_err() {
+        let jwt = raw.starts_with(b"eyJ");
+        if jwt {
+            if raw.len() > token::JWT_MAX_BYTES {
+                state.incomplete(0);
+                return (false, false);
+            }
+        } else if raw.len() != TOKEN_BYTES || Parsed::parse(raw).is_err() {
             return (false, false);
         }
-        let (age, unavailable) = state.verify(raw);
+        let (age, unavailable) = if jwt {
+            state.verify_jwt(raw)
+        } else {
+            state.verify(raw)
+        };
         if let Some(age) = age {
             state.evidence(raw, age, "authentication", true);
         }
         (age.is_some(), unavailable)
+    }
+
+    /// True when the request carried a valid credential outside a qualified
+    /// sink presentation. `on_occurrence: BLOCK` uses this after body
+    /// observation; the default stays passive.
+    pub(crate) fn occurrence_block(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| !evidence.credential)
     }
 
     pub(crate) fn head(&self, parts: &Parts) {

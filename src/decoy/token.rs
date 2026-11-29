@@ -2,8 +2,12 @@ use ring::{
     digest, hmac,
     rand::{SecureRandom, SystemRandom},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TOKEN_BYTES: usize = 169;
+pub const JWT_MAX_BYTES: usize = 1024;
+const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
+const JWT_SKEW_SECONDS: u64 = 60;
 const DOMAIN: &[u8] = b"kunato/decoy/credential/v1\0";
 
 pub struct Key(hmac::Key);
@@ -59,6 +63,91 @@ impl Key {
             return Err(Invalid::Expired);
         }
         Ok(now - token.iat)
+    }
+
+    /// Mint an HS256 JWT that looks native to bearer-token tooling. The
+    /// signature uses the same process key as `kdt1`; `aud` binds the site.
+    pub fn mint_jwt(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
+        let mut nonce = [0; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "jwt nonce entropy unavailable")?;
+        self.mint_jwt_with_nonce(site, now, ttl, nonce)
+    }
+
+    fn mint_jwt_with_nonce(
+        &self,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+        nonce: [u8; 16],
+    ) -> Result<String, &'static str> {
+        let exp = now.checked_add(ttl).ok_or("jwt time overflow")?;
+        let header = b64(JWT_HEADER);
+        let payload = serde_json::json!({
+            "iss": "kunato",
+            "sub": "internal-api",
+            "aud": hex(&site),
+            "iat": now,
+            "exp": exp,
+            "jti": hex(&nonce),
+        })
+        .to_string();
+        let payload = b64(payload.as_bytes());
+        let signing = format!("{header}.{payload}");
+        let mac = hmac::sign(&self.0, signing.as_bytes());
+        Ok(format!("{signing}.{}", b64(mac.as_ref())))
+    }
+
+    /// Verify a JWT minted by this process. Wall-clock `exp` is required for
+    /// tool compatibility; a restart rotates the key and invalidates every
+    /// token, as with `kdt1`.
+    pub fn verify_jwt(&self, raw: &[u8], site: [u8; 16], now: u64) -> Result<u64, Invalid> {
+        if raw.len() > JWT_MAX_BYTES || !raw.starts_with(b"eyJ") {
+            return Err(Invalid::Syntax);
+        }
+        let text = std::str::from_utf8(raw).map_err(|_| Invalid::Syntax)?;
+        let mut parts = text.split('.');
+        let header_b64 = parts.next().ok_or(Invalid::Syntax)?;
+        let payload_b64 = parts.next().ok_or(Invalid::Syntax)?;
+        let signature_b64 = parts.next().ok_or(Invalid::Syntax)?;
+        if parts.next().is_some() {
+            return Err(Invalid::Syntax);
+        }
+        let header_bytes = b64_decode(header_b64).ok_or(Invalid::Syntax)?;
+        let header: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| Invalid::Syntax)?;
+        if header.get("alg").and_then(|value| value.as_str()) != Some("HS256") {
+            return Err(Invalid::Syntax);
+        }
+        let payload_bytes = b64_decode(payload_b64).ok_or(Invalid::Syntax)?;
+        let claims: serde_json::Value =
+            serde_json::from_slice(&payload_bytes).map_err(|_| Invalid::Syntax)?;
+        if claims.get("aud").and_then(|value| value.as_str()) != Some(hex(&site).as_str()) {
+            return Err(Invalid::Scope);
+        }
+        let iat = claims
+            .get("iat")
+            .and_then(|value| value.as_u64())
+            .ok_or(Invalid::Syntax)?;
+        let exp = claims
+            .get("exp")
+            .and_then(|value| value.as_u64())
+            .ok_or(Invalid::Syntax)?;
+        if claims.get("jti").and_then(|value| value.as_str()).is_none() {
+            return Err(Invalid::Syntax);
+        }
+        let signature = b64_decode(signature_b64).ok_or(Invalid::Syntax)?;
+        let signing = format!("{header_b64}.{payload_b64}");
+        hmac::verify(&self.0, signing.as_bytes(), &signature).map_err(|_| Invalid::Mac)?;
+        if iat > now.saturating_add(JWT_SKEW_SECONDS)
+            || exp <= now
+            || exp <= iat
+            || exp - iat > 86400
+        {
+            return Err(Invalid::Expired);
+        }
+        Ok(now.saturating_sub(iat))
     }
 }
 
@@ -121,6 +210,73 @@ pub fn site_id(name: &str, origin: &str) -> [u8; 16] {
 
 pub fn id(raw: &[u8]) -> String {
     hex(&digest::digest(&digest::SHA256, raw).as_ref()[..16])
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(chunk[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((chunk[0] & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(third & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn is_b64url(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+pub fn jwt_end(bytes: &[u8]) -> Option<usize> {
+    let first = bytes.iter().position(|byte| *byte == b'.')?;
+    let second = first + 1 + bytes[first + 1..].iter().position(|byte| *byte == b'.')?;
+    if first == 0 || second == first + 1 {
+        return None;
+    }
+    let signature_start = second + 1;
+    let mut end = signature_start;
+    while end < bytes.len() && end - signature_start < 43 && is_b64url(bytes[end]) {
+        end += 1;
+    }
+    (end - signature_start == 43).then_some(end)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -191,6 +347,40 @@ mod tests {
                 assert!(key.verify(&parsed, site, 11).is_err(), "offset {index}");
             }
         }
+    }
+
+    #[test]
+    fn jwt_round_trips_and_rejects_wrong_site_expiry_and_mutations() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]));
+        let site = site_id("blog", "https://example.test");
+        let raw = key
+            .mint_jwt_with_nonce(site, 1_000, 1_800, [3; 16])
+            .unwrap();
+        assert!(raw.len() <= JWT_MAX_BYTES);
+        assert_eq!(key.verify_jwt(raw.as_bytes(), site, 1_100), Ok(100));
+        assert_eq!(
+            key.verify_jwt(raw.as_bytes(), [0; 16], 1_100),
+            Err(Invalid::Scope)
+        );
+        assert_eq!(
+            key.verify_jwt(raw.as_bytes(), site, 2_801),
+            Err(Invalid::Expired)
+        );
+        let signature_start = raw.rfind('.').expect("signature separator") + 1;
+        let mut tampered = raw.into_bytes();
+        tampered[signature_start] = if tampered[signature_start] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        assert!(key.verify_jwt(&tampered, site, 1_100).is_err());
+        let header = b64(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = b64(br#"{"aud":"x","iat":1,"exp":2,"jti":"a"}"#);
+        let unsigned = format!("{header}.{payload}.{}", "A".repeat(43));
+        assert_eq!(
+            key.verify_jwt(unsigned.as_bytes(), site, 1_100),
+            Err(Invalid::Syntax)
+        );
     }
 
     #[test]

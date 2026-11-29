@@ -2393,8 +2393,84 @@ impl CompiledConfig {
                     template.name()
                 ));
             }
+            for family in &self.decoys.families {
+                routes.push(format!(
+                    "decoy site={} origin={} family={}",
+                    site.name,
+                    site.origin,
+                    family.name()
+                ));
+            }
+            if self.decoys.ghost.upstream_404 || self.decoys.ghost.rule_404 {
+                routes.push(format!(
+                    "decoy site={} ghost=upstream:{},rules:{}",
+                    site.name, self.decoys.ghost.upstream_404, self.decoys.ghost.rule_404
+                ));
+            }
+            if self.decoys.discovery.robots
+                || self.decoys.discovery.sitemap
+                || self.decoys.discovery.security_txt
+            {
+                routes.push(format!(
+                    "decoy site={} discovery=robots:{},sitemap:{},security-txt:{}",
+                    site.name,
+                    self.decoys.discovery.robots,
+                    self.decoys.discovery.sitemap,
+                    self.decoys.discovery.security_txt
+                ));
+            }
+            if self.decoys.ladder {
+                routes.push(format!(
+                    "decoy site={} origin={} path={} template=api-docs",
+                    site.name, site.origin, site.docs
+                ));
+                routes.push(format!(
+                    "decoy site={} origin={} path={} template=storage-list",
+                    site.name, site.origin, site.export
+                ));
+                routes.push(format!(
+                    "decoy site={} origin={} path={} template=webhook-ok",
+                    site.name, site.origin, site.webhook
+                ));
+                routes.push(format!(
+                    "decoy site={} origin={} path={} template=notes",
+                    site.name, site.origin, site.beacon
+                ));
+            }
         }
         routes
+    }
+
+    /// One-line startup summary so an operator can see that decoys are active,
+    /// which shape families are enabled, and whether a fallback site exists.
+    pub fn decoy_summary(&self) -> Option<String> {
+        if !self.decoys.enabled {
+            return None;
+        }
+        let families = self
+            .decoys
+            .families
+            .iter()
+            .map(|family| family.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        let default_site = self
+            .decoys
+            .default_site
+            .map(|index| self.decoys.sites[index].name.as_str())
+            .unwrap_or("none");
+        Some(format!(
+            "decoys active: sites={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} default_site={}",
+            self.decoys.sites.len(),
+            families,
+            self.decoys.ghost.upstream_404,
+            self.decoys.ghost.rule_404,
+            self.decoys.discovery.robots,
+            self.decoys.discovery.sitemap,
+            self.decoys.discovery.security_txt,
+            self.decoys.ladder,
+            default_site
+        ))
     }
 
     pub fn decoy_warnings(&self) -> Vec<String> {

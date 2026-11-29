@@ -1791,6 +1791,17 @@ pub(crate) fn request_head_error(
             "unsupported Transfer-Encoding",
         ));
     }
+    // A safe method with a declared body is a smuggling and cache-poisoning
+    // shape. Reject the framing before waiting for a chunked body that a
+    // conforming client never sends.
+    if matches!(parts.method, http::Method::GET | http::Method::HEAD)
+        && parts.headers.contains_key(TRANSFER_ENCODING)
+    {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "request body on a safe method",
+        ));
+    }
 
     let request_target = parts
         .uri
@@ -3068,6 +3079,22 @@ async fn process_inner(
             body_truncated,
         );
     }
+    if config.decoys.block_occurrence
+        && !config.is_content_route(&parts.method, &parts.uri)
+        && let Some(observation) = &decoy_observation
+        && observation.occurrence_block()
+    {
+        context
+            .metrics
+            .decoys
+            .occurrence_blocked
+            .fetch_add(1, Ordering::Relaxed);
+        crate::observations::reject(crate::console::model::RejectionReason::Decoy);
+        return Ok(forward::error_response(
+            StatusCode::FORBIDDEN,
+            "decoy credential reuse",
+        ));
+    }
     drop(decoy_observation);
     let rule_work = if body_rules && !body_rules_exempt {
         view.match_body
@@ -3206,7 +3233,19 @@ async fn process_inner(
             parts.uri.path(),
             Some(blocked.category.as_str()),
         );
-        return Ok(forward::block_response(&blocked.response, accepts_html));
+        let response = forward::block_response(&blocked.response, accepts_html);
+        if let Some(ghost) = crate::decoy::ghost(
+            &parts,
+            config,
+            source,
+            &context.metrics,
+            &context.protection,
+            response.status(),
+            true,
+        ) {
+            return Ok(ghost);
+        }
+        return Ok(response);
     }
 
     // A matching ALLOW rule explicitly trusts the request, including a body
@@ -3373,6 +3412,19 @@ async fn process_inner(
     record_session_response(context, source, &parts, response.headers(), config);
 
     if !config.has_response_rules() && !php_profile {
+        if !crate::decoy::is_local(&response)
+            && let Some(ghost) = crate::decoy::ghost(
+                &parts,
+                config,
+                source,
+                &context.metrics,
+                &context.protection,
+                response.status(),
+                false,
+            )
+        {
+            return Ok(ghost);
+        }
         let (parts, body) = response.into_parts();
         return Ok(Response::from_parts(
             parts,
@@ -3385,7 +3437,7 @@ async fn process_inner(
         context.record_overloaded();
         return Err(inspection_capacity_error());
     };
-    crate::proxy::response::inspect(
+    let response = crate::proxy::response::inspect(
         config,
         &context.metrics,
         &parts,
@@ -3397,7 +3449,25 @@ async fn process_inner(
         response,
         response_inspection,
     )
-    .await
+    .await?;
+    let rule_generated = response
+        .extensions()
+        .get::<crate::proxy::response::RuleGenerated>()
+        .is_some();
+    if !crate::decoy::is_local(&response)
+        && let Some(ghost) = crate::decoy::ghost(
+            &parts,
+            config,
+            source,
+            &context.metrics,
+            &context.protection,
+            response.status(),
+            rule_generated,
+        )
+    {
+        return Ok(ghost);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -3434,6 +3504,20 @@ categories: []
             .expect("request")
             .into_parts()
             .0
+    }
+
+    #[test]
+    fn transfer_encoding_on_a_safe_method_is_rejected() {
+        let config = head_config();
+        for method in [http::Method::GET, http::Method::HEAD] {
+            let mut parts = head_parts(method, "/");
+            parts
+                .headers
+                .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            let error = request_head_error(&config, &parts)
+                .unwrap_or_else(|| panic!("safe method with Transfer-Encoding must be rejected"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]

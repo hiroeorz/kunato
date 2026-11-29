@@ -123,6 +123,8 @@ struct InitState {
     acme_contact: Option<String>,
     acme_staging: bool,
     allowed_hosts: Vec<String>,
+    decoy_origin: Option<String>,
+    no_decoys: bool,
     rules_file: Option<PathBuf>,
     rules_url: Option<String>,
     overrides_file: Option<PathBuf>,
@@ -365,6 +367,18 @@ impl Parser {
             "allowed-host" => {
                 let value = self.value_string(inline, "--allowed-host <HOST>")?;
                 self.init.allowed_hosts.push(value);
+            }
+            "decoy-origin" => {
+                let value = self.value_string(inline, "--decoy-origin <ORIGIN>")?;
+                set_once(
+                    &mut self.init.decoy_origin,
+                    value,
+                    "--decoy-origin <ORIGIN>",
+                )?;
+            }
+            "no-decoys" => {
+                self.no_value(inline, "--no-decoys")?;
+                self.init.no_decoys = true;
             }
             "rules-file" => {
                 let value = self.value_path(inline, "--rules-file <PATH>")?;
@@ -916,6 +930,11 @@ impl Parser {
                             .to_owned(),
                     ));
                 }
+                if init.no_decoys && init.decoy_origin.is_some() {
+                    return Err(ParseError::Message(
+                        "'--no-decoys' cannot be used with '--decoy-origin <ORIGIN>'".to_owned(),
+                    ));
+                }
                 if init.acme_staging && init.acme_domains.is_empty() {
                     return Err(ParseError::Message(
                         "the argument '--acme-staging' requires '--acme-domain <DOMAIN>'"
@@ -933,6 +952,8 @@ impl Parser {
                     acme_contact: init.acme_contact,
                     acme_staging: init.acme_staging,
                     allowed_hosts: init.allowed_hosts,
+                    decoy_origin: init.decoy_origin,
+                    no_decoys: init.no_decoys,
                     rules_file: init
                         .rules_file
                         .unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_FILE)),
@@ -1170,6 +1191,8 @@ Options:
       --acme-contact <EMAIL>    Contact email registered with the ACME account (requires --acme-domain)
       --acme-staging            Use the Let's Encrypt staging directory (requires --acme-domain)
       --allowed-host <HOST>     Extra Host name or IP literal; repeat for more names
+      --decoy-origin <ORIGIN>   Public HTTPS origin for local decoys (default: first allowed host)
+      --no-decoys               Write a configuration without local decoys
       --rules-file <PATH>       Rules file refreshed by the daily updater [default: {}]
       --rules-url <URL>         URL to download the rules file from [default: {}]
       --overrides-file <PATH>   Optional local overrides file
@@ -1545,6 +1568,36 @@ mod tests {
         ])
         .expect_err("cert file is required");
         assert!(error.to_string().contains("requires '--cert-file <PATH>'"));
+    }
+
+    #[test]
+    fn init_decoy_flags_conflict_and_parse() {
+        let cli = parse(&[
+            "kunato",
+            "init",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--decoy-origin",
+            "https://example.com",
+        ])
+        .expect("parse");
+        let Some(Command::Init(args)) = cli.command else {
+            panic!("expected the init command");
+        };
+        assert_eq!(args.decoy_origin.as_deref(), Some("https://example.com"));
+        assert!(!args.no_decoys);
+
+        let error = parse(&[
+            "kunato",
+            "init",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--decoy-origin",
+            "https://example.com",
+            "--no-decoys",
+        ])
+        .expect_err("conflict");
+        assert!(error.to_string().contains("--no-decoys"));
     }
 
     #[test]

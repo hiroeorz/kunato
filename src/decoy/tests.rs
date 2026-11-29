@@ -1,3 +1,4 @@
+use super::lure::Family;
 use super::*;
 use std::sync::atomic::Ordering;
 
@@ -256,6 +257,9 @@ fn redactor_covers_raw_once_twice_encoded_and_partial_token_markers() {
         "/%6bdt1%2evalue",
         "/%256bdt1%252evalue",
         "/kdt1",
+        "/eyJhbGciOiJIUzI1NiJ9.payload.signature",
+        "/%65yJhbGciOiJIUzI1NiJ9",
+        "/%2565yJhbGciOiJIUzI1NiJ9",
     ] {
         assert_eq!(log_path(path), "[redacted]");
     }
@@ -384,4 +388,93 @@ fn mandatory_body_budget_can_reclaim_optional_decoy_scratch() {
     drop(occupied);
     drop(body);
     assert!(budget.reserve(256 * 1024 * 1024).is_some());
+}
+
+#[test]
+fn scatter_configuration_compiles_and_resolves_a_default_site() {
+    let text = format!(
+        "{BASE}{DECOYS}  default_site: blog\n  families: [env, vcs]\n  ghost: {{upstream_404: true, rule_404: true}}\n  discovery: {{robots: true, sitemap: true, security_txt: true}}\n  ladder: true\n"
+    );
+    let config = crate::config::parse(&text).unwrap();
+    assert_eq!(config.decoys.families, vec![Family::Env, Family::Vcs]);
+    assert!(config.decoys.ghost.upstream_404);
+    assert!(config.decoys.ghost.rule_404);
+    assert!(config.decoys.discovery.robots);
+    assert!(config.decoys.ladder);
+    let site = &config.decoys.sites[0];
+    assert_eq!(site.docs, "/_decoy/docs");
+    assert_eq!(site.export, "/_decoy/export");
+    assert!(site.beacon.starts_with("/_decoy/b/"));
+    assert_eq!(
+        config
+            .decoys
+            .resolve(&parts("/").headers)
+            .map(|(_, fallback)| fallback),
+        Some(false)
+    );
+    let mut headers = http::HeaderMap::new();
+    headers.insert("host", http::HeaderValue::from_static("203.0.113.10"));
+    assert_eq!(
+        config
+            .decoys
+            .resolve(&headers)
+            .map(|(site, fallback)| (site.name.as_str(), fallback)),
+        Some(("blog", true))
+    );
+    assert!(
+        config
+            .decoy_routes()
+            .iter()
+            .any(|route| route.contains("family=env"))
+    );
+    assert!(
+        config
+            .decoy_routes()
+            .iter()
+            .any(|route| route.contains("template=api-docs"))
+    );
+    assert!(
+        config
+            .decoy_summary()
+            .is_some_and(|summary| summary.contains("default_site=blog"))
+    );
+}
+
+#[test]
+fn scatter_configuration_rejects_invalid_fallbacks_and_aliases() {
+    for invalid in [
+        format!("{BASE}{DECOYS}  default_site: missing\n"),
+        format!(
+            "{BASE}{DECOYS}  families: [env, env, env, env, env, env, env, env, env, env, env, env, env, env, env, env, env]\n"
+        ),
+        format!("{BASE}{DECOYS}      aliases: [example.test]\n"),
+        format!("{BASE}{DECOYS}      aliases: [unlisted.example.test]\n"),
+        format!("{BASE}{DECOYS}      aliases: ['bad host']\n"),
+        format!("{BASE}{DECOYS}  ghost: {{unknown: true}}\n"),
+        format!("{BASE}{DECOYS}  discovery: {{robots: true, unknown: true}}\n"),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn metrics_expose_scatter_and_last_used_gauges() {
+    let mut out = String::new();
+    crate::metrics::Metrics::default().decoys.render(&mut out);
+    assert!(out.contains("kunato_decoy_scatter_total{kind=\"family\"}"));
+    assert!(out.contains("kunato_decoy_last_issued_timestamp_seconds"));
+    assert!(out.contains("kunato_decoy_last_reuse_timestamp_seconds"));
+}
+
+#[test]
+fn disabled_preset_paths_are_not_reowned_by_a_family() {
+    let decoys = "decoys:\n  enabled: true\n  families: [env]\n  sites:\n    - name: blog\n      origin: https://example.test\n      sink: /_decoy/api\n      presets: [dotenv, git-config]\n      disabled_paths: [/.env]\n";
+    let config = crate::config::parse(&format!("{BASE}{decoys}")).unwrap();
+    let site = &config.decoys.sites[0];
+    assert!(!site.traps.contains_key("/.env"));
+    assert!(site.disabled_paths.contains("/.env"));
+    assert!(site.traps.contains_key("/.git/config"));
 }

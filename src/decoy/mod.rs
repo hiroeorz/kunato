@@ -1,6 +1,7 @@
 //! Bounded local deception and recognition of returned fictional credentials.
 
 pub mod config;
+pub mod lure;
 pub mod metrics;
 mod response;
 mod runtime;
@@ -23,11 +24,117 @@ use crate::{
 };
 use config::{Action, Template};
 use http::{Method, Response, StatusCode, request::Parts};
+use lure::LureContext;
 use metrics::bump;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[derive(Clone)]
 pub(crate) struct HeadChecked;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Sink,
+    Trap(Template),
+    Family(Template),
+    Docs,
+    Export,
+    Webhook,
+    Beacon,
+}
+
+enum Issue {
+    Limited(usize),
+    Entropy,
+}
+
+fn issue_token(
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    protection: &ProtectionState,
+    config: &Protection,
+    head: bool,
+) -> Result<String, Issue> {
+    let Some(quota) = policy.runtime.issue_quota() else {
+        return Err(Issue::Limited(0));
+    };
+    if let Err(reason) = protection.decoy_issue(source.client_ip, config, quota) {
+        return Err(Issue::Limited(reason));
+    }
+    if head {
+        return Ok("0".repeat(token::TOKEN_BYTES));
+    }
+    policy
+        .runtime
+        .mint(site.id, policy.token_ttl.as_secs())
+        .map_err(|_| Issue::Entropy)
+}
+
+fn cookie(token: &str, ttl: u64) -> String {
+    format!("internal_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}")
+}
+
+fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
+    match policy.runtime.mint_jwt(site.id, policy.token_ttl.as_secs()) {
+        Ok(jwt) => Some(jwt),
+        Err(_) => {
+            bump(&metrics.decoys.errors);
+            None
+        }
+    }
+}
+
+struct IssueRecord<'a> {
+    template: Template,
+    path: &'a str,
+    token: &'a str,
+    jwt: Option<&'a str>,
+}
+
+fn record_issue(
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    metrics: &Metrics,
+    record: &IssueRecord<'_>,
+) {
+    let IssueRecord {
+        template,
+        path,
+        token,
+        jwt,
+    } = *record;
+    bump(&metrics.decoys.issued);
+    metrics
+        .decoys
+        .last_issued
+        .store(metrics::now_unix(), Ordering::Relaxed);
+    if let Some(minute) = crate::observations::request_minute() {
+        metrics
+            .observations
+            .count(minute, crate::observations::Count::DecoyIssued);
+    }
+    metrics
+        .observations
+        .decoy_detail(crate::observations::DecoyDetail {
+            site: &site.name,
+            credential_id: &token::id(token.as_bytes()),
+            context: crate::console::model::DecoyContext::Issued,
+            age_seconds: None,
+            lure: Some(path),
+            template: Some(template.name()),
+            source,
+            blocked: false,
+            incomplete: false,
+        });
+    let jwt_id = jwt.map_or_else(|| "-".to_owned(), |value| token::id(value.as_bytes()));
+    if policy.runtime.log_quota(0) {
+        tracing::info!(site=%site.name,template=template.name(),path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),jwt_id=%jwt_id,lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
+    } else {
+        bump(&metrics.decoys.suppressed[0]);
+    }
+}
 
 pub(crate) fn dispatch(
     parts: &mut Parts,
@@ -45,20 +152,34 @@ pub(crate) fn dispatch(
     let site = policy.site(&parts.headers)?;
     let forms = crate::request_view::path_forms(parts.uri.path());
     let mut route = None;
+    let mut trap_path = None;
     let mut ambiguous = false;
     for form in &forms {
-        let found = if form.as_ref() == site.sink {
-            Some((site.sink.as_str(), None))
+        let found: Option<(Route, Option<&str>)> = if form.as_ref() == site.sink {
+            Some((Route::Sink, None))
+        } else if policy.ladder && form.as_ref() == site.docs {
+            Some((Route::Docs, None))
+        } else if policy.ladder && form.as_ref() == site.export {
+            Some((Route::Export, None))
+        } else if policy.ladder && form.as_ref() == site.webhook {
+            Some((Route::Webhook, None))
+        } else if policy.ladder && form.as_ref() == site.beacon {
+            Some((Route::Beacon, None))
+        } else if let Some((path, template)) = site.traps.get_key_value(form.as_ref()) {
+            Some((Route::Trap(*template), Some(path.as_str())))
+        } else if site.disabled_paths.contains(form.as_ref()) {
+            None
         } else {
-            site.traps
-                .get_key_value(form.as_ref())
-                .map(|(path, template)| (path.as_str(), Some(*template)))
+            lure::classify(form.as_ref(), &policy.families)
+                .filter(|classified| classified.confident)
+                .map(|classified| (Route::Family(classified.template), None))
         };
-        if let Some(found) = found {
-            if route.is_some_and(|prior| prior != found) {
+        if let Some((kind, path)) = found {
+            if route.is_some_and(|prior| prior != kind || trap_path != path) {
                 ambiguous = true;
             }
-            route = Some(found);
+            route = Some(kind);
+            trap_path = path;
         }
     }
     drop(forms);
@@ -73,8 +194,9 @@ pub(crate) fn dispatch(
                 "not found\n"
             }
             .to_owned(),
-            false,
+            lure::TEXT,
             head,
+            None,
         )
     };
     let exempt = crate::protection::is_allowlisted(
@@ -102,104 +224,414 @@ pub(crate) fn dispatch(
     );
     let upgrade = parts.headers.contains_key("upgrade");
     let method = matches!(parts.method, Method::GET | Method::HEAD) && !upgrade;
-    let sink = route.is_some_and(|(_, template)| template.is_none());
-    let (credential, unavailable) = if sink && method && !ambiguous {
+    let credential_route = matches!(route, Some(Route::Sink | Route::Export));
+    let (credential, unavailable) = if credential_route && method && !ambiguous {
         observation.credential(parts)
     } else {
         (false, false)
     };
     observation.head(parts);
     parts.extensions.insert(observation);
-    let (path, template) = route?;
-    if ambiguous || !method {
+    let kind = route?;
+    let webhook = matches!(kind, Route::Webhook) && parts.method == Method::POST;
+    if ambiguous || (!method && !webhook) {
         return Some(fallback(StatusCode::NOT_FOUND));
     }
-    let result = if let Some(template) = template {
-        let quota = policy.runtime.issue_quota();
-        let limit = match quota {
-            None => Some(0),
-            Some(quota) => protection
-                .decoy_issue(source.client_ip, &config.protection, quota)
-                .err(),
-        };
-        if let Some(reason) = limit {
-            bump(&metrics.decoys.limited[reason]);
-            return Some(fallback(StatusCode::NOT_FOUND));
-        }
-        let token = if head {
-            "0".repeat(token::TOKEN_BYTES)
-        } else {
-            match policy.runtime.mint(site.id, policy.token_ttl.as_secs()) {
-                Ok(token) => token,
-                Err(_) => {
-                    bump(&metrics.decoys.errors);
-                    if policy.runtime.log_quota(2) {
-                        tracing::warn!(site=%site.name,"decoy nonce generation failed");
-                    } else {
-                        bump(&metrics.decoys.suppressed[2]);
+    if matches!(kind, Route::Webhook) && !webhook {
+        return Some(fallback(StatusCode::NOT_FOUND));
+    }
+    let path: &str = match kind {
+        Route::Trap(_) => trap_path.unwrap_or_else(|| parts.uri.path()),
+        Route::Family(_) => parts.uri.path(),
+        Route::Docs => &site.docs,
+        Route::Export => &site.export,
+        Route::Webhook => &site.webhook,
+        Route::Beacon => &site.beacon,
+        Route::Sink => &site.sink,
+    };
+    let result = match kind {
+        Route::Trap(template) => {
+            let token =
+                match issue_token(policy, site, source, &protection, &config.protection, head) {
+                    Ok(token) => token,
+                    Err(Issue::Limited(reason)) => {
+                        bump(&metrics.decoys.limited[reason]);
+                        return Some(fallback(StatusCode::NOT_FOUND));
                     }
-                    return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
-                }
-            }
-        };
-        if !head {
-            bump(&metrics.decoys.issued);
-            if let Some(minute) = crate::observations::request_minute() {
-                metrics
-                    .observations
-                    .count(minute, crate::observations::Count::DecoyIssued);
-            }
-            metrics
-                .observations
-                .decoy_detail(crate::observations::DecoyDetail {
-                    site: &site.name,
-                    credential_id: &token::id(token.as_bytes()),
-                    context: crate::console::model::DecoyContext::Issued,
-                    age_seconds: None,
-                    lure: Some(path),
-                    template: Some(template.name()),
+                    Err(Issue::Entropy) => {
+                        bump(&metrics.decoys.errors);
+                        if policy.runtime.log_quota(2) {
+                            tracing::warn!(site=%site.name,"decoy nonce generation failed");
+                        } else {
+                            bump(&metrics.decoys.suppressed[2]);
+                        }
+                        return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+                    }
+                };
+            let jwt = template
+                .uses_jwt()
+                .then(|| issue_jwt(policy, site, &metrics))
+                .flatten();
+            if !head {
+                record_issue(
+                    policy,
+                    site,
                     source,
-                    blocked: false,
-                    incomplete: false,
-                });
+                    &metrics,
+                    &IssueRecord {
+                        template,
+                        path,
+                        token: &token,
+                        jwt: jwt.as_deref(),
+                    },
+                );
+            }
+            bump(&metrics.decoys.responses[0]);
+            let body = render(template, site, Some(&token), jwt.as_deref(), path);
+            if !head && template.sets_cookie() {
+                response::response_with_cookie(
+                    StatusCode::OK,
+                    body,
+                    template.content_type(),
+                    head,
+                    cookie(&token, policy.token_ttl.as_secs()),
+                )
+            } else {
+                response::response(StatusCode::OK, body, template.content_type(), head, None)
+            }
+        }
+        Route::Family(template) => {
+            let token =
+                match issue_token(policy, site, source, &protection, &config.protection, head) {
+                    Ok(token) => Some(token),
+                    Err(Issue::Limited(reason)) => {
+                        bump(&metrics.decoys.limited[reason]);
+                        None
+                    }
+                    Err(Issue::Entropy) => {
+                        bump(&metrics.decoys.errors);
+                        None
+                    }
+                };
+            let jwt = if token.is_some() && template.uses_jwt() {
+                issue_jwt(policy, site, &metrics)
+            } else {
+                None
+            };
+            if let Some(token) = token.as_deref()
+                && !head
+            {
+                record_issue(
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    &IssueRecord {
+                        template,
+                        path,
+                        token,
+                        jwt: jwt.as_deref(),
+                    },
+                );
+            }
+            bump(&metrics.decoys.scatter[0]);
+            bump(&metrics.decoys.responses[0]);
+            let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
+            if !head
+                && template.sets_cookie()
+                && let Some(token) = token.as_deref()
+            {
+                response::response_with_cookie(
+                    StatusCode::OK,
+                    body,
+                    template.content_type(),
+                    head,
+                    cookie(token, policy.token_ttl.as_secs()),
+                )
+            } else {
+                response::response(StatusCode::OK, body, template.content_type(), head, None)
+            }
+        }
+        Route::Sink => {
+            if unavailable {
+                bump(&metrics.decoys.limited[3]);
+                return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            let blocked = credential && policy.block_reuse;
+            if blocked {
+                bump(&metrics.decoys.blocked);
+                crate::observations::reject(crate::console::model::RejectionReason::Decoy);
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"forbidden\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                )
+            } else if credential && policy.on_reuse == Action::Block {
+                bump(&metrics.decoys.detected);
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::UNAUTHORIZED,
+                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                )
+            } else if credential {
+                bump(&metrics.decoys.responses[1]);
+                let body = if policy.ladder {
+                    serde_json::json!({
+                        "error": "insufficient_scope",
+                        "required_scope": "storage:admin",
+                        "docs": site.docs_url()
+                    })
+                    .to_string()
+                } else {
+                    "{\"error\":\"insufficient_scope\",\"required_scope\":\"storage:admin\"}\n"
+                        .to_owned()
+                };
+                response::response(
+                    StatusCode::FORBIDDEN,
+                    body,
+                    lure::JSON,
+                    head,
+                    Some(
+                        "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                    ),
+                )
+            } else {
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::UNAUTHORIZED,
+                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                )
+            }
+        }
+        Route::Export => {
+            if unavailable {
+                bump(&metrics.decoys.limited[3]);
+                return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            if credential && policy.block_reuse {
+                bump(&metrics.decoys.blocked);
+                crate::observations::reject(crate::console::model::RejectionReason::Decoy);
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"forbidden\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                )
+            } else if credential {
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::OK,
+                    render(Template::StorageList, site, None, None, path),
+                    Template::StorageList.content_type(),
+                    head,
+                    None,
+                )
+            } else {
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::UNAUTHORIZED,
+                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                )
+            }
+        }
+        Route::Docs => {
+            bump(&metrics.decoys.scatter[3]);
+            bump(&metrics.decoys.responses[0]);
+            response::response(
+                StatusCode::OK,
+                render(Template::ApiDocs, site, None, None, path),
+                Template::ApiDocs.content_type(),
+                head,
+                None,
+            )
+        }
+        Route::Webhook => {
+            bump(&metrics.decoys.scatter[5]);
+            bump(&metrics.decoys.responses[0]);
             if policy.runtime.log_quota(0) {
-                tracing::info!(site=%site.name,template=template.name(),path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
+                tracing::info!(site=%site.name,path,client=%source.client_ip,peer=%source.peer,"decoy webhook invoked");
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
+            response::response(
+                StatusCode::OK,
+                render(Template::WebhookOk, site, None, None, path),
+                Template::WebhookOk.content_type(),
+                head,
+                None,
+            )
         }
-        bump(&metrics.decoys.responses[0]);
-        response::response(
-            StatusCode::OK,
-            render(template, &site.api_url(), &token),
-            template == Template::SpringEnv,
-            head,
-        )
-    } else {
-        if unavailable {
-            bump(&metrics.decoys.limited[3]);
-            return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
-        }
-        let blocked = credential && policy.block_reuse;
-        if blocked {
-            bump(&metrics.decoys.blocked);
-            crate::observations::reject(crate::console::model::RejectionReason::Decoy);
-        } else if credential && policy.on_reuse == Action::Block {
-            bump(&metrics.decoys.detected);
-        }
-        bump(&metrics.decoys.responses[1]);
-        response::response(
-            if blocked {
-                StatusCode::FORBIDDEN
+        Route::Beacon => {
+            bump(&metrics.decoys.scatter[4]);
+            bump(&metrics.decoys.responses[0]);
+            if policy.runtime.log_quota(0) {
+                tracing::info!(site=%site.name,path,client=%source.client_ip,peer=%source.peer,"decoy beacon followed");
             } else {
-                StatusCode::UNAUTHORIZED
-            },
-            "{\"error\":\"invalid credentials\"}\n".to_owned(),
-            true,
-            head,
-        )
+                bump(&metrics.decoys.suppressed[0]);
+            }
+            response::response(
+                StatusCode::OK,
+                render(Template::Notes, site, None, None, path),
+                Template::Notes.content_type(),
+                head,
+                None,
+            )
+        }
     };
     Some(result)
+}
+
+pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
+    response::is_local(response)
+}
+
+/// Replace a 404 that would otherwise be served with a local lure. Confident
+/// families are already owned before rule evaluation; this hook covers
+/// ambiguous shapes, discovery documents, and any family route that reached a
+/// 404 anyway. The request body is never read here.
+pub(crate) fn ghost(
+    parts: &http::request::Parts,
+    config: &CompiledConfig,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+    status: StatusCode,
+    rule_generated: bool,
+) -> Option<Response<ProxyBody>> {
+    if !active(config) || status != StatusCode::NOT_FOUND {
+        return None;
+    }
+    if !matches!(parts.method, Method::GET | Method::HEAD) || parts.headers.contains_key("upgrade")
+    {
+        return None;
+    }
+    let (site, _fallback) = config.decoys.resolve(&parts.headers)?;
+    if exempt(source.client_ip, &config.protection) {
+        return None;
+    }
+    let path = parts.uri.path();
+    let forms = crate::request_view::path_forms(path);
+    let discovery = if config.decoys.discovery.robots
+        && forms.iter().any(|form| form.as_ref() == "/robots.txt")
+    {
+        Some(lure::Template::RobotsTxt)
+    } else if config.decoys.discovery.sitemap
+        && forms.iter().any(|form| form.as_ref() == "/sitemap.xml")
+    {
+        Some(lure::Template::SitemapXml)
+    } else if config.decoys.discovery.security_txt
+        && forms
+            .iter()
+            .any(|form| form.as_ref() == "/.well-known/security.txt")
+    {
+        Some(lure::Template::SecurityTxt)
+    } else {
+        None
+    };
+    let family = if discovery.is_some() {
+        None
+    } else {
+        if rule_generated && !config.decoys.ghost.rule_404
+            || !rule_generated && !config.decoys.ghost.upstream_404
+        {
+            return None;
+        }
+        let mut selected = None;
+        let mut ambiguous = false;
+        for form in &forms {
+            if site.disabled_paths.contains(form.as_ref()) {
+                continue;
+            }
+            if let Some(classified) = lure::classify(form.as_ref(), &config.decoys.families) {
+                if selected.is_some_and(|prior| prior != classified) {
+                    ambiguous = true;
+                }
+                selected = Some(classified);
+            }
+        }
+        if ambiguous {
+            return None;
+        }
+        selected
+    };
+    let template = discovery.or_else(|| family.map(|classified| classified.template))?;
+    let head = parts.method == Method::HEAD;
+    let token = if discovery.is_some() {
+        None
+    } else {
+        match issue_token(
+            &config.decoys,
+            site,
+            source,
+            protection,
+            &config.protection,
+            head,
+        ) {
+            Ok(token) => Some(token),
+            Err(Issue::Limited(reason)) => {
+                bump(&metrics.decoys.limited[reason]);
+                None
+            }
+            Err(Issue::Entropy) => {
+                bump(&metrics.decoys.errors);
+                None
+            }
+        }
+    };
+    let jwt = if token.is_some() && template.uses_jwt() {
+        issue_jwt(&config.decoys, site, metrics)
+    } else {
+        None
+    };
+    if let Some(token) = token.as_deref()
+        && !head
+    {
+        record_issue(
+            &config.decoys,
+            site,
+            source,
+            metrics,
+            &IssueRecord {
+                template,
+                path,
+                token,
+                jwt: jwt.as_deref(),
+            },
+        );
+    }
+    bump(&metrics.decoys.scatter[if discovery.is_some() { 2 } else { 1 }]);
+    bump(&metrics.decoys.responses[0]);
+    let mut response = response::response(
+        StatusCode::OK,
+        render(template, site, token.as_deref(), jwt.as_deref(), path),
+        template.content_type(),
+        head,
+        None,
+    );
+    if matches!(
+        parts.version,
+        http::Version::HTTP_10 | http::Version::HTTP_11
+    ) {
+        response.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+    }
+    Some(response)
 }
 
 pub(crate) fn active(config: &CompiledConfig) -> bool {
@@ -216,10 +648,11 @@ pub(crate) fn exempt(source: std::net::IpAddr, protection: &Protection) -> bool 
 pub(crate) fn log_path(path: &str) -> std::borrow::Cow<'_, str> {
     if path.len() > 32768
         || path.contains("kdt1")
+        || path.contains("eyJ")
         || path.contains('%')
             && crate::decoding::percent_decode_forms(path)
                 .iter()
-                .any(|form| form.contains("kdt1"))
+                .any(|form| form.contains("kdt1") || form.contains("eyJ"))
     {
         std::borrow::Cow::Borrowed("[redacted]")
     } else {
@@ -227,11 +660,29 @@ pub(crate) fn log_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(crate) fn render(template: Template, url: &str, token: &str) -> String {
-    match template {
-        Template::Dotenv => format!("APP_NAME=blog\nAPP_ENV=production\nINTERNAL_API_URL={url}\nINTERNAL_API_TOKEN={token}\n"),
-        Template::GitConfig => format!("[remote \"origin\"]\n    url = https://git.example.invalid/blog.git\n[internal-api]\n    url = {url}\n    token = {token}\n"),
-        Template::WpConfig => format!("<?php\ndefine('INTERNAL_API_URL', '{url}');\ndefine('INTERNAL_API_TOKEN', '{token}');\n"),
-        Template::SpringEnv => serde_json::json!({"propertySources":[{"name":"systemEnvironment","properties":{"internal.api.url":{"value":url},"internal.api.token":{"value":token}}}]}).to_string(),
-    }
+pub(crate) fn render(
+    template: Template,
+    site: &config::Site,
+    token: Option<&str>,
+    jwt: Option<&str>,
+    path: &str,
+) -> String {
+    let api_url = site.api_url();
+    let export_url = site.export_url();
+    let webhook_url = site.webhook_url();
+    let beacon_url = site.beacon_url();
+    lure::render(
+        template,
+        &LureContext {
+            origin: &site.origin,
+            api_url: &api_url,
+            export_url: &export_url,
+            webhook_url: &webhook_url,
+            beacon_url: &beacon_url,
+            path,
+            token,
+            jwt,
+            backstory: &site.backstory,
+        },
+    )
 }

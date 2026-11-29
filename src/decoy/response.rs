@@ -9,40 +9,65 @@ use crate::proxy::{ProxyBody, full_body};
 struct Local {
     content_type: &'static str,
     length: usize,
+    www_authenticate: Option<&'static str>,
+    set_cookie: Option<String>,
 }
+
+/// Marks a response produced entirely by the decoy module. The ghost hook
+/// must not replace one local decoy response with another.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalResponse;
 
 pub(super) fn response(
     status: StatusCode,
     body: String,
-    json: bool,
+    content_type: &'static str,
     head: bool,
+    www_authenticate: Option<&'static str>,
+) -> Response<ProxyBody> {
+    build(status, body, content_type, head, www_authenticate, None)
+}
+
+pub(super) fn response_with_cookie(
+    status: StatusCode,
+    body: String,
+    content_type: &'static str,
+    head: bool,
+    cookie: String,
+) -> Response<ProxyBody> {
+    build(status, body, content_type, head, None, Some(cookie))
+}
+
+fn build(
+    status: StatusCode,
+    body: String,
+    content_type: &'static str,
+    head: bool,
+    www_authenticate: Option<&'static str>,
+    set_cookie: Option<String>,
 ) -> Response<ProxyBody> {
     let length = body.len();
     let mut response = Response::new(full_body(if head { String::new() } else { body }));
     *response.status_mut() = status;
     response.extensions_mut().insert(Local {
-        content_type: if json {
-            "application/json"
-        } else {
-            "text/plain; charset=utf-8"
-        },
+        content_type,
         length,
+        www_authenticate,
+        set_cookie,
     });
-    if status == StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(
-            "www-authenticate",
-            HeaderValue::from_static("Bearer realm=\"internal-api\""),
-        );
-    }
+    response.extensions_mut().insert(LocalResponse);
     finalize(&mut response);
     response
+}
+
+pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
+    response.extensions().get::<LocalResponse>().is_some()
 }
 
 pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     let Some(local) = response.extensions().get::<Local>().cloned() else {
         return;
     };
-    let unauthorized = response.status() == StatusCode::UNAUTHORIZED;
     let headers = response.headers_mut();
     for name in [
         "etag",
@@ -68,11 +93,13 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     for name in cors {
         headers.remove(name);
     }
-    if unauthorized {
-        headers.insert(
-            "www-authenticate",
-            HeaderValue::from_static("Bearer realm=\"internal-api\""),
-        );
+    if let Some(challenge) = local.www_authenticate {
+        headers.insert("www-authenticate", HeaderValue::from_static(challenge));
+    }
+    if let Some(cookie) = &local.set_cookie
+        && let Ok(value) = HeaderValue::from_str(cookie)
+    {
+        headers.insert("set-cookie", value);
     }
     for (name, value) in [
         (CACHE_CONTROL.as_str(), "no-store"),

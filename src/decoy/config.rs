@@ -5,8 +5,14 @@ use std::time::Duration;
 use http::{Uri, header::HOST};
 use serde::Deserialize;
 
-use super::{Runtime, token};
+use super::{
+    Runtime,
+    lure::{self, Backstory, Family},
+    token,
+};
 use crate::allowed_hosts::AllowedHosts;
+
+pub use super::lure::Template;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum Action {
@@ -15,26 +21,6 @@ pub enum Action {
     Log,
     #[serde(rename = "BLOCK")]
     Block,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Template {
-    Dotenv,
-    GitConfig,
-    WpConfig,
-    SpringEnv,
-}
-
-impl Template {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Dotenv => "dotenv",
-            Self::GitConfig => "git-config",
-            Self::WpConfig => "wp-config",
-            Self::SpringEnv => "spring-env",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -108,6 +94,26 @@ impl Default for Observation {
     }
 }
 
+/// Replace a response that would already be a local or upstream 404 with a
+/// lure. Both switches default off so an existing `decoys` block keeps its
+/// previous routing behavior until the owner opts in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ghost {
+    pub upstream_404: bool,
+    pub rule_404: bool,
+}
+
+/// Synthesize well-known discovery documents only when the upstream has no
+/// real document at that path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Discovery {
+    pub robots: bool,
+    pub sitemap: bool,
+    pub security_txt: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -127,6 +133,11 @@ pub struct SiteSpec {
     pub disabled_paths: Vec<String>,
     #[serde(default)]
     pub paths: Vec<PathSpec>,
+    /// Additional exact authorities (host or host:port) that route to this
+    /// site. The site identity and every rendered URL stay on the configured
+    /// origin.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +147,15 @@ pub struct Spec {
     #[serde(deserialize_with = "crate::config::de_duration")]
     pub token_ttl: Duration,
     pub on_reuse: Action,
+    pub on_occurrence: Action,
+    /// Site used for a well-formed Host that matches no configured origin or
+    /// alias. Omitted keeps strict origin matching.
+    pub default_site: Option<String>,
+    pub families: Vec<Family>,
+    pub ghost: Ghost,
+    pub discovery: Discovery,
+    /// Serve the fake API documentation, export route, and unguessable beacon.
+    pub ladder: bool,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -148,6 +168,12 @@ impl Default for Spec {
             enabled: false,
             token_ttl: Duration::from_secs(1800),
             on_reuse: Action::Log,
+            on_occurrence: Action::Log,
+            default_site: None,
+            families: Vec::new(),
+            ghost: Ghost::default(),
+            discovery: Discovery::default(),
+            ladder: false,
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -161,14 +187,38 @@ pub struct Site {
     pub name: String,
     pub origin: String,
     pub authority: (String, Option<u16>),
+    pub authorities: Vec<(String, Option<u16>)>,
     pub id: [u8; 16],
     pub sink: String,
+    pub docs: String,
+    pub export: String,
+    pub webhook: String,
+    pub beacon: String,
+    pub backstory: Backstory,
     pub traps: BTreeMap<String, Template>,
+    /// Preset paths removed explicitly. A family must not silently re-own one.
+    pub disabled_paths: BTreeSet<String>,
 }
 
 impl Site {
     pub fn api_url(&self) -> String {
         format!("{}{}", self.origin, self.sink)
+    }
+
+    pub fn docs_url(&self) -> String {
+        format!("{}{}", self.origin, self.docs)
+    }
+
+    pub fn export_url(&self) -> String {
+        format!("{}{}", self.origin, self.export)
+    }
+
+    pub fn webhook_url(&self) -> String {
+        format!("{}{}", self.origin, self.webhook)
+    }
+
+    pub fn beacon_url(&self) -> String {
+        format!("{}{}", self.origin, self.beacon)
     }
 }
 
@@ -179,14 +229,24 @@ pub struct Policy {
     pub on_reuse: Action,
     /// Effective reuse rejection: `on_reuse: BLOCK` in blocking mode only.
     pub block_reuse: bool,
+    pub on_occurrence: Action,
+    /// Effective occurrence rejection: `on_occurrence: BLOCK` in blocking mode.
+    pub block_occurrence: bool,
+    pub families: Vec<Family>,
+    pub ghost: Ghost,
+    pub discovery: Discovery,
+    pub ladder: bool,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
     pub sites: Vec<Site>,
+    /// Index into `sites` for a Host that matches no explicit authority.
+    pub default_site: Option<usize>,
     pub runtime: Arc<Runtime>,
 }
 
 impl Policy {
+    #[allow(clippy::too_many_lines)]
     pub fn compile(
         spec: &Spec,
         allowed: Option<&AllowedHosts>,
@@ -221,10 +281,20 @@ impl Policy {
         {
             error("verification rate and burst must be in 1..4096");
         }
+        if spec.families.len() > 16 {
+            error("at most 16 families are allowed");
+        }
+        let mut families = Vec::new();
+        for family in &spec.families {
+            if !families.contains(family) {
+                families.push(*family);
+            }
+        }
         let mut sites = Vec::new();
         let mut names = BTreeSet::new();
         let mut origins = BTreeSet::new();
         let mut ids = BTreeSet::new();
+        let mut authorities = BTreeSet::new();
         for site in spec.sites.iter().take(16) {
             let Some(origin) = canonical_origin(&site.origin) else {
                 error("invalid HTTPS origin");
@@ -251,6 +321,24 @@ impl Policy {
             {
                 error("site origin must be accepted by allowed_hosts");
             }
+            let mut compiled_authorities = vec![authority.clone()];
+            if !authorities.insert(authority.clone()) {
+                error("duplicate site authority");
+            }
+            for alias in site.aliases.iter().take(16) {
+                let Some(alias_authority) = crate::allowed_hosts::normalized_authority(alias)
+                else {
+                    error("aliases must be exact host or host:port authorities");
+                    continue;
+                };
+                if spec.enabled && allowed.is_some_and(|a| !a.matches(alias)) {
+                    error("site alias must be accepted by allowed_hosts");
+                }
+                if !authorities.insert(alias_authority.clone()) {
+                    error("duplicate site alias or authority");
+                }
+                compiled_authorities.push(alias_authority);
+            }
             let id = token::site_id(&site.name, &origin);
             if !ids.insert(id) {
                 error("site identity collision");
@@ -272,9 +360,9 @@ impl Policy {
             if site.presets.len() > 4 || site.paths.len() > 32 || site.disabled_paths.len() > 32 {
                 error("too many preset or path entries");
             }
-            let mut removed = BTreeSet::new();
+            let mut removed: BTreeSet<String> = BTreeSet::new();
             for path in site.disabled_paths.iter().take(32) {
-                if !removed.insert(path) || traps.remove(path).is_none() {
+                if !removed.insert(path.clone()) || traps.remove(path).is_none() {
                     error("disabled_paths must uniquely name preset paths");
                 }
             }
@@ -291,24 +379,58 @@ impl Policy {
             if traps.is_empty() || traps.len() > 32 || traps.contains_key(&site.sink) {
                 error("each site needs 1..32 traps disjoint from its sink");
             }
+            let docs = lure::sibling(&site.sink, "docs");
+            let export = lure::sibling(&site.sink, "export");
+            let webhook = lure::sibling(&site.sink, "hook");
+            let beacon = lure::beacon_path(id);
+            for path in [&docs, &export, &webhook, &beacon] {
+                if !valid_path(path) || path == &site.sink || traps.contains_key(path) {
+                    error("derived server route collides with a configured route");
+                }
+            }
             let compiled = Site {
                 name: site.name.clone(),
                 origin,
                 authority,
+                authorities: compiled_authorities,
                 id,
                 sink: site.sink.clone(),
+                docs,
+                export,
+                webhook,
+                beacon,
+                backstory: Backstory::new(&site.name, id),
                 traps,
+                disabled_paths: removed,
+            };
+            let token = "0".repeat(token::TOKEN_BYTES);
+            let api_url = compiled.api_url();
+            let export_url = compiled.export_url();
+            let webhook_url = compiled.webhook_url();
+            let beacon_url = compiled.beacon_url();
+            let context = lure::LureContext {
+                origin: &compiled.origin,
+                api_url: &api_url,
+                export_url: &export_url,
+                webhook_url: &webhook_url,
+                beacon_url: &beacon_url,
+                path: "/sample",
+                token: Some(&token),
+                jwt: Some(&token),
+                backstory: &compiled.backstory,
             };
             for template in compiled.traps.values() {
-                if super::render(
-                    *template,
-                    &compiled.api_url(),
-                    &"0".repeat(token::TOKEN_BYTES),
-                )
-                .len()
-                    > 4096
-                {
+                if lure::render(*template, &context).len() > 4096 {
                     error("rendered template exceeds 4096 bytes");
+                }
+            }
+            for family in &families {
+                for path in representative_paths(*family) {
+                    if let Some(classified) = lure::classify(path, &[*family])
+                        && lure::render(classified.template, &context).len() > 4096
+                    {
+                        error("rendered family template exceeds 4096 bytes");
+                    }
                 }
             }
             sites.push(compiled);
@@ -316,6 +438,16 @@ impl Policy {
         if sites.iter().map(|s| s.traps.len()).sum::<usize>() > 128 {
             error("at most 128 traps are allowed across sites");
         }
+        let default_site = match &spec.default_site {
+            None => None,
+            Some(name) => match sites.iter().position(|site| &site.name == name) {
+                Some(index) => Some(index),
+                None => {
+                    error("default_site must name an enabled site");
+                    None
+                }
+            },
+        };
         let runtime = Arc::new(Runtime::new(spec.issuance, spec.verification));
         if spec.enabled && protection && runtime.ensure_key().is_err() {
             error("cannot initialize token signing key");
@@ -325,20 +457,42 @@ impl Policy {
             token_ttl: spec.token_ttl,
             on_reuse: spec.on_reuse,
             block_reuse: enforce_blocks && spec.on_reuse == Action::Block,
+            on_occurrence: spec.on_occurrence,
+            block_occurrence: enforce_blocks && spec.on_occurrence == Action::Block,
+            families,
+            ghost: spec.ghost,
+            discovery: spec.discovery,
+            ladder: spec.ladder,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,
             sites,
+            default_site,
             runtime,
         }
     }
 
     pub fn site(&self, headers: &http::HeaderMap) -> Option<&Site> {
+        self.resolve(headers).map(|(site, _)| site)
+    }
+
+    /// Resolve the site for a request. The second value is true when the
+    /// configured `default_site` was used instead of an exact authority.
+    pub fn resolve(&self, headers: &http::HeaderMap) -> Option<(&Site, bool)> {
         let raw = headers.get(HOST)?.to_str().ok()?;
         let (host, port) = crate::allowed_hosts::normalized_authority(raw)?;
-        self.sites
-            .iter()
-            .find(|s| s.authority.0 == host && s.authority.1.unwrap_or(443) == port.unwrap_or(443))
+        for site in &self.sites {
+            if site
+                .authorities
+                .iter()
+                .any(|(authority_host, authority_port)| {
+                    authority_host == &host && authority_port.unwrap_or(443) == port.unwrap_or(443)
+                })
+            {
+                return Some((site, false));
+            }
+        }
+        self.default_site.map(|index| (&self.sites[index], true))
     }
 
     pub fn adopt_runtime(&mut self, prior: &Self, protection: bool) -> Result<(), &'static str> {
@@ -348,6 +502,20 @@ impl Policy {
         self.runtime = Arc::clone(&prior.runtime);
         self.runtime.install(self.issuance, self.verification);
         Ok(())
+    }
+}
+
+fn representative_paths(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Env => &["/.env.production.bak"],
+        Family::Vcs => &["/.git/HEAD"],
+        Family::Backup => &["/wp-config.php.bak", "/backup.sql"],
+        Family::Cloud => &["/.aws/credentials", "/.docker/config.json"],
+        Family::Ssh => &["/.ssh/id_ed25519"],
+        Family::Ci => &["/.github/workflows/deploy.yml"],
+        Family::History => &["/.bash_history"],
+        Family::Debug => &["/phpinfo.php"],
+        Family::ApiDocs => &["/openapi.json"],
     }
 }
 
@@ -369,7 +537,7 @@ fn valid_path(path: &str) -> bool {
         && crate::decoding::normalize_path(path).is_none_or(|normal| normal == path)
 }
 
-fn canonical_origin(raw: &str) -> Option<String> {
+pub(crate) fn canonical_origin(raw: &str) -> Option<String> {
     if raw.contains('#') || raw.len() > 512 {
         return None;
     }

@@ -180,10 +180,12 @@ changing the syscall filter needs a run on a systemd host in addition to the
 protocol, agentic, load, rules-update, and ACME staging suites.
 
 New starter configurations also enable experimental decoys with `on_reuse:
-BLOCK`. The site origin uses the first ACME domain or allowed host; a wildcard
-host uses its `blog` subdomain. Without either input, edit the generated
-`https://blog.example.com` example to your public HTTPS origin. Decoys do not
-require `allowed_hosts`. See [Experimental decoys](#experimental-decoys).
+BLOCK`. The site origin uses `--decoy-origin`, the first ACME domain, or the
+first concrete allowed host; a wildcard host uses its `blog` subdomain.
+Without one of those, `kunato init` stops and asks for `--decoy-origin`,
+`--allowed-host`, or `--no-decoys` instead of writing a placeholder. Decoys do
+not require `allowed_hosts`. See
+[Experimental decoys](#experimental-decoys).
 
 A successful install or `kunato upgrade` prints the banner produced by
 `kunato banner` when stdout is a terminal. `--no-banner` (or
@@ -877,7 +879,8 @@ body is read: a missing `Host` (unless an absolute-form target or HTTP/2/HTTP/3
 `:authority` supplies one), duplicate `Host`, `Content-Length`, or `Content-Type`
 fields, a
 `Content-Length` together with `Transfer-Encoding`, a non-chunked
-`Transfer-Encoding`, and a non-canonical method. Duplicate `Content-Type`
+`Transfer-Encoding`, a `Transfer-Encoding` on `GET` or `HEAD`, and a
+non-canonical method. Duplicate `Content-Type`
 matters because a parser that keeps the last field can decode a body that the
 first field hid from inspection, and a missing Host would otherwise let the
 upstream client synthesize the configured upstream authority after rule
@@ -2446,17 +2449,35 @@ against full local compromise.
 
 ### Experimental decoys
 
-`decoys` is a local deception experiment. It serves fictional
-configuration files containing credentials for a fake HTTP API also owned by
-Kunato. Both endpoints are generated locally; their requests never contact the
-upstream. The feature is implemented and requires a new
-binary release. It does not arrive through daily rule updates.
+`decoys` is a local deception layer. It serves fictional configuration files
+and a fake HTTP API, both entirely inside Kunato, and recognizes a credential
+that is later returned in another request. The layer has four surfaces:
+
+- **Shape families** own sensitive-looking paths (for example
+  `/.env.production`, `/.git/HEAD`, `/.aws/credentials`, and
+  `/backup.sql`) without listing every variant.
+- **Ghost responses** replace a 404 that would otherwise hide a sensitive path
+  with a lure, including a 404 produced by the managed `sensitive-files` rules.
+- **Discovery documents** synthesize `robots.txt`, `sitemap.xml`, and
+  `/.well-known/security.txt` only when the upstream has no such document.
+- **The fake API** serves a sink, scope documentation, a dummy export, and an
+  unguessable beacon used to observe link-following.
+
+No owned request is forwarded, and ordinary pages are never modified. All
+responses are local, bounded (4 KiB), and finalized with `no-store`,
+`noindex`, `nosniff`, and `no-referrer`.
 
 ```yaml
 decoys:
   enabled: true
   token_ttl: 30m
   on_reuse: BLOCK
+  on_occurrence: LOG
+  default_site: blog
+  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
+  ghost: {upstream_404: true, rule_404: true}
+  discovery: {robots: true, sitemap: true, security_txt: true}
+  ladder: true
   issuance:
     per_minute: 60
     burst: 10
@@ -2467,36 +2488,51 @@ decoys:
   sites:
     - name: blog
       origin: https://blog.example.com
+      aliases: [www.example.com]
       sink: /_decoy/api/v1/storage/list
       presets: [dotenv, git-config, wordpress-backup]
       disabled_paths: []
       paths:
-        - path: /.env.production
-          template: dotenv
+        - {path: /internal/notes.txt, template: notes}
 ```
 
-`rules.example.yaml` and `kunato init` enable these presets with `on_reuse:
-BLOCK`. The example origin must be replaced with the site's public HTTPS
-origin; `kunato init` instead uses the first ACME domain or allowed host when
-provided. Wildcard inputs select the `blog` subdomain. Only that origin owns
-the declared routes. Other domains use normal routing unless independently
-restricted by `allowed_hosts`. Add more sites explicitly when needed.
+`rules.example.yaml` and `kunato init` enable the shape families, ghost
+replacement, discovery documents, the ladder, and `BLOCK` reuse. The generated
+configuration also sets `default_site: blog`, so a request that reaches Kunato
+by IP or through an unknown Host receives that site's lures. `kunato init`
+derives the origin from `--decoy-origin`, then the first ACME domain, then the
+first concrete allowed host (a wildcard selects `blog.`). If none is available
+it stops with an error instead of writing a placeholder; pass
+`--decoy-origin https://host[:port]`, add `--allowed-host`, or use
+`--no-decoys`. An omitted `decoys` block stays disabled for existing
+configurations.
 
-`allowed_hosts` is optional. When present, the enabled site's origin must
-match it; a canonical HTTPS origin also accepts an explicit `:443` entry in
-the allowlist. The allowlist still enforces the actual request authority and
-may reject aliases the site matcher accepts. Templates always use the
-configured origin, never a client-provided host or forwarding header.
+`allowed_hosts` remains optional and authoritative. When configured, every
+enabled origin and alias must be accepted by it, and the actual request
+authority is checked before decoys run. `default_site` does not bypass that
+check: add the IP or alternate name to `allowed_hosts` to let it reach the
+fallback site. Site matching is an exact authority comparison (host plus a
+nondefault port); a wildcard in `allowed_hosts` never makes the site match a
+subdomain. `aliases` adds exact authorities to one site and does not change its
+identity, origin, or rendered URLs.
 
-Omitting `decoys` keeps existing configurations disabled. An omitted
-`on_reuse` keeps `LOG`; the explicit shipped policy chooses `BLOCK`. The table
+Omitting `on_reuse` keeps `LOG`; the shipped policy chooses `BLOCK`. The table
 below describes schema defaults rather than the starter policy.
 
 | Field | Default | Validation / effect |
 | --- | --- | --- |
 | `enabled` | `false` | Effective only while `protection.enabled` is also true |
-| `token_ttl` | `30m` | Whole seconds in 1m..24h; existing credentials retain their signed expiry on reload |
-| `on_reuse` | `LOG` | `LOG` or `BLOCK`; BLOCK affects only an exact credential presented on the owned sink |
+| `token_ttl` | `30m` | Whole seconds in 1m..24h; existing credentials keep their signed expiry on reload |
+| `on_reuse` | `LOG` | `LOG` or `BLOCK`; affects the sink response and enforcement counters |
+| `on_occurrence` | `LOG` | `LOG` or `BLOCK`; BLOCK rejects ordinary traffic that presents a valid token outside the sink |
+| `default_site` | none | Name of an enabled site used when no origin or alias matches a well-formed Host |
+| `families` | `[]` | At most 16 shape families; duplicates are ignored |
+| `ghost.upstream_404` | `false` | Replace an upstream 404 for a family path or discovery document |
+| `ghost.rule_404` | `false` | Replace a 404 produced by the WAF's own rule response |
+| `discovery.robots` | `false` | Synthesize `/robots.txt` when the upstream returns 404 |
+| `discovery.sitemap` | `false` | Synthesize `/sitemap.xml` when the upstream returns 404 |
+| `discovery.security_txt` | `false` | Synthesize `/.well-known/security.txt` when the upstream returns 404 |
+| `ladder` | `false` | Serve the fake API docs, export, webhook, and beacon routes |
 | `issuance.per_minute` | `60` | Global refill rate, 1..6000 tokens/minute, shared across sites |
 | `issuance.burst` | `10` | Global bucket capacity, 1..100 |
 | `issuance.per_source_per_minute` | `6` | Source refill rate, 1..600/minute, no greater than global |
@@ -2506,7 +2542,8 @@ below describes schema defaults rather than the starter policy.
 | `observation.body` | `true` | Passive inspection of at most an 8 KiB body prefix |
 | `sites` | `[]` | Required when enabled; 1..16 sites with unique names and canonical origins |
 | `sites[].name` | Required | 1..64 ASCII letters, digits, periods, underscores, or hyphens |
-| `sites[].origin` | Required | Explicit HTTPS origin without credentials/query/fragment or a non-root path; accepted by `allowed_hosts` when that policy is configured |
+| `sites[].origin` | Required | Explicit HTTPS origin without credentials/query/fragment or a non-root path; accepted by `allowed_hosts` when configured |
+| `sites[].aliases` | `[]` | Up to 16 exact `host` or `host:port` authorities; unique across sites |
 | `sites[].sink` | Required | Exact local fake API path; must not equal a trap |
 | `sites[].presets` | `[]` | Individually selected preset names from the table below; no duplicates |
 | `sites[].disabled_paths` | `[]` | Unique preset paths to remove; unknown removals are errors |
@@ -2518,6 +2555,32 @@ Zero does not mean unlimited. Source history is bounded by the existing
 tracked-source table and uses trusted `client_ip` resolution and IPv6-prefix
 aggregation. Missing tracking suppresses issuance; eviction can reset source
 history while the global bucket remains bounded.
+
+#### Shape families
+
+A family matches a path shape, not a literal route. Confident families own the
+path before rule evaluation. Ambiguous families only replace a response that
+would already be a 404, so a real application route is never shadowed by them.
+
+| Family | Confidential paths | Match confidence | Template examples |
+| --- | --- | --- | --- |
+| `env` | `.env`, `.env.*`, `.env-*` | confident | `dotenv` |
+| `vcs` | `.git`, `.svn`, `.hg` metadata | confident | `git-config`, `git-head` |
+| `backup` | `wp-config.php*`, `.bak`, `.old`, `.orig`, `.save`, `.swp`, `.swo` | confident | `wp-config`, `editor-backup` |
+| `backup` | `*.sql` | ambiguous | `sql-dump` |
+| `cloud` | `.aws/credentials`, `.aws/config`, `.docker/config.json`, `.kube/config`, `*.tfstate` | confident | `aws-credentials`, `docker-config`, `kube-config`, `terraform-state` |
+| `ssh` | `.ssh/config`, `id_rsa`, `id_ed25519`, `id_ecdsa` | confident | `ssh-config`, `ssh-key` |
+| `ci` | `.github/workflows/*.yml`, `.gitlab-ci.yml`, `Jenkinsfile` | confident | `ci-config` |
+| `history` | `.bash_history`, `.zsh_history`, `.mysql_history`, `.psql_history` | confident | `bash-history` |
+| `debug` | `phpinfo.php`, `server-status`, `debug.log`, `error.log` | ambiguous | `debug-page` |
+| `api-docs` | `openapi.json`, `swagger.json`, `openapi.yaml`, `.well-known/openid-configuration` | ambiguous | `openapi` |
+
+Configured literal `paths` are still available for one-off lures and take
+precedence over a family at the same path. A family is a compiled-in classifier,
+not a user regex; adding a new shape requires a binary update or an exact
+`paths` entry. This keeps matching constant-time and avoids ReDoS.
+
+#### Presets and exact routes
 
 | Preset | Owned trap paths | Template |
 | --- | --- | --- |
@@ -2548,23 +2611,68 @@ Trap GET returns `200` with a fresh credential; HEAD has the same representation
 length without minting or sending one. Both consume issuance quota. Unsupported
 methods/upgrades, exhausted issuance quota, missing tracking, or unavailable
 inspection scratch return a small local `404`; nonce failures return `503`.
-The sink normally returns `401`. An unexpired site-scoped token presented as
-the entire single `Authorization: Bearer <token>` or `X-Api-Key` value qualifies
-for reuse evidence. Under `BLOCK`, only that sink request gets `403`. Under the
-global `mode: detection`, the same qualified reuse is recorded
-(`action=BLOCK`, `enforced=false`, `kunato_decoy_detected_total`) and the sink
-keeps returning `401`; other decoy limits still apply. Duplicate
-fields or both authentication mechanisms are ambiguous and do not qualify.
-If exact sink authentication cannot be verified within the global budget, the
-sink returns local `503`. None of these responses enters upstream observation,
-response-phase rules, source-ban logic, or the continuity score.
+Family GETs render a tokenless variant when issuance is exhausted instead of
+returning `404`.
 
-Tokens observed in query/path/cookies/Basic credentials/body or on real
-application endpoints are always passive, even under `BLOCK`. A token-bearing
-image URL must not ban the visitor. Regular WAF rules still apply for their
-own reasons. No decoy source ban is supported, and `ban` is an unknown field.
-An `ALLOW` rule does not bypass owned routes. `protection.allowlist` skips
-observation/enforcement and receives token-free local `404`s on owned routes.
+#### Ghost, discovery, and the ladder
+
+The ghost hook runs only for `GET` and `HEAD` and only when the final response
+is `404`. It never reads the request body and never forwards an owned route.
+For HTTP/1.x it closes the connection after replacing an upstream body so the
+unread remainder cannot be reused. An upstream 404 is replaced when
+`ghost.upstream_404` is set; a 404 produced by a request- or response-phase
+rule is replaced when `ghost.rule_404` is set. Structural rejections such as
+`400` or `413` are not replaced. `default_site` applies here exactly as it does
+to explicit routes.
+
+Discovery documents are independent of the ghost switches: when enabled they
+replace an upstream 404 at `/robots.txt`, `/sitemap.xml`, or
+`/.well-known/security.txt`, but never a real document the upstream serves.
+They contain only local links and the configured origin.
+
+With `ladder: true`, each site also owns `<sink-parent>/docs`,
+`<sink-parent>/export`, `<sink-parent>/hook`, and an unguessable beacon path
+derived from the site identity. `/docs` explains the fake bearer
+authentication and required scope; `/export` returns dummy storage data for a
+valid credential; `/hook` accepts a POST (for example the fake Slack webhook
+advertised by the dotenv lure) and returns `{"ok":true}` after logging the
+attempt; the beacon is a short note whose access is logged as link-following.
+The webhook never reads or stores the request body and closes an HTTP/1.x
+connection that declared one. None of these routes reaches the upstream.
+
+The sink returns `401` for a missing, ambiguous, malformed, unqualified, or
+unverifiable credential. In `LOG` mode a valid credential returns `403` with
+`WWW-Authenticate: ... error="insufficient_scope"`, a required scope, and the
+local docs link, so the client may continue within the fake API. In blocking
+mode `on_reuse: BLOCK` returns a generic `403`; under the global
+`mode: detection` the same qualified reuse is recorded
+(`action=BLOCK`, `enforced=false`, `kunato_decoy_detected_total`) and the sink
+returns `401`. The export route returns `200` with dummy buckets for a valid
+credential unless `BLOCK` is enforced.
+
+Credentials are minted in two native forms. Every token-bearing lure carries
+the fixed `kdt1` value; dotenv and kubeconfig lures also carry an HS256 JWT in
+`INTERNAL_API_JWT` (or as the kubeconfig token). The JWT binds the site in
+`aud`, uses the same process key, and uses wall-clock `exp` so that standard
+tooling accepts it; a restart rotates the key and invalidates it like `kdt1`.
+The sink, export, and passive scanner accept either form. The dotenv lure also
+sets a fake `internal_session` cookie carrying the `kdt1` value, so a cookie jar
+that follows the lure stays observable on later requests. Token-bearing paths
+are redacted for both `kdt1` and `eyJ` markers.
+
+`on_occurrence: BLOCK` is the aggressive opt-in: a verified token presented
+anywhere outside the sink (query, path, cookie, header, Basic credentials, or
+body) rejects the ordinary request with `403` after body observation. It runs
+before request rules, so an `ALLOW` rule does not exempt it; configured content
+routes and `protection.allowlist` sources are exempt. It stays passive under
+`mode: detection` and when left at `LOG`. No decoy source ban is
+supported, and `ban` is an unknown field.
+
+Tokens observed in ordinary traffic are otherwise passive. A token-bearing
+image URL must not ban the visitor. Regular WAF rules still apply for their own
+reasons. An `ALLOW` rule does not bypass owned routes. `protection.allowlist`
+skips observation/enforcement and receives token-free local `404`s on owned
+routes. Decoys add no behavioral score or continuity evidence.
 
 The total scan budget is 32 KiB of representations with at most 16 distinct
 candidate/HMAC attempts. Exact sink authentication is checked first. Passive
@@ -2578,10 +2686,12 @@ Mandatory body buffers can reclaim optional decoy scratch before a reservation
 retry; observation then stops while retaining already verified head evidence.
 
 Every decoy response enforces no-store, noindex/nofollow, nosniff, no-referrer,
-and its fixed text/JSON Content-Type after normal response-header rewriting.
-Cookies, redirects, validators, compression, range metadata, and CORS headers
-cannot be injected through global response settings. Verify the actual CDN
-bypass policy and remove older cache objects when deploying the experiment.
+and its fixed text/JSON/HTML/XML Content-Type after normal response-header
+rewriting. Except for the explicit dotenv `internal_session` cookie, cookies,
+redirects, validators, compression, range metadata, and CORS headers cannot be
+injected through global response settings. Verify the
+actual CDN bypass policy and remove older cache objects when deploying the
+experiment.
 
 The signing key is process-local and retained across reloads; restart
 invalidates every old token. Expiry uses monotonic elapsed time. Removing or
@@ -2596,15 +2706,18 @@ transport peer, site, and age/lifetime metadata. The raw token is never logged;
 token-bearing request paths are redacted, including two percent-decoding
 layers. Issuance records creation, not confirmed receipt. Logs are bounded and
 may be suppressed; IDs permit offline data correlation, not proof of the same
-person or malicious intent.
+person or malicious intent. Startup and reload log a one-line decoy summary
+and each effective route so an operator can see that the feature is active.
 
 Prometheus exposes `kunato_decoy_responses_total`, `tokens_issued_total`,
-`reuse_total`, `blocked_total`, `detected_total`, `limited_total`,
-`scan_incomplete_total`, `invalid_tokens_total`, `token_errors_total`, and
-`logs_suppressed_total`, all with the `kunato_decoy_` prefix. Labels are fixed
-kind/context/reason enums; there are no per-token, per-IP, path, or site
-labels. The exact protocol,
-counter labels, and test requirements are in [decoy design](decoy-design.md).
+`reuse_total`, `blocked_total`, `detected_total`, `occurrence_blocked_total`,
+`limited_total`, `scan_incomplete_total`, `invalid_tokens_total`,
+`token_errors_total`, `logs_suppressed_total`, `scatter_total{kind}`,
+`last_issued_timestamp_seconds`, and `last_reuse_timestamp_seconds`, all with
+the `kunato_decoy_` prefix. Labels are fixed kind/context/reason enums; there
+are no per-token, per-IP, path, or site labels. A non-zero
+`last_issued_timestamp_seconds` is the quickest check that lures are being
+served.
 
 The bounded loopback regression also runs against a built binary:
 

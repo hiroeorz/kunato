@@ -420,6 +420,21 @@ initialize_configuration() {
             set -- "$@" --allowed-host "$host"
         done
         set +f
+        # A decoy site needs a concrete public origin. The installer knows one
+        # only when an ACME domain or an allowed host was supplied; otherwise
+        # ask once and write an explicitly disabled block when none is given.
+        if [ -z "$ACME_DOMAINS" ] && [ -z "$ALLOWED_HOSTS" ]; then
+            DECOY_ORIGIN=""
+            if [ "$ASSUME_YES" -eq 0 ]; then
+                DECOY_ORIGIN=$(ask "Public HTTPS origin for local decoys (empty to disable)" "")
+            fi
+            if [ -n "$DECOY_ORIGIN" ]; then
+                set -- "$@" --decoy-origin "$DECOY_ORIGIN"
+            else
+                set -- "$@" --no-decoys
+                log "warning: no public origin supplied; local decoys are disabled in $CONFIG_PATH"
+            fi
+        fi
         if [ -n "$ACME_CONTACT" ]; then
             set -- "$@" --acme-contact "$ACME_CONTACT"
         fi

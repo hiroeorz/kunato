@@ -1,13 +1,19 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub responses: [AtomicU64; 3],
+    /// family, ghost, discovery, docs, beacon, webhook
+    pub scatter: [AtomicU64; 6],
+    pub last_issued: AtomicU64,
+    pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
     pub reuse: [AtomicU64; 2],
     pub blocked: AtomicU64,
     pub detected: AtomicU64,
+    pub occurrence_blocked: AtomicU64,
     pub limited: [AtomicU64; 5],
     pub incomplete: [AtomicU64; 7],
     pub invalid: [AtomicU64; 4],
@@ -22,6 +28,12 @@ pub(super) fn bump(counter: &AtomicU64) {
 impl Metrics {
     pub(crate) fn render(&self, out: &mut String) {
         for (name, label, values, counters) in [
+            (
+                "scatter",
+                "kind",
+                &["family", "ghost", "discovery", "docs", "beacon", "webhook"][..],
+                &self.scatter[..],
+            ),
             (
                 "responses",
                 "kind",
@@ -89,6 +101,7 @@ impl Metrics {
             ("tokens_issued", &self.issued),
             ("blocked", &self.blocked),
             ("detected", &self.detected),
+            ("occurrence_blocked", &self.occurrence_blocked),
             ("token_errors", &self.errors),
         ] {
             let _ = writeln!(
@@ -97,5 +110,29 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        for (name, help, value) in [
+            (
+                "last_issued",
+                "Unix time of the last decoy credential issued.",
+                self.last_issued.load(Ordering::Relaxed),
+            ),
+            (
+                "last_reuse",
+                "Unix time of the last verified decoy credential use.",
+                self.last_reuse.load(Ordering::Relaxed),
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP kunato_decoy_{name}_timestamp_seconds {help}\n# TYPE kunato_decoy_{name}_timestamp_seconds gauge\nkunato_decoy_{name}_timestamp_seconds {value}"
+            );
+        }
     }
+}
+
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
