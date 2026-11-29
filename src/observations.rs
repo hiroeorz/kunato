@@ -22,8 +22,17 @@ mod additional;
 
 pub const MINUTE_SLOTS: usize = 10;
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
+/// Minimum spacing between two `CollectionGap` event records.
+const GAP_EVENT_INTERVAL_MS: u64 = 60_000;
 const EXCLUSIVE: u64 = 1 << 63;
 const EMPTY: u64 = u64::MAX;
+/// Fixed per-minute field layout, shared by `Count`, rejection reasons,
+/// attack classes, status codes, latency bins, and connection gauges. The
+/// indices are a single flat array for lock-free slot updates; every new
+/// counter extends this chain and `FIELDS` closes it, so adding a field means
+/// appending one const here and one writer/reader pair, in this order:
+/// `Count` (16) → `REASONS` (23) → `ATTACK_CLASSES` → `STATUS` (500) →
+/// latency (15 + sum/min/max) → in-flight → connection gauges.
 const REASONS: usize = 16;
 const ATTACK_CLASSES: usize = REASONS + RejectionReason::ALL.len();
 const STATUS: usize = ATTACK_CLASSES + crate::logs::ATTACK_CLASS_COUNT;
@@ -39,6 +48,10 @@ const LATENCY_MIN: usize = CONNECTION_SAMPLES + 1;
 const LATENCY_MAX: usize = LATENCY_MIN + 1;
 const CONNECTION_MIN: usize = LATENCY_MAX + 1;
 const FIELDS: usize = CONNECTION_MIN + 1;
+
+/// `REASONS` must start exactly after the last `Count` variant; a new counter
+/// without extending this layout would silently write into the reason range.
+const _: () = assert!(Count::Aborted as usize + 1 == REASONS);
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -73,6 +86,13 @@ pub(crate) struct DecoyDetail<'a> {
     pub incomplete: bool,
 }
 
+/// One fixed-size, fixed-layout minute slot. The slot is a small seqlock:
+/// request updates run under a shared `gate` count and bump `version` when
+/// they finish, while export runs with `gate == 1` (no concurrent writer) and
+/// re-reads `version` to discard a torn read. `EXCLUSIVE` in `gate` marks the
+/// brief initialization window that re-anchors the slot to a new generation
+/// or minute; `generation` plus `minute` identify the current anchor so a
+/// late writer from an older anchor is discarded instead of mixed in.
 struct Slot {
     gate: AtomicU64,
     version: AtomicU64,
@@ -241,6 +261,17 @@ struct Detail {
     second: u64,
     emitted: usize,
     ordinary_emitted: usize,
+    /// Drops since the last persisted gap event, and when it started.
+    gap_lost: u64,
+    gap_first_ms: Option<u64>,
+    gap_next_ms: u64,
+}
+
+impl Detail {
+    fn note_lost(&mut self, at: u64) {
+        self.gap_lost = self.gap_lost.saturating_add(1);
+        self.gap_first_ms.get_or_insert(at);
+    }
 }
 
 pub struct Observations {
@@ -276,11 +307,23 @@ impl std::fmt::Debug for Observations {
 impl Observations {
     pub fn new() -> Self {
         let mut nonce = [0_u8; 16];
-        let random = SystemRandom::new().fill(&mut nonce).is_ok();
-        let generation = if random {
+        let generation = if SystemRandom::new().fill(&mut nonce).is_ok() {
             nonce.iter().map(|byte| format!("{byte:02x}")).collect()
         } else {
-            String::new()
+            // The ring RNG is unavailable (essentially unreachable on Linux).
+            // An empty generation would fail `SourceIdentity::validate` and
+            // silently disable every future snapshot, so fall back to
+            // process-unique material that still satisfies the identifier
+            // contract and keeps monitoring alive.
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!(
+                "seed-{:x}-{:x}",
+                std::process::id(),
+                nanos.min(u64::MAX as u128)
+            )
         };
         let epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -319,6 +362,9 @@ impl Observations {
                 second: 0,
                 emitted: 0,
                 ordinary_emitted: 0,
+                gap_lost: 0,
+                gap_first_ms: None,
+                gap_next_ms: 0,
             }),
             detail_omitted: AtomicU64::new(0),
             event_sequence: AtomicU64::new(0),
@@ -497,6 +543,7 @@ impl Observations {
         }
         if detail.emitted >= 16 || !priority && detail.ordinary_emitted >= 12 {
             self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+            detail.note_lost(self.now_ms());
             return;
         }
         // Invalid metadata still consumes its admission slot before validation.
@@ -508,11 +555,13 @@ impl Observations {
         event.sequence = sequence;
         if event.validate().is_err() {
             self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+            detail.note_lost(self.now_ms());
             return;
         }
         let bytes = serde_json::to_vec(&event).map_or(usize::MAX, |json| json.len());
         if bytes > 16 * 1024 {
             self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+            detail.note_lost(self.now_ms());
             return;
         }
         while detail.events.len() >= 64 || detail.bytes.saturating_add(bytes) > 64 * 1024 {
@@ -523,6 +572,7 @@ impl Observations {
                 .or_else(|| priority.then_some(0));
             let Some(index) = replacement else {
                 self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+                detail.note_lost(self.now_ms());
                 return;
             };
             let Some(old) = detail.events.remove(index) else {
@@ -532,6 +582,7 @@ impl Observations {
                 .bytes
                 .saturating_sub(serde_json::to_vec(&old).map_or(0, |json| json.len()));
             self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+            detail.note_lost(self.now_ms());
         }
         detail.bytes += bytes;
         detail.events.push_back(event);
@@ -732,7 +783,75 @@ impl Observations {
             }
             buckets.push(bucket);
         }
-        if let Ok(detail) = self.detail.try_lock() {
+        if let Ok(mut detail) = self.detail.try_lock() {
+            // Drops recorded since the last persisted gap event become one
+            // visible `CollectionGap` record instead of only a health counter.
+            if detail.gap_lost > 0 && now >= detail.gap_next_ms {
+                detail.gap_next_ms = now.saturating_add(GAP_EVENT_INTERVAL_MS);
+                let sequence = self
+                    .event_sequence
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                let event = EventRecord {
+                    id: format!("gap-{sequence}"),
+                    sequence,
+                    occurred_at_ms: now,
+                    kind: crate::console::model::EventKind::CollectionGap,
+                    disposition: crate::console::model::Disposition::Log,
+                    phase: Phase::Service,
+                    site: None,
+                    client: None,
+                    peer: None,
+                    country: None,
+                    method: None,
+                    path: None,
+                    status: None,
+                    category: None,
+                    rule: None,
+                    attack_class: None,
+                    reason: None,
+                    decoy: None,
+                    gap: Some(crate::console::model::GapEvidence {
+                        from_ms: detail.gap_first_ms.unwrap_or(now),
+                        until_ms: now,
+                        lost_events: Some(detail.gap_lost),
+                    }),
+                    incomplete: true,
+                };
+                let bytes = serde_json::to_vec(&event).map_or(usize::MAX, |json| json.len());
+                let mut pushed = false;
+                if event.validate().is_ok() && bytes <= 16 * 1024 {
+                    while detail.events.len() >= 64
+                        || detail.bytes.saturating_add(bytes) > 64 * 1024
+                    {
+                        let Some(index) = detail.events.iter().position(|old| old.decoy.is_none())
+                        else {
+                            break;
+                        };
+                        let Some(old) = detail.events.remove(index) else {
+                            break;
+                        };
+                        detail.bytes = detail
+                            .bytes
+                            .saturating_sub(serde_json::to_vec(&old).map_or(0, |json| json.len()));
+                        self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if detail.events.len() < 64 && detail.bytes.saturating_add(bytes) <= 64 * 1024 {
+                        detail.bytes += bytes;
+                        detail.events.push_back(event);
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    detail.gap_lost = 0;
+                    detail.gap_first_ms = None;
+                } else {
+                    // Keep the lost count so the next interval retries with the
+                    // full total; a dropped gap record is itself a lost event.
+                    detail.note_lost(now);
+                    self.detail_omitted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             export.events = detail.events.iter().cloned().collect();
             export.events.sort_by_key(|event| event.sequence);
             export.event_sequence = self.event_sequence.load(Ordering::Acquire);
@@ -1910,9 +2029,18 @@ mod tests {
         assert_eq!(snapshot.counters.requests, Some(100));
         assert_eq!(snapshot.counters.rejected_requests, Some(100));
         assert_eq!(snapshot.counters.rate_limited_requests, Some(100));
-        assert_eq!(snapshot.events.len(), 12);
+        // Twelve admitted rejection records plus one `CollectionGap` record
+        // that carries the 88 dropped events as gap evidence.
+        assert_eq!(snapshot.events.len(), 13);
         assert_eq!(snapshot.events_omitted, 88);
-        assert_eq!(snapshot.event_sequence, 100);
+        assert_eq!(snapshot.event_sequence, 101);
+        let gap = snapshot
+            .events
+            .iter()
+            .find(|event| event.kind == crate::console::model::EventKind::CollectionGap)
+            .expect("gap record");
+        assert_eq!(gap.gap.as_ref().and_then(|gap| gap.lost_events), Some(88));
+        assert!(gap.occurred_at_ms >= gap.gap.as_ref().expect("gap").from_ms);
         history.decoy_detail(DecoyDetail {
             site: "site",
             credential_id: "0123456789abcdef0123456789abcdef",
@@ -1924,13 +2052,65 @@ mod tests {
             blocked: false,
             incomplete: false,
         });
-        assert!(
-            history
-                .snapshot_at(1000, 1000, 0)
-                .unwrap()
+        let next = history.snapshot_at(1000, 1000, 0).unwrap();
+        assert!(next.events.iter().any(|event| event.decoy.is_some()));
+        // No further drops means no second gap record within the interval.
+        assert_eq!(
+            next.events
+                .iter()
+                .filter(|event| event.kind == crate::console::model::EventKind::CollectionGap)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn gap_records_are_paced_and_retry_with_the_full_total_when_dropped() {
+        let history = history();
+        for _ in 0..20 {
+            history.record_event(EventRecord {
+                id: "probe".into(),
+                sequence: 0,
+                occurred_at_ms: 0,
+                kind: crate::console::model::EventKind::Service,
+                disposition: crate::console::model::Disposition::Log,
+                phase: Phase::Service,
+                site: None,
+                client: None,
+                peer: None,
+                country: None,
+                method: None,
+                path: None,
+                status: None,
+                category: None,
+                rule: None,
+                attack_class: None,
+                reason: None,
+                decoy: None,
+                gap: None,
+                incomplete: true,
+            });
+        }
+        // Twelve ordinary records fit the per-second admission cap; eight are
+        // dropped and recorded as gap evidence.
+        let snapshot = history.snapshot_at(1000, 1000, 0).unwrap();
+        let gaps: Vec<_> = snapshot
+            .events
+            .iter()
+            .filter(|event| event.kind == crate::console::model::EventKind::CollectionGap)
+            .collect();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].gap.as_ref().unwrap().lost_events, Some(8));
+
+        // Within the pacing interval a later export carries the ring unchanged.
+        let snapshot = history.snapshot_at(2000, 2000, 0).unwrap();
+        assert_eq!(
+            snapshot
                 .events
                 .iter()
-                .any(|event| event.decoy.is_some())
+                .filter(|event| event.kind == crate::console::model::EventKind::CollectionGap)
+                .count(),
+            1
         );
     }
 
@@ -1967,7 +2147,20 @@ mod tests {
         }
         assert_eq!(built, 12);
         let packet = history.snapshot_at(1000, 1000, 0).unwrap();
-        assert!(packet.events.is_empty());
+        // The only surviving record is the gap evidence for the 100 drops;
+        // no invalid event record itself is exported.
+        assert_eq!(packet.events.len(), 1);
+        assert_eq!(
+            packet.events[0].kind,
+            crate::console::model::EventKind::CollectionGap
+        );
+        assert_eq!(
+            packet.events[0]
+                .gap
+                .as_ref()
+                .and_then(|gap| gap.lost_events),
+            Some(100)
+        );
         assert_eq!(packet.events_omitted, 100);
     }
 

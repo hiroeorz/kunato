@@ -420,8 +420,10 @@ pub(super) fn path(value: &str) -> String {
         if !result.is_empty() || value.starts_with('/') {
             result.push('/');
         }
-        let secret =
-            sensitive || component.len() >= 32 || component.to_ascii_lowercase().contains("kdt1");
+        let secret = sensitive
+            || component.len() >= 32
+            || component.to_ascii_lowercase().contains("kdt1")
+            || secret_shaped(component);
         let part = if secret { "[redacted]" } else { component };
         let room = 128_usize.saturating_sub(result.len());
         result.push_str(&label(part, room));
@@ -434,19 +436,39 @@ pub(super) fn path(value: &str) -> String {
                 | "credentials"
                 | "api-key"
                 | "api_key"
+                | "apikey"
                 | "reset"
                 | "password-reset"
                 | "reset-password"
+                | "recover"
+                | "recovery"
+                | "forgot"
+                | "magic"
+                | "magic-link"
                 | "invite"
                 | "invitation"
                 | "activation"
                 | "confirm"
+                | "nonce"
+                | "otp"
+                | "one-time-code"
         );
     }
     if result.is_empty() && value.starts_with('/') {
         result.push('/');
     }
     result
+}
+
+/// A short path component that mixes letters and digits is likely to be a
+/// generated capability segment (a reset or invite code, a magic-link slug)
+/// rather than a word a human would have written. Redaction only shrinks the
+/// displayed path label, so treating an occasional ordinary segment as a
+/// secret stays on the safe side.
+fn secret_shaped(component: &str) -> bool {
+    component.len() >= 8
+        && component.bytes().any(|byte| byte.is_ascii_digit())
+        && component.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 #[cfg(test)]
@@ -619,5 +641,15 @@ mod tests {
         assert_eq!(path("/"), "/");
         assert!(path(&format!("/{}", "é".repeat(100))).len() <= 128);
         assert!(!path("/api/abcdefghijklmnopqrstuvwxyz1234567890").contains("abcdefgh"));
+        // Short generated capability segments must not survive into the
+        // rankings or event paths, with or without a keyword prefix.
+        assert_eq!(path("/recover/8fJ2kQ9aZq"), "/recover/[redacted]");
+        assert_eq!(path("/u/8fJ2kQ9aZq"), "/u/[redacted]");
+        assert_eq!(path("/forgot/xK3nT9pQ2w"), "/forgot/[redacted]");
+        assert_eq!(path("/magic/c7Nm2Qa8Zr"), "/magic/[redacted]");
+        // Ordinary word or numeric segments stay readable.
+        assert_eq!(path("/api/v2/users"), "/api/v2/users");
+        assert_eq!(path("/year/2026"), "/year/2026");
+        assert_eq!(path("/blog/post-9"), "/blog/post-9");
     }
 }

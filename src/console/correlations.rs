@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CORRELATIONS: usize = 4096;
 pub const MAX_CORRELATION_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const SCHEMA:&str="
+pub(super) const SCHEMA: &str = "
 CREATE TABLE decoy_correlations (
  source TEXT NOT NULL,generation TEXT NOT NULL,site TEXT NOT NULL,credential_id TEXT NOT NULL,
  first_seen INTEGER NOT NULL,payload TEXT NOT NULL,
@@ -106,7 +106,13 @@ pub(super) fn record(
     }
     let id = evidence.credential_id.to_ascii_lowercase();
     let site = event.site.as_deref().unwrap_or("");
-    let prior:Option<String>=connection.query_row("SELECT payload FROM decoy_correlations WHERE source=?1 AND generation=?2 AND site=?3 AND credential_id=?4",params![source.instance,source.generation,site,id],|row|row.get(0)).optional()?;
+    let prior: Option<String> = connection
+        .query_row(
+            "SELECT payload FROM decoy_correlations WHERE source=?1 AND generation=?2 AND site=?3 AND credential_id=?4",
+            params![source.instance, source.generation, site, id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let old_bytes = prior.as_ref().map_or(0, String::len);
     let mut value = match prior {
         Some(payload) => decode(&payload)?,
@@ -211,7 +217,9 @@ pub(super) fn record(
     count += i64::from(old_bytes == 0);
     bytes = bytes - old_bytes as i64 + payload.len() as i64;
     let victims: Vec<(i64, i64)> = {
-        let mut statement=connection.prepare("SELECT rowid,length(CAST(payload AS BLOB)) FROM decoy_correlations WHERE NOT(source=?1 AND generation=?2 AND site=?3 AND credential_id=?4) ORDER BY first_seen,source,generation LIMIT 16")?;
+        let mut statement = connection.prepare(
+            "SELECT rowid,length(CAST(payload AS BLOB)) FROM decoy_correlations WHERE NOT(source=?1 AND generation=?2 AND site=?3 AND credential_id=?4) ORDER BY first_seen,source,generation LIMIT 16",
+        )?;
         statement
             .query_map(
                 params![source.instance, source.generation, site, id],
@@ -238,21 +246,67 @@ pub(super) fn record(
         )?;
         return Ok(());
     }
-    connection.execute("INSERT INTO decoy_correlations(source,generation,site,credential_id,first_seen,payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(source,generation,site,credential_id) DO UPDATE SET first_seen=excluded.first_seen,payload=excluded.payload",params![source.instance,source.generation,site,id,value.first_seen_ms as i64,payload])?;
+    connection.execute(
+        "INSERT INTO decoy_correlations(source,generation,site,credential_id,first_seen,payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(source,generation,site,credential_id) DO UPDATE SET first_seen=excluded.first_seen,payload=excluded.payload",
+        params![
+            source.instance,
+            source.generation,
+            site,
+            id,
+            value.first_seen_ms as i64,
+            payload
+        ],
+    )?;
     Ok(())
 }
 
 impl Store {
     pub fn correlations(&mut self, query: &CorrelationQuery) -> Result<CorrelationPage, Error> {
         query.validate()?;
-        self.guarded(|store|{
+        self.guarded(|store| {
             super::storage::check_files(&store.config)?;
-            let expiry=super::history_store::statistics_expiry(&store.connection,(store.config.clock)())?;
-            let id=query.credential_id.as_ref().map(|id|id.to_ascii_lowercase());
-            let raw:Vec<String>={let mut statement=store.connection.prepare("SELECT payload FROM decoy_correlations WHERE source=?1 AND first_seen>=?2 AND first_seen<?3 AND (?4 IS NULL OR credential_id=?4) ORDER BY first_seen,generation,site,credential_id LIMIT ?5")?;statement.query_map(params![query.source,query.from_ms.max(expiry) as i64,query.until_ms as i64,id,(query.limit+1) as i64],|row|row.get(0))?.collect::<Result<_,_>>()?};
-            let has_more=raw.len()>query.limit;let records=raw.into_iter().take(query.limit).map(|payload|decode(&payload)).collect::<Result<_,_>>()?;
-            let evicted_records=store.connection.query_row("SELECT evictions FROM correlation_state WHERE singleton=1",[],|row|row.get::<_,i64>(0))? as u64;
-            Ok(CorrelationPage {records,expiry_ms:expiry,evicted_records,has_more})
+            let expiry =
+                super::history_store::statistics_expiry(&store.connection, (store.config.clock)())?;
+            let id = query
+                .credential_id
+                .as_ref()
+                .map(|id| id.to_ascii_lowercase());
+            let raw: Vec<String> = {
+                let mut statement = store.connection.prepare(
+                    "SELECT payload FROM decoy_correlations WHERE source=?1 AND first_seen>=?2 AND first_seen<?3 AND (?4 IS NULL OR credential_id=?4) ORDER BY first_seen,generation,site,credential_id LIMIT ?5",
+                )?;
+                statement
+                    .query_map(
+                        params![
+                            query.source,
+                            query.from_ms.max(expiry) as i64,
+                            query.until_ms as i64,
+                            id,
+                            (query.limit + 1) as i64
+                        ],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?
+            };
+            let has_more = raw.len() > query.limit;
+            let records = raw
+                .into_iter()
+                .take(query.limit)
+                .map(|payload| decode(&payload))
+                .collect::<Result<_, _>>()?;
+            let evicted_records = store
+                .connection
+                .query_row(
+                    "SELECT evictions FROM correlation_state WHERE singleton=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )? as u64;
+            Ok(CorrelationPage {
+                records,
+                expiry_ms: expiry,
+                evicted_records,
+                has_more,
+            })
         })
     }
 }

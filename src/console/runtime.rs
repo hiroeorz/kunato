@@ -3,11 +3,12 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use super::history_store::system_time_ms;
 use crate::config;
 use crate::config::{Console, ConsoleEdr};
 use crate::console::collector::{Collector, CollectorConfig, CollectorHealth, HttpSource};
@@ -141,14 +142,6 @@ const EDR_SAVE_INTERVAL_MS: u64 = 5 * MINUTE_MS;
 const EDR_RING: Duration = Duration::from_secs(12 * 60);
 const MAX_LOGGED_FINDINGS: usize = 20;
 
-fn wall_clock_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
-}
-
 fn next_hour_end(now: u64) -> u64 {
     (now / HOUR_MS + 1).saturating_mul(HOUR_MS)
 }
@@ -209,7 +202,7 @@ async fn run_edr(
         warn!(error = %error, "console EDR rejected the initial snapshot");
     }
 
-    let now = wall_clock_ms();
+    let now = system_time_ms();
     let mut next_end = next_hour_end(now);
     let mut next_report_at = next_end.saturating_add(edr::REPORT_DELAY_MS);
     let mut next_save_at = now.saturating_add(EDR_SAVE_INTERVAL_MS);
@@ -255,7 +248,7 @@ async fn run_edr(
                 }
             }
             _ = minute.tick() => {
-                let now = wall_clock_ms();
+                let now = system_time_ms();
                 // A delayed task must not replay already-trimmed windows.
                 while now >= next_report_at.saturating_add(HOUR_MS) {
                     warn!(
@@ -269,7 +262,7 @@ async fn run_edr(
                     let mut error_message = match live.report(next_end) {
                         Ok(report) => {
                             log_edr_report(&report);
-                            live.record_report(report, wall_clock_ms());
+                            live.record_report(report, system_time_ms());
                             None
                         }
                         Err(error) => {

@@ -97,6 +97,15 @@ pub(super) fn compacted(
     Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms<=?3 AND start_ms+grain_ms>?3 AND grain_ms>?4)",params![source,site,at as i64,MINUTE_MS as i64],|row| row.get(0))?)
 }
 
+/// Expiry deletes that share the statistics cutoff. Each statement mutates a
+/// bounded row budget per maintenance transaction.
+const EXPIRY_DELETES: [&str; 4] = [
+    "DELETE FROM history_buckets WHERE rowid IN (SELECT rowid FROM history_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 8)",
+    "DELETE FROM metric_buckets WHERE rowid IN (SELECT rowid FROM metric_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
+    "DELETE FROM history_dirty WHERE rowid IN (SELECT rowid FROM history_dirty WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
+    "DELETE FROM decoy_correlations WHERE rowid IN (SELECT rowid FROM decoy_correlations WHERE first_seen<?1 ORDER BY first_seen LIMIT 16)",
+];
+
 impl Store {
     /// One finite maintenance transaction. Repeat while more_work is true, with a write budget.
     pub fn maintain(&mut self) -> Result<MaintenanceReport, Error> {
@@ -107,42 +116,79 @@ impl Store {
     pub fn maintain_at(&mut self, now_ms: u64) -> Result<MaintenanceReport, Error> {
         self.guarded(|store| {
             super::storage::check_files(&store.config)?;
-            let deadline=Instant::now()+store.config.operation_timeout;
-            let cancel=store.cancel.clone();
-            let transaction = store.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deadline = Instant::now() + store.config.operation_timeout;
+            let cancel = store.cancel.clone();
+            let transaction = store
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changes_before = transaction.total_changes();
-            let (expiry, event_expiry) = advance_expiry(&transaction, now_ms, store.config.event_retention)?;
-            let mut report = MaintenanceReport { expiry_ms: expiry, ..MaintenanceReport::default() };
-            // Including cascading reason rows, these deletes mutate fewer than 1,000 rows.
-            for sql in [
-                "DELETE FROM history_buckets WHERE rowid IN (SELECT rowid FROM history_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 8)",
-                "DELETE FROM metric_buckets WHERE rowid IN (SELECT rowid FROM metric_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
-                "DELETE FROM history_dirty WHERE rowid IN (SELECT rowid FROM history_dirty WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
-                "DELETE FROM decoy_correlations WHERE rowid IN (SELECT rowid FROM decoy_correlations WHERE first_seen<?1 ORDER BY first_seen LIMIT 16)",
-            ] { report.deleted_rows += transaction.execute(sql, [expiry as i64])? as u64; }
-            report.deleted_rows += transaction.execute("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE occurred_at<?1 ORDER BY occurred_at LIMIT 64)", [event_expiry as i64])? as u64;
-            let old_sources: Vec<(String,String)> = {
-                let mut statement = transaction.prepare("SELECT source,generation FROM history_sources WHERE seen_ms<?1 LIMIT 32")?;
-                statement.query_map([expiry as i64], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<_,_>>()?
+            let (expiry, event_expiry) =
+                advance_expiry(&transaction, now_ms, store.config.event_retention)?;
+            let mut report = MaintenanceReport {
+                expiry_ms: expiry,
+                ..MaintenanceReport::default()
             };
-            for (source,generation) in old_sources {
-                report.deleted_rows += transaction.execute("DELETE FROM checkpoints WHERE source=?1 AND generation=?2",params![source,generation])? as u64;
-                transaction.execute("DELETE FROM history_sources WHERE source=?1 AND generation=?2",params![source,generation])?;
+            // Including cascading reason rows, these deletes mutate fewer than 1,000 rows.
+            for sql in EXPIRY_DELETES {
+                report.deleted_rows += transaction.execute(sql, [expiry as i64])? as u64;
+            }
+            report.deleted_rows += transaction.execute(
+                "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE occurred_at<?1 ORDER BY occurred_at LIMIT 64)",
+                [event_expiry as i64],
+            )? as u64;
+            let old_sources: Vec<(String, String)> = {
+                let mut statement = transaction
+                    .prepare("SELECT source,generation FROM history_sources WHERE seen_ms<?1 LIMIT 32")?;
+                statement
+                    .query_map([expiry as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (source, generation) in old_sources {
+                report.deleted_rows += transaction.execute(
+                    "DELETE FROM checkpoints WHERE source=?1 AND generation=?2",
+                    params![source, generation],
+                )? as u64;
+                transaction.execute(
+                    "DELETE FROM history_sources WHERE source=?1 AND generation=?2",
+                    params![source, generation],
+                )?;
             }
             // Alternate materialization and coarsening so migration cannot expand a whole
             // month into minute/reason rows before reclaiming eligible input.
             if !coarsen(&transaction, now_ms, expiry)? {
-                if materialize(&transaction, expiry)? { report.materialized_minutes = 1; }
-            } else { report.compacted_intervals = 1; }
-            if report.materialized_minutes + report.compacted_intervals + report.deleted_rows != 0 {
-                transaction.execute("UPDATE history_state SET revision=revision+1 WHERE singleton=1", [])?;
+                if materialize(&transaction, expiry)? {
+                    report.materialized_minutes = 1;
+                }
+            } else {
+                report.compacted_intervals = 1;
             }
-            report.pending_minutes = transaction.query_row("SELECT count(*) FROM history_dirty", [], |row| row.get::<_,i64>(0))? as u64;
-            report.oldest_expired_ms = transaction.query_row("SELECT min(start_ms) FROM (SELECT min(start_ms) AS start_ms FROM history_buckets WHERE start_ms<?1 UNION ALL SELECT min(start_ms) FROM metric_buckets WHERE start_ms<?1)", [expiry as i64], |row| row.get::<_,Option<i64>>(0))?.map(|value| value as u64);
-            report.more_work = report.pending_minutes != 0 || report.deleted_rows != 0 || report.compacted_intervals != 0 || eligible_parent(&transaction,now_ms,expiry)?.is_some();
-            report.mutated_rows = transaction.total_changes()-changes_before;
-            if report.mutated_rows>1_000 { return Err(Error::Invalid("history maintenance row budget exceeded")); }
-            super::storage::check_deadline(&cancel,deadline)?;
+            if report.materialized_minutes + report.compacted_intervals + report.deleted_rows != 0
+            {
+                transaction.execute(
+                    "UPDATE history_state SET revision=revision+1 WHERE singleton=1",
+                    [],
+                )?;
+            }
+            report.pending_minutes = transaction
+                .query_row("SELECT count(*) FROM history_dirty", [], |row| {
+                    row.get::<_, i64>(0)
+                })? as u64;
+            report.oldest_expired_ms = transaction
+                .query_row(
+                    "SELECT min(start_ms) FROM (SELECT min(start_ms) AS start_ms FROM history_buckets WHERE start_ms<?1 UNION ALL SELECT min(start_ms) FROM metric_buckets WHERE start_ms<?1)",
+                    [expiry as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(|value| value as u64);
+            report.more_work = report.pending_minutes != 0
+                || report.deleted_rows != 0
+                || report.compacted_intervals != 0
+                || eligible_parent(&transaction, now_ms, expiry)?.is_some();
+            report.mutated_rows = transaction.total_changes() - changes_before;
+            if report.mutated_rows > 1_000 {
+                return Err(Error::Invalid("history maintenance row budget exceeded"));
+            }
+            super::storage::check_deadline(&cancel, deadline)?;
             transaction.commit()?;
             Ok(report)
         })
@@ -153,39 +199,101 @@ impl Store {
         query.validate()?;
         self.guarded(|store| {
             super::storage::check_files(&store.config)?;
-            let deadline=Instant::now()+store.config.operation_timeout;
-            let expiry = statistics_expiry(&store.connection,(store.config.clock)())?;
-            let revision: i64 = store.connection.query_row("SELECT revision FROM history_state WHERE singleton=1", [], |row| row.get(0))?;
-            if query.revision.is_some_and(|expected|expected!=revision as u64) { return Err(Error::HistoryChanged); }
+            let deadline = Instant::now() + store.config.operation_timeout;
+            let expiry = statistics_expiry(&store.connection, (store.config.clock)())?;
+            let revision: i64 = store.connection.query_row(
+                "SELECT revision FROM history_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if query.revision.is_some_and(|expected| expected != revision as u64) {
+                return Err(Error::HistoryChanged);
+            }
             let site = query.site.as_deref().unwrap_or("");
             // A range query is anchored to the newest retained interval, never to
             // a caller clock: stored labels can predate a WAF wall-clock change,
             // so a caller-chosen range could miss the retained history entirely.
             let (from_ms, until_ms) = match query.range_ms {
                 Some(range) => {
-                    let until = newest_retained_end(&store.connection,&query.instance,site,expiry)?
+                    let until = newest_retained_end(&store.connection, &query.instance, site, expiry)?
                         .unwrap_or_else(|| (store.config.clock)());
-                    (until.saturating_sub(range),until)
+                    (until.saturating_sub(range), until)
                 }
-                None => (query.from_ms,query.until_ms),
+                None => (query.from_ms, query.until_ms),
             };
-            if from_ms >= until_ms { return Err(Error::Invalid("empty history range")); }
-            let raw: Vec<(u64,u64,String)> = {
-                let mut statement = store.connection.prepare("SELECT start_ms,grain_ms,payload FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms>=?3 AND start_ms+grain_ms<=?4 ORDER BY start_ms LIMIT ?5")?;
-                statement.query_map(params![query.instance,site,from_ms.max(expiry) as i64,until_ms as i64,(query.limit+1) as i64], |row| Ok((row.get::<_,i64>(0)? as u64,row.get::<_,i64>(1)? as u64,row.get(2)?)))?.collect::<Result<_,_>>()?
+            if from_ms >= until_ms {
+                return Err(Error::Invalid("empty history range"));
+            }
+            let raw: Vec<(u64, u64, String)> = {
+                let mut statement = store.connection.prepare(
+                    "SELECT start_ms,grain_ms,payload FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms>=?3 AND start_ms+grain_ms<=?4 ORDER BY start_ms LIMIT ?5",
+                )?;
+                statement
+                    .query_map(
+                        params![
+                            query.instance,
+                            site,
+                            from_ms.max(expiry) as i64,
+                            until_ms as i64,
+                            (query.limit + 1) as i64
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                row.get::<_, i64>(1)? as u64,
+                                row.get(2)?,
+                            ))
+                        },
+                    )?
+                    .collect::<Result<_, _>>()?
             };
             let mut buckets = Vec::with_capacity(query.limit.min(raw.len()));
-            let next_start_ms = raw.get(query.limit).map(|row|row.0);
-            for (start,grain,payload) in raw.into_iter().take(query.limit) {
-                super::storage::check_deadline(&store.cancel,deadline)?;
-                buckets.push(load_bucket(&store.connection,&query.instance,site,start,grain,&payload)?);
+            let next_start_ms = raw.get(query.limit).map(|row| row.0);
+            for (start, grain, payload) in raw.into_iter().take(query.limit) {
+                super::storage::check_deadline(&store.cancel, deadline)?;
+                buckets.push(load_bucket(
+                    &store.connection,
+                    &query.instance,
+                    site,
+                    start,
+                    grain,
+                    &payload,
+                )?);
             }
-            let oldest_available_ms = store.connection.query_row("SELECT min(start_ms) FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms>=?3",params![query.instance,site,expiry as i64],|row|row.get::<_,Option<i64>>(0))?.map(|value|value as u64);
-            let pending_minutes = store.connection.query_row("SELECT count(*) FROM history_dirty WHERE source=?1 AND site=?2 AND start_ms>=?3",params![query.instance,site,expiry as i64],|row|row.get::<_,i64>(0))? as u64;
-            let after: i64 = store.connection.query_row("SELECT revision FROM history_state WHERE singleton=1",[],|row|row.get(0))?;
-            if revision != after { return Err(Error::Busy); }
-            super::storage::check_deadline(&store.cancel,deadline)?;
-            Ok(HistoryPage { buckets,from_ms,until_ms,expiry_ms:expiry,oldest_available_ms,next_start_ms,pending_minutes,revision:revision as u64 })
+            let oldest_available_ms = store
+                .connection
+                .query_row(
+                    "SELECT min(start_ms) FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms>=?3",
+                    params![query.instance, site, expiry as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(|value| value as u64);
+            let pending_minutes = store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM history_dirty WHERE source=?1 AND site=?2 AND start_ms>=?3",
+                    params![query.instance, site, expiry as i64],
+                    |row| row.get::<_, i64>(0),
+                )? as u64;
+            let after: i64 = store.connection.query_row(
+                "SELECT revision FROM history_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if revision != after {
+                return Err(Error::Busy);
+            }
+            super::storage::check_deadline(&store.cancel, deadline)?;
+            Ok(HistoryPage {
+                buckets,
+                from_ms,
+                until_ms,
+                expiry_ms: expiry,
+                oldest_available_ms,
+                next_start_ms,
+                pending_minutes,
+                revision: revision as u64,
+            })
         })
     }
 }
@@ -252,9 +360,6 @@ fn eligible_parent(
             continue;
         };
         let width = parent.milliseconds();
-        if now < age + width {
-            continue;
-        }
         let candidates: Vec<(String, String, u64)> = {
             let mut statement = connection.prepare("SELECT source,site,start_ms FROM history_buckets WHERE grain_ms=?1 AND start_ms>=?2 AND (start_ms/?3)*?3+?3<=?4 ORDER BY start_ms,source,site LIMIT 8")?;
             statement
