@@ -209,7 +209,8 @@ cargo test --lib edr::live
 cargo test --lib edr::tests
 cargo test --test console_server edr_api_serves_the_published_view_and_rejects_writes
 cargo test --test edr_evaluation -- --nocapture
-node --check ui/console-web/app.js
+for file in core topology charts edr app; do node --check ui/console-web/$file.js; done
+./scripts/ui-smoke.sh
 ```
 
 The tests cover detector-state selection (including missing success telemetry),

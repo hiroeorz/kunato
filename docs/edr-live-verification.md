@@ -300,7 +300,8 @@ cargo test --lib console::edr
 cargo test --test console_server runtime_runs_the_console_edr_task_and_saves_its_state
 cargo test --test console_server edr_api_serves_the_published_view_and_rejects_writes
 cargo test --test edr --test edr_evaluation
-node --check ui/console-web/app.js
+for file in core topology charts edr app; do node --check ui/console-web/$file.js; done
+./scripts/ui-smoke.sh
 ```
 
 The first command prints the retained state sizes and the per-window findings.

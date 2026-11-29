@@ -239,6 +239,20 @@ async fn serves_history_live_state_and_assets() {
     );
     assert!(!body.contains(r#"id="range""#), "{body}");
 
+    for (path, marker) in [
+        ("/core.js", "Shared console state"),
+        ("/topology.js", "Real-time monitor topology"),
+        ("/charts.js", "Metrics view rendering"),
+        ("/edr.js", "EDR view rendering"),
+        ("/app.js", "Console bootstrap"),
+    ] {
+        let (status, body, _) =
+            request(&client, running.address, Method::GET, path, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(body.starts_with("\"use strict\";"), "{path}: {body}");
+        assert!(body.contains(marker), "{path}: {body}");
+    }
+
     let (status, body, _) = request(
         &client,
         running.address,

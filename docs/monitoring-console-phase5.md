@@ -140,7 +140,7 @@ bounded connection count.
 | --- | --- | --- | --- |
 | GET | `/` | yes | Embedded console UI; redirects to `/login` when unauthenticated |
 | GET | `/login`, `/login.js`, `/styles.css`, `/favicon.svg` | no | Login page and the static assets it needs; the CSS and icon contain no data |
-| GET | `/app.js` | yes | Embedded application script |
+| GET | `/core.js`, `/topology.js`, `/charts.js`, `/edr.js`, `/app.js`, `/world-map.js` | yes | Embedded UI modules; they load in this order and share state through `window.KUNATO_CONSOLE` |
 | GET | `/api/v1/health` | yes | Collection, source, writer, and storage health |
 | GET | `/api/v1/history` | yes | Bounded UTC history page |
 | GET | `/api/v1/correlations` | yes | Compact decoy evidence page |

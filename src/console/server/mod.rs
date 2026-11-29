@@ -307,6 +307,10 @@ async fn route(request: Request<Incoming>, connection: Connection) -> Response<P
             }
             match (method.as_str(), path.as_str()) {
                 ("GET", "/") => html(assets::INDEX),
+                ("GET", "/core.js") => script(assets::CORE_JS),
+                ("GET", "/topology.js") => script(assets::TOPOLOGY_JS),
+                ("GET", "/charts.js") => script(assets::CHARTS_JS),
+                ("GET", "/edr.js") => script(assets::EDR_JS),
                 ("GET", "/app.js") => script(assets::APP_JS),
                 ("GET", "/world-map.js") => script(assets::WORLD_MAP_JS),
                 ("GET", "/api/v1/health") => health(&connection),
@@ -324,8 +328,8 @@ async fn route(request: Request<Incoming>, connection: Connection) -> Response<P
 
 fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
-        "/" | "/app.js" | "/world-map.js" | "/login" | "/login.js" | "/styles.css"
-        | "/favicon.svg" => Some("GET"),
+        "/" | "/core.js" | "/topology.js" | "/charts.js" | "/edr.js" | "/app.js"
+        | "/world-map.js" | "/login" | "/login.js" | "/styles.css" | "/favicon.svg" => Some("GET"),
         "/api/v1/health"
         | "/api/v1/history"
         | "/api/v1/correlations"

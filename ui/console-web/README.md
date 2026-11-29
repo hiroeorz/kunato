@@ -7,11 +7,20 @@ is no build step, Node.js runtime, external font, or network request.
 | File | Purpose |
 | --- | --- |
 | `index.html` | Console shell with the Real-time monitor, Metrics, and EDR views |
-| `app.js` | SSE state, history/correlation/EDR fetches, rendering, sign-out |
+| `core.js` | Shared state, helpers, and the `window.KUNATO_CONSOLE` namespace; loaded first |
+| `topology.js` | Real-time monitor topology, live packet effects, and focus rendering |
+| `charts.js` | Metrics view charts, country breakdowns, the world map, and shares |
+| `edr.js` | EDR view lamps, findings, and telemetry rendering |
+| `app.js` | Live event table, source drawer, SSE state, view routing, and page wiring; loaded last |
 | `login.html`, `login.js` | Token sign-in used when `console.auth.enabled` is set |
 | `world-map.js` | Pre-projected Natural Earth 1:50m country paths and small-country markers |
 | `styles.css` | Shared styles for both pages |
 | `favicon.svg` | Embedded icon |
+
+The five `*.js` modules load in the order listed in `index.html` and share
+mutable state through the namespace object created in `core.js`; there is still
+no build step. `scripts/ui-smoke.sh` checks the load order and that every
+shared binding resolves.
 
 Data comes from the loopback `/console/snapshot` source through the console's
 own `/api/v1/health`, `/api/v1/history`, `/api/v1/correlations`, `/api/v1/edr`,
