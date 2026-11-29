@@ -87,6 +87,65 @@
     return textValue.charAt(0).toUpperCase() + textValue.slice(1);
   }
 
+  var REJECT_CLASS_LABELS = {
+    "sql-injection": "SQL injection",
+    "nosql-injection": "NoSQL injection",
+    "ldap-injection": "LDAP injection",
+    "xpath-injection": "XPath injection",
+    "jdbc-injection": "JDBC injection",
+    "xss": "XSS",
+    "css-injection": "CSS injection",
+    "ssti": "SSTI",
+    "command-injection": "Command injection",
+    "path-traversal": "Path traversal",
+    "remote-file-inclusion": "Remote file inclusion",
+    "ssrf": "SSRF",
+    "xxe": "XXE",
+    "deserialization": "Deserialization",
+    "prototype-pollution": "Prototype pollution",
+    "open-redirect": "Open redirect",
+    "parameter-pollution": "Parameter pollution",
+    "mass-assignment": "Mass assignment",
+    "prompt-injection": "Prompt injection",
+    "cache-deception": "Cache deception",
+    "config-injection": "Config injection",
+    "jwt": "JWT",
+    "malicious-upload": "Malicious upload",
+    "protocol": "Protocol anomaly",
+    "scanner": "Scanner",
+    "brute-force": "Brute force",
+    "discovery": "Discovery",
+    "exposure": "Exposure",
+    "info-disclosure": "Info disclosure",
+    "bypass": "Bypass",
+    "exploit": "Known exploit",
+    "cve": "CVE signature",
+    "other": "Other rule",
+    "rate-limit": "Rate limit",
+    "ban": "Active ban",
+    "overload": "Overload",
+    "client-identity": "Client identity",
+    "host": "Host policy",
+    "admin-access": "Admin gate",
+    "body-limit": "Body limit",
+    "decode": "Decode failure",
+    "form": "Form guard",
+    "graphql": "GraphQL guard",
+    "saml": "SAML guard",
+    "php-request": "PHP request",
+    "php-response": "PHP response",
+    "hardening": "Hardening",
+    "decoy": "Decoy",
+    "behavior": "Behavior",
+    "response-inspection": "Response inspection",
+    "country-policy": "Country gate",
+  };
+
+  function rejectClassLabel(value) {
+    var key = String(value === null || value === undefined ? "" : value);
+    return REJECT_CLASS_LABELS[key] || humanToken(key.replace(/-/g, " "));
+  }
+
   function eventKey(event) {
     return (state.generation || "generation") + ":" + event.sequence;
   }
@@ -150,6 +209,7 @@
   utcMinute: utcMinute,
   humanToken: humanToken,
   eventKey: eventKey,
+  rejectClassLabel: rejectClassLabel,
   countryLabel: countryLabel,
   text: text,
   plural: plural,

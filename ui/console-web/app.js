@@ -1146,6 +1146,18 @@
     }
   }
 
+  var liveStateFailure = null;
+
+  function reportLiveStateFailure(message, error) {
+    banner(message, "bad");
+    var detail = error && error.message ? error.message : String(error);
+    if (detail === liveStateFailure) {
+      return;
+    }
+    liveStateFailure = detail;
+    console.error("live state update failed:", error);
+  }
+
   function connectLive() {
     if (!window.EventSource) {
       banner("This browser does not support EventSource; reload the page for a new snapshot.", "warn");
@@ -1154,10 +1166,18 @@
     var source = new EventSource("/api/v1/live");
     state.source = source;
     source.addEventListener("state", function (message) {
+      var data;
       try {
-        applyState(JSON.parse(message.data));
+        data = JSON.parse(message.data);
       } catch (error) {
-        banner("Received an unreadable live state.", "bad");
+        reportLiveStateFailure("Received an unreadable live state.", error);
+        return;
+      }
+      try {
+        applyState(data);
+        liveStateFailure = null;
+      } catch (error) {
+        reportLiveStateFailure("The live state could not be rendered; reload the page to recover.", error);
       }
     });
     source.addEventListener("pending", function (message) {

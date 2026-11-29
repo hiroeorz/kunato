@@ -111,16 +111,39 @@ const sandbox = new Proxy(base, {
 });
 vm.createContext(sandbox);
 
+let loadingFile = null;
+const undefinedReads = [];
+
 let failures = 0;
 for (const file of ORDER) {
   const source = fs.readFileSync(path.join(UI, file), "utf8");
+  loadingFile = file;
   try {
     vm.runInContext(source, sandbox, { filename: file });
     console.log("loaded", file);
   } catch (error) {
     failures += 1;
     console.error("LOAD FAILURE", file, error && error.message ? error.message : String(error));
+  } finally {
+    loadingFile = null;
   }
+  if (file === "core.js" && failures === 0) {
+    const namespace = vm.runInContext("window.KUNATO_CONSOLE", sandbox);
+    base.KUNATO_CONSOLE = new Proxy(namespace, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (value === undefined && typeof prop === "string") {
+          undefinedReads.push(loadingFile + " reads undefined namespace entry " + prop);
+        }
+        return value;
+      },
+    });
+  }
+}
+
+if (undefinedReads.length) {
+  failures += 1;
+  console.error("UNDEFINED NAMESPACE READS:", Array.from(new Set(undefinedReads)).slice(0, 20));
 }
 
 const K = vm.runInContext("window.KUNATO_CONSOLE", sandbox);
@@ -134,6 +157,7 @@ if (!K || typeof K !== "object") {
     "topo",
     "text",
     "number",
+    "rejectClassLabel",
     "utc",
     "buildTopology",
     "renderMetrics",
@@ -154,7 +178,7 @@ if (!K || typeof K !== "object") {
       failures += 1;
       console.error("namespace entry undefined:", name);
     } else if (
-      ["buildTopology", "renderMetrics", "renderCorrelations", "renderEdr", "loadEdr", "resetTopology", "selectEvent", "processFreshEvents", "setTopologyMode", "updateTopology", "updateTopologyMeta", "updateTopologyScrollHint", "syncSelectedRows"].includes(name) &&
+      ["buildTopology", "renderMetrics", "renderCorrelations", "renderEdr", "loadEdr", "resetTopology", "selectEvent", "processFreshEvents", "setTopologyMode", "updateTopology", "updateTopologyMeta", "updateTopologyScrollHint", "syncSelectedRows", "rejectClassLabel"].includes(name) &&
       typeof value !== "function"
     ) {
       failures += 1;
