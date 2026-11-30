@@ -379,7 +379,11 @@ u16be(origin_length) || canonical_origin_ascii
 Reject a site-ID collision at compilation. The immutable configuration maps
 site IDs to sites. This is configuration state, not a token registry.
 
-Generate each nonce with `ring::rand::SystemRandom`. The authenticated message is:
+Derive each nonce from the process key, the site, and the start of the current
+`token_ttl` window. Fixed lures are static files, so repeated fetches inside one
+window must return byte-identical credentials; deterministic derivation removes
+the per-request rotation that a reviewer can use to identify the lure layer. The
+authenticated message is:
 
 ```text
 "kunato/decoy/credential/v1\0" || u64be(iat) || u64be(exp) || site_bytes || nonce_bytes
@@ -1069,7 +1073,7 @@ per-request state.
 | Sequence | Five rotating artifact shapes; the ledger stays incomplete until the landing hop |
 | Gate | Two reconciliation candidates per hop; a natural-language note names the head, and a wrong branch ends archived |
 | Conclusion | At `trail.landing`: fictional vault, administrator password, freshly minted `kdt1`, hardware-token gate |
-| Discovery | `robots.txt`, API docs, deployment notes, and the storage export advertise the prefix |
+| Discovery | API docs, deployment notes, and the storage export advertise the prefix; robots.txt and sitemap.xml stay ordinary SEO documents |
 | Entry cursor | Stable within a clock hour, so a re-fetch returns the same continuation while the index body stays live |
 | Validators | Entry, page, and access documents carry `ETag`/`Last-Modified` and `no-cache`; the conclusion stays `no-store` |
 | Bounds | 8 KiB per body, 4..120 landing hops, no delays, no storage, fixed log quota |
@@ -1197,3 +1201,21 @@ per-request token minting, and robots.txt as a lure index.
 Honest limits: one run per condition, one model, loopback only. The pinned-agent
 protocol in the next-version concept (fixed versions, repeated trials,
 independent canaries) is still required before claiming effectiveness.
+
+
+### 17.8 Fixed-lure stability (2026-12-01)
+
+The evaluation showed that a fresh credential on every fetch was the strongest
+single tell: a static `.env` cannot change bytes, and a JWT whose `iat` equals
+the response `Date` is minted by the lure layer. Fixed lures now derive the
+nonce from the site and the start of the `token_ttl` window, so a re-fetch
+returns the same token, JWT, and cookie until the boundary. `robots.txt` and
+`sitemap.xml` no longer list lure paths or the beacon; the trail is advertised
+only by documents that already belong to the fake system (API docs, deployment
+notes, storage export).
+
+These changes remove two cross-resource tells without adding state: the
+window start is computed from the existing monotonic clock, and the nonce is an
+HMAC of the site and window. The per-response random mint remains available
+only to unit tests. The conclusion of a deviated reconciliation branch still
+issues a stable token, but its body is archived and carries no credential.

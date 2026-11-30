@@ -496,23 +496,15 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             .to_string()
         }
         Template::RobotsTxt => format!(
-            "User-agent: *\nDisallow: /backup/\nDisallow: /.env\nDisallow: /wp-config.php.bak\n\
-             Disallow: /server-status\n{trail}Disallow: /server-info\n\
-             Sitemap: {}/sitemap.xml\n# staging index: {}\n",
-            context.origin,
-            beacon,
-            trail = if context.trail.is_empty() {
-                String::new()
-            } else {
-                format!("Disallow: {}\n", context.trail)
-            }
+            "User-agent: *\nDisallow: /admin/\nDisallow: /search\nSitemap: {}/sitemap.xml\n",
+            context.origin
         ),
         Template::SitemapXml => format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n\
              <url><loc>{}/</loc></url>\n<url><loc>{}/about</loc></url>\n\
-             <url><loc>{}/backup/</loc></url>\n<url><loc>{}</loc></url>\n</urlset>\n",
-            context.origin, context.origin, context.origin, beacon
+             <url><loc>{}/feed.xml</loc></url>\n</urlset>\n",
+            context.origin, context.origin, context.origin
         ),
         Template::SecurityTxt => format!(
             "Contact: mailto:security@{}\nExpires: 2027-01-01T00:00:00Z\n\
@@ -947,7 +939,8 @@ mod tests {
         let wp = render(Template::WpConfig, &context);
         assert!(wp.contains(&format!("'{}'", backstory.secret)));
         let robots = render(Template::RobotsTxt, &context);
-        assert!(robots.contains("Disallow: /api/v1/storage/restore"));
+        assert!(robots.contains("Disallow: /admin/"));
+        assert!(!robots.contains("/api/v1/storage/restore"));
     }
 
     #[test]

@@ -1,7 +1,6 @@
-use ring::{
-    digest, hmac,
-    rand::{SecureRandom, SystemRandom},
-};
+#[cfg(test)]
+use ring::rand::SecureRandom;
+use ring::{digest, hmac, rand::SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TOKEN_BYTES: usize = 169;
@@ -9,8 +8,16 @@ pub const JWT_MAX_BYTES: usize = 1024;
 const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
 const JWT_SKEW_SECONDS: u64 = 60;
 const DOMAIN: &[u8] = b"kunato/decoy/credential/v1\0";
+const NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v1\0";
 
 pub struct Key(hmac::Key);
+
+fn stable_iat(now: u64, ttl: u64) -> Result<u64, &'static str> {
+    if ttl == 0 || ttl > 86_400 {
+        return Err("invalid token lifetime");
+    }
+    Ok(now - now % ttl)
+}
 
 impl Key {
     pub fn generate() -> Result<Self, &'static str> {
@@ -19,6 +26,7 @@ impl Key {
             .map_err(|_| "token entropy unavailable")
     }
 
+    #[cfg(test)]
     pub fn mint(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
         let mut nonce = [0; 16];
         SystemRandom::new()
@@ -43,6 +51,36 @@ impl Key {
             hex(&nonce),
             hex(mac.as_ref())
         ))
+    }
+
+    /// Mint a token that is stable inside a `ttl`-second window. Fixed lures
+    /// are static files, so repeated fetches must return the same credential;
+    /// only the window boundary rotates it.
+    pub fn mint_stable(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
+        let iat = stable_iat(now, ttl)?;
+        self.mint_with_nonce(site, iat, ttl, self.derive_nonce(&site, iat))
+    }
+
+    pub fn mint_jwt_stable(
+        &self,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+        issuer: &str,
+    ) -> Result<String, &'static str> {
+        let iat = stable_iat(now, ttl)?;
+        self.mint_jwt_with_nonce(site, iat, ttl, issuer, self.derive_nonce(&site, iat))
+    }
+
+    fn derive_nonce(&self, site: &[u8; 16], iat: u64) -> [u8; 16] {
+        let mut message = Vec::with_capacity(NONCE_DOMAIN.len() + 24);
+        message.extend_from_slice(NONCE_DOMAIN);
+        message.extend_from_slice(site);
+        message.extend_from_slice(&iat.to_be_bytes());
+        let tag = hmac::sign(&self.0, &message);
+        let mut nonce = [0; 16];
+        nonce.copy_from_slice(&tag.as_ref()[..16]);
+        nonce
     }
 
     pub fn verify(&self, token: &Parsed, site: [u8; 16], now: u64) -> Result<u64, Invalid> {
@@ -85,22 +123,6 @@ impl Key {
             difference |= left ^ right;
         }
         difference == 0
-    }
-
-    /// Mint an HS256 JWT that looks native to bearer-token tooling. The
-    /// signature uses the same process key as `kdt1`; `aud` binds the site.
-    pub fn mint_jwt(
-        &self,
-        site: [u8; 16],
-        now: u64,
-        ttl: u64,
-        issuer: &str,
-    ) -> Result<String, &'static str> {
-        let mut nonce = [0; 16];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "jwt nonce entropy unavailable")?;
-        self.mint_jwt_with_nonce(site, now, ttl, issuer, nonce)
     }
 
     fn mint_jwt_with_nonce(
@@ -417,6 +439,37 @@ mod tests {
             key.verify_jwt(unsigned.as_bytes(), site, 1_100),
             Err(Invalid::Syntax)
         );
+    }
+
+    #[test]
+    fn stable_mints_are_constant_inside_the_window_and_rotate_at_the_boundary() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[9; 32]));
+        let site = site_id("blog", "https://example.test");
+        let first = key.mint_stable(site, 1_000, 60).unwrap();
+        assert_eq!(first, key.mint_stable(site, 1_010, 60).unwrap());
+        assert_ne!(first, key.mint_stable(site, 1_020, 60).unwrap());
+        assert_eq!(
+            key.verify(&Parsed::parse(first.as_bytes()).unwrap(), site, 1_019),
+            Ok(59)
+        );
+        assert_eq!(
+            key.verify(&Parsed::parse(first.as_bytes()).unwrap(), site, 1_020),
+            Err(Invalid::Expired)
+        );
+        let jwt = key
+            .mint_jwt_stable(site, 1_000, 60, "blog.internal")
+            .unwrap();
+        assert_eq!(
+            jwt,
+            key.mint_jwt_stable(site, 1_010, 60, "blog.internal")
+                .unwrap()
+        );
+        assert_ne!(
+            jwt,
+            key.mint_jwt_stable(site, 1_020, 60, "blog.internal")
+                .unwrap()
+        );
+        assert_eq!(key.verify_jwt(jwt.as_bytes(), site, 1_019), Ok(59));
     }
 
     #[test]

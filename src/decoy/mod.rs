@@ -68,7 +68,7 @@ fn issue_token(
     }
     policy
         .runtime
-        .mint(site.id, policy.token_ttl.as_secs())
+        .mint_stable(site.id, policy.token_ttl.as_secs())
         .map_err(|_| Issue::Entropy)
 }
 
@@ -79,7 +79,7 @@ fn cookie(token: &str, ttl: u64) -> String {
 fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
     match policy
         .runtime
-        .mint_jwt(site.id, policy.token_ttl.as_secs(), &site.backstory.host)
+        .mint_jwt_stable(site.id, policy.token_ttl.as_secs(), &site.backstory.host)
     {
         Ok(jwt) => Some(jwt),
         Err(_) => {

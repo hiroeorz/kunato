@@ -2620,7 +2620,9 @@ administrative, content, PHP, and GraphQL overlaps. Maintenance and closed
 `admin_access` functions run first; a closed Spring gate still hides the
 Spring decoy. Open administrative gates do not exempt a request from inspection.
 
-Trap GET returns `200` with a fresh credential; HEAD has the same representation
+Trap GET returns `200` with a credential that is stable inside the configured
+`token_ttl` window, so a static-looking lure returns the same bytes on a
+re-fetch; only the window boundary rotates it. HEAD has the same representation
 length without minting or sending one. Both consume issuance quota. Unsupported
 methods/upgrades, exhausted issuance quota, missing tracking, or unavailable
 inspection scratch return a small local `404`; nonce failures return `503`.
@@ -2681,8 +2683,10 @@ vault, an administrator password, and a freshly minted `kdt1` credential, and
 states that console access needs a hardware token. The conclusion is reachable
 only at the signed hop; earlier hops do not mention it.
 
-The trail is advertised by `robots.txt` (`Disallow:`), the API docs page, the
-deployment-notes beacon, and the storage export when those routes are enabled.
+The trail is advertised by the API docs page, the deployment-notes beacon, and
+the storage export when those routes are enabled. `robots.txt` and `sitemap.xml`
+stay ordinary SEO documents: they never list a lure, a secret path, or the
+beacon, because a real crawl policy does not enumerate credentials.
 Every hop is generated from the cursor and the site's deterministic backstory,
 so successive hops are distinct without storage. There are no artificial
 delays: the visitor pays in reading and reasoning, not in waiting. The trail

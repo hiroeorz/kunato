@@ -154,6 +154,7 @@ impl Runtime {
         self.started.elapsed().as_secs()
     }
 
+    #[cfg(test)]
     pub(super) fn mint(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
         #[cfg(test)]
         if self.failures[1].load(std::sync::atomic::Ordering::Relaxed) {
@@ -164,7 +165,17 @@ impl Runtime {
             .mint(site, self.elapsed(), ttl)
     }
 
-    pub(super) fn mint_jwt(
+    pub(super) fn mint_stable(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
+        #[cfg(test)]
+        if self.failures[1].load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("injected token failure");
+        }
+        self.key()
+            .ok_or("signing key unavailable")?
+            .mint_stable(site, self.elapsed(), ttl)
+    }
+
+    pub(super) fn mint_jwt_stable(
         &self,
         site: [u8; 16],
         ttl: u64,
@@ -172,7 +183,7 @@ impl Runtime {
     ) -> Result<String, &'static str> {
         self.key()
             .ok_or("signing key unavailable")?
-            .mint_jwt(site, token::unix_now(), ttl, issuer)
+            .mint_jwt_stable(site, token::unix_now(), ttl, issuer)
     }
 
     pub(super) fn verify_jwt(&self, raw: &[u8], site: [u8; 16]) -> Result<u64, Invalid> {

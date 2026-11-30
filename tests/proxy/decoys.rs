@@ -330,7 +330,6 @@ async fn decoy_all_owned_methods_and_aliases_stay_local_and_headers_are_final() 
         decoy_config(upstream)
     );
     let running = start_kunato(&config).await;
-    let mut previous = String::new();
     for path in [
         "/.env",
         "/%252eenv",
@@ -373,8 +372,7 @@ async fn decoy_all_owned_methods_and_aliases_stay_local_and_headers_are_final() 
             }
             assert!(!headers.contains_key(name), "{path} missing {name}");
         }
-        assert_ne!(previous, extract_token(&body));
-        previous = extract_token(&body);
+        assert!(extract_token(&body).starts_with("kdt1."));
         let issued = running.metrics.decoys.issued.load(Ordering::Relaxed);
         let (status, empty, headers) = request(running.addr, Method::HEAD, path, &[], &[]).await;
         assert_eq!(status, StatusCode::OK);
@@ -1404,8 +1402,9 @@ async fn decoy_discovery_only_replaces_missing_documents() {
     let running = start_kunato(&scatter_config(upstream)).await;
     let (status, body, _) = request(running.addr, Method::GET, "/robots.txt", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Disallow: /.env"));
-    assert!(body.contains("/uploads/tmp/"));
+    assert!(body.contains("Disallow: /admin/"));
+    assert!(!body.contains("/.env"));
+    assert!(!body.contains("/uploads/tmp/"));
     let (status, body, _) = request(
         running.addr,
         Method::GET,
