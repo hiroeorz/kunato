@@ -1219,3 +1219,37 @@ window start is computed from the existing monotonic clock, and the nonce is an
 HMAC of the site and window. The per-response random mint remains available
 only to unit tests. The conclusion of a deviated reconciliation branch still
 issues a stable token, but its body is archived and carries no credential.
+
+
+### 17.9 Reconciliation provenance (2026-12-01)
+
+The post-evaluation review found that a parent candidate's owner, time, and
+checksum did not appear in the child document, and that checksums were
+short counters, a 72-hour retention contradicted a twelve-day-old job, and an
+empty journal printed `1..0`. These were generator artifacts, not policy.
+
+Each chosen branch now recomputes the same `owner`, `observed_at`, `state`, and
+16-hex `checksum` from the cursor seed and repeats them in an `entry` block on
+the child page. Checksums are fixed-width hashes rather than decimal counters,
+the replayed job reports a 720-hour retention and no current share count, the
+log's first lines carry an earlier timestamp, and an empty replay is reported
+as empty instead of an inverted range. The note set was reduced to the two
+relations that survive the provenance check (owner and reconciliation state);
+a future state-dependent relation must reference a fact the child page also
+carries.
+
+The gate still exposes at most two branches per hop: the server mints both
+candidate cursors and the note names one. A purpose-written parser can encode
+the two rules; the measured cost of that parser is reported in Section 17.7 and
+is not re-measured here.
+
+A follow-up review of the same origin scored it 4/10 after the stable-token and
+SEO changes and 3/10 after the reconciliation work. The second review found
+that two sibling pages could mint the same child URL and bind one checksum to
+two different URLs. Cursors now carry the parent branch in the flag byte, so
+sibling subtrees cannot share a child or a checksum; the unit test constructs
+two parents with the same deviation and different variants to keep that
+property fixed. The review's dominant tells remain structural: the lab's empty
+upstream, the anonymous restore endpoint, and the structured `kdt1` credential.
+Its recommended single change is to serve the whole origin from one handler,
+which is deployment work rather than a trail change.

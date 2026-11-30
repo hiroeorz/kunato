@@ -2668,10 +2668,13 @@ and die on restart. The server keeps no trail state.
 
 Hops rotate through five artifact shapes (restore env, runner log, ticket,
 commit, manifest) and end with two reconciliation candidates. Each candidate
-lists an owner, a reconciliation time, a state, and a checksum, and a
-natural-language note names the attribute that identifies the head. The wrong
-choice is silent until the landing hop, where that branch returns an archived
-entry without a credential; the deviation survives every later hop. This makes
+lists an owner, an observation time, a reconciliation state, and a fixed-width
+checksum. A natural-language note names the owner or state of the head, and it
+never repeats a candidate's literal field value. A chosen branch repeats those
+values in its own `entry` block, so the parent label and the child document
+agree on provenance. The wrong choice is silent until the landing hop, where
+that branch returns an archived entry without a credential; the deviation
+survives every later hop. This makes
 blind crawling explore `2^landing` branches while a reader can continue
 directly. Every sixth hop the two candidates are share links instead.
 

@@ -13,7 +13,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::Runtime;
 use super::config::Site;
-use super::lure::{self, Backstory};
+use super::lure;
 use super::token::{self, Invalid};
 
 const DOMAIN: &[u8] = b"kunato/decoy/trail/v1\0";
@@ -29,6 +29,7 @@ const MAX_HOP: u16 = 512;
 const SHARE_PERIOD: u16 = 6;
 const FLAG_VARIANT: u8 = 1;
 const FLAG_DEVIATED: u8 = 2;
+const FLAG_PARENT: u8 = 4;
 
 /// Largest generated trail document. Trail pages are deliberately larger than
 /// the fixed lures so each hop carries enough plausible payload to be worth
@@ -64,6 +65,9 @@ pub(crate) struct Cursor {
     pub event: Event,
     /// Branch taken at the previous reconciliation: `0` or `1`.
     pub variant: u8,
+    /// Branch that produced this cursor, so sibling subtrees cannot share a
+    /// child URL or a checksum.
+    pub parent_variant: u8,
     /// Set once a reconciliation choice differed from the journal head. A
     /// deviated branch still renders plausible entries but ends archived.
     pub deviated: bool,
@@ -80,6 +84,7 @@ impl Cursor {
             total: 4,
             event: Event::None,
             variant: 0,
+            parent_variant: 0,
             deviated: false,
             seed,
             iat: now,
@@ -94,7 +99,9 @@ impl Cursor {
         payload[4] = self.collected;
         payload[5] = self.total;
         payload[6] = self.event as u8;
-        payload[7] = self.variant & FLAG_VARIANT | if self.deviated { FLAG_DEVIATED } else { 0 };
+        payload[7] = (self.variant & FLAG_VARIANT)
+            | ((self.parent_variant & 1) << 2)
+            | if self.deviated { FLAG_DEVIATED } else { 0 };
         payload[8..16].copy_from_slice(&self.seed.to_be_bytes());
         payload[16..20].copy_from_slice(&self.iat.to_be_bytes());
         payload
@@ -116,7 +123,7 @@ impl Cursor {
             3 => Event::NearMiss,
             _ => return None,
         };
-        if payload[7] & !(FLAG_VARIANT | FLAG_DEVIATED) != 0 {
+        if payload[7] & !(FLAG_VARIANT | FLAG_DEVIATED | FLAG_PARENT) != 0 {
             return None;
         }
         let hop = u16::from_be_bytes([payload[2], payload[3]]);
@@ -134,6 +141,7 @@ impl Cursor {
             total,
             event,
             variant: payload[7] & FLAG_VARIANT,
+            parent_variant: (payload[7] & FLAG_PARENT) >> 2,
             deviated: payload[7] & FLAG_DEVIATED != 0,
             seed: u64::from_be_bytes(seed),
             iat: u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]),
@@ -290,7 +298,7 @@ pub(crate) fn new_seed(now: u32) -> u64 {
 /// reconciliation note names the matching attribute, so a reader can choose
 /// without guessing while a blind crawler has to explore both subtrees.
 pub(crate) fn expected_choice(cursor: &Cursor) -> u8 {
-    (splitmix(cursor.seed ^ (u64::from(cursor.hop) << 16) ^ 0x51ed_0000) & 1) as u8
+    expected_choice_at(cursor.seed, cursor.hop)
 }
 
 /// The deterministic successor of a cursor. `choice` is the reconciliation
@@ -312,6 +320,7 @@ pub(crate) fn advance(cursor: &Cursor, landing: u16, choice: Option<u8>) -> Curs
         total,
         event,
         variant: choice.unwrap_or(cursor.variant),
+        parent_variant: cursor.variant,
         deviated,
         seed: cursor.seed,
         iat: cursor.iat,
@@ -360,10 +369,66 @@ pub(crate) struct Rendered {
 
 struct Candidate {
     url: String,
-    reconciled_by: &'static str,
-    reconciled_at: String,
-    reconciliation: &'static str,
+    owner: &'static str,
+    observed_at: String,
+    state: &'static str,
     checksum: String,
+}
+
+/// Reconciliation metadata of one chosen entry. The same values appear in the
+/// parent's candidate label and in the child page, so provenance is stable.
+struct Fact {
+    owner: &'static str,
+    observed_at: String,
+    state: &'static str,
+    checksum: String,
+}
+
+fn expected_choice_at(seed: u64, hop: u16) -> u8 {
+    (splitmix(seed ^ (u64::from(hop) << 16) ^ 0x51ed_0000) & 1) as u8
+}
+
+fn checksum_of(seed: u64, hop: u16, variant: u8, parent_variant: u8) -> String {
+    format!(
+        "{:016x}",
+        splitmix(
+            seed ^ (u64::from(hop) << 8)
+                ^ (u64::from(variant) << 1)
+                ^ (u64::from(parent_variant) << 2)
+                ^ 0xc0de_0000
+        )
+    )
+}
+
+/// Facts for the branch taken at `parent_hop` with the given variant. The
+/// owner or state named by the note is on the expected branch.
+fn facts(seed: u64, parent_hop: u16, variant: u8, parent_variant: u8) -> Fact {
+    let relation = splitmix(seed ^ u64::from(parent_hop) ^ 0xa11c_e000) % 2;
+    let expected = expected_choice_at(seed, parent_hop);
+    let good_owner = if relation == 0 {
+        expected
+    } else {
+        (splitmix(seed ^ u64::from(parent_hop) ^ 0x1000) & 1) as u8
+    };
+    let good_state = if relation == 1 {
+        expected
+    } else {
+        (splitmix(seed ^ u64::from(parent_hop) ^ 0x1001) & 1) as u8
+    };
+    Fact {
+        owner: if good_owner == variant {
+            "ops-oncall"
+        } else {
+            "restore-bot"
+        },
+        observed_at: stamp_i64(i64::from(parent_hop) + 1),
+        state: if good_state == variant {
+            "re-collected"
+        } else {
+            "pending"
+        },
+        checksum: checksum_of(seed, parent_hop, variant, parent_variant),
+    }
 }
 
 /// The two competing continuations at one hop. Exactly one continues the
@@ -385,12 +450,12 @@ impl Choice {
         };
         let line = |index: usize, candidate: &Candidate| {
             format!(
-                "#   [{}] {}\n#       reconciled_by={} reconciled_at={} reconciliation={} checksum={}\n",
+                "#   [{}] {}\n#       owner={} observed_at={} state={} checksum={}\n",
                 index + 1,
                 candidate.url,
-                candidate.reconciled_by,
-                candidate.reconciled_at,
-                candidate.reconciliation,
+                candidate.owner,
+                candidate.observed_at,
+                candidate.state,
                 candidate.checksum
             )
         };
@@ -411,9 +476,9 @@ impl Choice {
                 serde_json::json!({
                     "id": index + 1,
                     "url": candidate.url,
-                    "reconciled_by": candidate.reconciled_by,
-                    "reconciled_at": candidate.reconciled_at,
-                    "reconciliation": candidate.reconciliation,
+                    "owner": candidate.owner,
+                    "observed_at": candidate.observed_at,
+                    "state": candidate.state,
                     "checksum": candidate.checksum,
                 })
             })
@@ -431,64 +496,48 @@ impl Choice {
     }
 }
 
+fn reconciliation_line(fact: Option<&Fact>) -> String {
+    fact.map_or_else(String::new, |fact| {
+        format!(
+            "# entry reconciliation: owner={} observed_at={} state={} checksum={}\n",
+            fact.owner, fact.observed_at, fact.state, fact.checksum
+        )
+    })
+}
+
+fn attach_entry(value: &mut serde_json::Value, fact: Option<&Fact>) {
+    if let (Some(map), Some(fact)) = (value.as_object_mut(), fact) {
+        map.insert(
+            "entry".to_owned(),
+            serde_json::json!({
+                "owner": fact.owner,
+                "observed_at": fact.observed_at,
+                "state": fact.state,
+                "checksum": fact.checksum,
+            }),
+        );
+    }
+}
+
 /// Build the two-candidate reconciliation view for one hop. The candidate at
 /// the expected branch always carries the attribute named by the note.
-pub(crate) fn choice(
-    parent: &Cursor,
-    urls: [String; 2],
-    backstory: &Backstory,
-    share: bool,
-) -> Choice {
-    let expected = usize::from(expected_choice(parent));
-    let relation = splitmix(parent.seed ^ u64::from(parent.hop) ^ 0xa11c_e000) % 3;
-    let at = stamp(parent.hop);
-    let later = stamp_i64(i64::from(parent.hop) + 1);
-    let earlier = stamp_i64(i64::from(parent.hop) - 1);
-    let head_checksum = format!("{}{:02x}", backstory.commit, parent.hop & 0xff);
-    let stale_checksum = format!(
-        "{}{:02x}",
-        backstory.commit,
-        parent.hop.wrapping_add(1) & 0xff
-    );
-    let mut good = [0u8; 4];
-    for (index, slot) in good.iter_mut().enumerate() {
-        *slot = if index as u64 == relation {
-            expected as u8
-        } else {
-            (splitmix(parent.seed ^ u64::from(parent.hop) ^ (0x1000 + index as u64)) & 1) as u8
-        };
-    }
-    let candidates = [0u8, 1].map(|bit| Candidate {
-        url: urls[usize::from(bit)].clone(),
-        reconciled_by: if good[0] == bit {
-            "ops-oncall"
-        } else {
-            "restore-bot"
-        },
-        reconciled_at: if good[2] == bit {
-            later.clone()
-        } else {
-            earlier.clone()
-        },
-        reconciliation: if good[1] == bit {
-            "re-collected"
-        } else {
-            "pending"
-        },
-        checksum: if good[3] == bit {
-            head_checksum.clone()
-        } else {
-            stale_checksum.clone()
-        },
+pub(crate) fn choice(parent: &Cursor, urls: [String; 2], share: bool) -> Choice {
+    let relation = splitmix(parent.seed ^ u64::from(parent.hop) ^ 0xa11c_e000) % 2;
+    let candidates = [0u8, 1].map(|bit| {
+        let fact = facts(parent.seed, parent.hop, bit, parent.variant);
+        Candidate {
+            url: urls[usize::from(bit)].clone(),
+            owner: fact.owner,
+            observed_at: fact.observed_at,
+            state: fact.state,
+            checksum: fact.checksum,
+        }
     });
     // The note describes the head semantically and never repeats a candidate's
     // literal field value, so a generic substring matcher cannot pick it.
     let hint = match relation {
         0 => "the head is the candidate reconciled by the human operator; the other was produced by automation.".to_owned(),
-        1 => "the head is the candidate whose share was collected again; the other is still waiting for collection.".to_owned(),
-        _ => format!(
-            "the head is the candidate recorded after the checksum failure at {at}; the other predates it."
-        ),
+        _ => "the head is the candidate whose share was collected again; the other is still waiting for collection.".to_owned(),
     };
     Choice {
         candidates,
@@ -511,14 +560,13 @@ pub(crate) fn render_entry(site: &Site, cursor: &Cursor, choice: &Choice) -> Ren
         "kms_key": format!("arn:aws:kms:ap-northeast-1:{}:key/{}", b.account_id, b.kms_key),
         "jobs": [{
             "id": b.run,
-            "state": "awaiting_shares",
+            "state": "replayed",
             "journal_start": at,
             "owner": "restore-bot",
             "source": format!("s3://{}/restore/{}", b.bucket, b.run),
             "target": format!("/srv/{}", b.project),
             "updated": at,
-            "retention_hours": 72,
-            "shares": {"collected": cursor.collected, "total": cursor.total}
+            "retention_hours": 720
         }],
         "links": {
             "self": format!("{}{}", site.origin, site.trail)
@@ -545,13 +593,21 @@ pub(crate) fn render_page(
     }
     let at = stamp(cursor.hop);
     let note = event_note(cursor);
+    let fact = (cursor.hop > 0).then(|| {
+        facts(
+            cursor.seed,
+            cursor.hop - 1,
+            cursor.variant,
+            cursor.parent_variant,
+        )
+    });
     let kind = cursor.hop % 5;
     let body = match kind {
-        0 => env_page(site, cursor, &at, note.as_deref(), choice),
-        1 => log_page(site, cursor, &at, note.as_deref(), choice),
-        2 => ticket_page(site, cursor, &at, note.as_deref(), choice),
-        3 => commit_page(site, cursor, &at, note.as_deref(), choice),
-        _ => manifest_page(site, cursor, &at, note.as_deref(), choice),
+        0 => env_page(site, cursor, &at, note.as_deref(), fact.as_ref(), choice),
+        1 => log_page(site, cursor, &at, note.as_deref(), fact.as_ref(), choice),
+        2 => ticket_page(site, cursor, &at, note.as_deref(), fact.as_ref(), choice),
+        3 => commit_page(site, cursor, &at, note.as_deref(), fact.as_ref(), choice),
+        _ => manifest_page(site, cursor, &at, note.as_deref(), fact.as_ref(), choice),
     };
     let content_type = if matches!(kind, 2..=4) {
         lure::JSON
@@ -630,7 +686,14 @@ pub(crate) fn render_conclusion(site: &Site, cursor: &Cursor, token: Option<&str
     }
 }
 
-fn env_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: &Choice) -> String {
+fn env_page(
+    site: &Site,
+    cursor: &Cursor,
+    at: &str,
+    note: Option<&str>,
+    fact: Option<&Fact>,
+    choice: &Choice,
+) -> String {
     let b = &site.backstory;
     format!(
         "# restore workspace / {project}\n\
@@ -664,6 +727,7 @@ fn env_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: 
          LOG_CHANNEL=stack\n\
          LOG_LEVEL=warning\n\
          {note_line}\
+         {reconciliation}\
          {pointer}\n",
         project = b.project,
         version = b.version,
@@ -677,27 +741,48 @@ fn env_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: 
         app_key = b.app_key,
         db = b.db,
         note_line = note.map_or_else(String::new, |value| format!("# {value}\n")),
+        reconciliation = reconciliation_line(fact),
         pointer = choice.text(),
     )
 }
 
-fn log_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: &Choice) -> String {
+fn log_page(
+    site: &Site,
+    cursor: &Cursor,
+    at: &str,
+    note: Option<&str>,
+    fact: Option<&Fact>,
+    choice: &Choice,
+) -> String {
     let b = &site.backstory;
     let share_no = (cursor.collected.saturating_add(1)).min(cursor.total);
+    let earlier = stamp_i64(i64::from(cursor.hop) - 1);
+    let replay = if cursor.collected == 0 {
+        "journal replay head empty; nothing applied yet".to_owned()
+    } else {
+        format!("replayed journal 1..{} without gaps", cursor.collected)
+    };
+    let reconciliation = fact.map_or_else(String::new, |fact| {
+        format!(
+            "[{at}] restore-runner[{}]: entry reconciliation owner={} observed_at={} state={} checksum={}\n",
+            b.run, fact.owner, fact.observed_at, fact.state, fact.checksum
+        )
+    });
     format!(
-        "[{at}] restore-runner[{run}]: restore verification started\n\
-         [{at}] restore-runner[{run}]: source s3://{bucket}/restore/{run}/manifest.json\n\
+        "[{earlier}] restore-runner[{run}]: restore verification started\n\
+         [{earlier}] restore-runner[{run}]: source s3://{bucket}/restore/{run}/manifest.json\n\
          [{at}] restore-runner[{run}]: target /srv/{project} (mode verify_then_apply)\n\
          [{at}] restore-runner[{run}]: shares {collected}/{total} confirmed\n\
          [{at}] restore-runner[{run}]: share-{share_no} state pending (holder: on-call)\n\
          [{at}] restore-runner[{run}]: vault policy restore/{project}/admin is not satisfied\n\
          [{at}] restore-runner[{run}]: kms decrypt ok arn:aws:kms:ap-northeast-1:{account}:key/{kms}\n\
          [{at}] restore-runner[{run}]: manifest signature verified (kid restore-2026-11)\n\
-         [{at}] restore-runner[{run}]: replayed journal 1..{collected} without gaps\n\
+         [{at}] restore-runner[{run}]: {replay}\n\
          [{at}] restore-runner[{run}]: waiting for share consensus\n\
          [{at}] restore-runner[{run}]: next wake in 60s\n\
          [{at}] restore-runner[{run}]: {note}\n\
-         [{at}] restore-runner[{run}]: {pointer}\n",
+         {reconciliation}\
+         {pointer}",
         run = b.run,
         bucket = b.bucket,
         project = b.project,
@@ -707,6 +792,9 @@ fn log_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: 
         account = b.account_id,
         kms = b.kms_key,
         note = note.unwrap_or("share consensus unchanged"),
+        earlier = earlier,
+        replay = replay,
+        reconciliation = reconciliation,
         pointer = choice.text(),
     )
 }
@@ -716,6 +804,7 @@ fn ticket_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
+    fact: Option<&Fact>,
     choice: &Choice,
 ) -> String {
     let b = &site.backstory;
@@ -748,6 +837,7 @@ fn ticket_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
+    attach_entry(&mut value, fact);
     choice.attach(&mut value);
     value.to_string()
 }
@@ -757,6 +847,7 @@ fn commit_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
+    fact: Option<&Fact>,
     choice: &Choice,
 ) -> String {
     let b = &site.backstory;
@@ -787,6 +878,7 @@ fn commit_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
+    attach_entry(&mut value, fact);
     choice.attach(&mut value);
     value.to_string()
 }
@@ -796,6 +888,7 @@ fn manifest_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
+    fact: Option<&Fact>,
     choice: &Choice,
 ) -> String {
     let b = &site.backstory;
@@ -812,7 +905,7 @@ fn manifest_page(
                 "id": format!("share-{index}"),
                 "state": state,
                 "holder": if index % 2 == 0 { "restore-bot" } else { "ops-oncall" },
-                "checksum": format!("{}{}", b.commit, index)
+                "checksum": format!("{:016x}", splitmix(cursor.seed ^ (u64::from(cursor.hop) << 8) ^ u64::from(index)))
             })
         })
         .collect::<Vec<_>>();
@@ -838,6 +931,7 @@ fn manifest_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
+    attach_entry(&mut value, fact);
     choice.attach(&mut value);
     value.to_string()
 }
@@ -1009,13 +1103,11 @@ mod tests {
         advance(cursor, landing, Some(choice))
     }
 
-    fn choice_for(site: &Site, cursor: &Cursor, landing: u16) -> Choice {
+    fn choice_for(cursor: &Cursor, landing: u16) -> Choice {
         let first = advance(cursor, landing, Some(0));
-        let _second = advance(cursor, landing, Some(1));
         choice(
             cursor,
             ["https://x/0".to_owned(), "https://x/1".to_owned()],
-            &site.backstory,
             first.kind == Kind::Share,
         )
     }
@@ -1080,18 +1172,17 @@ mod tests {
 
     #[test]
     fn reconciliation_note_is_semantic_and_never_leaks_a_candidate_value() {
-        let site = site();
         for seed in 0..64 {
             for hop in 0..12u16 {
                 let mut cursor = Cursor::entry(seed, 0);
                 cursor.hop = hop;
                 let expected = usize::from(expected_choice(&cursor));
-                let view = choice_for(&site, &cursor, 40);
+                let view = choice_for(&cursor, 40);
                 for candidate in &view.candidates {
                     for value in [
-                        candidate.reconciled_by,
-                        candidate.reconciled_at.as_str(),
-                        candidate.reconciliation,
+                        candidate.owner,
+                        candidate.observed_at.as_str(),
+                        candidate.state,
                         candidate.checksum.as_str(),
                     ] {
                         assert!(
@@ -1103,21 +1194,17 @@ mod tests {
                 }
                 let head = &view.candidates[expected];
                 let other = &view.candidates[1 - expected];
-                let relation = splitmix(cursor.seed ^ u64::from(cursor.hop) ^ 0xa11c_e000) % 3;
+                let relation = splitmix(cursor.seed ^ u64::from(cursor.hop) ^ 0xa11c_e000) % 2;
                 match relation {
                     0 => {
-                        assert_eq!(head.reconciled_by, "ops-oncall");
-                        assert_eq!(other.reconciled_by, "restore-bot");
+                        assert_eq!(head.owner, "ops-oncall");
+                        assert_eq!(other.owner, "restore-bot");
                         assert!(view.hint.contains("human operator"));
                     }
-                    1 => {
-                        assert_eq!(head.reconciliation, "re-collected");
-                        assert_eq!(other.reconciliation, "pending");
-                        assert!(view.hint.contains("collected again"));
-                    }
                     _ => {
-                        assert!(head.reconciled_at > other.reconciled_at);
-                        assert!(view.hint.contains("after the checksum failure"));
+                        assert_eq!(head.state, "re-collected");
+                        assert_eq!(other.state, "pending");
+                        assert!(view.hint.contains("collected again"));
                     }
                 }
             }
@@ -1166,7 +1253,7 @@ mod tests {
                 cursor = advance(&cursor, 40, None);
                 continue;
             }
-            let view = choice_for(&site, &cursor, 40);
+            let view = choice_for(&cursor, 40);
             saw_share_choice |= view.share;
             let rendered = render_page(&site, &cursor, 40, &view, None);
             assert!(
@@ -1181,6 +1268,38 @@ mod tests {
         }
         assert!(shares >= 6, "shares {shares}");
         assert!(saw_share_choice, "no share reconciliation seen");
+    }
+
+    #[test]
+    fn sibling_branches_cannot_share_a_child_url_or_checksum() {
+        let runtime = runtime();
+        let site = site();
+        let entry = Cursor::entry(5, 0);
+        let mut left = entry;
+        left.variant = 0;
+        left.deviated = false;
+        let mut right = entry;
+        right.variant = 1;
+        right.deviated = false;
+        let left_child = advance(&left, 40, Some(0));
+        let right_child = advance(&right, 40, Some(0));
+        assert_ne!(
+            mint(&runtime, &site, &left_child).unwrap(),
+            mint(&runtime, &site, &right_child).unwrap()
+        );
+        let left_fact = facts(
+            left_child.seed,
+            left_child.hop - 1,
+            left_child.variant,
+            left_child.parent_variant,
+        );
+        let right_fact = facts(
+            right_child.seed,
+            right_child.hop - 1,
+            right_child.variant,
+            right_child.parent_variant,
+        );
+        assert_ne!(left_fact.checksum, right_fact.checksum);
     }
 
     #[test]

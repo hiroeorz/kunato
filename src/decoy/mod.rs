@@ -580,7 +580,6 @@ fn trail_response(
         Some(trail::choice(
             cursor,
             urls,
-            &site.backstory,
             first.kind == trail::Kind::Share,
         ))
     };
