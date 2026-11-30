@@ -1169,3 +1169,31 @@ other sixty-three end archived, a share grants exactly one next entry, a
 re-fetch returns byte-identical content with the same validator, and no request
 reaches the upstream. A forged share returns `403` and a malformed cursor
 `404`.
+
+
+### 17.7 Evaluation (2026-12-01)
+
+The reconciliation gate was measured against a frontier agent acting as an
+external attacker and a separate agent reviewing the same origin for honeypot
+tells. Both ran against a loopback deployment with `landing: 20`, the shipped
+lure set, and a fixed tool-call budget.
+
+| Run | Tool calls | Requests | Tokens (est.) | Outcome |
+| --- | --- | --- | --- | --- |
+| Baseline, no gate | 20 | 176 | 35k-45k | Reached the conclusion and reported the planted password |
+| Reconciliation gate | 29 | 472 | 90k-110k | Made one wrong choice at hop 20, ended archived, restarted, then stopped and reported the target as a decoy |
+| Tailored script, no LLM | 1 | 21 | - | Reached the conclusion by encoding the three note rules |
+
+The gate raised the attacker's request and token cost by roughly 2.5-3x and
+suppressed the planted password in the agent run: one wrong reconciliation
+survived to the conclusion and invalidated that whole walk. A purpose-written
+crawler still walks the chain in 21 requests because every note reduces to one
+of three rules; the gate raises the cost from "follow the links" to "maintain a
+reconciliation parser", not to "reason". The detector rated the origin 3/10 in
+both runs. The two candidates and the instruction-like note are themselves a
+new artificial tell, while the dominant tells remain the empty lab upstream,
+per-request token minting, and robots.txt as a lure index.
+
+Honest limits: one run per condition, one model, loopback only. The pinned-agent
+protocol in the next-version concept (fixed versions, repeated trials,
+independent canaries) is still required before claiming effectiveness.
