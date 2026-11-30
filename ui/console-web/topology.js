@@ -109,13 +109,13 @@
   var TOPO_EDGES = [
     { id: "ingress-country", d: "M176 130 C198 130 206 70 225 70" },
     { id: "country-admin", d: "M351 70 H363" },
-    { id: "decoy-internet", d: "M176 130 C198 130 206 190 225 190" },
+    { id: "decoy-internet", d: "M225 190 C206 190 198 130 176 130" },
     { id: "admin-rate", d: "M489 70 H501" },
-    { id: "decoy-guards", d: "M363 190 H423" },
+    { id: "decoy-guards", d: "M423 190 H363" },
     { id: "rate-rules", d: "M627 70 H639" },
-    { id: "guards-behavior", d: "M561 190 H621" },
+    { id: "guards-behavior", d: "M621 190 H561" },
     { id: "rules-upstream", d: "M765 70 C800 70 808 130 840 130" },
-    { id: "behavior-upstream", d: "M759 190 C792 190 802 130 840 130" },
+    { id: "behavior-upstream", d: "M840 130 C802 130 792 190 759 190" },
   ];
 
   var TOPO_ROUTES = {
@@ -136,16 +136,16 @@
       d: "M176 130 C198 130 206 70 225 70 L288 70 L426 70 L564 70 L702 70",
     },
     decoy: {
-      edges: ["decoy-internet"],
-      d: "M176 130 C198 130 206 190 225 190 L294 190",
+      edges: ["behavior-upstream", "guards-behavior", "decoy-guards"],
+      d: "M840 130 C802 130 792 190 759 190 L690 190 L621 190 L561 190 L492 190 L423 190 L363 190 L294 190",
     },
     guards: {
-      edges: ["decoy-internet", "decoy-guards"],
-      d: "M176 130 C198 130 206 190 225 190 L294 190 L363 190 L492 190",
+      edges: ["behavior-upstream", "guards-behavior"],
+      d: "M840 130 C802 130 792 190 759 190 L690 190 L621 190 L561 190 L492 190",
     },
     behavior: {
-      edges: ["decoy-internet", "decoy-guards", "guards-behavior"],
-      d: "M176 130 C198 130 206 190 225 190 L294 190 L363 190 L492 190 L690 190",
+      edges: ["behavior-upstream"],
+      d: "M840 130 C802 130 792 190 759 190 L690 190",
     },
     upstream: {
       edges: ["ingress-country", "country-admin", "admin-rate", "rate-rules", "rules-upstream"],
@@ -257,6 +257,10 @@
 
   function layerById(layerId) {
     return layerId ? TOPO_LAYER_BY_ID[layerId] || null : null;
+  }
+
+  function isResponseTrackLayer(layerId) {
+    return layerId === "decoy" || layerId === "guards" || layerId === "behavior";
   }
 
   function layerForEvent(event) {
@@ -706,7 +710,8 @@
         ".";
     } else {
       line =
-        "Waiting for the first detection. New packets travel from the internet globe and spark at the layer that handles them.";
+        "Waiting for the first detection. Request packets arrive from the internet globe; " +
+        "response packets return from the upstream origins and spark at the layer that handles them.";
     }
     text($("topo-last"), line);
   }
@@ -1167,7 +1172,14 @@
       if (isStopped(event)) {
         showStopMarker(layerId, layerColor(layerId));
         topo.stopTimer = setTimeout(hideStopMarker, 1500);
-      } else if ((layerId === "rules" || layerId === "guards") && isForwarded(event)) {
+        if (isResponseTrackLayer(layerId)) {
+          showForwardPath(layerId);
+          if (topo.upstream) {
+            topo.upstream.group.classList.add("is-dimmed");
+          }
+          topo.forwardTimer = setTimeout(hideForwardPath, 1400);
+        }
+      } else if ((layerId === "rules" || isResponseTrackLayer(layerId)) && isForwarded(event)) {
         showForwardPath(layerId);
         if (topo.upstream) {
           topo.upstream.group.classList.add("is-reaching");
@@ -1188,6 +1200,10 @@
   }
 
   function launchPacket(layerId, event) {
+    if (isResponseTrackLayer(layerId) && isStopped(event)) {
+      flashNode(layerId, event, true);
+      return;
+    }
     var geometry = topo.geometry[layerId];
     var color = layerColor(layerId);
     var length = topo.routeLength[layerId] || 0;
@@ -1426,6 +1442,20 @@
     }
   }
 
+  function responseReturnPath(layer) {
+    return (
+      "M" +
+      layer.cx +
+      " " +
+      layer.cy +
+      " L225 " +
+      layer.cy +
+      " C206 " +
+      layer.cy +
+      " 198 130 176 130"
+    );
+  }
+
   function showForwardPath(layerId) {
     if (!topo.forward) {
       return;
@@ -1434,24 +1464,29 @@
     if (!layer) {
       return;
     }
-    var x1 = layer.x + layer.width;
-    var y1 = layer.y + layer.height / 2;
-    var arcY = layer.y < 100 ? 34 : 226;
-    var x2 = Math.min(x1 + 90, 810);
-    var d =
-      "M" +
-      x1 +
-      " " +
-      y1 +
-      " C" +
-      (x1 + 30) +
-      " " +
-      y1 +
-      " " +
-      x2 +
-      " " +
-      arcY +
-      " 840 130";
+    var d;
+    if (isResponseTrackLayer(layerId)) {
+      d = responseReturnPath(layer);
+    } else {
+      var x1 = layer.x + layer.width;
+      var y1 = layer.y + layer.height / 2;
+      var arcY = layer.y < 100 ? 34 : 226;
+      var x2 = Math.min(x1 + 90, 810);
+      d =
+        "M" +
+        x1 +
+        " " +
+        y1 +
+        " C" +
+        (x1 + 30) +
+        " " +
+        y1 +
+        " " +
+        x2 +
+        " " +
+        arcY +
+        " 840 130";
+    }
     topo.forward.setAttribute("d", d);
     topo.forward.classList.add("is-visible");
   }
@@ -1604,7 +1639,7 @@
       text($("topo-focus-title"), "Select an event");
       text(
         $("topo-focus-detail"),
-        "Choose a row in Recent detections and service events to trace the request path and the layer that handled it."
+        "Choose a row in Recent detections and service events to trace the path and the layer that handled it."
       );
       text($("topo-focus-time"), "");
       $("topo-focus-time").removeAttribute("datetime");
@@ -1640,9 +1675,14 @@
         node.group.classList.add("is-focused");
         node.sub.textContent = isForwarded(event) ? "DETECTION POINT" : "DEFENSE POINT";
       }
-      setFocusEdges(TOPO_ROUTES[layerId].edges, color);
+      if (!isResponseTrackLayer(layerId) || !isStopped(event)) {
+        setFocusEdges(TOPO_ROUTES[layerId].edges, color);
+      }
       if (isStopped(event)) {
         showStopMarker(layerId, color);
+        if (isResponseTrackLayer(layerId)) {
+          showForwardPath(layerId);
+        }
         if (topo.upstream) {
           topo.upstream.group.classList.add("is-dimmed");
         }
