@@ -2437,6 +2437,12 @@ impl CompiledConfig {
                     site.name, site.origin, site.beacon
                 ));
             }
+            if self.decoys.trail.enabled {
+                routes.push(format!(
+                    "decoy site={} origin={} path={}/<cursor> template=restore-trail landing={}",
+                    site.name, site.origin, site.trail, self.decoys.trail.landing
+                ));
+            }
         }
         routes
     }
@@ -2460,7 +2466,7 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} default_site={}",
+            "decoys active: sites={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             families,
             self.decoys.ghost.upstream_404,
@@ -2469,6 +2475,8 @@ impl CompiledConfig {
             self.decoys.discovery.sitemap,
             self.decoys.discovery.security_txt,
             self.decoys.ladder,
+            self.decoys.trail.enabled,
+            self.decoys.trail.landing,
             default_site
         ))
     }

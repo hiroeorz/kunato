@@ -65,6 +65,28 @@ impl Key {
         Ok(now - token.iat)
     }
 
+    /// Sign an arbitrary domain-separated message. The restore-trail cursor
+    /// uses its own purpose domain over the same process key.
+    pub fn sign(&self, message: &[u8]) -> [u8; 32] {
+        let tag = hmac::sign(&self.0, message);
+        let mut out = [0; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+
+    pub fn verify_tag(&self, message: &[u8], tag: &[u8]) -> bool {
+        let expected = hmac::sign(&self.0, message);
+        let expected = expected.as_ref();
+        if tag.len() > expected.len() {
+            return false;
+        }
+        let mut difference = 0;
+        for (left, right) in expected[..tag.len()].iter().zip(tag) {
+            difference |= left ^ right;
+        }
+        difference == 0
+    }
+
     /// Mint an HS256 JWT that looks native to bearer-token tooling. The
     /// signature uses the same process key as `kdt1`; `aud` binds the site.
     pub fn mint_jwt(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {

@@ -7,6 +7,8 @@ pub struct Metrics {
     pub responses: [AtomicU64; 3],
     /// family, ghost, discovery, docs, beacon, webhook
     pub scatter: [AtomicU64; 6],
+    /// entry, page, access, rejected
+    pub trail: [AtomicU64; 4],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -33,6 +35,12 @@ impl Metrics {
                 "kind",
                 &["family", "ghost", "discovery", "docs", "beacon", "webhook"][..],
                 &self.scatter[..],
+            ),
+            (
+                "trail",
+                "kind",
+                &["entry", "page", "access", "rejected"][..],
+                &self.trail[..],
             ),
             (
                 "responses",

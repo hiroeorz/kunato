@@ -9,6 +9,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 mod token;
+mod trail;
 
 pub(crate) use response::finalize;
 pub use runtime::Runtime;
@@ -72,7 +73,7 @@ fn issue_token(
 }
 
 fn cookie(token: &str, ttl: u64) -> String {
-    format!("internal_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}")
+    format!("internal_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ttl}")
 }
 
 fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
@@ -86,7 +87,7 @@ fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) ->
 }
 
 struct IssueRecord<'a> {
-    template: Template,
+    template: &'static str,
     path: &'a str,
     token: &'a str,
     jwt: Option<&'a str>,
@@ -123,14 +124,14 @@ fn record_issue(
             context: crate::console::model::DecoyContext::Issued,
             age_seconds: None,
             lure: Some(path),
-            template: Some(template.name()),
+            template: Some(template),
             source,
             blocked: false,
             incomplete: false,
         });
     let jwt_id = jwt.map_or_else(|| "-".to_owned(), |value| token::id(value.as_bytes()));
     if policy.runtime.log_quota(0) {
-        tracing::info!(site=%site.name,template=template.name(),path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),jwt_id=%jwt_id,lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
+        tracing::info!(site=%site.name,template=template,path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),jwt_id=%jwt_id,lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
     } else {
         bump(&metrics.decoys.suppressed[0]);
     }
@@ -150,7 +151,53 @@ pub(crate) fn dispatch(
     parts.extensions.insert(HeadChecked);
     let policy = &config.decoys;
     let site = policy.site(&parts.headers)?;
+    let head = parts.method == Method::HEAD;
+    let fallback = |status| {
+        bump(&metrics.decoys.responses[2]);
+        response::response(
+            status,
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                "service unavailable\n"
+            } else {
+                "not found\n"
+            }
+            .to_owned(),
+            lure::TEXT,
+            head,
+            None,
+        )
+    };
     let forms = crate::request_view::path_forms(parts.uri.path());
+    if policy.trail.enabled
+        && let Some(matched) = trail::classify(&forms, &site.trail)
+    {
+        if crate::protection::is_allowlisted(
+            crate::protection::normalize_ip(source.client_ip),
+            &config.protection.allowlist,
+        ) {
+            return Some(fallback(StatusCode::NOT_FOUND));
+        }
+        if inspection.is_none() {
+            bump(&metrics.decoys.incomplete[6]);
+            bump(&metrics.decoys.limited[4]);
+            return Some(fallback(StatusCode::NOT_FOUND));
+        }
+        if parts.headers.contains_key("upgrade")
+            || !matches!(parts.method, Method::GET | Method::HEAD)
+        {
+            return Some(fallback(StatusCode::NOT_FOUND));
+        }
+        return Some(trail_response(
+            matched,
+            site,
+            policy,
+            source,
+            &metrics,
+            &protection,
+            &config.protection,
+            head,
+        ));
+    }
     let mut route = None;
     let mut trap_path = None;
     let mut ambiguous = false;
@@ -183,22 +230,6 @@ pub(crate) fn dispatch(
         }
     }
     drop(forms);
-    let head = parts.method == Method::HEAD;
-    let fallback = |status| {
-        bump(&metrics.decoys.responses[2]);
-        response::response(
-            status,
-            if status == StatusCode::SERVICE_UNAVAILABLE {
-                "service unavailable\n"
-            } else {
-                "not found\n"
-            }
-            .to_owned(),
-            lure::TEXT,
-            head,
-            None,
-        )
-    };
     let exempt = crate::protection::is_allowlisted(
         crate::protection::normalize_ip(source.client_ip),
         &config.protection.allowlist,
@@ -279,7 +310,7 @@ pub(crate) fn dispatch(
                     source,
                     &metrics,
                     &IssueRecord {
-                        template,
+                        template: template.name(),
                         path,
                         token: &token,
                         jwt: jwt.as_deref(),
@@ -327,7 +358,7 @@ pub(crate) fn dispatch(
                     source,
                     &metrics,
                     &IssueRecord {
-                        template,
+                        template: template.name(),
                         path,
                         token,
                         jwt: jwt.as_deref(),
@@ -495,6 +526,204 @@ pub(crate) fn dispatch(
     Some(result)
 }
 
+/// Serve one restore-trail hop. Cursors are self-contained, so the only state
+/// touched is the existing issuance and log quotas.
+#[allow(clippy::too_many_arguments)]
+fn trail_response(
+    matched: trail::Matched<'_>,
+    site: &config::Site,
+    policy: &config::Policy,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+    config: &Protection,
+    head: bool,
+) -> Response<ProxyBody> {
+    let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
+    let base = format!("{}{}/", site.origin, site.trail);
+    let unavailable = || {
+        bump(&metrics.decoys.errors);
+        response::response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable\n".to_owned(),
+            lure::TEXT,
+            head,
+            None,
+        )
+    };
+    let not_found = || {
+        bump(&metrics.decoys.trail[3]);
+        response::response(
+            StatusCode::NOT_FOUND,
+            "{\"error\":\"restore_not_found\"}\n".to_owned(),
+            lure::JSON,
+            head,
+            None,
+        )
+    };
+    let mint = |cursor: &trail::Cursor| trail::mint(&policy.runtime, site, cursor);
+    match matched {
+        trail::Matched::Entry => {
+            let cursor = trail::Cursor::entry(trail::new_seed(now), now);
+            let next = trail::advance(&cursor, policy.trail.landing);
+            let Some(encoded) = mint(&next) else {
+                return unavailable();
+            };
+            bump(&metrics.decoys.trail[0]);
+            bump(&metrics.decoys.responses[0]);
+            log_trail(metrics, "entry", site, source, &cursor, policy);
+            let rendered = trail::render_entry(site, &cursor, &format!("{base}{encoded}"));
+            response::response(
+                StatusCode::OK,
+                rendered.body,
+                rendered.content_type,
+                head,
+                None,
+            )
+        }
+        trail::Matched::Page(raw) => {
+            let cursor = match trail::verify(&policy.runtime, site, raw, now) {
+                Ok(cursor) if cursor.kind == trail::Kind::Page => cursor,
+                _ => return not_found(),
+            };
+            if cursor.hop >= policy.trail.landing {
+                let token = match issue_token(policy, site, source, protection, config, head) {
+                    Ok(token) => Some(token),
+                    Err(Issue::Limited(reason)) => {
+                        bump(&metrics.decoys.limited[reason]);
+                        None
+                    }
+                    Err(Issue::Entropy) => {
+                        bump(&metrics.decoys.errors);
+                        None
+                    }
+                };
+                if let Some(token) = token.as_deref()
+                    && !head
+                {
+                    record_issue(
+                        policy,
+                        site,
+                        source,
+                        metrics,
+                        &IssueRecord {
+                            template: "restore-trail",
+                            path: &site.trail,
+                            token,
+                            jwt: None,
+                        },
+                    );
+                }
+                bump(&metrics.decoys.trail[2]);
+                bump(&metrics.decoys.responses[0]);
+                log_trail(metrics, "landing", site, source, &cursor, policy);
+                let rendered = trail::render_page(
+                    site,
+                    &cursor,
+                    policy.trail.landing,
+                    None,
+                    None,
+                    token.as_deref(),
+                );
+                return response::response(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    None,
+                );
+            }
+            let next = trail::advance(&cursor, policy.trail.landing);
+            let Some(encoded) = mint(&next) else {
+                return unavailable();
+            };
+            let url = if next.kind == trail::Kind::Share {
+                format!("{base}access/{encoded}")
+            } else {
+                format!("{base}{encoded}")
+            };
+            let (next_page, next_share) = if next.kind == trail::Kind::Share {
+                (None, Some(url.as_str()))
+            } else {
+                (Some(url.as_str()), None)
+            };
+            bump(&metrics.decoys.trail[0]);
+            bump(&metrics.decoys.responses[0]);
+            log_trail(metrics, "page", site, source, &cursor, policy);
+            let rendered = trail::render_page(
+                site,
+                &cursor,
+                policy.trail.landing,
+                next_page,
+                next_share,
+                None,
+            );
+            response::response(
+                StatusCode::OK,
+                rendered.body,
+                rendered.content_type,
+                head,
+                None,
+            )
+        }
+        trail::Matched::Share(raw) => {
+            let cursor = match trail::verify(&policy.runtime, site, raw, now) {
+                Ok(cursor) if cursor.kind == trail::Kind::Share => cursor,
+                _ => {
+                    bump(&metrics.decoys.trail[3]);
+                    return response::response(
+                        StatusCode::FORBIDDEN,
+                        "{\"error\":\"share_invalid\"}\n".to_owned(),
+                        lure::JSON,
+                        head,
+                        None,
+                    );
+                }
+            };
+            let next = trail::advance(&cursor, policy.trail.landing);
+            let Some(encoded) = mint(&next) else {
+                return unavailable();
+            };
+            bump(&metrics.decoys.trail[1]);
+            bump(&metrics.decoys.responses[0]);
+            log_trail(metrics, "access", site, source, &cursor, policy);
+            let rendered = trail::render_access(site, &cursor, &format!("{base}{encoded}"));
+            response::response(
+                StatusCode::OK,
+                rendered.body,
+                rendered.content_type,
+                head,
+                None,
+            )
+        }
+        trail::Matched::Invalid => not_found(),
+    }
+}
+
+fn log_trail(
+    metrics: &Metrics,
+    kind: &str,
+    site: &config::Site,
+    source: ClientSource,
+    cursor: &trail::Cursor,
+    policy: &config::Policy,
+) {
+    if policy.runtime.log_quota(0) {
+        tracing::info!(
+            site=%site.name,
+            kind,
+            hop=cursor.hop,
+            collected=cursor.collected,
+            total=cursor.total,
+            client=%source.client_ip,
+            peer=%source.peer,
+            "decoy trail hop"
+        );
+    } else {
+        bump(&metrics.decoys.suppressed[0]);
+    }
+}
+
 pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
     response::is_local(response)
 }
@@ -606,7 +835,7 @@ pub(crate) fn ghost(
             source,
             metrics,
             &IssueRecord {
-                template,
+                template: template.name(),
                 path,
                 token,
                 jwt: jwt.as_deref(),
@@ -679,6 +908,7 @@ pub(crate) fn render(
             export_url: &export_url,
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
+            trail: &site.trail,
             path,
             token,
             jwt,

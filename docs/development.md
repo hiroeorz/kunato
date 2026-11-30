@@ -2469,8 +2469,9 @@ that is later returned in another request. The layer has four surfaces:
   unguessable beacon used to observe link-following.
 
 No owned request is forwarded, and ordinary pages are never modified. All
-responses are local, bounded (4 KiB), and finalized with `no-store`,
-`noindex`, `nosniff`, and `no-referrer`.
+responses are local and finalized with `no-store`, `noindex`, `nosniff`, and
+`no-referrer`. Fixed lures are bounded to 4 KiB; restore-trail pages are
+bounded to 8 KiB.
 
 ```yaml
 decoys:
@@ -2483,6 +2484,7 @@ decoys:
   ghost: {upstream_404: true, rule_404: true}
   discovery: {robots: true, sitemap: true, security_txt: true}
   ladder: true
+  trail: {enabled: true, landing: 40}
   issuance:
     per_minute: 60
     burst: 10
@@ -2494,7 +2496,7 @@ decoys:
     - name: blog
       origin: https://blog.example.com
       aliases: [www.example.com]
-      sink: /_decoy/api/v1/storage/list
+      sink: /api/v1/storage/list
       presets: [dotenv, git-config, wordpress-backup]
       disabled_paths: []
       paths:
@@ -2502,7 +2504,8 @@ decoys:
 ```
 
 `rules.example.yaml` and `kunato init` enable the shape families, ghost
-replacement, discovery documents, the ladder, and `BLOCK` reuse. The generated
+replacement, discovery documents, the ladder, the restore trail, and `BLOCK`
+reuse. The generated
 configuration also sets `default_site: blog`, so a request that reaches Kunato
 by IP or through an unknown Host receives that site's lures. `kunato init`
 derives the origin from `--decoy-origin`, then the first ACME domain, then the
@@ -2538,6 +2541,8 @@ below describes schema defaults rather than the starter policy.
 | `discovery.sitemap` | `false` | Synthesize `/sitemap.xml` when the upstream returns 404 |
 | `discovery.security_txt` | `false` | Synthesize `/.well-known/security.txt` when the upstream returns 404 |
 | `ladder` | `false` | Serve the fake API docs, export, webhook, and beacon routes |
+| `trail.enabled` | `false` | Serve the signed multi-hop restore trail under `<sink-parent>/restore` |
+| `trail.landing` | `40` | Hop that serves the conclusion document; 4..120 |
 | `issuance.per_minute` | `60` | Global refill rate, 1..6000 tokens/minute, shared across sites |
 | `issuance.burst` | `10` | Global bucket capacity, 1..100 |
 | `issuance.per_source_per_minute` | `6` | Source refill rate, 1..600/minute, no greater than global |
@@ -2644,6 +2649,41 @@ advertised by the dotenv lure) and returns `{"ok":true}` after logging the
 attempt; the beacon is a short note whose access is logged as link-following.
 The webhook never reads or stores the request body and closes an HTTP/1.x
 connection that declared one. None of these routes reaches the upstream.
+
+#### Restore trail
+
+With `trail.enabled`, each site owns `<sink-parent>/restore`. The exact path is
+an entry document, `<prefix>/<cursor>` is one hop, and
+`<prefix>/access/<cursor>` is a pre-signed share link. A cursor is 70 lowercase
+hex characters carrying the hop, the share ledger, an event, a seed, and a
+monotonic issue time. The payload is hidden behind a tag-derived pad, and a
+process-keyed HMAC binds the cursor to the site, so a client cannot skip ahead,
+forge progress, or replay another site's hop. Cursors expire after two hours
+and die on restart. The server keeps no trail state.
+
+Hops rotate through five artifact shapes (restore env, runner log, ticket,
+commit, manifest) and always end with the next link. The ledger never completes
+before the landing hop: the denominator can grow as new shares are discovered,
+a share can be invalidated, and the final share stays pending. At
+`trail.landing` the site serves the conclusion document, naming a fictional
+vault, an administrator password, and a freshly minted `kdt1` credential, and
+states that console access needs a hardware token. The conclusion is reachable
+only at the signed hop; earlier hops do not mention it.
+
+The trail is advertised by `robots.txt` (`Disallow:`), the API docs page, the
+deployment-notes beacon, and the storage export when those routes are enabled.
+Every hop is generated from the cursor and the site's deterministic backstory,
+so successive hops are distinct without storage. There are no artificial
+delays: the visitor pays in reading and reasoning, not in waiting. The trail
+never contacts the upstream, uses no real credential, and names no third party.
+`mode: detection` does not change it because it performs no enforcement. Traps
+and derived routes must not collide with the trail prefix; a collision is a
+configuration error.
+
+Each hop logs `decoy trail hop` with the site, kind, hop, and ledger, subject to
+the existing log quota. `GET` and `HEAD` are served; other methods return the
+local `404`. A malformed cursor returns `404`; a valid page cursor presented at
+the access route returns `403`.
 
 The sink returns `401` for a missing, ambiguous, malformed, unqualified, or
 unverifiable credential. In `LOG` mode a valid credential returns `403` with

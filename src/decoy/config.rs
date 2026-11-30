@@ -114,6 +114,24 @@ pub struct Discovery {
     pub security_txt: bool,
 }
 
+/// A multi-hop restore trail. Every hop is a signed cursor, so the server keeps
+/// no trail state; `landing` is the hop that serves the conclusion document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Trail {
+    pub enabled: bool,
+    pub landing: u16,
+}
+
+impl Default for Trail {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            landing: 40,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -156,6 +174,7 @@ pub struct Spec {
     pub discovery: Discovery,
     /// Serve the fake API documentation, export route, and unguessable beacon.
     pub ladder: bool,
+    pub trail: Trail,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -174,6 +193,7 @@ impl Default for Spec {
             ghost: Ghost::default(),
             discovery: Discovery::default(),
             ladder: false,
+            trail: Trail::default(),
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -194,6 +214,8 @@ pub struct Site {
     pub export: String,
     pub webhook: String,
     pub beacon: String,
+    /// Restore-trail prefix, or empty when the trail is disabled.
+    pub trail: String,
     pub backstory: Backstory,
     pub traps: BTreeMap<String, Template>,
     /// Preset paths removed explicitly. A family must not silently re-own one.
@@ -236,6 +258,7 @@ pub struct Policy {
     pub ghost: Ghost,
     pub discovery: Discovery,
     pub ladder: bool,
+    pub trail: Trail,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -283,6 +306,9 @@ impl Policy {
         }
         if spec.families.len() > 16 {
             error("at most 16 families are allowed");
+        }
+        if spec.trail.enabled && !(4..=120).contains(&spec.trail.landing) {
+            error("trail.landing must be in 4..=120");
         }
         let mut families = Vec::new();
         for family in &spec.families {
@@ -388,6 +414,20 @@ impl Policy {
                     error("derived server route collides with a configured route");
                 }
             }
+            let trail_prefix = lure::sibling(&site.sink, "restore");
+            if spec.trail.enabled {
+                let nested = format!("{trail_prefix}/");
+                if !valid_path(&trail_prefix)
+                    || trail_prefix == site.sink
+                    || traps.contains_key(&trail_prefix)
+                    || traps.keys().any(|path| path.starts_with(&nested))
+                    || [&docs, &export, &webhook, &beacon]
+                        .iter()
+                        .any(|route| route.as_str() == trail_prefix)
+                {
+                    error("restore trail prefix collides with a configured route");
+                }
+            }
             let compiled = Site {
                 name: site.name.clone(),
                 origin,
@@ -399,6 +439,11 @@ impl Policy {
                 export,
                 webhook,
                 beacon,
+                trail: if spec.trail.enabled {
+                    trail_prefix
+                } else {
+                    String::new()
+                },
                 backstory: Backstory::new(&site.name, id),
                 traps,
                 disabled_paths: removed,
@@ -414,6 +459,7 @@ impl Policy {
                 export_url: &export_url,
                 webhook_url: &webhook_url,
                 beacon_url: &beacon_url,
+                trail: &compiled.trail,
                 path: "/sample",
                 token: Some(&token),
                 jwt: Some(&token),
@@ -463,6 +509,7 @@ impl Policy {
             ghost: spec.ghost,
             discovery: spec.discovery,
             ladder: spec.ladder,
+            trail: spec.trail,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,

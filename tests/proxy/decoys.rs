@@ -1405,7 +1405,7 @@ async fn decoy_discovery_only_replaces_missing_documents() {
     let (status, body, _) = request(running.addr, Method::GET, "/robots.txt", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Disallow: /.env"));
-    assert!(body.contains("/_decoy/b/"));
+    assert!(body.contains("/uploads/tmp/"));
     let (status, body, _) = request(
         running.addr,
         Method::GET,
@@ -1415,7 +1415,7 @@ async fn decoy_discovery_only_replaces_missing_documents() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Contact: https://blog.example.test"));
+    assert!(body.contains("Contact: mailto:security@"));
     let (status, body, _) = request(running.addr, Method::GET, "/sitemap.xml", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "real sitemap");
@@ -1457,7 +1457,7 @@ async fn decoy_default_site_and_ladder_routes_stay_local() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"buckets\""));
-    let start = docs.find("/_decoy/b/").expect("beacon");
+    let start = docs.find("/uploads/tmp/").expect("beacon");
     let end = start
         + docs[start..]
             .find(|character: char| {
@@ -1726,5 +1726,115 @@ async fn decoy_dotenv_sets_a_fake_session_cookie_that_remains_observable() {
     assert_eq!(status, StatusCode::OK);
     assert!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed) >= 1);
     assert_eq!(count.load(Ordering::Relaxed), 1);
+    running.stop().await;
+}
+
+fn trail_config(upstream: SocketAddr) -> String {
+    format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+allowed_hosts: [blog.example.test]
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+decoys:
+  enabled: true
+  on_reuse: BLOCK
+  trail: {{ enabled: true, landing: 7 }}
+  issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
+  sites:
+    - name: blog
+      origin: https://blog.example.test
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+"
+    )
+}
+
+fn trail_link(body: &str) -> Option<String> {
+    for marker in [
+        "\"continue\":\"",
+        "\"next\":\"",
+        "\"access\":\"",
+        "next artifact: ",
+        "restore access: ",
+    ] {
+        if let Some(start) = body.find(marker) {
+            let rest = &body[start + marker.len()..];
+            let end = rest
+                .find(|character: char| character == '"' || character.is_whitespace())
+                .unwrap_or(rest.len());
+            return Some(rest[..end].to_owned());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn restore_trail_escalates_without_repeats_and_lands_once() {
+    let (upstream, count) = receipts().await;
+    let running = start_kunato(&trail_config(upstream)).await;
+    let prefix = "https://blog.example.test";
+
+    let (status, entry, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(entry.contains("\"awaiting_shares\""));
+
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(entry.clone());
+    let mut url = trail_link(&entry).expect("entry continues");
+    let mut shares = 0;
+    let mut pages = 0;
+    let mut landed = false;
+    for _ in 0..10 {
+        let path = url
+            .strip_prefix(prefix)
+            .expect("trail URL uses the site origin");
+        let (status, body, _) = request(running.addr, Method::GET, path, &[], &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(seen.insert(body.clone()), "trail body repeated at {path}");
+        if path.contains("/access/") {
+            shares += 1;
+            assert!(body.contains("\"granted\""));
+        } else {
+            pages += 1;
+        }
+        if body.contains("\"state\":\"complete\"") {
+            landed = true;
+            assert!(body.contains("\"mfa\":\"hardware-token\""));
+            assert!(body.contains("\"admin_password\""));
+            assert!(trail_link(&body).is_none());
+            break;
+        }
+        url = trail_link(&body).unwrap_or_else(|| panic!("no continuation at {path}"));
+    }
+    assert!(landed, "trail never landed");
+    assert_eq!(shares, 1);
+    assert_eq!(pages, 6);
+
+    let invalid_share = format!("/api/v1/storage/restore/access/{}", "0".repeat(70));
+    let (status, _, _) = request(running.addr, Method::GET, &invalid_share, &[], &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore/0000",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }

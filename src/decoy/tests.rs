@@ -404,7 +404,7 @@ fn scatter_configuration_compiles_and_resolves_a_default_site() {
     let site = &config.decoys.sites[0];
     assert_eq!(site.docs, "/_decoy/docs");
     assert_eq!(site.export, "/_decoy/export");
-    assert!(site.beacon.starts_with("/_decoy/b/"));
+    assert!(site.beacon.starts_with("/uploads/tmp/"));
     assert_eq!(
         config
             .decoys
@@ -477,4 +477,33 @@ fn disabled_preset_paths_are_not_reowned_by_a_family() {
     assert!(!site.traps.contains_key("/.env"));
     assert!(site.disabled_paths.contains("/.env"));
     assert!(site.traps.contains_key("/.git/config"));
+}
+
+#[test]
+fn trail_configuration_is_default_off_bounded_and_collision_checked() {
+    let config = compiled();
+    assert!(!config.decoys.trail.enabled);
+    assert!(config.decoys.sites[0].trail.is_empty());
+
+    let enabled = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  trail:\n    enabled: true\n    landing: 12\n"
+    ))
+    .unwrap();
+    assert!(enabled.decoys.trail.enabled);
+    assert_eq!(enabled.decoys.trail.landing, 12);
+    assert_eq!(enabled.decoys.sites[0].trail, "/_decoy/restore");
+
+    for invalid in [
+        format!("{BASE}{DECOYS}  trail: {{enabled: true, landing: 3}}\n"),
+        format!("{BASE}{DECOYS}  trail: {{enabled: true, landing: 121}}\n"),
+        format!("{BASE}{DECOYS}  trail: {{enabled: true, unknown: 1}}\n"),
+        format!(
+            "{BASE}decoys:\n  enabled: true\n  trail: {{enabled: true, landing: 40}}\n  sites:\n    - name: blog\n      origin: https://example.test\n      sink: /_decoy/api\n      presets: [dotenv]\n      paths:\n        - path: /_decoy/restore/x\n          template: notes\n"
+        ),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
 }

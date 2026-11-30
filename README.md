@@ -162,7 +162,9 @@ sudo kunato validate
 
 `kunato_decoy_last_issued_timestamp_seconds` stays `0` until a lure is served;
 `kunato_decoy_scatter_total` breaks the count into family, ghost, discovery,
-docs, beacon, and webhook responses. A direct check from the public origin is:
+docs, beacon, and webhook responses, and `kunato_decoy_trail_total` counts
+restore-trail entry, page, access, and rejected hops. A direct check from the
+public origin is:
 
 ```sh
 curl -sI https://example.com/.env.production | head -n 1   # 200 from the local lure

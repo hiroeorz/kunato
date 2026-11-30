@@ -4,8 +4,8 @@ Date: 2026-11-10
 
 Status: First release implemented; the scatter extension (shape families,
 ghost 404 replacement, discovery documents, the fake API ladder, native JWT
-lures, a POST webhook, and opt-in occurrence enforcement) is implemented in the
-working tree and enabled in starter configurations. The configuration requires
+lures, a POST webhook, and opt-in occurrence enforcement) and the restore trail
+are implemented in the working tree and enabled in starter configurations. The configuration requires
 a new binary release and is not distributed through managed rule updates.
 Source bans, a POST login trap, a static per-site canary, and adaptive-agent
 evaluations remain future work.
@@ -1042,3 +1042,104 @@ a test-harness correction, not a product change.
 No dependency, managed rule-set, or `dist/rules.yaml` change was needed. The
 configuration requires a new binary release; the daily rule updater does not
 distribute a `decoys` block.
+
+
+## 17. Restore trail (2026-11-30)
+
+Status: Implemented in the working tree; the configuration requires a new binary
+release and is not distributed through managed rule updates.
+
+The scatter extension is pull-only and single-hop: a lure advertises one sink
+and one token. The restore trail adds a bounded multi-hop sequence without
+per-request state.
+
+### 17.1 Decisions
+
+| Area | Extension decision |
+| --- | --- |
+| Shape | One entry document, signed page hops, and signed share links under `<sink-parent>/restore` |
+| State | None beyond the existing quotas; every cursor carries its own hop, ledger, seed, and issue time |
+| Cursor | 70 lowercase hex characters: 19-byte payload padded with a tag-derived key stream, then a 16-byte HMAC tag |
+| Binding | The HMAC covers the site identity; a cursor from another site or process fails |
+| Lifetime | Two hours of the process monotonic clock; a restart invalidates every cursor |
+| Sequence | Five rotating artifact shapes; the ledger stays incomplete until the landing hop |
+| Conclusion | At `trail.landing`: fictional vault, administrator password, freshly minted `kdt1`, hardware-token gate |
+| Discovery | `robots.txt`, API docs, deployment notes, and the storage export advertise the prefix |
+| Bounds | 8 KiB per body, 4..120 landing hops, no delays, no storage, fixed log quota |
+| Defaults | `trail.enabled: false`; `kunato init` and the shipped example enable it with `landing: 40` |
+
+### 17.2 Cursor protocol
+
+The payload is 19 bytes:
+
+```text
+version(1) kind(1) hop(2) collected(1) total(1) event(1) seed(8) iat(4)
+```
+
+`kind` is `0` for a page and `1` for a share link. `event` is `0` for none,
+`1` for a discovered share, `2` for an invalidated share, and `3` for the
+one-outstanding-share state. The tag is the first 16 bytes of
+HMAC-SHA256 over:
+
+```text
+"kunato/decoy/trail/v1\0" || site_id[16] || payload
+```
+
+The transmitted payload is the plaintext XORed with the first 19 bytes of
+HMAC-SHA256 over:
+
+```text
+"kunato/decoy/trail/pad/v1\0" || site_id[16] || tag[16]
+```
+
+Because the pad is derived from the transmitted tag, a reader cannot recover
+the hop or the ledger without the process key, while verification stays
+stateless: derive the pad, recover the payload, recompute the tag, compare.
+This keeps the cursor from exposing a visible sequence in its leading bytes.
+
+### 17.3 Story and ledger
+
+The story is a restore drill: a runner collects vault shares for a fictional
+project, and the artefacts are the ordinary debris of that drill. Every hop is
+derived from the site's deterministic backstory, so the project, database,
+bucket, host, version, AWS account, access-key shape, database password,
+application key, ticket, commit, and run id are consistent across all hops and
+the conclusion. Credentials that are not the advertised API token are derived
+pseudo-secrets with the correct shape (base32 AWS key id, 40-character AWS
+secret, 12-digit account id); the API token is never reused as a database
+password.
+
+The ledger carries `collected` and `total`. `total` starts at 4, may grow once
+per nine hops up to 8, and the collected count follows a deterministic random
+walk capped at `total - 1`. A drop is reported as a checksum failure. The last
+share is always outstanding before the landing hop, where the conclusion
+reports the ledger complete.
+
+### 17.4 Routing and discovery
+
+`GET`/`HEAD` on the exact prefix returns the entry document with the first
+cursor. A page cursor is rendered as one artifact and ends with the next link;
+every sixth hop is a share link instead. The share route returns `200` with the
+next page cursor. A page cursor presented at the access route, or any malformed
+or expired cursor, is rejected locally (`403` and `404` respectively) and never
+forwarded. `config` rejects a trail prefix that collides with the sink, a trap,
+or a derived route.
+
+### 17.5 Bounds and observability
+
+The trail adds no allocation proportional to visits and no background work.
+Generation is O(body) with a fixed 8 KiB ceiling. The only new counters are
+`kunato_decoy_trail_total{kind=entry|page|access|rejected}`. Each hop logs one
+`decoy trail hop` event within the existing log quota; a conclusion with a
+minted credential emits the ordinary `decoy credential issued` event, so
+credential reuse remains observable on the sink. No artificial delay, source
+ban, or continuity score is added.
+
+### 17.6 Verification
+
+Unit tests cover cursor round-trip and every-byte mutation, cross-site and
+expiry rejection, ledger bounds and pre-landing incompleteness, landing at the
+configured hop, distinct and bounded bodies, and path classification. The proxy
+integration test walks entry, five artifact shapes, one share link, and the
+landing; it asserts distinct bodies, the hardware-token conclusion, `403` for a
+forged share, `404` for a malformed cursor, and zero upstream receipts.

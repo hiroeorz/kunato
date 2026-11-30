@@ -555,6 +555,9 @@ impl InitArgs {
                 "    sitemap: true\n",
                 "    security_txt: true\n",
                 "  ladder: true\n",
+                "  trail:\n",
+                "    enabled: true\n",
+                "    landing: 40\n",
                 "  issuance:\n",
                 "    per_minute: 60\n",
                 "    burst: 10\n",
@@ -565,7 +568,7 @@ impl InitArgs {
             ));
             out.push_str(&format!("      origin: {}\n", yaml_scalar(&origin)));
             out.push_str(concat!(
-                "      sink: /_decoy/api/v1/storage/list\n",
+                "      sink: /api/v1/storage/list\n",
                 "      presets: [dotenv, git-config, wordpress-backup]\n",
             ));
         } else {
@@ -771,7 +774,7 @@ mod tests {
             assert_eq!(compiled.decoys.token_ttl.as_secs(), 1800);
             let site = &compiled.decoys.sites[0];
             assert_eq!(site.origin, "https://blog.example.com");
-            assert_eq!(site.sink, "/_decoy/api/v1/storage/list");
+            assert_eq!(site.sink, "/api/v1/storage/list");
             for path in [
                 "/.env",
                 "/.git/config",
@@ -854,6 +857,8 @@ mod tests {
         assert!(compiled.decoys.discovery.sitemap);
         assert!(compiled.decoys.discovery.security_txt);
         assert!(compiled.decoys.ladder);
+        assert!(compiled.decoys.trail.enabled);
+        assert_eq!(compiled.decoys.trail.landing, 40);
         assert_eq!(
             compiled
                 .decoys

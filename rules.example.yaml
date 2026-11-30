@@ -2518,6 +2518,11 @@ decoys:
     sitemap: true
     security_txt: true
   ladder: true
+  # Multi-hop restore trail: signed cursors, a visible share ledger, and one
+  # conclusion document at `landing`. No per-request state is kept.
+  trail:
+    enabled: true
+    landing: 40
   issuance:
     per_minute: 60
     burst: 10
@@ -2526,7 +2531,7 @@ decoys:
   sites:
     - name: blog
       origin: https://blog.example.com
-      sink: /_decoy/api/v1/storage/list
+      sink: /api/v1/storage/list
       presets: [dotenv, git-config, wordpress-backup]
 
 admin:

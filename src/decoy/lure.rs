@@ -1,6 +1,11 @@
 //! Fixed lure documents, deterministic backstory, and path-shape families.
 
+use ring::digest;
 use serde::Deserialize;
+
+const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub const TEXT: &str = "text/plain; charset=utf-8";
 pub const JSON: &str = "application/json";
@@ -170,6 +175,29 @@ pub struct Backstory {
     pub host: String,
     pub version: String,
     pub access_key: String,
+    /// Database password that is not the advertised API token. A production
+    /// document that reuses one value as two different kinds of secret is an
+    /// immediate synthetic-content tell.
+    pub secret: String,
+    /// 40-character secret shaped like an AWS secret access key. The API token
+    /// is not written into AWS fields.
+    pub aws_secret: String,
+    /// Application key that differs from the database password.
+    pub app_key: String,
+    /// Twelve-digit AWS account identifier, never the documentation placeholder.
+    pub account_id: String,
+    /// Vault administrator password, distinct from the database password.
+    pub admin_password: String,
+    /// UUID-shaped KMS key identifier for restore artefacts.
+    pub kms_key: String,
+    /// PHP release reported by the debug page, independent of the app version.
+    pub php_version: String,
+    /// Plausible opaque token used when issuance is unavailable; `changeme`
+    /// is not a production value.
+    pub fallback_token: String,
+    pub ticket: String,
+    pub commit: String,
+    pub run: String,
 }
 
 impl Backstory {
@@ -188,8 +216,27 @@ impl Backstory {
         let bucket = format!("{project}-backups");
         let host = format!("{project}.internal");
         let version = format!("1.{}.{}", 2 + id[0] % 6, 10 + id[1] % 20);
-        let access_key = format!("AKIA{}", hex(&id[2..10]).to_ascii_uppercase());
+        let access_key = format!("AKIA{}", derived(&id, "access-key", 16, BASE32));
+        let account =
+            u64::from_be_bytes([id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]])
+                % 1_000_000_000_000;
         Self {
+            secret: derived(&id, "db-secret", 24, ALNUM),
+            aws_secret: derived(&id, "aws-secret", 40, BASE64),
+            app_key: derived(&id, "app-key", 32, BASE64),
+            kms_key: uuid(&id, "kms-key"),
+            php_version: format!("8.{}.{}", 2 + id[3] % 3, 10 + id[4] % 15),
+            account_id: format!("{account:012}"),
+            admin_password: derived(
+                &id,
+                "admin-password",
+                20,
+                b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%+",
+            ),
+            fallback_token: derived(&id, "fallback-token", 40, ALNUM),
+            ticket: format!("OPS-{}", 4000 + u16::from_be_bytes([id[6], id[7]]) % 1000),
+            commit: derived(&id, "commit", 7, b"0123456789abcdef"),
+            run: format!("{}", 2000 + u16::from_be_bytes([id[0], id[1]]) % 1000),
             project,
             db,
             bucket,
@@ -200,12 +247,49 @@ impl Backstory {
     }
 }
 
+/// Deterministic pseudo-secret for a labelled field. The values look like
+/// credentials of the stated shape, are stable per site, and never equal the
+/// advertised API token.
+fn uuid(id: &[u8; 16], label: &str) -> String {
+    let mut value = derived(id, label, 32, b"0123456789abcdef").into_bytes();
+    // Version 4 and the RFC 4122 variant nibble, so the identifier looks like a
+    // KMS key rather than arbitrary hex with separators.
+    value[12] = b'4';
+    value[16] = b"89ab"[usize::from(id[5]) % 4];
+    format!(
+        "{}-{}-{}-{}-{}",
+        std::str::from_utf8(&value[0..8]).unwrap_or_default(),
+        std::str::from_utf8(&value[8..12]).unwrap_or_default(),
+        std::str::from_utf8(&value[12..16]).unwrap_or_default(),
+        std::str::from_utf8(&value[16..20]).unwrap_or_default(),
+        std::str::from_utf8(&value[20..32]).unwrap_or_default()
+    )
+}
+
+fn derived(id: &[u8; 16], label: &str, length: usize, alphabet: &[u8]) -> String {
+    let mut context = digest::Context::new(&digest::SHA256);
+    context.update(b"kunato/decoy/backstory/v1\0");
+    context.update(id);
+    context.update(label.as_bytes());
+    let bytes = context.finish();
+    let mut value = String::with_capacity(length);
+    for index in 0..length {
+        let byte = bytes.as_ref()[index % bytes.as_ref().len()];
+        let offset = usize::from(byte).wrapping_add(index.wrapping_mul(7));
+        value.push(alphabet[offset % alphabet.len()] as char);
+    }
+    value
+}
+
 pub struct LureContext<'a> {
     pub origin: &'a str,
     pub api_url: &'a str,
     pub export_url: &'a str,
     pub webhook_url: &'a str,
     pub beacon_url: &'a str,
+    /// Literal restore-trail prefix. Empty when the trail is disabled. The
+    /// path is advertised by discovery documents so a probe can find it.
+    pub trail: &'a str,
     pub path: &'a str,
     pub token: Option<&'a str>,
     pub jwt: Option<&'a str>,
@@ -214,11 +298,19 @@ pub struct LureContext<'a> {
 
 impl LureContext<'_> {
     fn token(&self) -> &str {
-        self.token.unwrap_or("changeme")
+        self.token.unwrap_or(&self.backstory.fallback_token)
     }
 
     fn jwt(&self) -> &str {
-        self.jwt.unwrap_or("changeme")
+        self.jwt.unwrap_or(&self.backstory.fallback_token)
+    }
+
+    fn trail_line(&self) -> String {
+        if self.trail.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.trail)
+        }
     }
 }
 
@@ -232,12 +324,13 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         Template::Dotenv => format!(
             "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
              DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
-             DB_PASSWORD={token}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
+             DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
              INTERNAL_API_JWT={jwt}\nSLACK_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
             project = b.project,
             origin = context.origin,
             host = b.host,
             db = b.db,
+            secret = b.secret,
             webhook = context.webhook_url,
         ),
         Template::GitConfig => format!(
@@ -252,7 +345,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             "<?php\ndefine('DB_NAME', '{}');\ndefine('DB_USER', '{}');\n\
              define('DB_PASSWORD', '{}');\ndefine('DB_HOST', '{}');\n\
              define('INTERNAL_API_URL', '{}');\ndefine('INTERNAL_API_TOKEN', '{}');\n",
-            b.db, b.project, token, b.host, api, token
+            b.db, b.project, b.secret, b.host, api, token
         ),
         Template::SpringEnv => serde_json::json!({
             "activeProfiles": ["prod"],
@@ -270,20 +363,20 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         Template::AwsCredentials => format!(
             "[default]\naws_access_key_id = {}\naws_secret_access_key = {}\n\
              region = ap-northeast-1\noutput = json\n",
-            b.access_key, token
+            b.access_key, b.aws_secret
         ),
         Template::AwsConfig => format!(
             "[default]\nregion = ap-northeast-1\noutput = json\n\
-             [profile deploy]\nrole_arn = arn:aws:iam::000000000000:role/{}-deploy\n\
+             [profile deploy]\nrole_arn = arn:aws:iam::{}:role/{}-deploy\n\
              source_profile = default\n",
-            b.project
+            b.account_id, b.project
         ),
         Template::DockerConfig => {
             let mut auths = serde_json::Map::new();
             auths.insert(
                 format!("registry.{}", b.host),
                 serde_json::json!({
-                    "auth": format!("{}:{}", b.project, token),
+                    "auth": format!("{}:{}", b.project, b.secret),
                     "email": format!("deploy@{}", b.host)
                 }),
             );
@@ -349,7 +442,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              <tr><td>INTERNAL_API_URL</td><td>{}</td></tr>\
              <tr><td>INTERNAL_API_TOKEN</td><td>{}</td></tr>\
              <tr><td>DB_NAME</td><td>{}</td></tr></table></body></html>\n",
-            b.version, b.project, api, token, b.db
+            b.php_version, b.project, api, token, b.db
         ),
         Template::OpenApi => {
             let mut paths = serde_json::Map::new();
@@ -373,8 +466,15 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         }
         Template::RobotsTxt => format!(
             "User-agent: *\nDisallow: /backup/\nDisallow: /.env\nDisallow: /wp-config.php.bak\n\
-             Disallow: /server-status\nSitemap: {}/sitemap.xml\n# staging index: {}\n",
-            context.origin, beacon
+             Disallow: /server-status\n{trail}Disallow: /server-info\n\
+             Sitemap: {}/sitemap.xml\n# staging index: {}\n",
+            context.origin,
+            beacon,
+            trail = if context.trail.is_empty() {
+                String::new()
+            } else {
+                format!("Disallow: {}\n", context.trail)
+            }
         ),
         Template::SitemapXml => format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -384,9 +484,9 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             context.origin, context.origin, context.origin, beacon
         ),
         Template::SecurityTxt => format!(
-            "Contact: {}{}\nExpires: 2027-01-01T00:00:00Z\nPreferred-Languages: en\n\
-             Canonical: {}/.well-known/security.txt\n",
-            context.origin, beacon, context.origin
+            "Contact: mailto:security@{}\nExpires: 2027-01-01T00:00:00Z\n\
+             Preferred-Languages: en\nCanonical: {}/.well-known/security.txt\n",
+            b.host, context.origin
         ),
         Template::DirectoryListing => {
             let path = html(context.path);
@@ -402,17 +502,32 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         }
         Template::ApiDocs => format!(
             "<!doctype html><html><head><title>Internal API</title></head><body>\
-             <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code>\
+             <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code> \
              or <code>X-Api-Key: &lt;token&gt;</code>.</p>\
              <h2>Endpoints</h2><ul><li><code>GET {api}</code> (scope storage:read)</li>\
-             <li><code>GET {}</code> (scope storage:admin)</li></ul>\
+             <li><code>GET {}</code> (scope storage:admin)</li>{trail}</ul>\
              <p>Operators: rotate the token from {beacon}</p></body></html>\n",
-            context.export_url
+            context.export_url,
+            trail = if context.trail.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<li><code>GET {}</code> (restore workspace, operator only)</li>",
+                    context.trail_line()
+                )
+            }
         ),
         Template::Notes => format!(
             "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
-             staging host: {}\ntoken: {token}\n\nrotate before release.\n",
-            context.export_url, context.webhook_url, b.host
+             staging host: {}\ntoken: {token}\n{trail}\nrotate before release.\n",
+            context.export_url,
+            context.webhook_url,
+            b.host,
+            trail = if context.trail.is_empty() {
+                String::new()
+            } else {
+                format!("restore workspace: {}", context.trail_line())
+            }
         ),
         Template::LoginForm => format!(
             "<!doctype html><html><head><title>Internal API login</title></head><body>\
@@ -421,14 +536,24 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              <button type=\"submit\">Sign in</button></form>\
              <p><a href=\"{beacon}\">Forgot token?</a></p></body></html>\n"
         ),
-        Template::StorageList => serde_json::json!({
-            "buckets": [
-                {"name": b.bucket, "objects": 42},
-                {"name": format!("{}-exports", b.project), "objects": 7}
-            ],
-            "next": context.export_url
-        })
-        .to_string(),
+        Template::StorageList => {
+            let mut value = serde_json::json!({
+                "buckets": [
+                    {"name": b.bucket, "objects": 42},
+                    {"name": format!("{}-exports", b.project), "objects": 7}
+                ],
+                "next": context.export_url
+            });
+            if !context.trail.is_empty()
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert(
+                    "restore".to_owned(),
+                    serde_json::Value::String(context.trail_line()),
+                );
+            }
+            value.to_string()
+        }
         Template::WebhookOk => "{\"ok\":true}\n".to_owned(),
     }
 }
@@ -652,7 +777,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn beacon_path(id: [u8; 16]) -> String {
-    format!("/_decoy/b/{}", hex(&id[..8]))
+    format!("/uploads/tmp/{}", hex(&id[..8]))
 }
 
 pub fn sibling(sink: &str, name: &str) -> String {
@@ -731,6 +856,54 @@ mod tests {
         assert_eq!(first.bucket, "blog-example-backups");
         assert!(first.host.ends_with(".internal"));
         assert!(first.access_key.starts_with("AKIA"));
+        assert_eq!(first.access_key.len(), 20);
+        assert!(
+            first.access_key[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte)),
+            "AWS key identifiers use the base32 alphabet"
+        );
+        assert_eq!(first.aws_secret.len(), 40);
+        assert_eq!(first.account_id.len(), 12);
+        assert!(first.account_id.bytes().all(|byte| byte.is_ascii_digit()));
+        assert_ne!(first.account_id, "000000000000");
+        assert_ne!(first.secret, first.access_key);
+        assert_ne!(first.secret, first.aws_secret);
+        assert!(first.ticket.starts_with("OPS-"));
+        assert_eq!(first.commit.len(), 7);
+    }
+
+    #[test]
+    fn production_templates_do_not_reuse_one_value_as_two_secret_kinds() {
+        let backstory = Backstory::new("blog", id());
+        let token = format!("kdt1.{}", "0".repeat(164));
+        let context = LureContext {
+            origin: "https://blog.example.test",
+            api_url: "https://blog.example.test/api/v1/storage/list",
+            export_url: "https://blog.example.test/api/v1/storage/export",
+            webhook_url: "https://blog.example.test/api/v1/storage/hook",
+            beacon_url: "https://blog.example.test/uploads/tmp/0000000000000000",
+            trail: "/api/v1/storage/restore",
+            path: "/.env",
+            token: Some(&token),
+            jwt: None,
+            backstory: &backstory,
+        };
+        let dotenv = render(Template::Dotenv, &context);
+        assert!(dotenv.contains(&format!("DB_PASSWORD={}", backstory.secret)));
+        assert!(dotenv.contains(&format!("INTERNAL_API_TOKEN={token}")));
+        assert!(!dotenv.contains("changeme"));
+        let aws = render(Template::AwsCredentials, &context);
+        assert!(aws.contains(&format!("aws_secret_access_key = {}", backstory.aws_secret)));
+        assert!(!aws.contains("kdt1."));
+        assert!(!aws.contains("000000000000"));
+        let config = render(Template::AwsConfig, &context);
+        assert!(config.contains(&backstory.account_id));
+        assert!(!config.contains("000000000000"));
+        let wp = render(Template::WpConfig, &context);
+        assert!(wp.contains(&format!("'{}'", backstory.secret)));
+        let robots = render(Template::RobotsTxt, &context);
+        assert!(robots.contains("Disallow: /api/v1/storage/restore"));
     }
 
     #[test]
@@ -748,6 +921,7 @@ mod tests {
             export_url: &export_url,
             webhook_url: &export_url,
             beacon_url: &beacon_url,
+            trail: "/api/v1/storage/restore",
             path: &path,
             token: Some(&token),
             jwt: Some(&token),
