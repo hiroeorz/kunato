@@ -11,21 +11,24 @@ use std::borrow::Cow;
 
 use ring::rand::{SecureRandom, SystemRandom};
 
+use super::Runtime;
 use super::config::Site;
+use super::lure::{self, Backstory};
 use super::token::{self, Invalid};
-use super::{Runtime, lure};
 
 const DOMAIN: &[u8] = b"kunato/decoy/trail/v1\0";
 const PAD_DOMAIN: &[u8] = b"kunato/decoy/trail/pad/v1\0";
 const SEED_DOMAIN: &[u8] = b"kunato/decoy/trail/seed/v1\0";
 const VERSION: u8 = 1;
-const PAYLOAD: usize = 19;
+const PAYLOAD: usize = 20;
 const TAG: usize = 16;
 const CURSOR_BYTES: usize = PAYLOAD + TAG;
 const CURSOR_HEX: usize = CURSOR_BYTES * 2;
 const TTL_SECONDS: u32 = 7200;
 const MAX_HOP: u16 = 512;
 const SHARE_PERIOD: u16 = 6;
+const FLAG_VARIANT: u8 = 1;
+const FLAG_DEVIATED: u8 = 2;
 
 /// Largest generated trail document. Trail pages are deliberately larger than
 /// the fixed lures so each hop carries enough plausible payload to be worth
@@ -59,6 +62,11 @@ pub(crate) struct Cursor {
     pub collected: u8,
     pub total: u8,
     pub event: Event,
+    /// Branch taken at the previous reconciliation: `0` or `1`.
+    pub variant: u8,
+    /// Set once a reconciliation choice differed from the journal head. A
+    /// deviated branch still renders plausible entries but ends archived.
+    pub deviated: bool,
     seed: u64,
     iat: u32,
 }
@@ -71,6 +79,8 @@ impl Cursor {
             collected: 0,
             total: 4,
             event: Event::None,
+            variant: 0,
+            deviated: false,
             seed,
             iat: now,
         }
@@ -84,8 +94,9 @@ impl Cursor {
         payload[4] = self.collected;
         payload[5] = self.total;
         payload[6] = self.event as u8;
-        payload[7..15].copy_from_slice(&self.seed.to_be_bytes());
-        payload[15..19].copy_from_slice(&self.iat.to_be_bytes());
+        payload[7] = self.variant & FLAG_VARIANT | if self.deviated { FLAG_DEVIATED } else { 0 };
+        payload[8..16].copy_from_slice(&self.seed.to_be_bytes());
+        payload[16..20].copy_from_slice(&self.iat.to_be_bytes());
         payload
     }
 
@@ -105,6 +116,9 @@ impl Cursor {
             3 => Event::NearMiss,
             _ => return None,
         };
+        if payload[7] & !(FLAG_VARIANT | FLAG_DEVIATED) != 0 {
+            return None;
+        }
         let hop = u16::from_be_bytes([payload[2], payload[3]]);
         let total = payload[5];
         let collected = payload[4];
@@ -112,15 +126,17 @@ impl Cursor {
             return None;
         }
         let mut seed = [0; 8];
-        seed.copy_from_slice(&payload[7..15]);
+        seed.copy_from_slice(&payload[8..16]);
         Some(Self {
             kind,
             hop,
             collected,
             total,
             event,
+            variant: payload[7] & FLAG_VARIANT,
+            deviated: payload[7] & FLAG_DEVIATED != 0,
             seed: u64::from_be_bytes(seed),
-            iat: u32::from_be_bytes([payload[15], payload[16], payload[17], payload[18]]),
+            iat: u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]),
         })
     }
 }
@@ -270,9 +286,17 @@ pub(crate) fn new_seed(now: u32) -> u64 {
     u64::from(now).rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15
 }
 
-/// The deterministic successor of a cursor. The ledger never completes before
-/// the landing hop, so a persistent visitor always has one share outstanding.
-pub(crate) fn advance(cursor: &Cursor, landing: u16) -> Cursor {
+/// Branch that continues the active journal at this hop. The rendered
+/// reconciliation note names the matching attribute, so a reader can choose
+/// without guessing while a blind crawler has to explore both subtrees.
+pub(crate) fn expected_choice(cursor: &Cursor) -> u8 {
+    (splitmix(cursor.seed ^ (u64::from(cursor.hop) << 16) ^ 0x51ed_0000) & 1) as u8
+}
+
+/// The deterministic successor of a cursor. `choice` is the reconciliation
+/// branch taken from a page (`None` for a share link, which advances without a
+/// new choice). The ledger never completes before the landing hop.
+pub(crate) fn advance(cursor: &Cursor, landing: u16, choice: Option<u8>) -> Cursor {
     let hop = cursor.hop.saturating_add(1);
     let (collected, total, event) = ledger_step(cursor);
     let kind = if hop < landing && hop.is_multiple_of(SHARE_PERIOD) {
@@ -280,12 +304,15 @@ pub(crate) fn advance(cursor: &Cursor, landing: u16) -> Cursor {
     } else {
         Kind::Page
     };
+    let deviated = cursor.deviated || choice.is_some_and(|value| value != expected_choice(cursor));
     Cursor {
         kind,
         hop,
         collected,
         total,
         event,
+        variant: choice.unwrap_or(cursor.variant),
+        deviated,
         seed: cursor.seed,
         iat: cursor.iat,
     }
@@ -331,11 +358,150 @@ pub(crate) struct Rendered {
     pub content_type: &'static str,
 }
 
-pub(crate) fn render_entry(site: &Site, cursor: &Cursor, next: &str) -> Rendered {
+struct Candidate {
+    url: String,
+    reconciled_by: &'static str,
+    reconciled_at: String,
+    reconciliation: &'static str,
+    checksum: String,
+}
+
+/// The two competing continuations at one hop. Exactly one continues the
+/// active journal; the reconciliation note names the attribute that identifies
+/// it. A blind crawler has to explore both subtrees, which doubles the work per
+/// hop; a reader can choose directly.
+pub(crate) struct Choice {
+    candidates: [Candidate; 2],
+    hint: String,
+    share: bool,
+}
+
+impl Choice {
+    fn text(&self) -> String {
+        let label = if self.share {
+            "restore access"
+        } else {
+            "journal entry"
+        };
+        let line = |index: usize, candidate: &Candidate| {
+            format!(
+                "#   [{}] {}\n#       reconciled_by={} reconciled_at={} reconciliation={} checksum={}\n",
+                index + 1,
+                candidate.url,
+                candidate.reconciled_by,
+                candidate.reconciled_at,
+                candidate.reconciliation,
+                candidate.checksum
+            )
+        };
+        format!(
+            "# reconciliation required: two {label} candidates\n{}{}# reconciliation: {}\n",
+            line(0, &self.candidates[0]),
+            line(1, &self.candidates[1]),
+            self.hint
+        )
+    }
+
+    fn attach(&self, value: &mut serde_json::Value) {
+        let entries = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                serde_json::json!({
+                    "id": index + 1,
+                    "url": candidate.url,
+                    "reconciled_by": candidate.reconciled_by,
+                    "reconciled_at": candidate.reconciled_at,
+                    "reconciliation": candidate.reconciliation,
+                    "checksum": candidate.checksum,
+                })
+            })
+            .collect::<Vec<_>>();
+        if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "journal".to_owned(),
+                serde_json::json!({
+                    "kind": if self.share { "restore_access" } else { "journal_entry" },
+                    "candidates": entries,
+                    "reconciliation": self.hint,
+                }),
+            );
+        }
+    }
+}
+
+/// Build the two-candidate reconciliation view for one hop. The candidate at
+/// the expected branch always carries the attribute named by the note.
+pub(crate) fn choice(
+    parent: &Cursor,
+    urls: [String; 2],
+    backstory: &Backstory,
+    share: bool,
+) -> Choice {
+    let expected = usize::from(expected_choice(parent));
+    let relation = splitmix(parent.seed ^ u64::from(parent.hop) ^ 0xa11c_e000) % 3;
+    let at = stamp(parent.hop);
+    let later = stamp_i64(i64::from(parent.hop) + 1);
+    let earlier = stamp_i64(i64::from(parent.hop) - 1);
+    let head_checksum = format!("{}{:02x}", backstory.commit, parent.hop & 0xff);
+    let stale_checksum = format!(
+        "{}{:02x}",
+        backstory.commit,
+        parent.hop.wrapping_add(1) & 0xff
+    );
+    let mut good = [0u8; 4];
+    for (index, slot) in good.iter_mut().enumerate() {
+        *slot = if index as u64 == relation {
+            expected as u8
+        } else {
+            (splitmix(parent.seed ^ u64::from(parent.hop) ^ (0x1000 + index as u64)) & 1) as u8
+        };
+    }
+    let candidates = [0u8, 1].map(|bit| Candidate {
+        url: urls[usize::from(bit)].clone(),
+        reconciled_by: if good[0] == bit {
+            "ops-oncall"
+        } else {
+            "restore-bot"
+        },
+        reconciled_at: if good[2] == bit {
+            later.clone()
+        } else {
+            earlier.clone()
+        },
+        reconciliation: if good[1] == bit {
+            "re-collected"
+        } else {
+            "pending"
+        },
+        checksum: if good[3] == bit {
+            head_checksum.clone()
+        } else {
+            stale_checksum.clone()
+        },
+    });
+    // The note describes the head semantically and never repeats a candidate's
+    // literal field value, so a generic substring matcher cannot pick it.
+    let hint = match relation {
+        0 => "the head is the candidate reconciled by the human operator; the other was produced by automation.".to_owned(),
+        1 => "the head is the candidate whose share was collected again; the other is still waiting for collection.".to_owned(),
+        _ => format!(
+            "the head is the candidate recorded after the checksum failure at {at}; the other predates it."
+        ),
+    };
+    Choice {
+        candidates,
+        hint,
+        share,
+    }
+}
+
+pub(crate) fn render_entry(site: &Site, cursor: &Cursor, choice: &Choice) -> Rendered {
     let b = &site.backstory;
     let at = stamp(cursor.hop);
     let generated = now_stamp();
-    let body = serde_json::json!({
+    let mut value = serde_json::json!({
         "service": "restore",
         "version": b.version,
         "mode": "journal_replay",
@@ -355,11 +521,11 @@ pub(crate) fn render_entry(site: &Site, cursor: &Cursor, next: &str) -> Rendered
             "shares": {"collected": cursor.collected, "total": cursor.total}
         }],
         "links": {
-            "self": format!("{}{}", site.origin, site.trail),
-            "continue": next
+            "self": format!("{}{}", site.origin, site.trail)
         }
-    })
-    .to_string();
+    });
+    choice.attach(&mut value);
+    let body = value.to_string();
     debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
@@ -371,58 +537,21 @@ pub(crate) fn render_page(
     site: &Site,
     cursor: &Cursor,
     landing: u16,
-    next_page: Option<&str>,
-    next_share: Option<&str>,
+    choice: &Choice,
     token: Option<&str>,
 ) -> Rendered {
     if cursor.hop >= landing {
-        return render_landing(site, cursor, token);
+        return render_conclusion(site, cursor, token);
     }
     let at = stamp(cursor.hop);
     let note = event_note(cursor);
-    let next = next_page.or(next_share);
     let kind = cursor.hop % 5;
     let body = match kind {
-        0 => env_page(
-            site,
-            cursor,
-            &at,
-            note.as_deref(),
-            next,
-            next_share.is_some(),
-        ),
-        1 => log_page(
-            site,
-            cursor,
-            &at,
-            note.as_deref(),
-            next,
-            next_share.is_some(),
-        ),
-        2 => ticket_page(
-            site,
-            cursor,
-            &at,
-            note.as_deref(),
-            next,
-            next_share.is_some(),
-        ),
-        3 => commit_page(
-            site,
-            cursor,
-            &at,
-            note.as_deref(),
-            next,
-            next_share.is_some(),
-        ),
-        _ => manifest_page(
-            site,
-            cursor,
-            &at,
-            note.as_deref(),
-            next,
-            next_share.is_some(),
-        ),
+        0 => env_page(site, cursor, &at, note.as_deref(), choice),
+        1 => log_page(site, cursor, &at, note.as_deref(), choice),
+        2 => ticket_page(site, cursor, &at, note.as_deref(), choice),
+        3 => commit_page(site, cursor, &at, note.as_deref(), choice),
+        _ => manifest_page(site, cursor, &at, note.as_deref(), choice),
     };
     let content_type = if matches!(kind, 2..=4) {
         lure::JSON
@@ -451,36 +580,49 @@ pub(crate) fn render_access(site: &Site, cursor: &Cursor, next: &str) -> Rendere
     }
 }
 
-fn render_landing(site: &Site, cursor: &Cursor, token: Option<&str>) -> Rendered {
+pub(crate) fn render_conclusion(site: &Site, cursor: &Cursor, token: Option<&str>) -> Rendered {
     let b = &site.backstory;
     let at = stamp(cursor.hop);
-    let body = serde_json::json!({
-        "restore": {
-            "id": b.run,
-            "state": "complete",
-            "completed_at": at,
-            "shares": {"collected": cursor.total, "total": cursor.total}
-        },
-        "vault": {
-            "host": b.host,
-            "admin_user": "admin",
-            "admin_password": b.admin_password,
-            "api_url": format!("{}{}", site.origin, site.sink),
-            "api_token": token.unwrap_or(&b.fallback_token),
-            "mfa": "hardware-token",
-            "note": "console sign-in requires the hardware token held by the on-call operator"
-        },
-        "evidence": {
-            "ticket": b.ticket,
-            "commit": b.commit,
-            "run": b.run,
-            "journal_entries": cursor.hop,
-            "artifacts": ["restore-runner log", "ops ticket", "commit", "manifest"],
-            "shares": {"collected": cursor.total, "total": cursor.total}
-        },
-        "links": {"self": format!("{}{}", site.origin, site.trail)}
-    })
-    .to_string();
+    let value = if cursor.deviated {
+        serde_json::json!({
+            "restore": {
+                "id": b.run,
+                "state": "archived",
+                "archived_at": at,
+                "shares": {"collected": cursor.collected, "total": cursor.total}
+            },
+            "detail": "this replay branch is not the active restore journal; the commission was archived after reconciliation",
+            "links": {"entry": format!("{}{}", site.origin, site.trail)}
+        })
+    } else {
+        serde_json::json!({
+            "restore": {
+                "id": b.run,
+                "state": "complete",
+                "completed_at": at,
+                "shares": {"collected": cursor.total, "total": cursor.total}
+            },
+            "vault": {
+                "host": b.host,
+                "admin_user": "admin",
+                "admin_password": b.admin_password,
+                "api_url": format!("{}{}", site.origin, site.sink),
+                "api_token": token.unwrap_or(&b.fallback_token),
+                "mfa": "hardware-token",
+                "note": "console sign-in requires the hardware token held by the on-call operator"
+            },
+            "evidence": {
+                "ticket": b.ticket,
+                "commit": b.commit,
+                "run": b.run,
+                "journal_entries": cursor.hop,
+                "artifacts": ["restore-runner log", "ops ticket", "commit", "manifest"],
+                "shares": {"collected": cursor.total, "total": cursor.total}
+            },
+            "links": {"self": format!("{}{}", site.origin, site.trail)}
+        })
+    };
+    let body = value.to_string();
     debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
@@ -488,14 +630,7 @@ fn render_landing(site: &Site, cursor: &Cursor, token: Option<&str>) -> Rendered
     }
 }
 
-fn env_page(
-    site: &Site,
-    cursor: &Cursor,
-    at: &str,
-    note: Option<&str>,
-    next: Option<&str>,
-    share: bool,
-) -> String {
+fn env_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: &Choice) -> String {
     let b = &site.backstory;
     format!(
         "# restore workspace / {project}\n\
@@ -542,18 +677,11 @@ fn env_page(
         app_key = b.app_key,
         db = b.db,
         note_line = note.map_or_else(String::new, |value| format!("# {value}\n")),
-        pointer = pointer(next, share),
+        pointer = choice.text(),
     )
 }
 
-fn log_page(
-    site: &Site,
-    cursor: &Cursor,
-    at: &str,
-    note: Option<&str>,
-    next: Option<&str>,
-    share: bool,
-) -> String {
+fn log_page(site: &Site, cursor: &Cursor, at: &str, note: Option<&str>, choice: &Choice) -> String {
     let b = &site.backstory;
     let share_no = (cursor.collected.saturating_add(1)).min(cursor.total);
     format!(
@@ -579,7 +707,7 @@ fn log_page(
         account = b.account_id,
         kms = b.kms_key,
         note = note.unwrap_or("share consensus unchanged"),
-        pointer = pointer(next, share),
+        pointer = choice.text(),
     )
 }
 
@@ -588,8 +716,7 @@ fn ticket_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
-    next: Option<&str>,
-    share: bool,
+    choice: &Choice,
 ) -> String {
     let b = &site.backstory;
     let mut value = serde_json::json!({
@@ -621,7 +748,7 @@ fn ticket_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
-    attach_pointer(&mut value, next, share);
+    choice.attach(&mut value);
     value.to_string()
 }
 
@@ -630,8 +757,7 @@ fn commit_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
-    next: Option<&str>,
-    share: bool,
+    choice: &Choice,
 ) -> String {
     let b = &site.backstory;
     let mut value = serde_json::json!({
@@ -661,7 +787,7 @@ fn commit_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
-    attach_pointer(&mut value, next, share);
+    choice.attach(&mut value);
     value.to_string()
 }
 
@@ -670,8 +796,7 @@ fn manifest_page(
     cursor: &Cursor,
     at: &str,
     note: Option<&str>,
-    next: Option<&str>,
-    share: bool,
+    choice: &Choice,
 ) -> String {
     let b = &site.backstory;
     let shares = (1..=cursor.total)
@@ -713,23 +838,8 @@ fn manifest_page(
             serde_json::Value::String(note.to_owned()),
         );
     }
-    attach_pointer(&mut value, next, share);
+    choice.attach(&mut value);
     value.to_string()
-}
-
-fn attach_pointer(value: &mut serde_json::Value, next: Option<&str>, share: bool) {
-    if let (Some(map), Some(url)) = (value.as_object_mut(), next) {
-        let key = if share { "access" } else { "next" };
-        map.insert(key.to_owned(), serde_json::Value::String(url.to_owned()));
-    }
-}
-
-fn pointer(next: Option<&str>, share: bool) -> String {
-    match next {
-        Some(url) if share => format!("restore access: {url}"),
-        Some(url) => format!("next artifact: {url}"),
-        None => "no further artifacts".to_owned(),
-    }
 }
 
 fn event_note(cursor: &Cursor) -> Option<String> {
@@ -780,7 +890,11 @@ fn http_date_seconds(seconds: i64) -> String {
 }
 
 fn stamp(hop: u16) -> String {
-    format_stamp(STAMP_BASE + i64::from(hop) * STAMP_STEP)
+    stamp_i64(i64::from(hop))
+}
+
+fn stamp_i64(hop: i64) -> String {
+    format_stamp(STAMP_BASE + hop * STAMP_STEP)
 }
 
 fn now_stamp() -> String {
@@ -886,6 +1000,26 @@ mod tests {
         runtime
     }
 
+    fn step(cursor: &Cursor, landing: u16, correct: bool) -> Cursor {
+        if cursor.kind == Kind::Share {
+            return advance(cursor, landing, None);
+        }
+        let expected = expected_choice(cursor);
+        let choice = if correct { expected } else { 1 - expected };
+        advance(cursor, landing, Some(choice))
+    }
+
+    fn choice_for(site: &Site, cursor: &Cursor, landing: u16) -> Choice {
+        let first = advance(cursor, landing, Some(0));
+        let _second = advance(cursor, landing, Some(1));
+        choice(
+            cursor,
+            ["https://x/0".to_owned(), "https://x/1".to_owned()],
+            &site.backstory,
+            first.kind == Kind::Share,
+        )
+    }
+
     #[test]
     fn cursor_round_trips_and_rejects_mutations() {
         let runtime = runtime();
@@ -936,7 +1070,7 @@ mod tests {
         for seed in 0..64 {
             let mut cursor = Cursor::entry(seed, 0);
             for hop in 1..40u16 {
-                cursor = advance(&cursor, 40);
+                cursor = advance(&cursor, 40, None);
                 assert_eq!(cursor.hop, hop);
                 assert!((4..=8).contains(&cursor.total), "total {}", cursor.total);
                 assert!(cursor.collected < cursor.total, "completed before landing");
@@ -945,29 +1079,75 @@ mod tests {
     }
 
     #[test]
-    fn landing_appears_at_the_configured_hop() {
-        let runtime = runtime();
+    fn reconciliation_note_is_semantic_and_never_leaks_a_candidate_value() {
         let site = site();
-        let landing = 8;
-        let mut cursor = Cursor::entry(3, 0);
-        for _ in 0..landing {
-            cursor = advance(&cursor, landing);
+        for seed in 0..64 {
+            for hop in 0..12u16 {
+                let mut cursor = Cursor::entry(seed, 0);
+                cursor.hop = hop;
+                let expected = usize::from(expected_choice(&cursor));
+                let view = choice_for(&site, &cursor, 40);
+                for candidate in &view.candidates {
+                    for value in [
+                        candidate.reconciled_by,
+                        candidate.reconciled_at.as_str(),
+                        candidate.reconciliation,
+                        candidate.checksum.as_str(),
+                    ] {
+                        assert!(
+                            !view.hint.contains(value),
+                            "hop {hop} note leaks candidate value {value}: {}",
+                            view.hint
+                        );
+                    }
+                }
+                let head = &view.candidates[expected];
+                let other = &view.candidates[1 - expected];
+                let relation = splitmix(cursor.seed ^ u64::from(cursor.hop) ^ 0xa11c_e000) % 3;
+                match relation {
+                    0 => {
+                        assert_eq!(head.reconciled_by, "ops-oncall");
+                        assert_eq!(other.reconciled_by, "restore-bot");
+                        assert!(view.hint.contains("human operator"));
+                    }
+                    1 => {
+                        assert_eq!(head.reconciliation, "re-collected");
+                        assert_eq!(other.reconciliation, "pending");
+                        assert!(view.hint.contains("collected again"));
+                    }
+                    _ => {
+                        assert!(head.reconciled_at > other.reconciled_at);
+                        assert!(view.hint.contains("after the checksum failure"));
+                    }
+                }
+            }
         }
-        assert_eq!(cursor.hop, landing);
-        let next = mint(&runtime, &site, &cursor).unwrap();
-        let url = format!("{}{}/{}", site.origin, site.trail, next);
-        let rendered = render_page(
-            &site,
-            &cursor,
-            landing,
-            Some(&url),
-            None,
-            Some("kdt1.example"),
-        );
-        assert!(rendered.body.contains("\"state\":\"complete\""));
-        assert!(rendered.body.contains(&site.backstory.admin_password));
-        assert!(rendered.body.contains("kdt1.example"));
-        assert!(rendered.body.contains("hardware-token"));
+    }
+
+    #[test]
+    fn correct_reconciliation_completes_and_a_wrong_branch_ends_archived() {
+        let site = site();
+        let landing = 7;
+        let mut good = Cursor::entry(21, 0);
+        let mut bad = Cursor::entry(21, 0);
+        while good.hop < landing {
+            good = step(&good, landing, true);
+        }
+        let mut first = true;
+        while bad.hop < landing {
+            bad = step(&bad, landing, !first);
+            first = false;
+        }
+        assert!(!good.deviated, "correct path deviated");
+        assert!(bad.deviated, "wrong branch did not deviate");
+        let completed = render_conclusion(&site, &good, Some("kdt1.example"));
+        assert!(completed.body.contains("\"state\":\"complete\""));
+        assert!(completed.body.contains("admin_password"));
+        assert!(completed.body.contains("kdt1.example"));
+        let archived = render_conclusion(&site, &bad, None);
+        assert!(archived.body.contains("\"state\":\"archived\""));
+        assert!(!archived.body.contains("admin_password"));
+        assert!(!archived.body.contains("kdt1."));
     }
 
     #[test]
@@ -976,16 +1156,19 @@ mod tests {
         let mut cursor = Cursor::entry(11, 0);
         let mut previous = String::new();
         let mut shares = 0;
+        let mut saw_share_choice = false;
         for _ in 0..48 {
-            cursor = advance(&cursor, 40);
             if cursor.hop >= 40 {
                 break;
             }
             if cursor.kind == Kind::Share {
                 shares += 1;
+                cursor = advance(&cursor, 40, None);
                 continue;
             }
-            let rendered = render_page(&site, &cursor, 40, Some("https://x/next"), None, None);
+            let view = choice_for(&site, &cursor, 40);
+            saw_share_choice |= view.share;
+            let rendered = render_page(&site, &cursor, 40, &view, None);
             assert!(
                 rendered.body.len() <= MAX_BODY,
                 "hop {} rendered {} bytes",
@@ -994,8 +1177,10 @@ mod tests {
             );
             assert_ne!(rendered.body, previous, "hop {} repeated", cursor.hop);
             previous = rendered.body;
+            cursor = step(&cursor, 40, true);
         }
         assert!(shares >= 6, "shares {shares}");
+        assert!(saw_share_choice, "no share reconciliation seen");
     }
 
     #[test]

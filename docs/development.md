@@ -2665,9 +2665,17 @@ forge progress, or replay another site's hop. Cursors expire after two hours
 and die on restart. The server keeps no trail state.
 
 Hops rotate through five artifact shapes (restore env, runner log, ticket,
-commit, manifest) and always end with the next link. The ledger never completes
-before the landing hop: the denominator can grow as new shares are discovered,
-a share can be invalidated, and the final share stays pending. At
+commit, manifest) and end with two reconciliation candidates. Each candidate
+lists an owner, a reconciliation time, a state, and a checksum, and a
+natural-language note names the attribute that identifies the head. The wrong
+choice is silent until the landing hop, where that branch returns an archived
+entry without a credential; the deviation survives every later hop. This makes
+blind crawling explore `2^landing` branches while a reader can continue
+directly. Every sixth hop the two candidates are share links instead.
+
+The ledger never completes before the landing hop: the denominator can grow as
+new shares are discovered, a share can be invalidated, and the final share
+stays pending. At
 `trail.landing` the site serves the conclusion document, naming a fictional
 vault, an administrator password, and a freshly minted `kdt1` credential, and
 states that console access needs a hardware token. The conclusion is reachable

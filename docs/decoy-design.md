@@ -1063,10 +1063,11 @@ per-request state.
 | --- | --- |
 | Shape | One entry document, signed page hops, and signed share links under `<sink-parent>/restore` |
 | State | None beyond the existing quotas; every cursor carries its own hop, ledger, seed, and issue time |
-| Cursor | 70 lowercase hex characters: 19-byte payload padded with a tag-derived key stream, then a 16-byte HMAC tag |
+| Cursor | 72 lowercase hex characters: 20-byte payload padded with a tag-derived key stream, then a 16-byte HMAC tag |
 | Binding | The HMAC covers the site identity; a cursor from another site or process fails |
 | Lifetime | Two hours of the process monotonic clock; a restart invalidates every cursor |
 | Sequence | Five rotating artifact shapes; the ledger stays incomplete until the landing hop |
+| Gate | Two reconciliation candidates per hop; a natural-language note names the head, and a wrong branch ends archived |
 | Conclusion | At `trail.landing`: fictional vault, administrator password, freshly minted `kdt1`, hardware-token gate |
 | Discovery | `robots.txt`, API docs, deployment notes, and the storage export advertise the prefix |
 | Entry cursor | Stable within a clock hour, so a re-fetch returns the same continuation while the index body stays live |
@@ -1076,11 +1077,15 @@ per-request state.
 
 ### 17.2 Cursor protocol
 
-The payload is 19 bytes:
+The payload is 20 bytes:
 
 ```text
-version(1) kind(1) hop(2) collected(1) total(1) event(1) seed(8) iat(4)
+version(1) kind(1) hop(2) collected(1) total(1) event(1) flags(1) seed(8) iat(4)
 ```
+
+`flags` holds the branch taken at the previous reconciliation (bit 0) and the
+deviation bit (bit 1). A cursor with the deviation bit set still renders
+plausible entries, but its conclusion is archived rather than complete.
 
 `kind` is `0` for a page and `1` for a share link. `event` is `0` for none,
 `1` for a discovered share, `2` for an invalidated share, and `3` for the
@@ -1123,11 +1128,20 @@ reports the ledger complete.
 
 ### 17.4 Routing and discovery
 
-`GET`/`HEAD` on the exact prefix returns the entry document with the first
-cursor. A page cursor is rendered as one artifact and ends with the next link;
-every sixth hop is a share link instead. The share route returns `200` with the
-next page cursor. A page cursor presented at the access route, or any malformed
-or expired cursor, is rejected locally (`403` and `404` respectively) and never
+`GET`/`HEAD` on the exact prefix returns the entry document. Every page and the
+entry end with a journal block listing two candidate continuations, each with a
+reconciliation owner, a reconciliation time, a state, and a checksum. The
+`reconciliation` note names the attribute of the head candidate. The server
+chooses the head from the cursor seed and builds both candidates so that the
+named attribute is present only on the head; a reader can continue directly
+while a blind crawler must explore both subtrees. A wrong choice sets the
+deviation bit, which survives every later hop and turns the conclusion into an
+archived entry without a credential.
+
+Every sixth hop the two candidates are share links instead of page entries; the
+share route returns `200` with the next page cursor and does not make a new
+choice. A page cursor presented at the access route, or any malformed or
+expired cursor, is rejected locally (`403` and `404` respectively) and never
 forwarded. `config` rejects a trail prefix that collides with the sink, a trap,
 or a derived route.
 
@@ -1149,6 +1163,9 @@ ban, or continuity score is added.
 Unit tests cover cursor round-trip and every-byte mutation, cross-site and
 expiry rejection, ledger bounds and pre-landing incompleteness, landing at the
 configured hop, distinct and bounded bodies, and path classification. The proxy
-integration test walks entry, five artifact shapes, one share link, and the
-landing; it asserts distinct bodies, the hardware-token conclusion, `403` for a
-forged share, `404` for a malformed cursor, and zero upstream receipts.
+integration test explores the whole reconciliation tree with a seven-hop
+landing: it asserts exactly one branch reaches the complete conclusion, the
+other sixty-three end archived, a share grants exactly one next entry, a
+re-fetch returns byte-identical content with the same validator, and no request
+reaches the upstream. A forged share returns `403` and a malformed cursor
+`404`.

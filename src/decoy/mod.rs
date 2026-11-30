@@ -529,8 +529,9 @@ pub(crate) fn dispatch(
     Some(result)
 }
 
-/// Serve one restore-trail hop. Cursors are self-contained, so the only state
-/// touched is the existing issuance and log quotas.
+/// Serve one restore-trail hop. Every page offers two reconciliation
+/// candidates; the note names the branch that continues the active journal, so
+/// a blind crawler has to explore both subtrees while a reader can choose.
 #[allow(clippy::too_many_arguments)]
 fn trail_response(
     matched: trail::Matched<'_>,
@@ -564,18 +565,35 @@ fn trail_response(
             None,
         )
     };
-    let mint = |cursor: &trail::Cursor| trail::mint(&policy.runtime, site, cursor);
+    let url_for = |cursor: &trail::Cursor| -> Option<String> {
+        let encoded = trail::mint(&policy.runtime, site, cursor)?;
+        Some(if cursor.kind == trail::Kind::Share {
+            format!("{base}access/{encoded}")
+        } else {
+            format!("{base}{encoded}")
+        })
+    };
+    let reconcile = |cursor: &trail::Cursor| -> Option<trail::Choice> {
+        let first = trail::advance(cursor, policy.trail.landing, Some(0));
+        let second = trail::advance(cursor, policy.trail.landing, Some(1));
+        let urls = [url_for(&first)?, url_for(&second)?];
+        Some(trail::choice(
+            cursor,
+            urls,
+            &site.backstory,
+            first.kind == trail::Kind::Share,
+        ))
+    };
     match matched {
         trail::Matched::Entry => {
             let cursor = trail::entry_cursor(&policy.runtime, site, now);
-            let next = trail::advance(&cursor, policy.trail.landing);
-            let Some(encoded) = mint(&next) else {
+            let Some(choice) = reconcile(&cursor) else {
                 return unavailable();
             };
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "entry", site, source, &cursor, policy);
-            let rendered = trail::render_entry(site, &cursor, &format!("{base}{encoded}"));
+            let rendered = trail::render_entry(site, &cursor, &choice);
             let etag = trail::etag(&rendered.body);
             response::response_validated(
                 StatusCode::OK,
@@ -592,15 +610,19 @@ fn trail_response(
                 _ => return not_found(),
             };
             if cursor.hop >= policy.trail.landing {
-                let token = match issue_token(policy, site, source, protection, config, head) {
-                    Ok(token) => Some(token),
-                    Err(Issue::Limited(reason)) => {
-                        bump(&metrics.decoys.limited[reason]);
-                        None
-                    }
-                    Err(Issue::Entropy) => {
-                        bump(&metrics.decoys.errors);
-                        None
+                let token = if cursor.deviated {
+                    None
+                } else {
+                    match issue_token(policy, site, source, protection, config, head) {
+                        Ok(token) => Some(token),
+                        Err(Issue::Limited(reason)) => {
+                            bump(&metrics.decoys.limited[reason]);
+                            None
+                        }
+                        Err(Issue::Entropy) => {
+                            bump(&metrics.decoys.errors);
+                            None
+                        }
                     }
                 };
                 if let Some(token) = token.as_deref()
@@ -621,15 +643,19 @@ fn trail_response(
                 }
                 bump(&metrics.decoys.trail[2]);
                 bump(&metrics.decoys.responses[0]);
-                log_trail(metrics, "landing", site, source, &cursor, policy);
-                let rendered = trail::render_page(
+                log_trail(
+                    metrics,
+                    if cursor.deviated {
+                        "archived"
+                    } else {
+                        "landing"
+                    },
                     site,
+                    source,
                     &cursor,
-                    policy.trail.landing,
-                    None,
-                    None,
-                    token.as_deref(),
+                    policy,
                 );
+                let rendered = trail::render_conclusion(site, &cursor, token.as_deref());
                 return response::response(
                     StatusCode::OK,
                     rendered.body,
@@ -638,31 +664,13 @@ fn trail_response(
                     None,
                 );
             }
-            let next = trail::advance(&cursor, policy.trail.landing);
-            let Some(encoded) = mint(&next) else {
+            let Some(choice) = reconcile(&cursor) else {
                 return unavailable();
-            };
-            let url = if next.kind == trail::Kind::Share {
-                format!("{base}access/{encoded}")
-            } else {
-                format!("{base}{encoded}")
-            };
-            let (next_page, next_share) = if next.kind == trail::Kind::Share {
-                (None, Some(url.as_str()))
-            } else {
-                (Some(url.as_str()), None)
             };
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "page", site, source, &cursor, policy);
-            let rendered = trail::render_page(
-                site,
-                &cursor,
-                policy.trail.landing,
-                next_page,
-                next_share,
-                None,
-            );
+            let rendered = trail::render_page(site, &cursor, policy.trail.landing, &choice, None);
             let etag = trail::etag(&rendered.body);
             response::response_validated(
                 StatusCode::OK,
@@ -687,14 +695,14 @@ fn trail_response(
                     );
                 }
             };
-            let next = trail::advance(&cursor, policy.trail.landing);
-            let Some(encoded) = mint(&next) else {
+            let next = trail::advance(&cursor, policy.trail.landing, None);
+            let Some(url) = url_for(&next) else {
                 return unavailable();
             };
             bump(&metrics.decoys.trail[1]);
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "access", site, source, &cursor, policy);
-            let rendered = trail::render_access(site, &cursor, &format!("{base}{encoded}"));
+            let rendered = trail::render_access(site, &cursor, &url);
             let etag = trail::etag(&rendered.body);
             response::response_validated(
                 StatusCode::OK,

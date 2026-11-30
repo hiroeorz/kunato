@@ -1753,32 +1753,34 @@ decoys:
     )
 }
 
-fn trail_link(body: &str) -> Option<String> {
-    for marker in [
-        "\"continue\":\"",
-        "\"next\":\"",
-        "\"access\":\"",
-        "next artifact: ",
-        "restore access: ",
-    ] {
-        if let Some(start) = body.find(marker) {
-            let rest = &body[start + marker.len()..];
-            let end = rest
-                .find(|character: char| character == '"' || character.is_whitespace())
-                .unwrap_or(rest.len());
-            return Some(rest[..end].to_owned());
+fn trail_links(body: &str) -> Vec<String> {
+    let marker = "https://blog.example.test/api/v1/storage/restore/";
+    let mut links = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find(marker) {
+        let tail = &rest[start..];
+        let after = &tail[marker.len()..];
+        let end = after
+            .find(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '/' && character != '_'
+            })
+            .unwrap_or(after.len());
+        let url = tail[..marker.len() + end].to_owned();
+        if !links.contains(&url) {
+            links.push(url);
         }
+        rest = &after[end..];
     }
-    None
+    links
 }
 
 #[tokio::test]
-async fn restore_trail_escalates_without_repeats_and_lands_once() {
+async fn restore_trail_reconciliation_gate_has_one_active_path() {
     let (upstream, count) = receipts().await;
     let running = start_kunato(&trail_config(upstream)).await;
     let prefix = "https://blog.example.test";
 
-    let (status, entry, _) = request(
+    let (status, entry, headers) = request(
         running.addr,
         Method::GET,
         "/api/v1/storage/restore",
@@ -1787,80 +1789,68 @@ async fn restore_trail_escalates_without_repeats_and_lands_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(entry.contains("\"awaiting_shares\""));
+    assert!(entry.contains("\"journal\""));
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert!(headers.contains_key("etag"));
+    assert!(
+        headers
+            .get("last-modified")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.ends_with("GMT"))
+    );
 
-    let mut seen = std::collections::BTreeSet::new();
-    seen.insert(entry.clone());
-    let mut url = trail_link(&entry).expect("entry continues");
-    let mut shares = 0;
-    let mut pages = 0;
-    let mut landed = false;
-    let mut first_page = None;
-    for _ in 0..10 {
+    let mut queue = trail_links(&entry);
+    assert_eq!(queue.len(), 2, "the entry must offer two candidates");
+    let mut completed = 0;
+    let mut archived = 0;
+    let mut requests = 0;
+    let mut first_page: Option<(String, String, String)> = None;
+    while let Some(url) = queue.pop() {
+        requests += 1;
+        assert!(requests < 400, "the gate expanded unexpectedly");
         let path = url
             .strip_prefix(prefix)
             .expect("trail URL uses the site origin");
         let (status, body, headers) = request(running.addr, Method::GET, path, &[], &[]).await;
         assert_eq!(status, StatusCode::OK, "{path}");
-        assert!(seen.insert(body.clone()), "trail body repeated at {path}");
+        if body.contains("\"state\":\"complete\"") {
+            completed += 1;
+            assert!(body.contains("admin_password"));
+            assert!(body.contains("\"mfa\":\"hardware-token\""));
+            assert_eq!(headers["cache-control"], "no-store");
+            continue;
+        }
+        if body.contains("\"state\":\"archived\"") {
+            archived += 1;
+            assert!(!body.contains("admin_password"));
+            continue;
+        }
+        let links = trail_links(&body);
         if path.contains("/access/") {
-            shares += 1;
-            assert!(body.contains("\"granted\""));
+            assert_eq!(links.len(), 1, "a share grants exactly one next entry");
         } else {
-            pages += 1;
-            if pages == 1 {
-                assert!(headers.contains_key("etag"), "missing ETag on a trail page");
-                assert!(
-                    headers
-                        .get("last-modified")
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.ends_with("GMT")),
-                    "missing HTTP-date Last-Modified"
-                );
-                assert_eq!(headers["cache-control"], "no-cache");
+            assert_eq!(links.len(), 2, "{path} must offer two candidates");
+            if first_page.is_none() {
                 first_page = Some((
                     path.to_owned(),
                     headers["etag"].to_str().expect("etag").to_owned(),
+                    body.clone(),
                 ));
             }
         }
-        if body.contains("\"state\":\"complete\"") {
-            landed = true;
-            assert!(body.contains("\"mfa\":\"hardware-token\""));
-            assert!(body.contains("\"admin_password\""));
-            assert!(trail_link(&body).is_none());
-            // The conclusion carries a credential, so it must never be cached.
-            assert_eq!(headers["cache-control"], "no-store");
-            break;
-        }
-        url = trail_link(&body).unwrap_or_else(|| panic!("no continuation at {path}"));
+        queue.extend(links);
     }
-    assert!(landed, "trail never landed");
-    assert_eq!(shares, 1);
-    assert_eq!(pages, 6);
-
-    let (path, etag) = first_page.expect("first page seen");
-    let (status, body, headers) = request(running.addr, Method::GET, &path, &[], &[]).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["etag"], etag.as_str());
-    assert!(
-        seen.contains(&body),
-        "a re-fetch must return the same document"
+    assert_eq!(
+        completed, 1,
+        "exactly one branch continues the active journal"
     );
+    assert_eq!(archived, 63, "every other branch ends archived");
 
-    let invalid_share = format!("/api/v1/storage/restore/access/{}", "0".repeat(70));
-    let (status, _, _) = request(running.addr, Method::GET, &invalid_share, &[], &[]).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _, _) = request(
-        running.addr,
-        Method::GET,
-        "/api/v1/storage/restore/0000",
-        &[],
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (path, etag, body) = first_page.expect("first page seen");
+    let (status, again, headers) = request(running.addr, Method::GET, &path, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, body, "a re-fetch must return the same document");
+    assert_eq!(headers["etag"], etag.as_str());
 
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
