@@ -164,10 +164,15 @@ impl Runtime {
             .mint(site, self.elapsed(), ttl)
     }
 
-    pub(super) fn mint_jwt(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
+    pub(super) fn mint_jwt(
+        &self,
+        site: [u8; 16],
+        ttl: u64,
+        issuer: &str,
+    ) -> Result<String, &'static str> {
         self.key()
             .ok_or("signing key unavailable")?
-            .mint_jwt(site, token::unix_now(), ttl)
+            .mint_jwt(site, token::unix_now(), ttl, issuer)
     }
 
     pub(super) fn verify_jwt(&self, raw: &[u8], site: [u8; 16]) -> Result<u64, Invalid> {

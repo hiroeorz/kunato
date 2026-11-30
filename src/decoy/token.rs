@@ -89,12 +89,18 @@ impl Key {
 
     /// Mint an HS256 JWT that looks native to bearer-token tooling. The
     /// signature uses the same process key as `kdt1`; `aud` binds the site.
-    pub fn mint_jwt(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
+    pub fn mint_jwt(
+        &self,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+        issuer: &str,
+    ) -> Result<String, &'static str> {
         let mut nonce = [0; 16];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| "jwt nonce entropy unavailable")?;
-        self.mint_jwt_with_nonce(site, now, ttl, nonce)
+        self.mint_jwt_with_nonce(site, now, ttl, issuer, nonce)
     }
 
     fn mint_jwt_with_nonce(
@@ -102,12 +108,13 @@ impl Key {
         site: [u8; 16],
         now: u64,
         ttl: u64,
+        issuer: &str,
         nonce: [u8; 16],
     ) -> Result<String, &'static str> {
         let exp = now.checked_add(ttl).ok_or("jwt time overflow")?;
         let header = b64(JWT_HEADER);
         let payload = serde_json::json!({
-            "iss": "kunato",
+            "iss": issuer,
             "sub": "internal-api",
             "aud": hex(&site),
             "iat": now,
@@ -376,9 +383,16 @@ mod tests {
         let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]));
         let site = site_id("blog", "https://example.test");
         let raw = key
-            .mint_jwt_with_nonce(site, 1_000, 1_800, [3; 16])
+            .mint_jwt_with_nonce(site, 1_000, 1_800, "blog.internal", [3; 16])
             .unwrap();
         assert!(raw.len() <= JWT_MAX_BYTES);
+        let payload = raw.split('.').nth(1).expect("payload");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&b64_decode(payload).expect("base64")).expect("json");
+        assert_eq!(
+            claims.get("iss").and_then(|value| value.as_str()),
+            Some("blog.internal")
+        );
         assert_eq!(key.verify_jwt(raw.as_bytes(), site, 1_100), Ok(100));
         assert_eq!(
             key.verify_jwt(raw.as_bytes(), [0; 16], 1_100),

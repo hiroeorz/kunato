@@ -17,6 +17,7 @@ use super::{Runtime, lure};
 
 const DOMAIN: &[u8] = b"kunato/decoy/trail/v1\0";
 const PAD_DOMAIN: &[u8] = b"kunato/decoy/trail/pad/v1\0";
+const SEED_DOMAIN: &[u8] = b"kunato/decoy/trail/seed/v1\0";
 const VERSION: u8 = 1;
 const PAYLOAD: usize = 19;
 const TAG: usize = 16;
@@ -239,6 +240,28 @@ pub(crate) fn verify(
     Ok(cursor)
 }
 
+/// Entry cursor for the current hour. Re-fetching the entry within the hour
+/// returns the same continuation, so a live index does not rotate its own link
+/// on every read while the chain stays deterministic and stateless.
+pub(crate) fn entry_cursor(runtime: &Runtime, site: &Site, now: u32) -> Cursor {
+    let bucket = now / 3600;
+    let started = bucket.saturating_mul(3600);
+    let seed = runtime.key().map_or_else(
+        || new_seed(now),
+        |key| {
+            let mut message = Vec::with_capacity(SEED_DOMAIN.len() + site.id.len() + 4);
+            message.extend_from_slice(SEED_DOMAIN);
+            message.extend_from_slice(&site.id);
+            message.extend_from_slice(&bucket.to_be_bytes());
+            let tag = key.sign(&message);
+            let mut seed = [0; 8];
+            seed.copy_from_slice(&tag[..8]);
+            u64::from_be_bytes(seed)
+        },
+    );
+    Cursor::entry(seed, started)
+}
+
 pub(crate) fn new_seed(now: u32) -> u64 {
     let mut bytes = [0; 8];
     if SystemRandom::new().fill(&mut bytes).is_ok() {
@@ -450,7 +473,10 @@ fn render_landing(site: &Site, cursor: &Cursor, token: Option<&str>) -> Rendered
         "evidence": {
             "ticket": b.ticket,
             "commit": b.commit,
-            "run": b.run
+            "run": b.run,
+            "journal_entries": cursor.hop,
+            "artifacts": ["restore-runner log", "ops ticket", "commit", "manifest"],
+            "shares": {"collected": cursor.total, "total": cursor.total}
         },
         "links": {"self": format!("{}{}", site.origin, site.trail)}
     })
@@ -723,6 +749,36 @@ fn event_note(cursor: &Cursor) -> Option<String> {
     }
 }
 
+pub(crate) fn etag(raw: &str) -> String {
+    format!("\"{}\"", token::id(raw.as_bytes()))
+}
+
+pub(crate) fn http_date(hop: u16) -> String {
+    http_date_seconds(STAMP_BASE + i64::from(hop) * STAMP_STEP)
+}
+
+pub(crate) fn http_date_now() -> String {
+    http_date_seconds(i64::try_from(token::unix_now()).unwrap_or(i64::MAX))
+}
+
+fn http_date_seconds(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        weekdays[days.rem_euclid(7) as usize],
+        months[(month - 1) as usize],
+        remainder / 3600,
+        (remainder % 3600) / 60,
+        remainder % 60
+    )
+}
+
 fn stamp(hop: u16) -> String {
     format_stamp(STAMP_BASE + i64::from(hop) * STAMP_STEP)
 }
@@ -857,6 +913,22 @@ mod tests {
             ..site
         };
         assert_eq!(verify(&runtime, &other, &raw, 10), Err(Invalid::Mac));
+    }
+
+    #[test]
+    fn entry_cursor_is_stable_within_an_hour_and_changes_between_hours() {
+        let runtime = runtime();
+        let site = site();
+        let first = entry_cursor(&runtime, &site, 3_600);
+        let same = entry_cursor(&runtime, &site, 5_399);
+        let next = entry_cursor(&runtime, &site, 7_200);
+        assert_eq!(first, same);
+        assert_ne!(first, next);
+        let raw = mint(&runtime, &site, &first).unwrap();
+        assert_eq!(verify(&runtime, &site, &raw, 5_399), Ok(first));
+        assert_eq!(verify(&runtime, &site, &raw, 10_801), Err(Invalid::Expired));
+        assert_eq!(http_date(0), "Wed, 18 Nov 2026 00:00:00 GMT");
+        assert!(etag("abc").starts_with('"'));
     }
 
     #[test]

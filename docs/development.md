@@ -2469,8 +2469,11 @@ that is later returned in another request. The layer has four surfaces:
   unguessable beacon used to observe link-following.
 
 No owned request is forwarded, and ordinary pages are never modified. All
-responses are local and finalized with `no-store`, `noindex`, `nosniff`, and
-`no-referrer`. Fixed lures are bounded to 4 KiB; restore-trail pages are
+responses are local and finalized with `noindex`, `nosniff`, and `no-referrer`.
+Credential-bearing responses also set `no-store`. Restore-trail entry, page,
+and access documents carry no credential, so they use `Cache-Control: no-cache`
+with `ETag` and `Last-Modified`, while the conclusion document remains
+`no-store`. Fixed lures are bounded to 4 KiB; restore-trail documents are
 bounded to 8 KiB.
 
 ```yaml
@@ -2582,7 +2585,7 @@ would already be a 404, so a real application route is never shadowed by them.
 | `ssh` | `.ssh/config`, `id_rsa`, `id_ed25519`, `id_ecdsa` | confident | `ssh-config`, `ssh-key` |
 | `ci` | `.github/workflows/*.yml`, `.gitlab-ci.yml`, `Jenkinsfile` | confident | `ci-config` |
 | `history` | `.bash_history`, `.zsh_history`, `.mysql_history`, `.psql_history` | confident | `bash-history` |
-| `debug` | `phpinfo.php`, `server-status`, `debug.log`, `error.log` | ambiguous | `debug-page` |
+| `debug` | `phpinfo.php`, `server-info`, `server-status`, `debug.log`, `error.log` | ambiguous | `debug-page`, `server-status` |
 | `api-docs` | `openapi.json`, `swagger.json`, `openapi.yaml`, `.well-known/openid-configuration` | ambiguous | `openapi` |
 
 Configured literal `paths` are still available for one-off lures and take
@@ -2699,7 +2702,8 @@ Credentials are minted in two native forms. Every token-bearing lure carries
 the fixed `kdt1` value; dotenv and kubeconfig lures also carry an HS256 JWT in
 `INTERNAL_API_JWT` (or as the kubeconfig token). The JWT binds the site in
 `aud`, uses the same process key, and uses wall-clock `exp` so that standard
-tooling accepts it; a restart rotates the key and invalidates it like `kdt1`.
+tooling accepts it; `iss` names the site's fictional internal host. A restart
+rotates the key and invalidates it like `kdt1`.
 The sink, export, and passive scanner accept either form. The dotenv lure also
 sets a fake `internal_session` cookie carrying the `kdt1` value, so a cookie jar
 that follows the lure stays observable on later requests. Token-bearing paths

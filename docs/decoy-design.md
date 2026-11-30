@@ -267,7 +267,11 @@ Referrer-Policy: no-referrer
 
 It restores the template's text/plain or application/json Content-Type and
 removes ETag, Last-Modified, Age, Content-Encoding, range metadata, Set-Cookie,
-Location, Refresh, Link, Content-Location, and all Access-Control-* headers. It
+Location, Refresh, Link, Content-Location, and all Access-Control-* headers.
+The restore trail's entry, page, and access documents are the exception: they
+carry no credential, so they are finalized with `ETag`, `Last-Modified`, and
+`Cache-Control: no-cache`. The conclusion document carries a credential and
+stays `no-store`. It
 also restores the fixed Bearer challenge on 401 responses. Content-Length/body framing remains
 the transport's responsibility. A global response policy cannot weaken these
 properties. Decoy responses bypass response-phase rules and upstream response
@@ -1065,6 +1069,8 @@ per-request state.
 | Sequence | Five rotating artifact shapes; the ledger stays incomplete until the landing hop |
 | Conclusion | At `trail.landing`: fictional vault, administrator password, freshly minted `kdt1`, hardware-token gate |
 | Discovery | `robots.txt`, API docs, deployment notes, and the storage export advertise the prefix |
+| Entry cursor | Stable within a clock hour, so a re-fetch returns the same continuation while the index body stays live |
+| Validators | Entry, page, and access documents carry `ETag`/`Last-Modified` and `no-cache`; the conclusion stays `no-store` |
 | Bounds | 8 KiB per body, 4..120 landing hops, no delays, no storage, fixed log quota |
 | Defaults | `trail.enabled: false`; `kunato init` and the shipped example enable it with `landing: 40` |
 
@@ -1128,7 +1134,10 @@ or a derived route.
 ### 17.5 Bounds and observability
 
 The trail adds no allocation proportional to visits and no background work.
-Generation is O(body) with a fixed 8 KiB ceiling. The only new counters are
+Generation is O(body) with a fixed 8 KiB ceiling. Non-credential documents are
+deterministic for a cursor, so a re-fetch returns byte-identical content with a
+stable validator; the hourly entry bucket removes the "link rotates under a
+frozen document" mismatch. The only new counters are
 `kunato_decoy_trail_total{kind=entry|page|access|rejected}`. Each hop logs one
 `decoy trail hop` event within the existing log quota; a conclusion with a
 minted credential emits the ordinary `decoy credential issued` event, so

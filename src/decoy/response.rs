@@ -1,6 +1,8 @@
 use http::{
     Response, StatusCode,
-    header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue},
+    header::{
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, LAST_MODIFIED,
+    },
 };
 
 use crate::proxy::{ProxyBody, full_body};
@@ -11,6 +13,9 @@ struct Local {
     length: usize,
     www_authenticate: Option<&'static str>,
     set_cookie: Option<String>,
+    /// Non-credential documents carry validators and `no-cache` instead of
+    /// `no-store`, so they behave like ordinary cacheable resources.
+    validators: Option<(String, String)>,
 }
 
 /// Marks a response produced entirely by the decoy module. The ghost hook
@@ -25,7 +30,34 @@ pub(super) fn response(
     head: bool,
     www_authenticate: Option<&'static str>,
 ) -> Response<ProxyBody> {
-    build(status, body, content_type, head, www_authenticate, None)
+    build(
+        status,
+        body,
+        content_type,
+        head,
+        www_authenticate,
+        None,
+        None,
+    )
+}
+
+pub(super) fn response_validated(
+    status: StatusCode,
+    body: String,
+    content_type: &'static str,
+    head: bool,
+    etag: String,
+    last_modified: String,
+) -> Response<ProxyBody> {
+    build(
+        status,
+        body,
+        content_type,
+        head,
+        None,
+        None,
+        Some((etag, last_modified)),
+    )
 }
 
 pub(super) fn response_with_cookie(
@@ -35,7 +67,7 @@ pub(super) fn response_with_cookie(
     head: bool,
     cookie: String,
 ) -> Response<ProxyBody> {
-    build(status, body, content_type, head, None, Some(cookie))
+    build(status, body, content_type, head, None, Some(cookie), None)
 }
 
 fn build(
@@ -45,6 +77,7 @@ fn build(
     head: bool,
     www_authenticate: Option<&'static str>,
     set_cookie: Option<String>,
+    validators: Option<(String, String)>,
 ) -> Response<ProxyBody> {
     let length = body.len();
     let mut response = Response::new(full_body(if head { String::new() } else { body }));
@@ -54,6 +87,7 @@ fn build(
         length,
         www_authenticate,
         set_cookie,
+        validators,
     });
     response.extensions_mut().insert(LocalResponse);
     finalize(&mut response);
@@ -102,7 +136,6 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
         headers.insert("set-cookie", value);
     }
     for (name, value) in [
-        (CACHE_CONTROL.as_str(), "no-store"),
         ("x-robots-tag", "noindex, nofollow"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
@@ -112,6 +145,22 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
             http::header::HeaderName::from_static(name),
             HeaderValue::from_static(value),
         );
+    }
+    match &local.validators {
+        Some((etag, modified)) => {
+            for (name, value) in [
+                (CACHE_CONTROL.as_str(), "no-cache"),
+                (ETAG.as_str(), etag.as_str()),
+                (LAST_MODIFIED.as_str(), modified.as_str()),
+            ] {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    headers.insert(HeaderName::from_static(name), value);
+                }
+            }
+        }
+        None => {
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
     }
     if let Ok(length) = HeaderValue::from_str(&local.length.to_string()) {
         headers.insert(CONTENT_LENGTH, length);

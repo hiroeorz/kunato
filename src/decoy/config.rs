@@ -460,6 +460,7 @@ impl Policy {
                 webhook_url: &webhook_url,
                 beacon_url: &beacon_url,
                 trail: &compiled.trail,
+                at: "Wed, 18 Nov 2026 04:41:00 GMT",
                 path: "/sample",
                 token: Some(&token),
                 jwt: Some(&token),

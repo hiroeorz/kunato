@@ -77,7 +77,10 @@ fn cookie(token: &str, ttl: u64) -> String {
 }
 
 fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
-    match policy.runtime.mint_jwt(site.id, policy.token_ttl.as_secs()) {
+    match policy
+        .runtime
+        .mint_jwt(site.id, policy.token_ttl.as_secs(), &site.backstory.host)
+    {
         Ok(jwt) => Some(jwt),
         Err(_) => {
             bump(&metrics.decoys.errors);
@@ -564,7 +567,7 @@ fn trail_response(
     let mint = |cursor: &trail::Cursor| trail::mint(&policy.runtime, site, cursor);
     match matched {
         trail::Matched::Entry => {
-            let cursor = trail::Cursor::entry(trail::new_seed(now), now);
+            let cursor = trail::entry_cursor(&policy.runtime, site, now);
             let next = trail::advance(&cursor, policy.trail.landing);
             let Some(encoded) = mint(&next) else {
                 return unavailable();
@@ -573,12 +576,14 @@ fn trail_response(
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "entry", site, source, &cursor, policy);
             let rendered = trail::render_entry(site, &cursor, &format!("{base}{encoded}"));
-            response::response(
+            let etag = trail::etag(&rendered.body);
+            response::response_validated(
                 StatusCode::OK,
                 rendered.body,
                 rendered.content_type,
                 head,
-                None,
+                etag,
+                trail::http_date(0),
             )
         }
         trail::Matched::Page(raw) => {
@@ -658,12 +663,14 @@ fn trail_response(
                 next_share,
                 None,
             );
-            response::response(
+            let etag = trail::etag(&rendered.body);
+            response::response_validated(
                 StatusCode::OK,
                 rendered.body,
                 rendered.content_type,
                 head,
-                None,
+                etag,
+                trail::http_date(cursor.hop),
             )
         }
         trail::Matched::Share(raw) => {
@@ -688,12 +695,14 @@ fn trail_response(
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "access", site, source, &cursor, policy);
             let rendered = trail::render_access(site, &cursor, &format!("{base}{encoded}"));
-            response::response(
+            let etag = trail::etag(&rendered.body);
+            response::response_validated(
                 StatusCode::OK,
                 rendered.body,
                 rendered.content_type,
                 head,
-                None,
+                etag,
+                trail::http_date(cursor.hop),
             )
         }
         trail::Matched::Invalid => not_found(),
@@ -900,6 +909,7 @@ pub(crate) fn render(
     let export_url = site.export_url();
     let webhook_url = site.webhook_url();
     let beacon_url = site.beacon_url();
+    let at = trail::http_date_now();
     lure::render(
         template,
         &LureContext {
@@ -909,6 +919,7 @@ pub(crate) fn render(
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
             trail: &site.trail,
+            at: &at,
             path,
             token,
             jwt,

@@ -82,6 +82,8 @@ pub enum Template {
     BashHistory,
     #[serde(rename = "debug-page")]
     DebugPage,
+    #[serde(rename = "server-status")]
+    ServerStatus,
     #[serde(rename = "openapi")]
     OpenApi,
     #[serde(rename = "robots-txt")]
@@ -124,6 +126,7 @@ impl Template {
             Self::CiConfig => "ci-config",
             Self::BashHistory => "bash-history",
             Self::DebugPage => "debug-page",
+            Self::ServerStatus => "server-status",
             Self::OpenApi => "openapi",
             Self::RobotsTxt => "robots-txt",
             Self::SitemapXml => "sitemap-xml",
@@ -192,6 +195,8 @@ pub struct Backstory {
     pub kms_key: String,
     /// PHP release reported by the debug page, independent of the app version.
     pub php_version: String,
+    /// Apache release reported by the status page.
+    pub apache_version: String,
     /// Plausible opaque token used when issuance is unavailable; `changeme`
     /// is not a production value.
     pub fallback_token: String,
@@ -226,6 +231,7 @@ impl Backstory {
             app_key: derived(&id, "app-key", 32, BASE64),
             kms_key: uuid(&id, "kms-key"),
             php_version: format!("8.{}.{}", 2 + id[3] % 3, 10 + id[4] % 15),
+            apache_version: format!("2.4.{}", 40 + id[7] % 20),
             account_id: format!("{account:012}"),
             admin_password: derived(
                 &id,
@@ -290,6 +296,8 @@ pub struct LureContext<'a> {
     /// Literal restore-trail prefix. Empty when the trail is disabled. The
     /// path is advertised by discovery documents so a probe can find it.
     pub trail: &'a str,
+    /// Current HTTP date used by live-looking diagnostics.
+    pub at: &'a str,
     pub path: &'a str,
     pub token: Option<&'a str>,
     pub jwt: Option<&'a str>,
@@ -436,6 +444,29 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              # TODO rotate the internal token before Friday\n",
             b.project, token, api
         ),
+        Template::ServerStatus => {
+            let vhost = context
+                .origin
+                .strip_prefix("https://")
+                .unwrap_or(context.origin);
+            format!(
+                "Apache Server Status for {vhost}\n\n\
+             Server Version: Apache/{apache} (Ubuntu)\n\
+             Server MPM: event\n\
+             Server Built: 2026-08-14T09:12:31\n\n\
+             Current Time: {at}\n\
+             Server load: 0.08 0.11 0.09\n\
+             Total accesses: 1842 - Total Traffic: 12.4 MB\n\
+             CPU Usage: u2.41 s0.88 cu0 cs0 - .094% CPU load\n\
+             0.31 requests/sec - 2.1 kB/second - 6.9 kB/request\n\n\
+             Srv PID Acc M CPU SS Req Conn Child Slot Client VHost Request\n\
+             0-0 1841 0/12/203 . 0 12 0.0 0.02 0.21 203.0.113.7 {vhost} GET /api/v1/storage/restore\n\
+             1-0 1842 0/8/96 . 0 8 0.0 0.01 0.09 198.51.100.4 {vhost} GET /api/v1/storage/list\n",
+                vhost = vhost,
+                apache = b.apache_version,
+                at = context.at,
+            )
+        }
         Template::DebugPage => format!(
             "<!doctype html><html><head><title>phpinfo()</title></head><body>\
              <h1>PHP Version {}</h1><table><tr><td>DOCUMENT_ROOT</td><td>/var/www/{}</td></tr>\
@@ -688,10 +719,10 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
         });
     }
     if enabled(families, Family::Debug)
-        && (path == "/phpinfo.php"
+        && (path == "/server-status"
+            || path == "/phpinfo.php"
             || path == "/php_info.php"
             || path == "/phpversion.php"
-            || path == "/server-status"
             || path == "/server-info"
             || base.eq_ignore_ascii_case("debug.log")
             || base.eq_ignore_ascii_case("error.log")
@@ -699,7 +730,11 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
     {
         return Some(Classified {
             family: Family::Debug,
-            template: Template::DebugPage,
+            template: if path == "/server-status" {
+                Template::ServerStatus
+            } else {
+                Template::DebugPage
+            },
             confident: false,
         });
     }
@@ -841,6 +876,14 @@ mod tests {
             Some(Template::SqlDump)
         );
         assert_eq!(
+            classify("/server-status", &all).map(|lure| lure.template),
+            Some(Template::ServerStatus)
+        );
+        assert_eq!(
+            classify("/server-info", &all).map(|lure| lure.template),
+            Some(Template::DebugPage)
+        );
+        assert_eq!(
             classify("/backup.sql", &all).map(|lure| lure.confident),
             Some(false)
         );
@@ -884,6 +927,7 @@ mod tests {
             webhook_url: "https://blog.example.test/api/v1/storage/hook",
             beacon_url: "https://blog.example.test/uploads/tmp/0000000000000000",
             trail: "/api/v1/storage/restore",
+            at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: "/.env",
             token: Some(&token),
             jwt: None,
@@ -922,6 +966,7 @@ mod tests {
             webhook_url: &export_url,
             beacon_url: &beacon_url,
             trail: "/api/v1/storage/restore",
+            at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: &path,
             token: Some(&token),
             jwt: Some(&token),
@@ -945,6 +990,7 @@ mod tests {
             Template::CiConfig,
             Template::BashHistory,
             Template::DebugPage,
+            Template::ServerStatus,
             Template::OpenApi,
             Template::RobotsTxt,
             Template::SitemapXml,

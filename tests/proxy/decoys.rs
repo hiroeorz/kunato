@@ -1795,11 +1795,12 @@ async fn restore_trail_escalates_without_repeats_and_lands_once() {
     let mut shares = 0;
     let mut pages = 0;
     let mut landed = false;
+    let mut first_page = None;
     for _ in 0..10 {
         let path = url
             .strip_prefix(prefix)
             .expect("trail URL uses the site origin");
-        let (status, body, _) = request(running.addr, Method::GET, path, &[], &[]).await;
+        let (status, body, headers) = request(running.addr, Method::GET, path, &[], &[]).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(seen.insert(body.clone()), "trail body repeated at {path}");
         if path.contains("/access/") {
@@ -1807,12 +1808,29 @@ async fn restore_trail_escalates_without_repeats_and_lands_once() {
             assert!(body.contains("\"granted\""));
         } else {
             pages += 1;
+            if pages == 1 {
+                assert!(headers.contains_key("etag"), "missing ETag on a trail page");
+                assert!(
+                    headers
+                        .get("last-modified")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.ends_with("GMT")),
+                    "missing HTTP-date Last-Modified"
+                );
+                assert_eq!(headers["cache-control"], "no-cache");
+                first_page = Some((
+                    path.to_owned(),
+                    headers["etag"].to_str().expect("etag").to_owned(),
+                ));
+            }
         }
         if body.contains("\"state\":\"complete\"") {
             landed = true;
             assert!(body.contains("\"mfa\":\"hardware-token\""));
             assert!(body.contains("\"admin_password\""));
             assert!(trail_link(&body).is_none());
+            // The conclusion carries a credential, so it must never be cached.
+            assert_eq!(headers["cache-control"], "no-store");
             break;
         }
         url = trail_link(&body).unwrap_or_else(|| panic!("no continuation at {path}"));
@@ -1820,6 +1838,15 @@ async fn restore_trail_escalates_without_repeats_and_lands_once() {
     assert!(landed, "trail never landed");
     assert_eq!(shares, 1);
     assert_eq!(pages, 6);
+
+    let (path, etag) = first_page.expect("first page seen");
+    let (status, body, headers) = request(running.addr, Method::GET, &path, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["etag"], etag.as_str());
+    assert!(
+        seen.contains(&body),
+        "a re-fetch must return the same document"
+    );
 
     let invalid_share = format!("/api/v1/storage/restore/access/{}", "0".repeat(70));
     let (status, _, _) = request(running.addr, Method::GET, &invalid_share, &[], &[]).await;
