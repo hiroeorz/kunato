@@ -402,6 +402,40 @@ async fn a_paused_collector_reports_the_missing_minutes_as_a_source_gap() {
     collector.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
+async fn events_committed(collector: &mut Collector) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        collector.tick(true);
+        let health = collector.health();
+        if health.pending_events == 0 && health.unconfirmed_event_batches == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "{health:?}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn committed_event_positions_are_acknowledged_for_the_current_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = StorageConfig::new(temp.path().join("history"));
+    let mut collector = Collector::start(storage, fast_writer(), CollectorConfig::default())
+        .await
+        .unwrap();
+    assert!(collector.event_ack().is_none());
+    let history = Arc::new(Observations::new());
+    requests(&history, 3, true).await;
+    let packet = history.snapshot(0).unwrap();
+    assert!(packet.event_sequence > 0);
+    assert!(!packet.events.is_empty());
+    collector.receive(packet.clone()).await.unwrap();
+    events_committed(&mut collector).await;
+    let (generation, sequence) = collector.event_ack().expect("acknowledgement");
+    assert_eq!(generation, packet.source.generation);
+    assert_eq!(sequence, packet.event_sequence);
+    collector.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
 #[tokio::test]
 async fn event_replay_has_separate_progress_and_never_increments_request_totals() {
     let temp = tempfile::tempdir().unwrap();

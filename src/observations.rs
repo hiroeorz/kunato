@@ -465,6 +465,32 @@ impl Observations {
         self.event_with(|_, _| event);
     }
 
+    /// Drop the detail events the console has already committed to storage.
+    ///
+    /// `generation` scopes the position to this process, so an acknowledgement
+    /// from before a restart cannot purge events of the new generation. The
+    /// call is best-effort: a busy detail lock or an invalid position leaves
+    /// the ring unchanged, and the next snapshot re-exports the events.
+    pub fn ack_events(&self, generation: &str, sequence: u64) {
+        if generation != self.source.generation.as_str()
+            || sequence > self.event_sequence.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Ok(mut detail) = self.detail.try_lock() else {
+            return;
+        };
+        let mut freed = 0usize;
+        detail.events.retain(|event| {
+            if event.sequence > sequence {
+                return true;
+            }
+            freed = freed.saturating_add(serde_json::to_vec(event).map_or(0, |json| json.len()));
+            false
+        });
+        detail.bytes = detail.bytes.saturating_sub(freed);
+    }
+
     pub(crate) fn decoy_detail(&self, detail: DecoyDetail<'_>) {
         use crate::console::model::{DecoyEvidence, Disposition, EventKind};
         let (method, path) = CURRENT
@@ -2112,6 +2138,89 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn acknowledged_events_leave_the_ring_without_collection_gaps() {
+        let history = history();
+        let generation = history.source.generation.clone();
+        for second in 0..300u64 {
+            let at = 60_000 + second * 1_000;
+            history.clock_offset_ms.store(at as i64, Ordering::Relaxed);
+            history.record_event(service_event());
+            let packet = history.snapshot_at(at, at, 0).unwrap();
+            assert!(
+                packet
+                    .events
+                    .iter()
+                    .all(|event| event.kind != crate::console::model::EventKind::CollectionGap)
+            );
+            // Acknowledge exactly what the snapshot exported, as the console
+            // collector does after committing it.
+            history.ack_events(&generation, packet.event_sequence);
+        }
+        let packet = history.snapshot_at(360_000, 360_000, 0).unwrap();
+        assert_eq!(packet.events_omitted, 0);
+        assert!(packet.events.is_empty());
+    }
+
+    #[test]
+    fn event_acknowledgements_are_generation_scoped_and_bounded() {
+        let history = history();
+        let generation = history.source.generation.clone();
+        for _ in 0..3 {
+            history.record_event(service_event());
+        }
+        let first = history.snapshot_at(1_000, 1_000, 0).unwrap();
+        assert_eq!(first.events.len(), 3);
+
+        history.ack_events("another-generation", first.event_sequence);
+        assert_eq!(
+            history.snapshot_at(1_000, 1_000, 0).unwrap().events.len(),
+            3
+        );
+
+        history.ack_events(&generation, first.event_sequence + 1);
+        assert_eq!(
+            history.snapshot_at(1_000, 1_000, 0).unwrap().events.len(),
+            3
+        );
+
+        history.ack_events(&generation, first.events[0].sequence);
+        let kept = history.snapshot_at(1_000, 1_000, 0).unwrap();
+        assert_eq!(kept.events.len(), 2);
+        assert_eq!(kept.events[0].sequence, first.events[1].sequence);
+        let expected: usize = kept
+            .events
+            .iter()
+            .map(|event| serde_json::to_vec(event).unwrap().len())
+            .sum();
+        assert_eq!(history.detail.lock().unwrap().bytes, expected);
+    }
+
+    fn service_event() -> EventRecord {
+        EventRecord {
+            id: "probe".into(),
+            sequence: 0,
+            occurred_at_ms: 0,
+            kind: crate::console::model::EventKind::Service,
+            disposition: crate::console::model::Disposition::Log,
+            phase: Phase::Service,
+            site: None,
+            client: None,
+            peer: None,
+            country: None,
+            method: None,
+            path: None,
+            status: None,
+            category: None,
+            rule: None,
+            attack_class: None,
+            reason: None,
+            decoy: None,
+            gap: None,
+            incomplete: true,
+        }
     }
 
     #[test]

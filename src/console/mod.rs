@@ -16,6 +16,15 @@ pub mod writer;
 
 use std::time::Duration;
 
+/// Optional `GET /console/snapshot` request header carrying the event position
+/// the console has already committed to storage, as
+/// `<generation>|<sequence>`. The WAF drops acknowledged detail events from
+/// its ring so an eviction always means an event that was not delivered.
+pub const EVENT_ACK_HEADER: &str = "x-kunato-event-ack";
+/// Bound for the acknowledgement header value: a 128-byte generation, the
+/// separator, and a decimal `u64`.
+pub const MAX_EVENT_ACK_BYTES: usize = 160;
+
 pub use asn::{AsnDb, AsnLookup, AsnSource, AsnState};
 pub use collector::HistoryReader;
 pub use history::{HistoryBucket, HistoryPage, HistoryQuery, MaintenanceReport};

@@ -18,7 +18,9 @@ use super::model::{
     Checkpoint, CounterSnapshot, Counters, EventRecord, MINUTE_MS, MetricBucket, SourceIdentity,
     WriteBatch,
 };
-use super::{Error, Receipt, StorageConfig, Store, SubmitError, Writer, WriterConfig};
+use super::{
+    EVENT_ACK_HEADER, Error, Receipt, StorageConfig, Store, SubmitError, Writer, WriterConfig,
+};
 use crate::observations::{MAX_SNAPSHOT_BYTES, StatisticsSnapshot};
 use crate::proxy::{BodyExt, Full};
 
@@ -293,6 +295,16 @@ impl Collector {
 
     pub fn history_reader(&self) -> HistoryReader {
         self.reader.clone()
+    }
+
+    /// Event position already committed to storage for the newest source
+    /// generation. The next snapshot request acknowledges it so the WAF can
+    /// drop those events from its bounded detail ring. An acknowledgement for
+    /// a generation the WAF no longer runs is ignored there.
+    pub fn event_ack(&self) -> Option<(String, u64)> {
+        self.states
+            .last()
+            .map(|state| (state.source.generation.clone(), state.event_committed))
     }
 
     pub fn health(&self) -> CollectorHealth {
@@ -845,10 +857,17 @@ impl HttpSource {
         })
     }
 
-    pub async fn fetch(&self) -> Result<StatisticsSnapshot, Error> {
+    /// Fetch one snapshot. `ack` carries the event position already committed
+    /// to storage for the WAF generation the collector believes is current;
+    /// the source ignores it when the generation does not match.
+    pub async fn fetch(&self, ack: Option<(&str, u64)>) -> Result<StatisticsSnapshot, Error> {
         tokio::time::timeout(Duration::from_millis(750), async {
-            let request = http::Request::builder()
-                .uri(format!("http://{}/console/snapshot", self.address))
+            let mut builder =
+                http::Request::builder().uri(format!("http://{}/console/snapshot", self.address));
+            if let Some((generation, sequence)) = ack {
+                builder = builder.header(EVENT_ACK_HEADER, format!("{generation}|{sequence}"));
+            }
+            let request = builder
                 .body(Full::new(Bytes::new()))
                 .map_err(|_| Error::Invalid("invalid source request"))?;
             let response = self
@@ -894,9 +913,13 @@ pub async fn run(
         tokio::select! {
             changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow_and_update() { break; } },
             _ = interval.tick() => {
+                let ack = collector.event_ack();
                 let result = tokio::select! {
                     _ = shutdown.changed() => break,
-                    result = source.fetch() => result,
+                    result = source.fetch(
+                        ack.as_ref()
+                            .map(|(generation, sequence)| (generation.as_str(), *sequence)),
+                    ) => result,
                 };
                 match result {
                     Ok(packet) => if let Err(error) = collector.receive(packet).await { collector.source_failed(error); },

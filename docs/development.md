@@ -1824,7 +1824,12 @@ Host/forwarding-marker restrictions, rejects query parameters, and returns
 statistics, ten bounded UTC minute slots, sampled connection data,
 attack-class/cause rejection detail, optional bounded
 site/rule/status/latency/ranking measurements, and selected bounded event
-detail. Basic request and rejection measurements update in memory without
+detail. The optional `X-Kunato-Event-Ack: <generation>|<sequence>` request
+header names the event position the console has committed to storage;
+acknowledged records leave the bounded detail ring, so a ring eviction reports
+only detail that was not delivered. A malformed acknowledgement is rejected
+with `400`, and omitting the header keeps the records until the ring evicts
+them. Basic request and rejection measurements update in memory without
 access-log or database writes. See
 [Phase 4 source measurements](monitoring-console-phase4.md) for field
 semantics and bounds. The console process that consumes this endpoint is

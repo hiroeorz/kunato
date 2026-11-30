@@ -445,9 +445,13 @@ async fn run_collection(
                 }
             }
             _ = interval.tick() => {
+                let ack = collector.event_ack();
                 let fetched = tokio::select! {
                     _ = shutdown.changed() => break,
-                    result = source.fetch() => result,
+                    result = source.fetch(
+                        ack.as_ref()
+                            .map(|(generation, sequence)| (generation.as_str(), *sequence)),
+                    ) => result,
                 };
                 match fetched {
                     Ok(packet) => {

@@ -148,7 +148,7 @@ async fn case(
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
-            if source.fetch().await.is_ok() {
+            if source.fetch(None).await.is_ok() {
                 successes += 1;
                 ok.fetch_add(1, Ordering::Relaxed);
             } else {

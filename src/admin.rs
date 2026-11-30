@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::admin_access::{AccessState, AdminAccessState, OverrideError};
 use crate::config::{Admin, CompiledConfig, valid_admin_function_name};
+use crate::console::{EVENT_ACK_HEADER, MAX_EVENT_ACK_BYTES};
 use crate::error::Error;
 use crate::maintenance::MaintenanceState;
 use crate::metrics::Metrics;
@@ -162,6 +163,18 @@ async fn handle(
     if request.method() == Method::GET && path == "/console/snapshot" {
         if request.uri().query().is_some() {
             return Ok(bad_request("query parameters are not accepted"));
+        }
+        // The acknowledgement header is not a CORS-safelisted request header,
+        // so a cross-origin page cannot purge detail events without a
+        // preflight that this listener never grants.
+        if let Some(value) = request.headers().get(EVENT_ACK_HEADER) {
+            let Some((generation, sequence)) = parse_event_ack(value) else {
+                return Ok(bad_request("invalid event acknowledgement"));
+            };
+            context
+                .metrics
+                .observations
+                .ack_events(&generation, sequence);
         }
         let snapshot = context
             .metrics
@@ -412,6 +425,23 @@ fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Response<ProxyBo
     response
 }
 
+/// Parse `X-Kunato-Event-Ack: <generation>|<sequence>`.
+///
+/// The generation contains only identifier bytes and never `|`, so the first
+/// separator is unambiguous. A malformed value is rejected instead of being
+/// silently ignored, because only the console collector writes this header.
+fn parse_event_ack(value: &HeaderValue) -> Option<(String, u64)> {
+    let value = value.to_str().ok()?;
+    if value.len() > MAX_EVENT_ACK_BYTES {
+        return None;
+    }
+    let (generation, sequence) = value.split_once('|')?;
+    if generation.is_empty() || generation.len() > 128 || sequence.len() > 20 {
+        return None;
+    }
+    Some((generation.to_owned(), sequence.parse().ok()?))
+}
+
 fn has_data_plane_markers(headers: &http::HeaderMap) -> bool {
     ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
         .iter()
@@ -471,6 +501,33 @@ mod tests {
             headers.insert(name, HeaderValue::from_static("203.0.113.1"));
             assert!(has_data_plane_markers(&headers), "{name}");
         }
+    }
+
+    #[test]
+    fn event_acknowledgements_are_strict_and_bounded() {
+        assert_eq!(
+            parse_event_ack(&HeaderValue::from_static("0123456789abcdef|42")),
+            Some(("0123456789abcdef".to_owned(), 42))
+        );
+        for value in [
+            "",
+            "0123456789abcdef",
+            "|42",
+            "0123456789abcdef|",
+            "0123456789abcdef|-1",
+            "0123456789abcdef|18446744073709551616",
+            "0123456789abcdef|1|2",
+        ] {
+            assert!(
+                parse_event_ack(&HeaderValue::from_static(value)).is_none(),
+                "{value}"
+            );
+        }
+        let oversized = format!("{}|1", "a".repeat(MAX_EVENT_ACK_BYTES));
+        assert!(
+            parse_event_ack(&HeaderValue::from_str(&oversized).expect("header")).is_none(),
+            "oversized acknowledgement must be rejected"
+        );
     }
 
     use crate::proxy::BodyExt;

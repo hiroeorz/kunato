@@ -364,3 +364,43 @@ async fn authentication_successes_need_the_configured_method_and_status() {
     assert_eq!(values.auth_failures, 0);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn loopback_snapshot_acknowledgement_purges_delivered_detail_events() {
+    use kunato::console::collector::HttpSource;
+    let upstream = spawn_upstream(StatusCode::OK, "ok").await;
+    let running = start_kunato_with_admin(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nadmin: {{ listen: 127.0.0.1:0 }}\n{RULES}"
+    ))
+    .await;
+    for _ in 0..3 {
+        let (status, _) = send(running.addr, Method::GET, "/blocked", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let source = HttpSource::new(running.admin_addr).unwrap();
+
+    let delivered = source.fetch(None).await.unwrap();
+    assert!(delivered.event_sequence > 0);
+    assert!(
+        !delivered.events.is_empty(),
+        "expected bounded detail events for the blocked requests"
+    );
+
+    // A position from another process generation must not purge this ring.
+    let stale = source
+        .fetch(Some(("another-generation", delivered.event_sequence)))
+        .await
+        .unwrap();
+    assert_eq!(stale.events.len(), delivered.events.len());
+
+    let acknowledged = source
+        .fetch(Some((
+            delivered.source.generation.as_str(),
+            delivered.event_sequence,
+        )))
+        .await
+        .unwrap();
+    assert!(acknowledged.events.is_empty(), "{:?}", acknowledged.events);
+    assert_eq!(acknowledged.event_sequence, delivered.event_sequence);
+    running.stop().await;
+}

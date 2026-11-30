@@ -31,7 +31,7 @@ described below; browser/SSE integration remains future work.
 | Export concurrency | Serialized nonblocking exports; bounded coherent-minute read attempts, followed by cached/unknown incomplete minute values under contention; cumulative live values still publish |
 | Gauge history | Sampled zero-order hold between exports at most two seconds apart; retain numerator, observed duration, maximum; gaps are not filled |
 | Detail transport | Selected typed rejection, LOG-match, upstream-failure, and decoy evidence in the local snapshot; journal collection is not required |
-| Detail bounds | 64 records / 64 KiB at the source, at most 16 admitted records/s; ordinary records use at most 12 of those slots, reserving capacity for decoy evidence; cached export adds at most one bounded copy |
+| Detail bounds | 64 records / 64 KiB at the source, at most 16 admitted records/s; ordinary records use at most 12 of those slots, reserving capacity for decoy evidence; cached export adds at most one bounded copy; acknowledged records leave the ring so an eviction reports only undelivered detail |
 | Console collection | `src/console/collector.rs`; one-second shared polling, 750 ms fetch deadline, 256 KiB response cap, loopback socket only |
 | Console memory | Two pending generations, ten uncommitted minute rows per generation, 128 events / 128 KiB per generation by default; finite configuration bounds |
 | Live publication | Latest-state Tokio watch channel; a slow subscriber keeps the newest aggregate instead of an unbounded queue; no browser SSE endpoint yet |
@@ -66,6 +66,16 @@ access log is generated. Detail admission happens before metadata allocation,
 with try-lock admission and finite rate/byte/count limits. Console-side detail
 pressure favors decoy evidence over ordinary records. A bounded source detail
 read can reuse its previous event cursor without skipping retained records.
+
+The collector acknowledges the event position it has committed to storage on
+the next snapshot request with `X-Kunato-Event-Ack: <generation>|<sequence>`.
+The WAF drops acknowledged records from its bounded detail ring, so an
+eviction counts only detail that was not delivered rather than every record
+the ring has already exported. The generation scopes the position to one WAF
+process: an acknowledgement from before a restart is ignored, and unacknowledged
+records continue to be re-exported within the ring bounds. A malformed header
+is rejected with `400`; omitting it keeps the unacknowledged re-export
+behavior.
 
 The snapshot's opaque sequence belongs to statistics collection. Its separate
 event sequence includes omitted detail candidates. The collector namespaces
