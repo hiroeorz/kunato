@@ -10,6 +10,7 @@
   var topo = K.topo;
   var $ = K.$;
   var number = K.number;
+  var decoyUsage = K.decoyUsage;
   var percent = K.percent;
   var utc = K.utc;
   var utcClock = K.utcClock;
@@ -280,12 +281,13 @@
       var failures = counter(snapshot, "upstream_connection_failures");
       var timeouts = counter(snapshot, "upstream_timeouts");
       var decoy = counter(snapshot, "decoy_credential_use_requests");
+      var decoyIssued = counter(snapshot, "decoy_issued");
       metricValue("live-requests", number(requests));
       metricValue("live-rejected", number(rejected));
       metricValue("live-logged", number(logged));
       metricValue("live-connections", number(snapshot.active_connections));
       metricValue("live-upstream", number(failures === null && timeouts === null ? null : (failures || 0) + (timeouts || 0)));
-      metricValue("live-decoy", number(decoy));
+      metricValue("live-decoy", decoyUsage(decoy, decoyIssued));
       text(
         $("live-rate"),
         rates.requestsPerSecond === null

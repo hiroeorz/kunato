@@ -66,6 +66,16 @@
     return new Intl.NumberFormat().format(value);
   }
 
+  function decoyUsage(used, issued) {
+    if (used === null || used === undefined) {
+      return "Unavailable";
+    }
+    if (issued === null || issued === undefined) {
+      return number(used);
+    }
+    return number(used) + "/" + number(issued);
+  }
+
   function utc(ms) {
     if (ms === null || ms === undefined) {
       return "unavailable";
@@ -205,6 +215,7 @@
   COUNTRY_DISPLAY_NAMES: COUNTRY_DISPLAY_NAMES,
   $: $,
   number: number,
+  decoyUsage: decoyUsage,
   utc: utc,
   utcMinute: utcMinute,
   humanToken: humanToken,

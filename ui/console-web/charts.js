@@ -9,6 +9,7 @@
   var SVG_NS = K.SVG_NS;
   var $ = K.$;
   var number = K.number;
+  var decoyUsage = K.decoyUsage;
   var utc = K.utc;
   var utcMinute = K.utcMinute;
   var humanToken = K.humanToken;
@@ -278,12 +279,13 @@
     var failures = sumMetric(buckets, "upstream_connection_failures");
     var timeouts = sumMetric(buckets, "upstream_timeouts");
     var decoy = sumMetric(buckets, "decoy_credential_use_requests");
+    var decoyIssued = sumMetric(buckets, "decoy_issued");
 
     metricValue("metrics-requests", number(requests.total));
     metricValue("metrics-rejected", number(rejected.total));
     metricValue("metrics-logged", number(logged.total));
     metricValue("metrics-upstream", number(failures.total === null && timeouts.total === null ? null : (failures.total || 0) + (timeouts.total || 0)));
-    metricValue("metrics-decoy", number(decoy.total));
+    metricValue("metrics-decoy", decoyUsage(decoy.total, decoyIssued.total));
     metricValue("metrics-rejection-rate", percent(rejected.total, requests.total));
 
     var partial = requests.incomplete || rejected.incomplete;
