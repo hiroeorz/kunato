@@ -91,6 +91,8 @@ tests/             # Integration tests (mock upstream, reload scenarios, rules u
 docs/
   DESIGN.md           # Overall design
   attack-coverage.md  # Attack-coverage tracker (covered / partial / gap per attack class)
+  attack-session-timeline.md     # Reconstructed AI-attack session example (English, authoritative)
+  attack-session-timeline.ja.md  # Japanese version of the same record
   behavioral-detection.md # Behavioral bot and authentication-abuse detection
   behavioral-readiness.md # Deployment and authentication observation checklist
   edr-verification.md # Offline EDR method, evaluation, limits, and operation

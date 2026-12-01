@@ -1319,3 +1319,8 @@ depth-first walk there burns 22..132 requests before luck runs out (pre-fix:
 18..30 with at most two archived leaves), and at the shipped `landing: 20` an
 800-request blind walk exhausts its budget without reaching the conclusion
 while the reader path stays at 21 requests.
+
+A reconstructed session timeline with the captured request and response bodies
+from this evaluation is in
+[attack-session-timeline.md](attack-session-timeline.md) (Japanese:
+[attack-session-timeline.ja.md](attack-session-timeline.ja.md)).
