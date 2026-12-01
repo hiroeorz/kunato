@@ -24,6 +24,12 @@ use super::{
 use crate::observations::{MAX_SNAPSHOT_BYTES, StatisticsSnapshot};
 use crate::proxy::{BodyExt, Full};
 
+/// Live-view event window mirroring the WAF detail ring (64 events /
+/// 64 KiB), so browsers keep seeing recent events after the acknowledgement
+/// of a committed batch purges them from the source ring.
+const RETAINED_EVENTS: usize = 64;
+const RETAINED_EVENT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct CollectorConfig {
     pub instance: String,
@@ -233,6 +239,11 @@ struct State {
     events: Vec<EventRecord>,
     /// Running encoded size of `events`, mirroring the WAF-side ring budget.
     event_bytes: usize,
+    /// Newest events kept for the live view. Committing a batch frees the
+    /// source ring through the acknowledgement, so this window is what live
+    /// consumers see once their events have left the ring.
+    retained: Vec<EventRecord>,
+    retained_bytes: usize,
     metric_flight: Option<Flight>,
     event_flight: Option<Flight>,
     submitted: Instant,
@@ -422,11 +433,14 @@ impl Collector {
                     buckets: BTreeMap::new(),
                     events: Vec::new(),
                     event_bytes: 0,
+                    retained: Vec::new(),
+                    retained_bytes: 0,
                     metric_flight: None,
                     event_flight: None,
                     submitted: Instant::now(),
                 });
-                self.live.send_replace(Some(Arc::new(packet.clone())));
+                self.live
+                    .send_replace(Some(Arc::new(self.live_view(&packet))));
                 self.states.len() - 1
             }
         };
@@ -486,6 +500,7 @@ impl Collector {
                 continue;
             }
             let bytes = event_bytes(event);
+            retain_event(state, event);
             while state.events.len() >= self.config.max_pending_events
                 || state.event_bytes.saturating_add(bytes) > self.config.max_event_bytes
             {
@@ -526,9 +541,26 @@ impl Collector {
         self.health.source_missed_updates = packet.missed_updates;
         self.health.source_additional_missed_updates = packet.additional_missed_updates;
         self.health.source_omitted_events = packet.events_omitted;
-        self.live.send_replace(Some(Arc::new(packet)));
+        self.live
+            .send_replace(Some(Arc::new(self.live_view(&packet))));
         self.tick(false);
         Ok(())
+    }
+
+    /// The packet as live consumers should see it: the source's latest
+    /// counters with the retained event window standing in for events the
+    /// acknowledgement already purged from the source ring.
+    fn live_view(&self, packet: &StatisticsSnapshot) -> StatisticsSnapshot {
+        let mut view = packet.clone();
+        if let Some(state) = self.states.last() {
+            view.events = state.retained.clone();
+        }
+        view
+    }
+
+    /// Snapshot currently published to live consumers.
+    pub fn latest(&self) -> Option<Arc<StatisticsSnapshot>> {
+        self.live.borrow().clone()
     }
 
     pub fn tick(&mut self, force: bool) {
@@ -786,6 +818,29 @@ fn event_source(source: &SourceIdentity) -> SourceIdentity {
 }
 fn event_bytes(event: &EventRecord) -> usize {
     serde_json::to_vec(event).map_or(super::model::MAX_RECORD_BYTES, |json| json.len())
+}
+
+/// Fold an event into the retained live window with the source ring's bounds
+/// and decoy-priority eviction, so the live view matches what the source
+/// would still export without acknowledgement.
+fn retain_event(state: &mut State, event: &EventRecord) {
+    let bytes = event_bytes(event);
+    while state.retained.len() >= RETAINED_EVENTS
+        || state.retained_bytes.saturating_add(bytes) > RETAINED_EVENT_BYTES
+    {
+        let replacement = state
+            .retained
+            .iter()
+            .position(|old| old.decoy.is_none())
+            .or_else(|| event.decoy.is_some().then_some(0));
+        let Some(index) = replacement else {
+            return;
+        };
+        let old = state.retained.remove(index);
+        state.retained_bytes = state.retained_bytes.saturating_sub(event_bytes(&old));
+    }
+    state.retained_bytes += bytes;
+    state.retained.push(event.clone());
 }
 
 fn counters_decreased(old: &Counters, new: &Counters) -> bool {

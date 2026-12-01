@@ -431,8 +431,7 @@ async fn run_collection(
 ) {
     let mut interval = tokio::time::interval(sample_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut snapshot: Option<StatisticsSnapshot> = None;
-    publish(&live, &collector, snapshot.as_ref());
+    publish(&live, &collector);
 
     loop {
         if *shutdown.borrow() {
@@ -455,7 +454,6 @@ async fn run_collection(
                 };
                 match fetched {
                     Ok(packet) => {
-                        snapshot = Some(packet.clone());
                         if let Err(error) = collector.receive(packet).await {
                             collector.source_failed(error);
                         }
@@ -463,7 +461,7 @@ async fn run_collection(
                     Err(error) => collector.source_failed(error),
                 }
                 collector.tick(false);
-                publish(&live, &collector, snapshot.as_ref());
+                publish(&live, &collector);
             }
         }
     }
@@ -477,13 +475,9 @@ async fn run_collection(
     }
 }
 
-fn publish(
-    live: &watch::Sender<Option<Arc<LiveState>>>,
-    collector: &Collector,
-    snapshot: Option<&StatisticsSnapshot>,
-) {
+fn publish(live: &watch::Sender<Option<Arc<LiveState>>>, collector: &Collector) {
     live.send_replace(Some(Arc::new(LiveState {
-        snapshot: snapshot.cloned(),
+        snapshot: collector.latest().map(|snapshot| (*snapshot).clone()),
         health: collector.health(),
     })));
 }

@@ -449,6 +449,58 @@ async fn committed_event_positions_are_acknowledged_for_the_current_generation()
 }
 
 #[tokio::test]
+async fn committed_events_stay_in_the_live_view_after_the_source_purges_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = StorageConfig::new(temp.path().join("history"));
+    let mut collector = Collector::start(storage, fast_writer(), CollectorConfig::default())
+        .await
+        .unwrap();
+    let history = Arc::new(Observations::new());
+    requests(&history, 3, true).await;
+    let packet = history.snapshot(0).unwrap();
+    collector.receive(packet.clone()).await.unwrap();
+    events_committed(&mut collector).await;
+    let (generation, sequence) = collector.event_ack().expect("acknowledgement");
+    assert_eq!(generation, packet.source.generation);
+    assert_eq!(sequence, packet.event_sequence);
+
+    // The acknowledged fetch purges the source ring, so the next packet
+    // carries no events even though the rejections stay counted.
+    let shift = MINUTE_MS;
+    let mut purged = packet.clone();
+    purged.sequence += 1;
+    purged.observed_at_ms += shift;
+    for bucket in &mut purged.buckets {
+        bucket.start_ms += shift;
+    }
+    purged.events.clear();
+    purged.validate().unwrap();
+    collector.receive(purged).await.unwrap();
+
+    let live = collector
+        .subscribe()
+        .borrow()
+        .clone()
+        .expect("live view published");
+    assert_eq!(live.counters.requests, Some(3));
+    assert_eq!(live.counters.rejected_requests, Some(3));
+    assert_eq!(
+        live.events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        packet
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        "a browser opening the console now must still see the committed events"
+    );
+    assert!(collector.latest().is_some());
+    collector.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
 async fn event_replay_has_separate_progress_and_never_increments_request_totals() {
     let temp = tempfile::tempdir().unwrap();
     let storage = StorageConfig::new(temp.path().join("history"));

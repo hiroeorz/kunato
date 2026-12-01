@@ -34,7 +34,7 @@ described below; browser/SSE integration remains future work.
 | Detail bounds | 64 records / 64 KiB at the source, at most 16 admitted records/s; ordinary records use at most 12 of those slots, reserving capacity for decoy evidence; cached export adds at most one bounded copy; acknowledged records leave the ring so an eviction reports only undelivered detail |
 | Console collection | `src/console/collector.rs`; one-second shared polling, 750 ms fetch deadline, 256 KiB response cap, loopback socket only |
 | Console memory | Two pending generations, ten uncommitted minute rows per generation, 128 events / 128 KiB per generation by default; finite configuration bounds |
-| Live publication | Latest-state Tokio watch channel; a slow subscriber keeps the newest aggregate instead of an unbounded queue; no browser SSE endpoint yet |
+| Live publication | Latest-state Tokio watch channel carrying the newest counters with a retained 64-record/64-KiB event window; a slow subscriber keeps the newest aggregate instead of an unbounded queue; no browser SSE endpoint yet |
 | Persistence | Ten-second statistics coalescing, then nonblocking submission and an explicit writer flush request; delays are not stacked with the writer's ten-second metric timer |
 | Detail persistence | Independent event-source checkpoints and bounded writer batches; detail loss never increments/decrements authoritative traffic statistics |
 | Recovery | Dedicated bounded checkpoint-reader thread; committed generation/sequence baselines, absolute bucket upserts, durable omission/gap metadata |
@@ -76,6 +76,16 @@ process: an acknowledgement from before a restart is ignored, and unacknowledged
 records continue to be re-exported within the ring bounds. A malformed header
 is rejected with `400`; omitting it keeps the unacknowledged re-export
 behavior.
+
+Because the acknowledgement frees the source ring, the collector keeps its own
+retained live window per generation: every newly received event also enters a
+64-record/64-KiB window with the source ring's decoy-priority eviction, and the
+live publication carries that window in place of the raw packet's purged
+events. A browser that connects after a batch has committed therefore still
+sees recent detections and service events, matching what the source would
+have re-exported without acknowledgement; the window is a live view, not
+journal storage, and events still reach the store only through the committed
+event batches.
 
 The snapshot's opaque sequence belongs to statistics collection. Its separate
 event sequence includes omitted detail candidates. The collector namespaces

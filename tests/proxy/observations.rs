@@ -404,3 +404,91 @@ async fn loopback_snapshot_acknowledgement_purges_delivered_detail_events() {
     assert_eq!(acknowledged.event_sequence, delivered.event_sequence);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn live_events_survive_the_commit_acknowledgement_purge() {
+    use kunato::console::collector::{Collector, CollectorConfig, HttpSource, run};
+    use kunato::console::{StorageConfig, WriterConfig};
+    let upstream = spawn_upstream(StatusCode::OK, "ok").await;
+    let running = start_kunato_with_admin(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nadmin: {{ listen: 127.0.0.1:0 }}\n{RULES}"
+    ))
+    .await;
+    for _ in 0..3 {
+        let (status, _) = send(running.addr, Method::GET, "/blocked", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let source = HttpSource::new(running.admin_addr).unwrap();
+    let delivered = source.fetch(None).await.unwrap();
+    assert!(
+        !delivered.events.is_empty(),
+        "expected bounded detail events for the blocked requests"
+    );
+    let probe = HttpSource::new(running.admin_addr).unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let storage = StorageConfig::new(temp.path().join("history"));
+    let mut collector = Collector::start(
+        storage,
+        WriterConfig {
+            metric_flush: Duration::from_millis(1),
+            event_flush: Duration::from_millis(1),
+            min_commit_interval: Duration::from_millis(1),
+            ..WriterConfig::default()
+        },
+        CollectorConfig {
+            sample_interval: Duration::from_millis(20),
+            persist_interval: Duration::from_millis(40),
+            ..CollectorConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut live = collector.subscribe();
+    let (stop, changed) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run(source, &mut collector, changed).await;
+        collector
+    });
+
+    // The collector commits the events and acknowledges the position, which
+    // purges the WAF-side ring; a browser opened afterwards still sees them.
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ring = probe.fetch(None).await.unwrap();
+        if ring.events.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the ring was never acknowledged"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let packet = live.borrow_and_update().clone().expect("live snapshot");
+    assert_eq!(packet.counters.rejected_requests, Some(3));
+    assert_eq!(
+        packet
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        delivered
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        "the live view must keep the delivered events after the purge"
+    );
+
+    stop.send(true).unwrap();
+    let collector = task.await.unwrap();
+    assert!(
+        !collector
+            .shutdown(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .timed_out
+    );
+    running.stop().await;
+}
