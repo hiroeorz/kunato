@@ -300,18 +300,30 @@ async fn locked_database_does_not_wait_in_tick_or_stop_live_statistics() {
             .requests,
         Some(11)
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    collector.tick(false);
     // A locked database is a transient condition: the writer requeues and
     // keeps running instead of latching a storage error, live statistics
-    // stay current, and the pending backlog stays bounded.
-    let health = collector.health();
-    assert!(health.storage_error.is_none());
-    assert!(health.batch_error.is_none());
-    let writer = health.writer.expect("writer health");
-    assert_eq!(writer.state, kunato::console::WriterState::Running);
-    assert!(writer.transient_retries >= 1);
-    assert!(health.pending_minutes <= CollectorConfig::default().max_pending_minutes);
+    // stay current, and the pending backlog stays bounded. The first
+    // transient retry depends on the writer task being scheduled, so wait
+    // for it with a deadline instead of assuming an attempt inside a fixed
+    // window.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        collector.tick(false);
+        let health = collector.health();
+        let writer = health.writer.expect("writer health");
+        if writer.transient_retries >= 1 {
+            assert!(health.storage_error.is_none());
+            assert!(health.batch_error.is_none());
+            assert_eq!(writer.state, kunato::console::WriterState::Running);
+            assert!(health.pending_minutes <= CollectorConfig::default().max_pending_minutes);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "writer never observed the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     lock.execute_batch("ROLLBACK").unwrap();
 
     // Once the lock is released, the backoff retry commits the backlog. A
