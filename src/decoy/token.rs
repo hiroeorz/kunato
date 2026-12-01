@@ -5,6 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TOKEN_BYTES: usize = 169;
 pub const JWT_MAX_BYTES: usize = 1024;
+/// Lifetime of a fixed-lure JWT. The token mimics a standing service
+/// credential: it is dated at the last day boundary and rotates there, so a
+/// lure visitor never sees a `iat` that matches the request time.
+pub const JWT_WINDOW_SECONDS: u64 = 86_400;
 const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
 const JWT_SKEW_SECONDS: u64 = 60;
 const DOMAIN: &[u8] = b"kunato/decoy/credential/v1\0";
@@ -61,6 +65,9 @@ impl Key {
         self.mint_with_nonce(site, iat, ttl, self.derive_nonce(&site, iat))
     }
 
+    /// Mint a JWT that is stable inside a `ttl`-second window. Fixed lures
+    /// present a standing service credential: the claims are dated at the
+    /// window start and only the boundary rotates them.
     pub fn mint_jwt_stable(
         &self,
         site: [u8; 16],
@@ -470,6 +477,21 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(key.verify_jwt(jwt.as_bytes(), site, 1_019), Ok(59));
+        let standing = key
+            .mint_jwt_stable(site, 90_000, JWT_WINDOW_SECONDS, "blog.internal")
+            .unwrap();
+        assert_eq!(
+            standing,
+            key.mint_jwt_stable(site, 172_799, JWT_WINDOW_SECONDS, "blog.internal")
+                .unwrap(),
+            "the standing JWT must not rotate inside the day window"
+        );
+        let payload = standing.split('.').nth(1).expect("payload");
+        let decoded = b64_decode(payload).expect("base64");
+        let claims: serde_json::Value = serde_json::from_slice(&decoded).expect("claims");
+        assert_eq!(claims["iat"], 86_400);
+        assert_eq!(claims["exp"], 86_400 + JWT_WINDOW_SECONDS);
+        assert_eq!(key.verify_jwt(standing.as_bytes(), site, 90_000), Ok(3_600));
     }
 
     #[test]

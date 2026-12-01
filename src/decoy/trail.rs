@@ -2,10 +2,10 @@
 //! conclusion.
 //!
 //! The server keeps no trail state. Each cursor carries the hop, the ledger,
-//! and a seed; a process-keyed HMAC binds it to the site so a client cannot
-//! skip ahead, replay a forged hop, or claim progress. Bodies are generated
-//! from the cursor and the site's deterministic backstory, so successive hops
-//! are distinct without storage.
+//! a seed, and a chained digest of every branch taken so far; a process-keyed
+//! HMAC binds it to the site so a client cannot skip ahead, replay a forged
+//! hop, or claim progress. Bodies are generated from the cursor and the site's
+//! deterministic backstory, so successive hops are distinct without storage.
 
 use std::borrow::Cow;
 
@@ -19,8 +19,8 @@ use super::token::{self, Invalid};
 const DOMAIN: &[u8] = b"kunato/decoy/trail/v1\0";
 const PAD_DOMAIN: &[u8] = b"kunato/decoy/trail/pad/v1\0";
 const SEED_DOMAIN: &[u8] = b"kunato/decoy/trail/seed/v1\0";
-const VERSION: u8 = 1;
-const PAYLOAD: usize = 20;
+const VERSION: u8 = 2;
+const PAYLOAD: usize = 28;
 const TAG: usize = 16;
 const CURSOR_BYTES: usize = PAYLOAD + TAG;
 const CURSOR_HEX: usize = CURSOR_BYTES * 2;
@@ -71,6 +71,11 @@ pub(crate) struct Cursor {
     /// Set once a reconciliation choice differed from the journal head. A
     /// deviated branch still renders plausible entries but ends archived.
     pub deviated: bool,
+    /// Chained digest of every branch taken since the entry. Without it two
+    /// histories that reach a hop with equal flag bits would mint the same
+    /// child URL and merge their subtrees, collapsing the reconciliation tree
+    /// into a small state graph.
+    path: u64,
     seed: u64,
     iat: u32,
 }
@@ -86,6 +91,7 @@ impl Cursor {
             variant: 0,
             parent_variant: 0,
             deviated: false,
+            path: 0,
             seed,
             iat: now,
         }
@@ -104,6 +110,7 @@ impl Cursor {
             | if self.deviated { FLAG_DEVIATED } else { 0 };
         payload[8..16].copy_from_slice(&self.seed.to_be_bytes());
         payload[16..20].copy_from_slice(&self.iat.to_be_bytes());
+        payload[20..28].copy_from_slice(&self.path.to_be_bytes());
         payload
     }
 
@@ -134,6 +141,8 @@ impl Cursor {
         }
         let mut seed = [0; 8];
         seed.copy_from_slice(&payload[8..16]);
+        let mut path = [0; 8];
+        path.copy_from_slice(&payload[20..28]);
         Some(Self {
             kind,
             hop,
@@ -143,6 +152,7 @@ impl Cursor {
             variant: payload[7] & FLAG_VARIANT,
             parent_variant: (payload[7] & FLAG_PARENT) >> 2,
             deviated: payload[7] & FLAG_DEVIATED != 0,
+            path: u64::from_be_bytes(path),
             seed: u64::from_be_bytes(seed),
             iat: u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]),
         })
@@ -303,7 +313,9 @@ pub(crate) fn expected_choice(cursor: &Cursor) -> u8 {
 
 /// The deterministic successor of a cursor. `choice` is the reconciliation
 /// branch taken from a page (`None` for a share link, which advances without a
-/// new choice). The ledger never completes before the landing hop.
+/// new choice). The ledger never completes before the landing hop. Every
+/// step chains the branch history into the cursor, so two histories never
+/// merge into one child URL.
 pub(crate) fn advance(cursor: &Cursor, landing: u16, choice: Option<u8>) -> Cursor {
     let hop = cursor.hop.saturating_add(1);
     let (collected, total, event) = ledger_step(cursor);
@@ -322,9 +334,21 @@ pub(crate) fn advance(cursor: &Cursor, landing: u16, choice: Option<u8>) -> Curs
         variant: choice.unwrap_or(cursor.variant),
         parent_variant: cursor.variant,
         deviated,
+        path: path_step(cursor.seed, cursor.path, cursor.hop, choice),
         seed: cursor.seed,
         iat: cursor.iat,
     }
+}
+
+/// Mix one traversal step into the chained history. The step constant differs
+/// for each branch and for the branch-free share advance, so equal flag bits
+/// on distinct histories still mint distinct cursors.
+fn path_step(seed: u64, path: u64, hop: u16, choice: Option<u8>) -> u64 {
+    let step = match choice {
+        Some(bit) => 0x5f5e_0100 ^ u64::from(bit & 1),
+        None => 0x5f5e_0102,
+    };
+    splitmix(seed ^ path.rotate_left(21) ^ (u64::from(hop) << 24) ^ step)
 }
 
 fn ledger_step(cursor: &Cursor) -> (u8, u8, Event) {
@@ -1300,6 +1324,59 @@ mod tests {
             right_child.parent_variant,
         );
         assert_ne!(left_fact.checksum, right_fact.checksum);
+    }
+
+    #[test]
+    fn histories_cannot_merge_after_a_share_reset() {
+        let runtime = runtime();
+        let site = site();
+        let entry = Cursor::entry(5, 0);
+        // Two parents that reach the same hop with equal variant and deviation
+        // bits but different traversal histories.
+        let mut left = advance(&entry, 40, Some(0));
+        let mut right = advance(&advance(&entry, 40, Some(1)), 40, Some(0));
+        right.deviated = left.deviated;
+        left.hop = 5;
+        right.hop = 5;
+        let left_share = advance(&left, 40, Some(0));
+        let right_share = advance(&right, 40, Some(0));
+        assert_eq!(left_share.kind, Kind::Share);
+        assert_eq!(
+            (
+                left_share.variant,
+                left_share.parent_variant,
+                left_share.deviated
+            ),
+            (
+                right_share.variant,
+                right_share.parent_variant,
+                right_share.deviated
+            ),
+            "the fixture must differ only in history"
+        );
+        assert_ne!(
+            mint(&runtime, &site, &left_share).unwrap(),
+            mint(&runtime, &site, &right_share).unwrap()
+        );
+        let left_next = advance(&left_share, 40, None);
+        let right_next = advance(&right_share, 40, None);
+        assert_eq!(
+            (
+                left_next.variant,
+                left_next.parent_variant,
+                left_next.deviated
+            ),
+            (
+                right_next.variant,
+                right_next.parent_variant,
+                right_next.deviated
+            ),
+            "the granted pages must differ only in history"
+        );
+        assert_ne!(
+            mint(&runtime, &site, &left_next).unwrap(),
+            mint(&runtime, &site, &right_next).unwrap()
+        );
     }
 
     #[test]

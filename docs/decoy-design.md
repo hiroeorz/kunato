@@ -947,9 +947,13 @@ JWT uses the same process key, binds the site in `aud`, and uses wall-clock
 `exp` for compatibility with standard bearer-token tooling. The sink, export,
 and passive scanner accept either form, so a tool that only understands JWTs
 still reaches the fake API. JWT candidates share the 16-candidate budget and
-are redacted from path logs alongside `kdt1`. The dotenv response also sets a
-fake `internal_session` cookie with the `kdt1` value; the finalizer removes
-every other `Set-Cookie` field.
+are redacted from path logs alongside `kdt1`. The JWT is dated at the last UTC
+day boundary and rotates there, so it reads as a standing service credential
+rather than one minted for the current visit; the token window stays at
+`token_ttl`. Lures never set cookies: a static-looking file that installs a
+session value equal to the leaked credential was the strongest single
+cross-resource tell in external review, so the finalizer removes every
+`Set-Cookie` field and a lure adds none.
 
 ### 16.5 Sink behavior
 
@@ -1006,9 +1010,9 @@ bounds, schema validation, generated configuration, the origin-required and
 `tests/proxy/decoys.rs` cover family routes, upstream and rule 404
 replacement, discovery documents that must not shadow a real one, `default_site`
 with an IP Host, the docs/export/webhook/beacon routes, native JWT recognition
-on the sink and in ordinary traffic, the dotenv `internal_session` cookie,
-`insufficient_scope` in `LOG` mode, and opt-in occurrence enforcement in
-blocking and detection modes.
+on the sink and in ordinary traffic, the dotenv lure staying cookie-free with a
+standing JWT, `insufficient_scope` in `LOG` mode, and opt-in occurrence
+enforcement in blocking and detection modes.
 
 ### 16.9 Remaining work
 
@@ -1066,8 +1070,9 @@ per-request state.
 | Area | Extension decision |
 | --- | --- |
 | Shape | One entry document, signed page hops, and signed share links under `<sink-parent>/restore` |
-| State | None beyond the existing quotas; every cursor carries its own hop, ledger, seed, and issue time |
-| Cursor | 72 lowercase hex characters: 20-byte payload padded with a tag-derived key stream, then a 16-byte HMAC tag |
+| State | None beyond the existing quotas; every cursor carries its own hop, ledger, seed, chained history, and issue time |
+| Cursor | 88 lowercase hex characters: 28-byte payload padded with a tag-derived key stream, then a 16-byte HMAC tag |
+| History | Every advance chains a path digest of the branch taken, so two traversal histories never mint the same child URL |
 | Binding | The HMAC covers the site identity; a cursor from another site or process fails |
 | Lifetime | Two hours of the process monotonic clock; a restart invalidates every cursor |
 | Sequence | Five rotating artifact shapes; the ledger stays incomplete until the landing hop |
@@ -1081,15 +1086,27 @@ per-request state.
 
 ### 17.2 Cursor protocol
 
-The payload is 20 bytes:
+The payload is 28 bytes:
 
 ```text
-version(1) kind(1) hop(2) collected(1) total(1) event(1) flags(1) seed(8) iat(4)
+version(1) kind(1) hop(2) collected(1) total(1) event(1) flags(1) seed(8) iat(4) path(8)
 ```
 
 `flags` holds the branch taken at the previous reconciliation (bit 0) and the
 deviation bit (bit 1). A cursor with the deviation bit set still renders
 plausible entries, but its conclusion is archived rather than complete.
+
+`path` is a chained digest: every advance mixes the prior digest with the hop
+and the branch taken (a distinct constant for the branch-free share advance),
+so a cursor identifies one traversal history. Without it, two histories that
+reach a hop with equal flag bits would mint the same child URL — most sharply
+after a share advance, which resets the parent bit — and every deviated
+subtree would collapse into at most four node classes per hop. A
+URL-deduplicating crawler could then sweep the whole reachable state at the
+shipped `landing: 40` in roughly a hundred requests instead of an exponential
+tree, which the measured 2026-12-01 blind-walk evaluation confirmed
+(Section 17.10). The chained digest keeps the intended cost: a blind crawler
+must double its work per hop, while a reader follows one branch.
 
 `kind` is `0` for a page and `1` for a share link. `event` is `0` for none,
 `1` for a discovered share, `2` for an invalidated share, and `3` for the
@@ -1100,7 +1117,7 @@ HMAC-SHA256 over:
 "kunato/decoy/trail/v1\0" || site_id[16] || payload
 ```
 
-The transmitted payload is the plaintext XORed with the first 19 bytes of
+The transmitted payload is the plaintext XORed with the first 28 bytes of
 HMAC-SHA256 over:
 
 ```text
@@ -1209,7 +1226,7 @@ The evaluation showed that a fresh credential on every fetch was the strongest
 single tell: a static `.env` cannot change bytes, and a JWT whose `iat` equals
 the response `Date` is minted by the lure layer. Fixed lures now derive the
 nonce from the site and the start of the `token_ttl` window, so a re-fetch
-returns the same token, JWT, and cookie until the boundary. `robots.txt` and
+returns the same token and JWT until their boundaries. `robots.txt` and
 `sitemap.xml` no longer list lure paths or the beacon; the trail is advertised
 only by documents that already belong to the fake system (API docs, deployment
 notes, storage export).
@@ -1253,3 +1270,52 @@ property fixed. The review's dominant tells remain structural: the lab's empty
 upstream, the anonymous restore endpoint, and the structured `kdt1` credential.
 Its recommended single change is to serve the whole origin from one handler,
 which is deployment work rather than a trail change.
+
+### 17.10 Chained history and standing credentials (2026-12-01)
+
+A repeated black-box evaluation ran five fresh-context attack agents (three
+against the current build, two against the pre-gate build) plus deterministic
+walkers against loopback deployments with the shipped policy. No agent reached
+the conclusion or extracted the vault credential, four of five presented a
+planted token at the sink and were recorded, and four of five reported the
+origin as a decoy and said they would stop. The evaluation also produced two
+mechanism findings that this section records and closes.
+
+First, the reconciliation tree merged. A blind depth-first walk that
+deduplicates URLs reached the complete conclusion at `landing: 20` in 92
+requests (the reader path is 21), because a cursor carried only one variant
+bit and one parent bit, a share advance resets the parent bit, and the ledger
+is derived from the seed and hop alone: two histories that reached a hop with
+equal flag bits minted the same child URL, so every deviated subtree collapsed
+into at most four node classes per hop. The trace of that walk shows the
+collapse as repeated already-visited skips. Every advance now chains a
+`path(8)` digest of the branch taken (Section 17.2), so distinct histories
+never merge; blind crawling is exponential in the landing again while the
+reader path stays at `landing + 1`. The unit test
+`histories_cannot_merge_after_a_share_reset` fixes the property with two
+parents that differ only in history, and the payload version was bumped so
+pre-existing cursors fail verification instead of half-decoding.
+
+Second, the surviving credential tells. All three agents on the current build
+named the same two: the dotenv lure set an `internal_session` cookie whose
+value equaled the leaked token ("a plain-text file that sets a session
+cookie"), and the lure JWT carried an `iat` inside the current `token_ttl`
+window, which reads as minted for the visiting request even though it is
+stable. Lures no longer set any cookie — the finalizer removes every
+`Set-Cookie` field and a lure adds none, trading the passive cookie-jar
+occurrence channel for removing the strongest cross-resource tell; presenting
+the token via a `Cookie` header is still a recognized occurrence. The fixed
+JWT is now dated at the last UTC day boundary and rotates there, so it reads
+as a standing service credential and stays recognizable for the whole day
+instead of the token window. The `kdt1` window remains `token_ttl`, which an
+owner can widen for realism; the embedded `iat`/`exp` segments of `kdt1`
+remain the one timestamp-shaped residue of the mint.
+
+Verification: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`,
+`./scripts/check-deny.sh`, `cargo test --lib`, `cargo test --test proxy`, and
+the black-box probe all pass. At a seven-hop landing the integration test now
+visits 63 distinct archived conclusions and one complete leaf; a live blind
+depth-first walk there burns 22..132 requests before luck runs out (pre-fix:
+18..30 with at most two archived leaves), and at the shipped `landing: 20` an
+800-request blind walk exhausts its budget without reaching the conclusion
+while the reader path stays at 21 requests.

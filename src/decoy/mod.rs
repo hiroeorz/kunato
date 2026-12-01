@@ -72,14 +72,10 @@ fn issue_token(
         .map_err(|_| Issue::Entropy)
 }
 
-fn cookie(token: &str, ttl: u64) -> String {
-    format!("internal_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ttl}")
-}
-
 fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
     match policy
         .runtime
-        .mint_jwt_stable(site.id, policy.token_ttl.as_secs(), &site.backstory.host)
+        .mint_jwt_stable(site.id, token::JWT_WINDOW_SECONDS, &site.backstory.host)
     {
         Ok(jwt) => Some(jwt),
         Err(_) => {
@@ -322,17 +318,7 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, Some(&token), jwt.as_deref(), path);
-            if !head && template.sets_cookie() {
-                response::response_with_cookie(
-                    StatusCode::OK,
-                    body,
-                    template.content_type(),
-                    head,
-                    cookie(&token, policy.token_ttl.as_secs()),
-                )
-            } else {
-                response::response(StatusCode::OK, body, template.content_type(), head, None)
-            }
+            response::response(StatusCode::OK, body, template.content_type(), head, None)
         }
         Route::Family(template) => {
             let token =
@@ -371,20 +357,7 @@ pub(crate) fn dispatch(
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
-            if !head
-                && template.sets_cookie()
-                && let Some(token) = token.as_deref()
-            {
-                response::response_with_cookie(
-                    StatusCode::OK,
-                    body,
-                    template.content_type(),
-                    head,
-                    cookie(token, policy.token_ttl.as_secs()),
-                )
-            } else {
-                response::response(StatusCode::OK, body, template.content_type(), head, None)
-            }
+            response::response(StatusCode::OK, body, template.content_type(), head, None)
         }
         Route::Sink => {
             if unavailable {

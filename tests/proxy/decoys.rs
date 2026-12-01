@@ -358,18 +358,6 @@ async fn decoy_all_owned_methods_and_aliases_stay_local_and_headers_are_final() 
             "content-encoding",
             "etag",
         ] {
-            if name == "set-cookie" && path.contains("env") && path != "/actuator/env" {
-                let cookie = headers
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("");
-                assert!(
-                    cookie.starts_with("internal_session=kdt1."),
-                    "{path} planted an unexpected cookie: {cookie}"
-                );
-                assert!(!cookie.contains("injected"));
-                continue;
-            }
             assert!(!headers.contains_key(name), "{path} missing {name}");
         }
         assert!(extract_token(&body).starts_with("kdt1."));
@@ -1702,29 +1690,32 @@ async fn decoy_occurrence_block_exempts_content_routes() {
 }
 
 #[tokio::test]
-async fn decoy_dotenv_sets_a_fake_session_cookie_that_remains_observable() {
+async fn decoy_dotenv_sets_no_cookie_and_carries_a_standing_jwt() {
     let (upstream, count) = scatter_receipts().await;
     let running = start_kunato(&scatter_config(upstream)).await;
-    let (status, _, headers) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let (status, body, headers) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    let cookie = headers
-        .get("set-cookie")
-        .and_then(|value| value.to_str().ok())
-        .expect("session cookie");
-    assert!(cookie.starts_with("internal_session=kdt1."));
-    assert!(cookie.contains("HttpOnly"));
-    let cookie = cookie.split(';').next().expect("cookie pair").to_owned();
-    let (status, _, _) = request(
-        running.addr,
-        Method::GET,
-        "/public",
-        &[("cookie", &cookie)],
-        &[],
-    )
-    .await;
+    assert!(!headers.contains_key("set-cookie"));
+    let token = extract_token(&body);
+    assert!(token.starts_with("kdt1."));
+    let jwt = body
+        .lines()
+        .find_map(|line| line.strip_prefix("INTERNAL_API_JWT="))
+        .expect("standing jwt")
+        .to_owned();
+    assert!(jwt.starts_with("eyJ"));
+    let (_, refetched, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let refetched_jwt = refetched
+        .lines()
+        .find_map(|line| line.strip_prefix("INTERNAL_API_JWT="))
+        .expect("standing jwt on refetch");
+    assert_eq!(jwt, refetched_jwt, "the JWT must not rotate per fetch");
+    let (status, empty, head_headers) =
+        request(running.addr, Method::HEAD, "/.env", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed) >= 1);
-    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(empty.is_empty());
+    assert!(!head_headers.contains_key("set-cookie"));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
 
@@ -1802,6 +1793,7 @@ async fn restore_trail_reconciliation_gate_has_one_active_path() {
     assert_eq!(queue.len(), 2, "the entry must offer two candidates");
     let mut completed = 0;
     let mut archived = 0;
+    let mut archived_paths = std::collections::HashSet::new();
     let mut requests = 0;
     let mut first_page: Option<(String, String, String)> = None;
     while let Some(url) = queue.pop() {
@@ -1822,6 +1814,7 @@ async fn restore_trail_reconciliation_gate_has_one_active_path() {
         if body.contains("\"state\":\"archived\"") {
             archived += 1;
             assert!(!body.contains("admin_password"));
+            assert!(archived_paths.insert(path.to_owned()));
             continue;
         }
         let links = trail_links(&body);
@@ -1844,6 +1837,11 @@ async fn restore_trail_reconciliation_gate_has_one_active_path() {
         "exactly one branch continues the active journal"
     );
     assert_eq!(archived, 63, "every other branch ends archived");
+    assert_eq!(
+        archived_paths.len(),
+        63,
+        "every archived branch must be a distinct history, not a merged URL"
+    );
 
     let (path, etag, body) = first_page.expect("first page seen");
     let (status, again, headers) = request(running.addr, Method::GET, &path, &[], &[]).await;

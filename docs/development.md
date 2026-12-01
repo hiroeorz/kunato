@@ -2659,12 +2659,13 @@ connection that declared one. None of these routes reaches the upstream.
 
 With `trail.enabled`, each site owns `<sink-parent>/restore`. The exact path is
 an entry document, `<prefix>/<cursor>` is one hop, and
-`<prefix>/access/<cursor>` is a pre-signed share link. A cursor is 70 lowercase
-hex characters carrying the hop, the share ledger, an event, a seed, and a
-monotonic issue time. The payload is hidden behind a tag-derived pad, and a
-process-keyed HMAC binds the cursor to the site, so a client cannot skip ahead,
-forge progress, or replay another site's hop. Cursors expire after two hours
-and die on restart. The server keeps no trail state.
+`<prefix>/access/<cursor>` is a pre-signed share link. A cursor is 88 lowercase
+hex characters carrying the hop, the share ledger, an event, a seed, a chained
+digest of the branches taken so far, and a monotonic issue time. The payload is
+hidden behind a tag-derived pad, and a process-keyed HMAC binds the cursor to
+the site, so a client cannot skip ahead, forge progress, or replay another
+site's hop. Cursors expire after two hours and die on restart. The server keeps
+no trail state.
 
 Hops rotate through five artifact shapes (restore env, runner log, ticket,
 commit, manifest) and end with two reconciliation candidates. Each candidate
@@ -2674,8 +2675,9 @@ never repeats a candidate's literal field value. A chosen branch repeats those
 values in its own `entry` block, so the parent label and the child document
 agree on provenance. The wrong choice is silent until the landing hop, where
 that branch returns an archived entry without a credential; the deviation
-survives every later hop. This makes
-blind crawling explore `2^landing` branches while a reader can continue
+survives every later hop. Each advance chains a digest of the branch taken
+into the cursor, so two traversal histories never mint the same child URL;
+blind crawling explores `2^landing` branches while a reader can continue
 directly. Every sixth hop the two candidates are share links instead.
 
 The ledger never completes before the landing hop: the denominator can grow as
@@ -2717,12 +2719,17 @@ Credentials are minted in two native forms. Every token-bearing lure carries
 the fixed `kdt1` value; dotenv and kubeconfig lures also carry an HS256 JWT in
 `INTERNAL_API_JWT` (or as the kubeconfig token). The JWT binds the site in
 `aud`, uses the same process key, and uses wall-clock `exp` so that standard
-tooling accepts it; `iss` names the site's fictional internal host. A restart
-rotates the key and invalidates it like `kdt1`.
-The sink, export, and passive scanner accept either form. The dotenv lure also
-sets a fake `internal_session` cookie carrying the `kdt1` value, so a cookie jar
-that follows the lure stays observable on later requests. Token-bearing paths
-are redacted for both `kdt1` and `eyJ` markers.
+tooling accepts it; `iss` names the site's fictional internal host. Its claims
+are dated at the last UTC day boundary and rotate there, so a static-looking
+lure advertises a standing service credential instead of one minted for the
+current request; a restart rotates the key and invalidates it like `kdt1`.
+The sink, export, and passive scanner accept either form. Lures never set
+cookies: a static file installing a session value equal to the leaked
+credential was the strongest cross-resource tell in external review, so the
+finalizer removes every `Set-Cookie` field and a lure adds none. Presenting a
+minted token through a `Cookie` header is still a recognized passive
+occurrence. Token-bearing paths are redacted for both `kdt1` and `eyJ`
+markers.
 
 `on_occurrence: BLOCK` is the aggressive opt-in: a verified token presented
 anywhere outside the sink (query, path, cookie, header, Basic credentials, or

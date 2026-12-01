@@ -12,7 +12,6 @@ struct Local {
     content_type: &'static str,
     length: usize,
     www_authenticate: Option<&'static str>,
-    set_cookie: Option<String>,
     /// Non-credential documents carry validators and `no-cache` instead of
     /// `no-store`, so they behave like ordinary cacheable resources.
     validators: Option<(String, String)>,
@@ -30,15 +29,7 @@ pub(super) fn response(
     head: bool,
     www_authenticate: Option<&'static str>,
 ) -> Response<ProxyBody> {
-    build(
-        status,
-        body,
-        content_type,
-        head,
-        www_authenticate,
-        None,
-        None,
-    )
+    build(status, body, content_type, head, www_authenticate, None)
 }
 
 pub(super) fn response_validated(
@@ -55,19 +46,8 @@ pub(super) fn response_validated(
         content_type,
         head,
         None,
-        None,
         Some((etag, last_modified)),
     )
-}
-
-pub(super) fn response_with_cookie(
-    status: StatusCode,
-    body: String,
-    content_type: &'static str,
-    head: bool,
-    cookie: String,
-) -> Response<ProxyBody> {
-    build(status, body, content_type, head, None, Some(cookie), None)
 }
 
 fn build(
@@ -76,7 +56,6 @@ fn build(
     content_type: &'static str,
     head: bool,
     www_authenticate: Option<&'static str>,
-    set_cookie: Option<String>,
     validators: Option<(String, String)>,
 ) -> Response<ProxyBody> {
     let length = body.len();
@@ -86,7 +65,6 @@ fn build(
         content_type,
         length,
         www_authenticate,
-        set_cookie,
         validators,
     });
     response.extensions_mut().insert(LocalResponse);
@@ -129,11 +107,6 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     }
     if let Some(challenge) = local.www_authenticate {
         headers.insert("www-authenticate", HeaderValue::from_static(challenge));
-    }
-    if let Some(cookie) = &local.set_cookie
-        && let Ok(value) = HeaderValue::from_str(cookie)
-    {
-        headers.insert("set-cookie", value);
     }
     for (name, value) in [
         ("x-robots-tag", "noindex, nofollow"),

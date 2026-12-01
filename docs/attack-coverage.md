@@ -327,8 +327,8 @@ broaden the evidence into a general attack coverage verdict.
 `tests/proxy/decoys.rs` exercises cross-source correlation, HTTP/1.1/2/3,
 normal-traffic preservation, route ownership, response-header finalization,
 quotas, incomplete observation, reload, family routes, ghost 404 replacement,
-discovery documents, the ladder, the POST webhook, native JWTs, the dotenv
-session cookie, `default_site`, and occurrence enforcement.
+discovery documents, the ladder, the POST webhook, native JWTs, the cookie-free
+dotenv lure with its standing JWT, `default_site`, and occurrence enforcement.
 `lab/decoy_probe.py` with `lab/cases/decoys.json` compares disabled/LOG/BLOCK
 and asserts per-case origin receipts, joins issuance/reuse by hashed token ID,
 and checks that raw and percent-encoded tokens do not appear in WAF logs. This

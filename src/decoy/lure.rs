@@ -146,12 +146,6 @@ impl Template {
         matches!(self, Self::Dotenv | Self::KubeConfig)
     }
 
-    /// The dotenv lure also installs a fake session cookie carrying the same
-    /// credential, so a cookie jar that follows the lure remains observable.
-    pub fn sets_cookie(self) -> bool {
-        matches!(self, Self::Dotenv)
-    }
-
     pub fn content_type(self) -> &'static str {
         match self {
             Self::SpringEnv
