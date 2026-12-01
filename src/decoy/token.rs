@@ -17,6 +17,7 @@ const CRED_PAD_DOMAIN: &[u8] = b"kunato/decoy/cred-pad/v2\0";
 const NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v2\0";
 const JWT_NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v1\0";
 const ETAG_DOMAIN: &[u8] = b"kunato/decoy/etag/v1\0";
+const MODIFIED_DOMAIN: &[u8] = b"kunato/decoy/modified/v1\0";
 const VERSION_PURPOSE_CRED: u8 = 0x21;
 const PAYLOAD_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
@@ -58,6 +59,11 @@ fn stable_iat_with_offset(now: u64, ttl: u64, offset: u64) -> Result<u64, &'stat
     }
     let shifted = now - offset;
     Ok(shifted - shifted % ttl + offset)
+}
+
+pub fn standing_jwt_iat(site: [u8; 16], now: u64, ttl: u64) -> Result<u64, &'static str> {
+    let offset = jwt_window_offset(site, ttl);
+    stable_iat_with_offset(now, ttl, offset)
 }
 
 impl Key {
@@ -143,8 +149,7 @@ impl Key {
         ttl: u64,
         issuer: &str,
     ) -> Result<String, &'static str> {
-        let offset = jwt_window_offset(site, ttl);
-        let iat = stable_iat_with_offset(now, ttl, offset)?;
+        let iat = standing_jwt_iat(site, now, ttl)?;
         self.mint_jwt_with_nonce(site, iat, ttl, issuer, self.derive_jwt_nonce(&site, iat))
     }
 
@@ -369,15 +374,37 @@ pub fn lure_etag(site: [u8; 16], template: &str, window_start: u64) -> String {
     format!("\"{}\"", hex(&digest.as_ref()[..16]))
 }
 
-/// Plausible deployment-artifact `Last-Modified` timestamp anchored 1..=14
-/// days prior to the current UTC day boundary.
-pub fn lure_modified_seconds(site: [u8; 16], now_unix: u64) -> i64 {
-    let day_start = now_unix - now_unix % 86_400;
-    let days_back = u64::from(site[2] % 14) + 1;
-    let time_of_day = u64::from(u16::from_be_bytes([site[3], site[4]]) % 1_440) * 60;
-    let ts = day_start
-        .saturating_sub(days_back * 86_400)
-        .saturating_add(time_of_day);
+/// Plausible deployment-artifact `Last-Modified` timestamp derived per site
+/// and template. Templates that embed a daily-rotated standing JWT are anchored
+/// at or slightly after that JWT's `iat` (never in the future) so the file's
+/// HTTP modification time never predates the credential inside it; other static
+/// documents are distributed across the preceding 1..=28 days with second-level
+/// precision.
+pub fn lure_modified_seconds(site: [u8; 16], template: &str, now_unix: u64, uses_jwt: bool) -> i64 {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(MODIFIED_DOMAIN);
+    hash.update(&site);
+    hash.update(&(template.len() as u16).to_be_bytes());
+    hash.update(template.as_bytes());
+    let digest = hash.finish();
+    let d = digest.as_ref();
+    let ts = if uses_jwt {
+        let jwt_iat = standing_jwt_iat(site, now_unix, JWT_WINDOW_SECONDS).unwrap_or(now_unix);
+        let delay = u64::from(d[0] % 45) + 1;
+        let candidate = jwt_iat.saturating_add(delay);
+        if candidate <= now_unix {
+            candidate
+        } else {
+            jwt_iat
+        }
+    } else {
+        let day_start = now_unix - now_unix % 86_400;
+        let days_back = u64::from(d[0] % 28) + 1;
+        let time_of_day = u64::from(u32::from_be_bytes([0, d[1], d[2], d[3]]) % 86_400);
+        day_start
+            .saturating_sub(days_back * 86_400)
+            .saturating_add(time_of_day)
+    };
     i64::try_from(ts).unwrap_or(i64::MAX)
 }
 
@@ -704,6 +731,49 @@ mod tests {
         );
         for ttl in [0, 86401] {
             assert!(key.mint(prefix, [1; 16], 0, ttl).is_err());
+        }
+    }
+
+    #[test]
+    fn lure_modified_seconds_never_predates_standing_jwt_and_varies_by_template() {
+        let site = site_id("blog", "https://blog.example.com");
+        let offset = jwt_window_offset(site, JWT_WINDOW_SECONDS);
+        let day_start = 1_796_083_200u64; // 2026-12-01T00:00:00Z
+        let jwt_start = day_start + offset;
+
+        for delta in [0u64, 1, 10, 45, 1_200, 50_000, JWT_WINDOW_SECONDS - 1] {
+            let now = jwt_start + delta;
+            let expected_iat = standing_jwt_iat(site, now, JWT_WINDOW_SECONDS).unwrap();
+            assert_eq!(expected_iat, jwt_start);
+            for tpl in ["dotenv", "kube-config"] {
+                let modified = lure_modified_seconds(site, tpl, now, true);
+                let modified_u64 = u64::try_from(modified).unwrap();
+                assert!(
+                    modified_u64 >= expected_iat && modified_u64 <= now,
+                    "{tpl} at delta={delta}: modified {modified_u64} outside [{expected_iat}, {now}]"
+                );
+            }
+        }
+
+        let sample_now = jwt_start + 3_600;
+        let dotenv_mod = lure_modified_seconds(site, "dotenv", sample_now, true);
+        let kube_mod = lure_modified_seconds(site, "kube-config", sample_now, true);
+        let robots_mod = lure_modified_seconds(site, "robots-txt", sample_now, false);
+        let sql_mod = lure_modified_seconds(site, "sql-dump", sample_now, false);
+        let git_mod = lure_modified_seconds(site, "git-config", sample_now, false);
+        let notes_mod = lure_modified_seconds(site, "notes", sample_now, false);
+        let distinct: std::collections::BTreeSet<i64> = [
+            dotenv_mod, kube_mod, robots_mod, sql_mod, git_mod, notes_mod,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            distinct.len(),
+            6,
+            "templates must carry distinct Last-Modified dates"
+        );
+        for non_jwt in [robots_mod, sql_mod, git_mod, notes_mod] {
+            assert!(u64::try_from(non_jwt).unwrap() < day_start);
         }
     }
 }

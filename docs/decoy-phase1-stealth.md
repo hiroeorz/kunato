@@ -546,3 +546,48 @@ Required gates before shipping:
    and using `Cache-Control: private, no-cache` on static lures (while always
    stripping `Set-Cookie` and `Access-Control-*`) matches your operational
    comfort behind CDNs.
+
+---
+
+## 9. Phase 1.5 Post-Evaluation Forensic Hardening (Implemented)
+
+After committing Phase 1 (`74f19d1`), a five-agent fresh-context live black-box
+evaluation against `target/release/kunato` confirmed that all three Phase 1
+front-door tells were eliminated (zero mentions of `kdt1.` syntax, `401`/`403`
+canary spoilers, or proxy-only header leaks), while uncovering six secondary
+cross-artifact forensic tells. Phase 1.5 resolves all six without changing the
+YAML schema or adding dependencies:
+
+1. **Per-template `Last-Modified` and JWT chronology**: `lure_modified_seconds`
+   hashes `template.name()` alongside `site.id` so files carry distinct
+   second-level dates, and JWT-bearing lures (`dotenv`, `kube-config`) anchor
+   `Last-Modified` at `jwt_iat + 1..=45s` (clamped to `jwt_iat` if within the
+   first 45s of rotation) so `jwt_iat <= Last-Modified <= Date` always holds.
+   Live `/server-status` omits `ETag` and `Last-Modified`.
+2. **Independent beacon slug**: `lure::beacon_path` hashes
+   `"kunato/decoy/beacon/v1\0" || site.id` so `/uploads/tmp/<16 hex>` no longer
+   shares a prefix with `JWT.aud`.
+3. **OpenAPI, template, and framing parity**: `Template::OpenApi` emits valid
+   OpenAPI 3.0.3 relative paths (`site.sink`, `site.export`), response objects,
+   and `bearerAuth` + `apiKeyAuth`; `SecurityTxt` uses the public `origin` host
+   rather than `.internal`; `Dotenv` uses `DEPLOY_WEBHOOK_URL`; `Notes` uses
+   `internal host:` and `previous token (rotated):`; `ServerStatus` removes
+   RFC 5737 doc IPs in favor of `127.0.0.1` and reflects active site routes;
+   `XML` includes `charset=utf-8`; and all JSON decoy bodies terminate with
+   `\n`.
+4. **Origin-mode `404` fallback header parity**: `response::Local.cache_control`
+   becomes `Option<&'static str>` so non-credentialed `404` fallbacks in
+   `camouflage.mode: origin` omit a forced `Cache-Control` header.
+5. **Restore-trail artifact integrity**: `render_entry` anchors `generated_at`
+   and `Last-Modified` to the current UTC hour boundary so repeated fetches
+   within the hour preserve a byte-identical body and strong `ETag`;
+   `commit_page` emits a 40-char commit SHA extending `backstory.commit` with
+   exact unified diff stats (`+3/-3`, `total: 6`); `manifest_page` and
+   `commit_page` set `threshold == total`; `ticket_page` keeps `created`
+   immutable at journal start with ordered comment timestamps; and `log_page`
+   uses monotonically increasing timestamps with `next wake in 60s` last.
+6. **Starter issuance burst**: `rules.example.yaml` and `kunato init` raise
+   starter `decoys.issuance` to `per_minute: 120`, `burst: 24`,
+   `per_source_per_minute: 20`, `per_source_burst: 8` (retaining `60/10/6/2`
+   as omitted schema defaults) so rapid `GET`/`HEAD`/`GET` recon on `/.env`
+   does not trigger a premature `404`.

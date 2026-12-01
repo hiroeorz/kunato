@@ -2529,10 +2529,10 @@ decoys:
     enabled: true
     landing: 40
   issuance:
-    per_minute: 60
-    burst: 10
-    per_source_per_minute: 6
-    per_source_burst: 2
+    per_minute: 120
+    burst: 24
+    per_source_per_minute: 20
+    per_source_burst: 8
   sites:
     - name: blog
       origin: https://blog.example.com

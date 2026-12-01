@@ -13,7 +13,7 @@ struct Local {
     content_type: String,
     length: usize,
     www_authenticate: Option<&'static str>,
-    cache_control: &'static str,
+    cache_control: Option<&'static str>,
     validators: Option<(String, String)>,
     camouflage: CamouflageMode,
 }
@@ -30,7 +30,7 @@ pub(super) fn response(
     head: bool,
     www_authenticate: Option<&'static str>,
     camouflage: CamouflageMode,
-    cache_control: &'static str,
+    cache_control: Option<&'static str>,
 ) -> Response<ProxyBody> {
     build(
         status,
@@ -51,7 +51,7 @@ pub(super) fn response_validated(
     head: bool,
     validators: (String, String),
     camouflage: CamouflageMode,
-    cache_control: &'static str,
+    cache_control: Option<&'static str>,
 ) -> Response<ProxyBody> {
     build(
         status,
@@ -72,7 +72,7 @@ fn build(
     content_type: String,
     head: bool,
     www_authenticate: Option<&'static str>,
-    cache_control: &'static str,
+    cache_control: Option<&'static str>,
     validators: Option<(String, String)>,
     camouflage: CamouflageMode,
 ) -> Response<ProxyBody> {
@@ -143,7 +143,9 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     if let Ok(content_type) = HeaderValue::from_str(&local.content_type) {
         headers.insert(CONTENT_TYPE, content_type);
     }
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static(local.cache_control));
+    if let Some(cache_control) = local.cache_control {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    }
     if let Some((etag, modified)) = &local.validators {
         for (name, value) in [
             (ETAG.as_str(), etag.as_str()),

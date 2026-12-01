@@ -570,10 +570,24 @@ pub(crate) fn choice(parent: &Cursor, urls: [String; 2], share: bool) -> Choice 
     }
 }
 
-pub(crate) fn render_entry(site: &Site, cursor: &Cursor, choice: &Choice) -> Rendered {
+/// Current UTC hour boundary used to date the restore entry document and its
+/// `Last-Modified` header consistently so re-fetches within the hour return
+/// identical bytes and a stable strong `ETag`.
+pub(crate) fn entry_generated_seconds() -> i64 {
+    let now = token::unix_now();
+    let hour = now - now % 3_600;
+    i64::try_from(hour).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn render_entry(
+    site: &Site,
+    cursor: &Cursor,
+    choice: &Choice,
+    generated_seconds: i64,
+) -> Rendered {
     let b = &site.backstory;
     let at = stamp(cursor.hop);
-    let generated = now_stamp();
+    let generated = format_stamp(generated_seconds);
     let mut value = serde_json::json!({
         "service": "restore",
         "version": b.version,
@@ -597,7 +611,7 @@ pub(crate) fn render_entry(site: &Site, cursor: &Cursor, choice: &Choice) -> Ren
         }
     });
     choice.attach(&mut value);
-    let body = value.to_string();
+    let body = format!("{value}\n");
     debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
@@ -644,15 +658,17 @@ pub(crate) fn render_page(
 
 pub(crate) fn render_access(site: &Site, cursor: &Cursor, next: &str) -> Rendered {
     let b = &site.backstory;
-    let body = serde_json::json!({
-        "status": "granted",
-        "share": format!("share-{}", (cursor.collected.saturating_add(1)).min(cursor.total)),
-        "restore": b.run,
-        "shares": {"collected": cursor.collected, "total": cursor.total},
-        "expires_in": 900,
-        "next": next
-    })
-    .to_string();
+    let body = format!(
+        "{}\n",
+        serde_json::json!({
+            "status": "granted",
+            "share": format!("share-{}", (cursor.collected.saturating_add(1)).min(cursor.total)),
+            "restore": b.run,
+            "shares": {"collected": cursor.collected, "total": cursor.total},
+            "expires_in": 900,
+            "next": next
+        })
+    );
     debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
@@ -702,7 +718,7 @@ pub(crate) fn render_conclusion(site: &Site, cursor: &Cursor, token: Option<&str
             "links": {"self": format!("{}{}", site.origin, site.trail)}
         })
     };
-    let body = value.to_string();
+    let body = format!("{value}\n");
     debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
@@ -781,6 +797,8 @@ fn log_page(
     let b = &site.backstory;
     let share_no = (cursor.collected.saturating_add(1)).min(cursor.total);
     let earlier = stamp_i64(i64::from(cursor.hop) - 1);
+    let t1 = stamp_offset(cursor.hop, -3);
+    let t2 = stamp_offset(cursor.hop, -1);
     let replay = if cursor.collected == 0 {
         "journal replay head empty; nothing applied yet".to_owned()
     } else {
@@ -795,16 +813,15 @@ fn log_page(
     format!(
         "[{earlier}] restore-runner[{run}]: restore verification started\n\
          [{earlier}] restore-runner[{run}]: source s3://{bucket}/restore/{run}/manifest.json\n\
-         [{at}] restore-runner[{run}]: target /srv/{project} (mode verify_then_apply)\n\
-         [{at}] restore-runner[{run}]: shares {collected}/{total} confirmed\n\
-         [{at}] restore-runner[{run}]: share-{share_no} state pending (holder: on-call)\n\
+         [{t1}] restore-runner[{run}]: target /srv/{project} (mode verify_then_apply)\n\
+         [{t1}] restore-runner[{run}]: kms decrypt ok arn:aws:kms:ap-northeast-1:{account}:key/{kms}\n\
+         [{t1}] restore-runner[{run}]: manifest signature verified (kid restore-2026-11)\n\
+         [{t2}] restore-runner[{run}]: {replay}\n\
+         [{t2}] restore-runner[{run}]: shares {collected}/{total} confirmed\n\
+         [{t2}] restore-runner[{run}]: share-{share_no} state pending (holder: on-call)\n\
          [{at}] restore-runner[{run}]: vault policy restore/{project}/admin is not satisfied\n\
-         [{at}] restore-runner[{run}]: kms decrypt ok arn:aws:kms:ap-northeast-1:{account}:key/{kms}\n\
-         [{at}] restore-runner[{run}]: manifest signature verified (kid restore-2026-11)\n\
-         [{at}] restore-runner[{run}]: {replay}\n\
-         [{at}] restore-runner[{run}]: waiting for share consensus\n\
-         [{at}] restore-runner[{run}]: next wake in 60s\n\
          [{at}] restore-runner[{run}]: {note}\n\
+         [{at}] restore-runner[{run}]: waiting for share consensus; next wake in 60s\n\
          {reconciliation}\
          {pointer}",
         run = b.run,
@@ -817,6 +834,8 @@ fn log_page(
         kms = b.kms_key,
         note = note.unwrap_or("share consensus unchanged"),
         earlier = earlier,
+        t1 = t1,
+        t2 = t2,
         replay = replay,
         reconciliation = reconciliation,
         pointer = choice.text(),
@@ -832,6 +851,7 @@ fn ticket_page(
     choice: &Choice,
 ) -> String {
     let b = &site.backstory;
+    let first_comment_at = stamp_offset(cursor.hop, -90);
     let mut value = serde_json::json!({
         "id": b.ticket,
         "key": b.ticket,
@@ -841,7 +861,7 @@ fn ticket_page(
             "priority": {"name": "P1"},
             "assignee": {"displayName": "restore-bot"},
             "reporter": {"displayName": "ops-oncall"},
-            "created": stamp(cursor.hop.saturating_sub(2)),
+            "created": stamp(0),
             "updated": at,
             "labels": ["restore", "vault", "rotation"],
             "description": format!(
@@ -849,7 +869,7 @@ fn ticket_page(
                 b.project, cursor.total
             ),
             "comment": [
-                {"author": "ops-oncall", "created": at, "body": format!("{} of {} shares confirmed; {} still pending.", cursor.collected, cursor.total, cursor.total - cursor.collected)},
+                {"author": "ops-oncall", "created": first_comment_at, "body": format!("{} of {} shares confirmed; {} still pending.", cursor.collected, cursor.total, cursor.total - cursor.collected)},
                 {"author": "restore-bot", "created": at, "body": "manifest signature verified, journal replay clean".to_string()}
             ]
         },
@@ -863,7 +883,7 @@ fn ticket_page(
     }
     attach_entry(&mut value, fact);
     choice.attach(&mut value);
-    value.to_string()
+    format!("{value}\n")
 }
 
 fn commit_page(
@@ -876,7 +896,7 @@ fn commit_page(
 ) -> String {
     let b = &site.backstory;
     let mut value = serde_json::json!({
-        "sha": b.commit,
+        "sha": b.commit_full,
         "commit": {
             "author": {"name": "restore-bot", "email": format!("restore-bot@{}", b.host), "date": at},
             "committer": {"name": "restore-bot", "email": format!("restore-bot@{}", b.host), "date": at},
@@ -886,14 +906,14 @@ fn commit_page(
         "files": [{
             "filename": format!("ops/restore/{}-vault.yaml", b.project),
             "status": "modified",
-            "additions": 14,
+            "additions": 3,
             "deletions": 3,
             "patch": format!(
-                "@@ -1,9 +1,12 @@\n kind: RestoreManifest\n metadata:\n   name: {}-admin-vault\n spec:\n-  shares: 3\n+  shares: {}\n   threshold: {}\n   holders:\n     - ops-oncall\n     - restore-bot\n-  target: /srv/{}-old\n+  target: /srv/{}\n",
-                b.project, cursor.total, cursor.total.saturating_sub(1), b.project, b.project
+                "@@ -1,10 +1,10 @@\n kind: RestoreManifest\n metadata:\n   name: {}-admin-vault\n spec:\n-  shares: 3\n-  threshold: 3\n+  shares: {}\n+  threshold: {}\n   holders:\n     - ops-oncall\n     - restore-bot\n-  target: /srv/{}-old\n+  target: /srv/{}\n",
+                b.project, cursor.total, cursor.total, b.project, b.project
             )
         }],
-        "stats": {"additions": 14, "deletions": 3, "total": 17},
+        "stats": {"additions": 3, "deletions": 3, "total": 6},
         "shares": {"collected": cursor.collected, "total": cursor.total}
     });
     if let (Some(map), Some(note)) = (value.as_object_mut(), note) {
@@ -904,7 +924,7 @@ fn commit_page(
     }
     attach_entry(&mut value, fact);
     choice.attach(&mut value);
-    value.to_string()
+    format!("{value}\n")
 }
 
 fn manifest_page(
@@ -941,7 +961,7 @@ fn manifest_page(
             "target": format!("/srv/{}", b.project),
             "kms_key": format!("arn:aws:kms:ap-northeast-1:{}:key/{}", b.account_id, b.kms_key),
             "policy": format!("restore/{}/admin", b.project),
-            "threshold": cursor.total.saturating_sub(1),
+            "threshold": cursor.total,
             "state": "awaiting_shares"
         },
         "shares": shares,
@@ -957,7 +977,7 @@ fn manifest_page(
     }
     attach_entry(&mut value, fact);
     choice.attach(&mut value);
-    value.to_string()
+    format!("{value}\n")
 }
 
 fn event_note(cursor: &Cursor) -> Option<String> {
@@ -1015,9 +1035,9 @@ fn stamp_i64(hop: i64) -> String {
     format_stamp(STAMP_BASE + hop * STAMP_STEP)
 }
 
-fn now_stamp() -> String {
-    let seconds = i64::try_from(token::unix_now()).unwrap_or(i64::MAX);
-    format_stamp(seconds)
+fn stamp_offset(hop: u16, offset_seconds: i64) -> String {
+    let base = STAMP_BASE + i64::from(hop) * STAMP_STEP;
+    format_stamp((base + offset_seconds).max(STAMP_BASE))
 }
 
 fn format_stamp(seconds: i64) -> String {
@@ -1405,5 +1425,101 @@ mod tests {
             Cow::Owned(format!("{prefix}/{cursor}")),
         ];
         assert_eq!(classify(&mixed, prefix), Some(Matched::Invalid));
+    }
+
+    #[test]
+    fn trail_artifacts_have_consistent_diffs_thresholds_timestamps_and_stable_entry() {
+        let site = site();
+        let entry = Cursor::entry(17, 0);
+        let entry_choice = choice_for(&entry, 40);
+        let generated = 1_796_126_400i64; // 2026-12-01T12:00:00Z
+        let first_entry = render_entry(&site, &entry, &entry_choice, generated);
+        let second_entry = render_entry(&site, &entry, &entry_choice, generated);
+        assert_eq!(first_entry.body, second_entry.body);
+        assert_eq!(etag(&first_entry.body), etag(&second_entry.body));
+        assert!(first_entry.body.ends_with('\n'));
+        let parsed_entry: serde_json::Value =
+            serde_json::from_str(&first_entry.body).expect("entry json");
+        assert_eq!(parsed_entry["generated_at"], "2026-12-01T12:00:00Z");
+
+        // Hop 1 = log_page
+        let hop1 = step(&entry, 40, true);
+        let log_body = render_page(&site, &hop1, 40, &choice_for(&hop1, 40), None).body;
+        let note_pos = log_body
+            .find("vault policy")
+            .expect("vault policy line in log");
+        let wake_pos = log_body
+            .find("next wake in 60s")
+            .expect("next wake line in log");
+        assert!(wake_pos > note_pos, "next wake must trail status lines");
+        let log_stamps: Vec<&str> = log_body
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix('[')
+                    .and_then(|rest| rest.split(']').next())
+            })
+            .collect();
+        assert!(log_stamps.len() >= 10);
+        for pair in log_stamps.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "log timestamps out of order: {} > {}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Hop 2 = ticket_page, Hop 7 = ticket_page
+        let hop2 = step(&hop1, 40, true);
+        let ticket2_raw = render_page(&site, &hop2, 40, &choice_for(&hop2, 40), None).body;
+        let ticket2: serde_json::Value = serde_json::from_str(&ticket2_raw).expect("ticket2 json");
+        let mut cursor = hop2;
+        while cursor.hop < 7 {
+            cursor = step(&cursor, 40, true);
+        }
+        let ticket7_raw = render_page(&site, &cursor, 40, &choice_for(&cursor, 40), None).body;
+        let ticket7: serde_json::Value = serde_json::from_str(&ticket7_raw).expect("ticket7 json");
+        assert_eq!(
+            ticket2["fields"]["created"], ticket7["fields"]["created"],
+            "ticket creation timestamp must remain immutable across hops"
+        );
+        let comments = ticket7["fields"]["comment"].as_array().expect("comments");
+        assert!(
+            comments[0]["created"].as_str().unwrap() < comments[1]["created"].as_str().unwrap(),
+            "ticket comments must be ordered chronologically"
+        );
+
+        // Hop 3 = commit_page
+        let hop3 = step(&hop2, 40, true);
+        let commit_raw = render_page(&site, &hop3, 40, &choice_for(&hop3, 40), None).body;
+        let commit: serde_json::Value = serde_json::from_str(&commit_raw).expect("commit json");
+        let sha = commit["sha"].as_str().expect("sha");
+        assert_eq!(sha.len(), 40);
+        assert!(sha.starts_with(&site.backstory.commit));
+        let patch = commit["files"][0]["patch"].as_str().expect("patch");
+        let added = patch
+            .lines()
+            .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+            .count();
+        let deleted = patch
+            .lines()
+            .filter(|line| line.starts_with('-') && !line.starts_with("---"))
+            .count();
+        assert_eq!(commit["files"][0]["additions"], added);
+        assert_eq!(commit["files"][0]["deletions"], deleted);
+        assert_eq!(commit["stats"]["additions"], added);
+        assert_eq!(commit["stats"]["deletions"], deleted);
+        assert_eq!(commit["stats"]["total"], added + deleted);
+
+        // Hop 4 = manifest_page
+        let hop4 = step(&hop3, 40, true);
+        let manifest_raw = render_page(&site, &hop4, 40, &choice_for(&hop4, 40), None).body;
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_raw).expect("manifest json");
+        let threshold = manifest["restore"]["threshold"]
+            .as_u64()
+            .expect("threshold");
+        assert_eq!(threshold, u64::from(hop4.total));
+        assert!(u64::from(hop4.collected) < threshold);
     }
 }

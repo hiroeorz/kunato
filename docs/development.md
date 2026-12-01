@@ -2478,8 +2478,11 @@ and access documents, which use `no-cache` with `ETag` and `Last-Modified`).
 Under `camouflage.mode: origin` (enabled by starter configurations), decoy
 responses omit proxy-only headers so global `response_headers` apply
 symmetrically to both origin and decoy responses, serve static lures with
-`Cache-Control: private, no-cache`, deterministic `ETag`, and backstory
-`Last-Modified`, and match file-route `404` fallbacks to `camouflage.not_found`.
+`Cache-Control: private, no-cache`, deterministic `ETag`, and per-template
+`Last-Modified` (anchored at or after the standing JWT's `iat` for JWT-bearing
+lures; dynamic diagnostics such as `/server-status` omit static validators), and
+match file-route `404` fallbacks to `camouflage.not_found` without injecting a
+forced `Cache-Control` header.
 Fixed lures are bounded to 4 KiB; restore-trail documents are bounded to 8 KiB.
 
 ```yaml
@@ -2499,10 +2502,10 @@ decoys:
   ladder: true
   trail: {enabled: true, landing: 40}
   issuance:
-    per_minute: 60
-    burst: 10
-    per_source_per_minute: 6
-    per_source_burst: 2
+    per_minute: 120
+    burst: 24
+    per_source_per_minute: 20
+    per_source_burst: 8
   verification: {per_second: 256, burst: 256}
   observation: {body: true}
   sites:

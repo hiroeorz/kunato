@@ -10,7 +10,7 @@ const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 pub const TEXT: &str = "text/plain; charset=utf-8";
 pub const JSON: &str = "application/json";
 pub const HTML: &str = "text/html; charset=utf-8";
-pub const XML: &str = "application/xml";
+pub const XML: &str = "application/xml; charset=utf-8";
 
 /// A path shape that may be answered with a local lure. Families are compiled
 /// in; the configuration only selects which ones are active.
@@ -141,9 +141,15 @@ impl Template {
     }
 
     /// Templates that also advertise a native-looking JWT. The fake API and
-    /// passive scanning accept both `kdt1` and HS256 tokens.
+    /// passive scanning accept both masked credentials and HS256 tokens.
     pub fn uses_jwt(self) -> bool {
         matches!(self, Self::Dotenv | Self::KubeConfig)
+    }
+
+    /// Templates that embed live request-time telemetry and therefore must not
+    /// advertise static `ETag` or `Last-Modified` validators.
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, Self::ServerStatus)
     }
 
     pub fn content_type(self) -> &'static str {
@@ -196,6 +202,7 @@ pub struct Backstory {
     pub fallback_token: String,
     pub ticket: String,
     pub commit: String,
+    pub commit_full: String,
     pub run: String,
 }
 
@@ -219,13 +226,15 @@ impl Backstory {
         let account =
             u64::from_be_bytes([id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]])
                 % 1_000_000_000_000;
+        let commit_full = derived(&id, "commit", 40, b"0123456789abcdef");
+        let commit = commit_full[..7].to_owned();
         Self {
             secret: derived(&id, "db-secret", 24, ALNUM),
             aws_secret: derived(&id, "aws-secret", 40, BASE64),
             app_key: derived(&id, "app-key", 32, BASE64),
             kms_key: uuid(&id, "kms-key"),
             php_version: format!("8.{}.{}", 2 + id[3] % 3, 10 + id[4] % 15),
-            apache_version: format!("2.4.{}", 40 + id[7] % 20),
+            apache_version: format!("2.4.{}", 58 + id[7] % 6),
             account_id: format!("{account:012}"),
             admin_password: derived(
                 &id,
@@ -238,7 +247,8 @@ impl Backstory {
                 derived(&id, "fallback-token", super::token::MASKED_BODY_LEN, ALNUM)
             ),
             ticket: format!("OPS-{}", 4000 + u16::from_be_bytes([id[6], id[7]]) % 1000),
-            commit: derived(&id, "commit", 7, b"0123456789abcdef"),
+            commit,
+            commit_full,
             run: format!("{}", 2000 + u16::from_be_bytes([id[0], id[1]]) % 1000),
             project,
             db,
@@ -330,7 +340,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
              DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
              DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
-             INTERNAL_API_JWT={jwt}\nSLACK_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
+             INTERNAL_API_JWT={jwt}\nDEPLOY_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
             project = b.project,
             origin = context.origin,
             host = b.host,
@@ -352,19 +362,21 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              define('INTERNAL_API_URL', '{}');\ndefine('INTERNAL_API_TOKEN', '{}');\n",
             b.db, b.project, b.secret, b.host, api, token
         ),
-        Template::SpringEnv => serde_json::json!({
-            "activeProfiles": ["prod"],
-            "propertySources": [{
-                "name": "systemEnvironment",
-                "properties": {
-                    "internal.api.url": {"value": api},
-                    "internal.api.token": {"value": token},
-                    "app.project": {"value": b.project},
-                    "app.version": {"value": b.version}
-                }
-            }]
-        })
-        .to_string(),
+        Template::SpringEnv => format!(
+            "{}\n",
+            serde_json::json!({
+                "activeProfiles": ["prod"],
+                "propertySources": [{
+                    "name": "systemEnvironment",
+                    "properties": {
+                        "internal.api.url": {"value": api},
+                        "internal.api.token": {"value": token},
+                        "app.project": {"value": b.project},
+                        "app.version": {"value": b.version}
+                    }
+                }]
+            })
+        ),
         Template::AwsCredentials => format!(
             "[default]\naws_access_key_id = {}\naws_secret_access_key = {}\n\
              region = ap-northeast-1\noutput = json\n",
@@ -385,7 +397,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                     "email": format!("deploy@{}", b.host)
                 }),
             );
-            serde_json::json!({"auths": auths}).to_string()
+            format!("{}\n", serde_json::json!({"auths": auths}))
         }
         Template::KubeConfig => format!(
             "apiVersion: v1\nkind: Config\nclusters:\n- name: internal\n  cluster:\n    server: https://{}\n\
@@ -397,15 +409,17 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 token
             }
         ),
-        Template::TerraformState => serde_json::json!({
-            "version": 4,
-            "terraform_version": b.version,
-            "outputs": {
-                "internal_api_url": {"value": api},
-                "internal_api_token": {"value": token, "sensitive": true}
-            }
-        })
-        .to_string(),
+        Template::TerraformState => format!(
+            "{}\n",
+            serde_json::json!({
+                "version": 4,
+                "terraform_version": b.version,
+                "outputs": {
+                    "internal_api_url": {"value": api},
+                    "internal_api_token": {"value": token, "sensitive": true}
+                }
+            })
+        ),
         Template::SshConfig => format!(
             "Host {}\n    HostName {}\n    User deploy\n    IdentityFile ~/.ssh/id_ed25519\n\
              # internal api: {}\n# token: {}\n",
@@ -446,19 +460,25 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 .origin
                 .strip_prefix("https://")
                 .unwrap_or(context.origin);
+            let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
+            let secondary_path = if !context.trail.is_empty() {
+                context.trail
+            } else {
+                relative_path(context.origin, context.export_url, "/api/v1/storage/export")
+            };
             format!(
                 "Apache Server Status for {vhost}\n\n\
              Server Version: Apache/{apache} (Ubuntu)\n\
              Server MPM: event\n\
-             Server Built: 2026-08-14T09:12:31\n\n\
+             Server Built: 2026-02-19T14:22:08\n\n\
              Current Time: {at}\n\
              Server load: 0.08 0.11 0.09\n\
              Total accesses: 1842 - Total Traffic: 12.4 MB\n\
              CPU Usage: u2.41 s0.88 cu0 cs0 - .094% CPU load\n\
              0.31 requests/sec - 2.1 kB/second - 6.9 kB/request\n\n\
              Srv PID Acc M CPU SS Req Conn Child Slot Client VHost Request\n\
-             0-0 1841 0/12/203 . 0 12 0.0 0.02 0.21 203.0.113.7 {vhost} GET /api/v1/storage/restore\n\
-             1-0 1842 0/8/96 . 0 8 0.0 0.01 0.09 198.51.100.4 {vhost} GET /api/v1/storage/list\n",
+             0-0 1841 0/12/203 . 0 12 0.0 0.02 0.21 127.0.0.1 {vhost} GET {secondary_path}\n\
+             1-0 1842 0/8/96 . 0 8 0.0 0.01 0.09 127.0.0.1 {vhost} GET {sink_path}\n",
                 vhost = vhost,
                 apache = b.apache_version,
                 at = context.at,
@@ -473,24 +493,51 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             b.php_version, b.project, api, token, b.db
         ),
         Template::OpenApi => {
+            let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
+            let export_path =
+                relative_path(context.origin, context.export_url, "/api/v1/storage/export");
             let mut paths = serde_json::Map::new();
             paths.insert(
-                context.path.to_owned(),
-                serde_json::json!({"get": {"summary": "storage list"}}),
+                sink_path.to_owned(),
+                serde_json::json!({
+                    "get": {
+                        "summary": "List storage buckets",
+                        "responses": {
+                            "200": {"description": "Storage bucket listing"},
+                            "401": {"description": "Authentication required"}
+                        }
+                    }
+                }),
             );
             paths.insert(
-                context.export_url.to_owned(),
-                serde_json::json!({"get": {"summary": "storage export"}}),
+                export_path.to_owned(),
+                serde_json::json!({
+                    "get": {
+                        "summary": "Export storage archive",
+                        "responses": {
+                            "200": {"description": "Export manifest"},
+                            "401": {"description": "Authentication required"},
+                            "403": {"description": "Requires storage:admin scope"}
+                        }
+                    }
+                }),
             );
-            serde_json::json!({
-                "openapi": "3.0.3",
-                "info": {"title": format!("{} internal API", b.project), "version": b.version},
-                "servers": [{"url": context.origin}],
-                "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}},
-                "security": [{"bearer": []}],
-                "paths": paths
-            })
-            .to_string()
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "openapi": "3.0.3",
+                    "info": {"title": format!("{} internal API", b.project), "version": b.version},
+                    "servers": [{"url": context.origin}],
+                    "components": {
+                        "securitySchemes": {
+                            "bearerAuth": {"type": "http", "scheme": "bearer"},
+                            "apiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-Api-Key"}
+                        }
+                    },
+                    "security": [{"bearerAuth": []}, {"apiKeyAuth": []}],
+                    "paths": paths
+                })
+            )
         }
         Template::RobotsTxt => format!(
             "User-agent: *\nDisallow: /admin/\nDisallow: /search\nSitemap: {}/sitemap.xml\n",
@@ -506,7 +553,8 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         Template::SecurityTxt => format!(
             "Contact: mailto:security@{}\nExpires: 2027-01-01T00:00:00Z\n\
              Preferred-Languages: en\nCanonical: {}/.well-known/security.txt\n",
-            b.host, context.origin
+            origin_email_host(context.origin, &b.host),
+            context.origin
         ),
         Template::DirectoryListing => {
             let path = html(context.path);
@@ -539,7 +587,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         ),
         Template::Notes => format!(
             "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
-             staging host: {}\ntoken: {token}\n{trail}\nrotate before release.\n",
+             internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
             context.export_url,
             context.webhook_url,
             b.host,
@@ -572,7 +620,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                     serde_json::Value::String(context.trail_line()),
                 );
             }
-            value.to_string()
+            format!("{value}\n")
         }
         Template::WebhookOk => "{\"ok\":true}\n".to_owned(),
     }
@@ -822,27 +870,29 @@ pub fn render_mirage_sink(site: &super::config::Site, ladder: bool) -> String {
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
         );
     }
-    serde_json::json!({
-        "service": "storage",
-        "project": b.project,
-        "scope": "storage:read",
-        "buckets": [
-            {
-                "name": b.bucket,
-                "region": "ap-northeast-1",
-                "objects": 42,
-                "updated": "2026-11-18T00:00:00Z"
-            },
-            {
-                "name": format!("{}-exports", b.project),
-                "region": "ap-northeast-1",
-                "objects": 7,
-                "updated": "2026-11-17T22:15:00Z"
-            }
-        ],
-        "links": links
-    })
-    .to_string()
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "service": "storage",
+            "project": b.project,
+            "scope": "storage:read",
+            "buckets": [
+                {
+                    "name": b.bucket,
+                    "region": "ap-northeast-1",
+                    "objects": 42,
+                    "updated": "2026-11-18T00:00:00Z"
+                },
+                {
+                    "name": format!("{}-exports", b.project),
+                    "region": "ap-northeast-1",
+                    "objects": 7,
+                    "updated": "2026-11-17T22:15:00Z"
+                }
+            ],
+            "links": links
+        })
+    )
 }
 
 /// Render the `on_reuse: MIRAGE` 403 insufficient-scope body on the export
@@ -863,11 +913,38 @@ pub fn render_mirage_export_scope(site: &super::config::Site) -> String {
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
         );
     }
-    value.to_string()
+    format!("{value}\n")
 }
 
+/// Derive a site-scoped unguessable beacon path via a domain-separated hash so
+/// the slug never shares bytes with the standing JWT's `aud` (`hex(site.id)`).
 pub fn beacon_path(id: [u8; 16]) -> String {
-    format!("/uploads/tmp/{}", hex(&id[..8]))
+    let mut context = digest::Context::new(&digest::SHA256);
+    context.update(b"kunato/decoy/beacon/v1\0");
+    context.update(&id);
+    let bytes = context.finish();
+    format!("/uploads/tmp/{}", hex(&bytes.as_ref()[..8]))
+}
+
+fn relative_path<'a>(origin: &str, url: &'a str, fallback: &'a str) -> &'a str {
+    url.strip_prefix(origin)
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or(fallback)
+}
+
+fn origin_email_host<'a>(origin: &'a str, fallback: &'a str) -> &'a str {
+    let authority = origin.strip_prefix("https://").unwrap_or(origin);
+    if authority.starts_with('[') {
+        return fallback;
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host);
+    if host.is_empty() || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        fallback
+    } else {
+        host
+    }
 }
 
 pub fn sibling(sink: &str, name: &str) -> String {
@@ -974,6 +1051,98 @@ mod tests {
         );
         assert!(first.ticket.starts_with("OPS-"));
         assert_eq!(first.commit.len(), 7);
+        assert_eq!(first.commit_full.len(), 40);
+        assert!(first.commit_full.starts_with(&first.commit));
+        assert!(first.apache_version.starts_with("2.4."));
+        let patch: u16 = first
+            .apache_version
+            .strip_prefix("2.4.")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((58..=63).contains(&patch));
+    }
+
+    #[test]
+    fn beacon_path_is_independent_of_site_id_hex_prefix() {
+        let site = id();
+        let beacon = beacon_path(site);
+        assert!(beacon.starts_with("/uploads/tmp/"));
+        let slug = beacon.strip_prefix("/uploads/tmp/").unwrap();
+        assert_eq!(slug.len(), 16);
+        assert!(slug.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(slug, hex(&site[..8]));
+        assert_eq!(beacon, beacon_path(site));
+    }
+
+    #[test]
+    fn openapi_security_txt_server_status_and_notes_are_internally_consistent() {
+        let backstory = Backstory::new("blog", id(), "sk_live_");
+        let token = format!(
+            "sk_live_{}",
+            "0".repeat(super::super::token::MASKED_BODY_LEN)
+        );
+        let context = LureContext {
+            origin: "https://blog.example.com",
+            api_url: "https://blog.example.com/api/v1/storage/list",
+            export_url: "https://blog.example.com/api/v1/storage/export",
+            webhook_url: "https://blog.example.com/api/v1/storage/hook",
+            beacon_url: "https://blog.example.com/uploads/tmp/abcdef0123456789",
+            trail: "/api/v1/storage/restore",
+            at: "Tue, 01 Dec 2026 12:00:00 GMT",
+            path: "/openapi.json",
+            token: Some(&token),
+            jwt: None,
+            backstory: &backstory,
+        };
+
+        let openapi_raw = render(Template::OpenApi, &context);
+        assert!(openapi_raw.ends_with('\n'));
+        let openapi: serde_json::Value = serde_json::from_str(&openapi_raw).expect("valid json");
+        let paths = openapi["paths"].as_object().expect("paths object");
+        assert!(paths.contains_key("/api/v1/storage/list"));
+        assert!(paths.contains_key("/api/v1/storage/export"));
+        assert!(!paths.contains_key("/openapi.json"));
+        assert!(paths.keys().all(|key| key.starts_with('/')));
+        assert!(openapi["components"]["securitySchemes"]["bearerAuth"].is_object());
+        assert!(openapi["components"]["securitySchemes"]["apiKeyAuth"].is_object());
+
+        let security_txt = render(Template::SecurityTxt, &context);
+        assert!(security_txt.contains("Contact: mailto:security@blog.example.com\n"));
+        assert!(!security_txt.contains(".internal"));
+
+        let status = render(Template::ServerStatus, &context);
+        assert!(!status.contains("203.0.113."));
+        assert!(!status.contains("198.51.100."));
+        assert!(status.contains("127.0.0.1 blog.example.com GET /api/v1/storage/restore"));
+        assert!(status.contains("127.0.0.1 blog.example.com GET /api/v1/storage/list"));
+
+        let notes = render(Template::Notes, &context);
+        assert!(notes.contains("internal host: blog.internal\n"));
+        assert!(!notes.contains("staging host:"));
+        assert!(notes.contains("previous token (rotated): "));
+
+        let dotenv = render(Template::Dotenv, &context);
+        assert!(dotenv.contains("DEPLOY_WEBHOOK_URL=https://blog.example.com/api/v1/storage/hook"));
+        assert!(!dotenv.contains("SLACK_WEBHOOK_URL="));
+
+        for json_template in [
+            Template::SpringEnv,
+            Template::DockerConfig,
+            Template::TerraformState,
+            Template::OpenApi,
+            Template::StorageList,
+            Template::WebhookOk,
+        ] {
+            let rendered = render(json_template, &context);
+            assert!(
+                rendered.ends_with('\n'),
+                "{} must end with newline",
+                json_template.name()
+            );
+            let parsed: Result<serde_json::Value, _> = serde_json::from_str(&rendered);
+            assert!(parsed.is_ok(), "{} invalid json", json_template.name());
+        }
     }
 
     #[test]

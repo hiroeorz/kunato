@@ -1380,6 +1380,65 @@ Phase 1 closes the three front-door tells left open after Section 17.10:
 | `./scripts/ui-smoke.sh` | Passed (19 namespace entries) |
 
 No dependency, managed rule-set (`dist/rules.yaml`), or console SQLite schema
-change was required. Re-running the five-agent adaptive black-box evaluation
-against this build remains the next empirical validation step before Phase 2
-(Phantom Vulnerabilities).
+change was required.
+
+### 18.2 Post-Phase-1 five-agent black-box evaluation and Phase 1.5 forensic hardening
+
+On 2026-12-01, five fresh-context LLM agents (web recon, API analyst, forensic
+reviewer, trail explorer, and mixed workload) probed a live `target/release/kunato`
+instance (`on_reuse: MIRAGE`, `camouflage.mode: origin`, `landing: 20`) in front
+of a mock blog origin (147 total requests: 114 decoy-absorbed, 0 decoy routes
+reached upstream, 18 verified credential reuses across all 4 agents that read
+`/.env`, 0 raw token leaks in logs).
+
+Zero agents flagged `kdt1.` token syntax, `401`/`403` canary spoilers, or
+proxy-only header leaks (`X-Robots-Tag`, `Referrer-Policy`, `Set-Cookie`).
+However, cross-artifact forensic inspection exposed six concrete contradictions
+that Phase 1.5 fixes:
+
+1. **Per-template `Last-Modified` and JWT chronology (`src/decoy/token.rs`,
+   `src/decoy/mod.rs`)**: `lure_modified_seconds` now mixes `template.name()`
+   into its hash so distinct static lures carry distinct second-level dates,
+   and JWT-bearing templates (`Dotenv`, `KubeConfig`) anchor `Last-Modified` at
+   or 1..=45 seconds after `standing_jwt_iat` (never in the future), ensuring a
+   file's modification date never predates the JWT embedded inside it. Dynamic
+   `/server-status` omits `ETag` and `Last-Modified`.
+2. **Beacon-to-`aud` cryptographic separation (`src/decoy/lure.rs`)**:
+   `beacon_path(id)` now hashes `"kunato/decoy/beacon/v1\0" || id` with SHA-256
+   instead of exposing `hex(&site.id[..8])`, eliminating the shared 16-hex
+   prefix with `JWT.aud`.
+3. **Valid OpenAPI 3.0.3 and template consistency (`src/decoy/lure.rs`)**:
+   `Template::OpenApi` now emits valid relative path keys (`site.sink`,
+   `site.export`), response objects, and both `bearerAuth` and `apiKeyAuth`;
+   `Template::SecurityTxt` derives its contact domain from `site.origin` instead
+   of `.internal`; `Template::Dotenv` uses `DEPLOY_WEBHOOK_URL`; `Template::Notes`
+   labels `internal host:` and `previous token (rotated):`; `Template::ServerStatus`
+   updates Apache version/build date, replaces RFC 5737 documentation IPs with
+   `127.0.0.1`, and reflects active site paths; `XML` sets
+   `application/xml; charset=utf-8`; and all JSON decoy outputs terminate with a
+   trailing newline.
+4. **Origin-mode 404 header parity (`src/decoy/response.rs`, `src/decoy/mod.rs`)**:
+   Non-credentialed `404` fallbacks under `camouflage.mode: origin` omit a
+   forced `Cache-Control` header so `POST /.env` matches upstream `404` headers
+   (`503` and `strict` mode keep `Cache-Control: no-store`).
+5. **Restore-trail forensic integrity (`src/decoy/trail.rs`, `src/decoy/mod.rs`)**:
+   `render_entry` anchors `generated_at` and its `Last-Modified` header to the
+   current UTC hour boundary so repeated fetches within the hour return
+   identical bytes and a stable strong `ETag`; `commit_page` uses a 40-char
+   commit SHA extending `backstory.commit` with exact unified diff hunk/stat
+   counts (`+3/-3`, `total: 6`); `manifest_page` and `commit_page` set
+   `threshold == cursor.total`; `ticket_page` keeps `fields.created` immutable
+   at journal start with chronologically ordered comments; and `log_page`
+   spaces timestamps monotonically with `next wake in 60s` trailing status
+   notes.
+6. **Starter issuance burst (`rules.example.yaml`, `src/cli.rs`)**: Starter
+   configs raise `decoys.issuance` to `per_minute: 120`, `burst: 24`,
+   `per_source_per_minute: 20`, `per_source_burst: 8` (keeping schema defaults
+   at `60/10/6/2`) so rapid `GET` + `HEAD` + `GET` recon fetches on `/.env` do
+   not abruptly turn into `404` on the third request.
+
+Verification after Phase 1.5 (2026-12-01): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`./scripts/check-deny.sh`, `cargo test` (1524 passed, 0 failed, 3 ignored),
+`./scripts/blackbox-test.sh --color never` (823 allowed / 2407 blocked, 0 failures),
+`python3 lab/decoy_probe.py --binary target/release/kunato` (34 cases across 4 modes),
+and `kunato --validate --config rules.example.yaml` all passed.

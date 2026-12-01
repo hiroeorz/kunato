@@ -142,18 +142,19 @@ fn record_issue(
     }
 }
 
-fn api_cache_control(mode: CamouflageMode, status: StatusCode) -> &'static str {
-    match mode {
+fn api_cache_control(mode: CamouflageMode, status: StatusCode) -> Option<&'static str> {
+    Some(match mode {
         CamouflageMode::Strict => "no-store",
         CamouflageMode::Origin if status.is_success() => "private, no-cache",
         CamouflageMode::Origin => "private, no-store",
-    }
+    })
 }
 
-fn fallback_cache_control(mode: CamouflageMode) -> &'static str {
+fn fallback_cache_control(mode: CamouflageMode, status: StatusCode) -> Option<&'static str> {
     match mode {
-        CamouflageMode::Strict => "no-store",
-        CamouflageMode::Origin => "no-cache",
+        CamouflageMode::Strict => Some("no-store"),
+        CamouflageMode::Origin if status == StatusCode::SERVICE_UNAVAILABLE => Some("no-store"),
+        CamouflageMode::Origin => None,
     }
 }
 
@@ -174,11 +175,26 @@ fn lure_response(
             head,
             None,
             mode,
-            "no-store",
+            Some("no-store"),
         );
     }
-    let modified =
-        trail::http_date_seconds(token::lure_modified_seconds(site.id, token::unix_now()));
+    if template.is_dynamic() {
+        return response::response(
+            StatusCode::OK,
+            body,
+            template.content_type(),
+            head,
+            None,
+            mode,
+            Some("no-cache"),
+        );
+    }
+    let modified = trail::http_date_seconds(token::lure_modified_seconds(
+        site.id,
+        template.name(),
+        token::unix_now(),
+        template.uses_jwt(),
+    ));
     let (etag, cache_control) = if discovery {
         (trail::etag(&body), "no-cache")
     } else {
@@ -196,7 +212,7 @@ fn lure_response(
         head,
         (etag, modified),
         mode,
-        cache_control,
+        Some(cache_control),
     )
 }
 
@@ -209,7 +225,7 @@ fn fallback_response(
 ) -> Response<ProxyBody> {
     bump(&metrics.decoys.responses[2]);
     let mode = policy.camouflage.mode;
-    let cache = fallback_cache_control(mode);
+    let cache = fallback_cache_control(mode, status);
     if status == StatusCode::SERVICE_UNAVAILABLE {
         return response::response(
             status,
@@ -548,12 +564,14 @@ pub(crate) fn dispatch(
             } else if credential {
                 bump(&metrics.decoys.responses[1]);
                 let body = if policy.ladder {
-                    serde_json::json!({
-                        "error": "insufficient_scope",
-                        "required_scope": "storage:admin",
-                        "docs": site.docs_url()
-                    })
-                    .to_string()
+                    format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "error": "insufficient_scope",
+                            "required_scope": "storage:admin",
+                            "docs": site.docs_url()
+                        })
+                    )
                 } else {
                     "{\"error\":\"insufficient_scope\",\"required_scope\":\"storage:admin\"}\n"
                         .to_owned()
@@ -716,7 +734,7 @@ fn trail_response(
             head,
             None,
             mode,
-            fallback_cache_control(mode),
+            fallback_cache_control(mode, StatusCode::SERVICE_UNAVAILABLE),
         )
     };
     let not_found = || {
@@ -728,7 +746,7 @@ fn trail_response(
             head,
             None,
             mode,
-            fallback_cache_control(mode),
+            fallback_cache_control(mode, StatusCode::NOT_FOUND),
         )
     };
     let url_for = |cursor: &trail::Cursor| -> Option<String> {
@@ -758,16 +776,17 @@ fn trail_response(
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
             log_trail(metrics, "entry", site, source, &cursor, policy);
-            let rendered = trail::render_entry(site, &cursor, &choice);
+            let generated = trail::entry_generated_seconds();
+            let rendered = trail::render_entry(site, &cursor, &choice, generated);
             let etag = trail::etag(&rendered.body);
             response::response_validated(
                 StatusCode::OK,
                 rendered.body,
                 rendered.content_type,
                 head,
-                (etag, trail::http_date(0)),
+                (etag, trail::http_date_seconds(generated)),
                 mode,
-                "no-cache",
+                Some("no-cache"),
             )
         }
         trail::Matched::Page(raw) => {
@@ -822,11 +841,11 @@ fn trail_response(
                     policy,
                 );
                 let rendered = trail::render_conclusion(site, &cursor, token.as_deref());
-                let cache = if mode == CamouflageMode::Origin {
+                let cache = Some(if mode == CamouflageMode::Origin {
                     "private, no-store"
                 } else {
                     "no-store"
-                };
+                });
                 return response::response(
                     StatusCode::OK,
                     rendered.body,
@@ -852,7 +871,7 @@ fn trail_response(
                 head,
                 (etag, trail::http_date(cursor.hop)),
                 mode,
-                "no-cache",
+                Some("no-cache"),
             )
         }
         trail::Matched::Share(raw) => {
@@ -887,7 +906,7 @@ fn trail_response(
                 head,
                 (etag, trail::http_date(cursor.hop)),
                 mode,
-                "no-cache",
+                Some("no-cache"),
             )
         }
         trail::Matched::Invalid => not_found(),

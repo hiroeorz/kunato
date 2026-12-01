@@ -50,6 +50,7 @@ async fn receipts() -> (SocketAddr, Arc<AtomicUsize>) {
                                 | "/robots.txt"
                                 | "/.well-known/security.txt"
                                 | "/openapi.json"
+                                | "/server-status"
                                 | "/missing"
                                 | "/hidden.sql"
                         );
@@ -1346,6 +1347,7 @@ async fn scatter_receipts() -> (SocketAddr, Arc<AtomicUsize>) {
                                 | "/robots.txt"
                                 | "/.well-known/security.txt"
                                 | "/openapi.json"
+                                | "/server-status"
                                 | "/missing"
                                 | "/hidden.sql"
                         );
@@ -1667,7 +1669,7 @@ async fn decoy_webhook_trap_accepts_post_and_never_reaches_the_upstream() {
     let running = start_kunato(&scatter_config(upstream)).await;
     let (_, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
     assert!(
-        body.contains("SLACK_WEBHOOK_URL=https://blog.example.test/_decoy/api/v1/storage/hook")
+        body.contains("DEPLOY_WEBHOOK_URL=https://blog.example.test/_decoy/api/v1/storage/hook")
     );
     let (status, body, _) = request(
         running.addr,
@@ -1829,6 +1831,22 @@ async fn restore_trail_reconciliation_gate_has_one_active_path() {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.ends_with("GMT"))
     );
+
+    let (status2, entry2, headers2) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(
+        entry2, entry,
+        "entry body must remain stable within the hour"
+    );
+    assert_eq!(headers2["etag"], headers["etag"]);
+    assert_eq!(headers2["last-modified"], headers["last-modified"]);
 
     let mut queue = trail_links(&entry);
     assert_eq!(queue.len(), 2, "the entry must offer two candidates");
@@ -2055,8 +2073,44 @@ async fn decoy_origin_camouflage_and_custom_prefix_harmonize_headers_and_fallbac
     assert!(!headers.contains_key("x-robots-tag"));
     assert!(!headers.contains_key("referrer-policy"));
     assert_eq!(headers["cache-control"], "private, no-cache");
+    let env_modified = headers["last-modified"].to_str().unwrap().to_owned();
     let token = extract_token_with_prefix(&body, "acme_key_").expect("custom prefix token");
     assert_eq!(token.len(), "acme_key_".len() + 43);
+
+    // Beacon slug must not share a prefix with the standing JWT's `aud`.
+    let jwt = extract_jwt(&body);
+    let jwt_payload = jwt.split('.').nth(1).expect("jwt payload");
+    let mut payload_bytes = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in jwt_payload.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("unexpected base64url byte"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            payload_bytes.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    let claims: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).expect("jwt claims json");
+    let aud = claims["aud"].as_str().expect("jwt aud");
+    let beacon_slug = body
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("# backup mirror: https://blog.example.test/uploads/tmp/")
+        })
+        .expect("beacon slug");
+    assert_eq!(beacon_slug.len(), 16);
+    assert!(!aud.starts_with(beacon_slug));
 
     // Custom-prefixed token works on the sink and in passive query scanning.
     let (status, _, _) = request(
@@ -2080,26 +2134,49 @@ async fn decoy_origin_camouflage_and_custom_prefix_harmonize_headers_and_fallbac
     assert_eq!(running.metrics.decoys.reuse[0].load(Ordering::Relaxed), 1);
     assert_eq!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed), 1);
 
-    // Discovery docs under origin camouflage carry validators and no-cache.
+    // Discovery docs under origin camouflage carry distinct validators and no-cache.
     let (status, _, headers) = request(running.addr, Method::GET, "/robots.txt", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["cache-control"], "no-cache");
     assert!(headers.contains_key("etag"));
     assert!(!headers.contains_key("x-robots-tag"));
+    assert_ne!(
+        headers["last-modified"].to_str().unwrap(),
+        env_modified.as_str(),
+        "distinct templates must not clone identical Last-Modified timestamps"
+    );
 
-    // File fallback 404 uses the configured custom HTML; API fallback uses JSON.
+    // Dynamic `/server-status` omits static validators; `/openapi.json` has valid relative paths.
+    let (status, _, headers) = request(running.addr, Method::GET, "/server-status", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("etag"));
+    assert!(!headers.contains_key("last-modified"));
+    assert_eq!(headers["cache-control"], "no-cache");
+
+    let (status, openapi_body, _) =
+        request(running.addr, Method::GET, "/openapi.json", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let openapi: serde_json::Value = serde_json::from_str(&openapi_body).expect("openapi json");
+    let paths = openapi["paths"].as_object().expect("paths");
+    assert!(paths.contains_key(SINK));
+    assert!(paths.contains_key("/_decoy/api/v1/storage/export"));
+    assert!(!paths.contains_key("/openapi.json"));
+
+    // File fallback 404 uses custom HTML without forced Cache-Control; API fallback uses JSON.
     let (status, body, headers) =
         request(running.addr, Method::POST, "/.env", &[], b"ignored").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert!(!headers.contains_key("cache-control"));
     assert_eq!(body, "<h1>Custom 404</h1>");
 
     let (status, body, headers) = request(running.addr, Method::POST, SINK, &[], b"ignored").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(headers["content-type"], "application/json");
+    assert!(!headers.contains_key("cache-control"));
     assert_eq!(body, "{\"error\":\"not_found\"}\n");
 
-    // Only `/public` and `/robots.txt` (ghosted on upstream 404) touched upstream.
-    assert_eq!(count.load(Ordering::Relaxed), 2);
+    // `/public`, `/robots.txt`, `/server-status`, and `/openapi.json` (ghosted on 404) touched upstream.
+    assert_eq!(count.load(Ordering::Relaxed), 4);
     running.stop().await;
 }
