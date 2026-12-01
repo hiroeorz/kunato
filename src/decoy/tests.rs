@@ -24,7 +24,12 @@ fn parts(path: &str) -> http::request::Parts {
 fn config_defaults_presets_overrides_and_diagnostics_are_bounded() {
     let config = compiled();
     assert_eq!(config.decoys.token_ttl.as_secs(), 1800);
-    assert_eq!(config.decoys.on_reuse, Action::Log);
+    assert_eq!(config.decoys.on_reuse, ReuseAction::Log);
+    assert_eq!(config.decoys.camouflage.mode, CamouflageMode::Strict);
+    assert_eq!(
+        config.decoys.camouflage.not_found.content_type,
+        "text/plain; charset=utf-8"
+    );
     assert!(config.decoys.observation.body);
     assert_eq!(config.decoy_routes().len(), 2);
     let text = format!(
@@ -185,7 +190,11 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
     let protection = Arc::new(ProtectionState::new());
     let site = &config.decoys.sites[0];
     let source = ClientSource::direct("127.0.0.1:12345".parse().unwrap());
-    let token = config.decoys.runtime.mint(site.id, 60).unwrap();
+    let token = config
+        .decoys
+        .runtime
+        .mint(&site.token_prefix, site.id, 60)
+        .unwrap();
     let new = || {
         Observation::new(
             &config.decoys,
@@ -197,7 +206,12 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
             None,
         )
     };
-    let encoded = token.replace("kdt1.", "%6b%64%74%31%2e");
+    let encoded_prefix = site
+        .token_prefix
+        .bytes()
+        .map(|byte| format!("%{byte:02x}"))
+        .collect::<String>();
+    let encoded = token.replacen(&site.token_prefix, &encoded_prefix, 1);
     let observation = new();
     observation.head(&parts(&format!("/public?token={encoded}")));
     drop(observation);
@@ -207,9 +221,11 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
         "content-type",
         http::HeaderValue::from_static("application/json"),
     );
+    let first_char = site.token_prefix.as_bytes()[0];
+    let json_escaped = format!("\\u00{first_char:02x}{}", &token[1..]);
     let observation = new();
     observation.body(
-        format!("{{\"value\":\"{}\"}}", token.replace("kdt1", "\\u006bdt1")).as_bytes(),
+        format!("{{\"value\":\"{json_escaped}\"}}").as_bytes(),
         &head.headers,
         true,
         false,
@@ -235,7 +251,13 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
     drop(observation);
     assert!(metrics.decoys.incomplete[0].load(Ordering::Relaxed) > 0);
     let tokens = (0..17)
-        .map(|_| config.decoys.runtime.mint(site.id, 60).unwrap())
+        .map(|_| {
+            config
+                .decoys
+                .runtime
+                .mint(&site.token_prefix, site.id, 60)
+                .unwrap()
+        })
         .collect::<Vec<_>>()
         .join("-");
     let observation = new();
@@ -252,6 +274,9 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
 
 #[test]
 fn redactor_covers_raw_once_twice_encoded_and_partial_token_markers() {
+    let custom_masked = format!("/acme_{}", "Ab3Cd9Ef0Gh1Ij2Kl3Mn4Op5Qr6St7Uv8Wx9Yz0Ab1C");
+    let custom_encoded = custom_masked.replace("acme_", "%61%63%6d%65%5f");
+    let custom_twice = custom_encoded.replace('%', "%25");
     for path in [
         "/kdt1.value",
         "/%6bdt1%2evalue",
@@ -260,10 +285,23 @@ fn redactor_covers_raw_once_twice_encoded_and_partial_token_markers() {
         "/eyJhbGciOiJIUzI1NiJ9.payload.signature",
         "/%65yJhbGciOiJIUzI1NiJ9",
         "/%2565yJhbGciOiJIUzI1NiJ9",
+        "/sk_live_short",
+        "/%73%6b%5f%6c%69%76%65%5fshort",
+        "/%2573%256b%255f%256c%2569%2576%2565%255fshort",
+        custom_masked.as_str(),
+        custom_encoded.as_str(),
+        custom_twice.as_str(),
     ] {
-        assert_eq!(log_path(path), "[redacted]");
+        assert_eq!(log_path(path), "[redacted]", "not redacted: {path}");
     }
-    assert_eq!(log_path("/public"), "/public");
+    for benign in [
+        "/public",
+        "/posts/my-very-long-article-title-about-rust-and-home-server-security",
+        "/items/550e8400-e29b-41d4-a716-446655440000",
+        "/assets/app-0123456789abcdef0123456789abcdef.js",
+    ] {
+        assert_eq!(log_path(benign), benign, "false redaction: {benign}");
+    }
     assert_eq!(log_path(&format!("/{}", "x".repeat(32769))), "[redacted]");
 }
 
@@ -294,16 +332,17 @@ fn config_enforces_global_route_and_duplicate_site_bounds() {
 async fn shorter_ttl_does_not_revoke_existing_signed_expiries() {
     let mut prior = compiled();
     let site = prior.decoys.sites[0].id;
-    let old = prior.decoys.runtime.mint(site, 1800).unwrap();
+    let prefix = prior.decoys.sites[0].token_prefix.clone();
+    let old = prior.decoys.runtime.mint(&prefix, site, 1800).unwrap();
     let mut next = compiled();
     next.decoys.token_ttl = std::time::Duration::from_secs(60);
     next.decoys.adopt_runtime(&prior.decoys, true).unwrap();
-    let short = next.decoys.runtime.mint(site, 60).unwrap();
+    let short = next.decoys.runtime.mint(&prefix, site, 60).unwrap();
     tokio::time::advance(std::time::Duration::from_secs(61)).await;
     let key = next.decoys.runtime.key().unwrap();
     assert_eq!(
         key.verify(
-            &token::Parsed::parse(old.as_bytes()).unwrap(),
+            &token::Parsed::parse(old.as_bytes(), prefix.as_bytes()).unwrap(),
             site,
             next.decoys.runtime.elapsed()
         ),
@@ -311,7 +350,7 @@ async fn shorter_ttl_does_not_revoke_existing_signed_expiries() {
     );
     assert_eq!(
         key.verify(
-            &token::Parsed::parse(short.as_bytes()).unwrap(),
+            &token::Parsed::parse(short.as_bytes(), prefix.as_bytes()).unwrap(),
             site,
             next.decoys.runtime.elapsed()
         ),
@@ -461,12 +500,131 @@ fn scatter_configuration_rejects_invalid_fallbacks_and_aliases() {
 }
 
 #[test]
-fn metrics_expose_scatter_and_last_used_gauges() {
+fn metrics_expose_scatter_mirage_and_last_used_gauges() {
     let mut out = String::new();
     crate::metrics::Metrics::default().decoys.render(&mut out);
     assert!(out.contains("kunato_decoy_scatter_total{kind=\"family\"}"));
+    assert!(out.contains("kunato_decoy_mirage_total{route=\"sink\"}"));
+    assert!(out.contains("kunato_decoy_mirage_total{route=\"export\"}"));
     assert!(out.contains("kunato_decoy_last_issued_timestamp_seconds"));
     assert!(out.contains("kunato_decoy_last_reuse_timestamp_seconds"));
+}
+
+#[test]
+fn stealth_configuration_validates_mirage_prefixes_and_camouflage() {
+    let text = format!(
+        "{BASE}{DECOYS}      token_prefix: acme_prod_\n  on_reuse: MIRAGE\n  camouflage:\n    mode: origin\n"
+    );
+    let config = crate::config::parse(&text).unwrap();
+    assert_eq!(config.decoys.on_reuse, ReuseAction::Mirage);
+    assert_eq!(config.decoys.camouflage.mode, CamouflageMode::Origin);
+    assert_eq!(
+        config.decoys.camouflage.not_found.content_type,
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(config.decoys.sites[0].token_prefix, "acme_prod_");
+    assert!(
+        config.decoys.sites[0]
+            .backstory
+            .fallback_token
+            .starts_with("acme_prod_")
+    );
+
+    let custom = format!(
+        "{BASE}{DECOYS}  camouflage:\n    mode: origin\n    not_found:\n      style: custom\n      content_type: 'text/html; charset=utf-8'\n      body: '<h1>Missing</h1>'\n"
+    );
+    let config = crate::config::parse(&custom).unwrap();
+    assert_eq!(config.decoys.camouflage.not_found.body, "<h1>Missing</h1>");
+
+    let huge = "a".repeat(4097);
+    for invalid in [
+        format!("{BASE}{DECOYS}  on_occurrence: MIRAGE\n"),
+        format!("{BASE}{DECOYS}      token_prefix: ab_\n"),
+        format!("{BASE}{DECOYS}      token_prefix: abcdefghijklmnop_\n"),
+        format!("{BASE}{DECOYS}      token_prefix: SK_LIVE_\n"),
+        format!("{BASE}{DECOYS}      token_prefix: sk_live\n"),
+        format!("{BASE}{DECOYS}      token_prefix: 1234_\n"),
+        format!("{BASE}{DECOYS}      token_prefix: eyj_prod_\n"),
+        format!("{BASE}{DECOYS}      token_prefix: my_kdt1_\n"),
+        format!(
+            "{BASE}{DECOYS}  camouflage: {{mode: origin, not_found: {{style: plain, body: x}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  camouflage: {{mode: origin, not_found: {{style: custom, content_type: 'text/plain'}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  camouflage: {{mode: origin, not_found: {{style: custom, content_type: 'application/octet-stream', body: x}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  camouflage: {{mode: origin, not_found: {{style: custom, content_type: 'text/plain', body: '{huge}'}}}}\n"
+        ),
+        format!("{BASE}{DECOYS}  camouflage: {{unknown: true}}\n"),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn head_and_get_lures_match_etag_and_length_in_origin_camouflage() {
+    let text = format!("{BASE}{DECOYS}  camouflage: {{mode: origin}}\n");
+    let config = crate::config::parse(&text).unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let protection = Arc::new(ProtectionState::new());
+    let source = ClientSource::direct("203.0.113.55:12345".parse().unwrap());
+    protection.check_request(source.client_ip, &config.protection);
+    let budget = Arc::new(crate::proxy::server::InspectionBudget::new());
+
+    let mut head_parts = http::Request::builder()
+        .method(Method::HEAD)
+        .uri("/.env")
+        .header("host", "example.test")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let head_resp = dispatch(
+        &mut head_parts,
+        &config,
+        source,
+        metrics.clone(),
+        protection.clone(),
+        budget.reserve(65536),
+    )
+    .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(metrics.decoys.issued.load(Ordering::Relaxed), 0);
+
+    let mut get_parts = parts("/.env");
+    let get_resp = dispatch(
+        &mut get_parts,
+        &config,
+        source,
+        metrics.clone(),
+        protection,
+        budget.reserve(65536),
+    )
+    .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(metrics.decoys.issued.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        head_resp.headers().get("content-length"),
+        get_resp.headers().get("content-length")
+    );
+    assert_eq!(
+        head_resp.headers().get("etag"),
+        get_resp.headers().get("etag")
+    );
+    assert!(get_resp.headers().get("etag").is_some());
+    assert!(get_resp.headers().get("last-modified").is_some());
+    assert_eq!(
+        get_resp.headers().get("cache-control").unwrap(),
+        "private, no-cache"
+    );
+    assert!(get_resp.headers().get("x-robots-tag").is_none());
+    assert!(get_resp.headers().get("referrer-policy").is_none());
 }
 
 #[test]

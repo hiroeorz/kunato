@@ -2466,8 +2466,10 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
+            self.decoys.on_reuse.as_str(),
+            self.decoys.camouflage.mode.as_str(),
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,

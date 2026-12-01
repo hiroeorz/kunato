@@ -9,6 +9,8 @@ pub struct Metrics {
     pub scatter: [AtomicU64; 6],
     /// entry, page, access, rejected
     pub trail: [AtomicU64; 4],
+    /// sink, export
+    pub mirage: [AtomicU64; 2],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -42,6 +44,7 @@ impl Metrics {
                 &["entry", "page", "access", "rejected"][..],
                 &self.trail[..],
             ),
+            ("mirage", "route", &["sink", "export"][..], &self.mirage[..]),
             (
                 "responses",
                 "kind",

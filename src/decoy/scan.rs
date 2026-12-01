@@ -4,18 +4,20 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
 use http::request::Parts;
 
 use super::{
-    config::{Policy, Site},
+    config::{Policy, ReuseAction, Site},
     metrics::bump,
-    token::{self, Invalid, Parsed, TOKEN_BYTES},
+    token::{self, Invalid, MASKED_BODY_LEN, MAX_PREFIX_BYTES, Parsed},
 };
 use crate::{client_ip::ClientSource, metrics::Metrics, protection::ProtectionState};
 
 pub(crate) const SCAN_BYTES: usize = 32768;
 const MAX_CANDIDATES: usize = 16;
 const BODY_BYTES: usize = 8192;
+const MAX_MASKED_BYTES: usize = MAX_PREFIX_BYTES + MASKED_BODY_LEN;
 
 struct Cached {
-    raw: [u8; TOKEN_BYTES],
+    raw: [u8; MAX_MASKED_BYTES],
+    len: u8,
     result: Option<u64>,
     unavailable: bool,
 }
@@ -43,13 +45,16 @@ struct State {
     evidence: Option<Evidence>,
     runtime: Arc<super::Runtime>,
     site: [u8; 16],
+    token_prefix: [u8; MAX_PREFIX_BYTES],
+    token_prefix_len: u8,
+    token_len: usize,
     name: String,
     source: ClientSource,
     source_key: std::net::IpAddr,
     metrics: Arc<Metrics>,
     protection: Arc<ProtectionState>,
     block: bool,
-    reuse_block_configured: bool,
+    reuse_action: ReuseAction,
     _inspection: Option<crate::proxy::server::InspectionGuard>,
 }
 
@@ -58,28 +63,33 @@ impl State {
         self.incomplete |= 1 << reason;
     }
 
+    fn prefix(&self) -> &[u8] {
+        &self.token_prefix[..usize::from(self.token_prefix_len)]
+    }
+
     fn verify(&mut self, raw: &[u8]) -> (Option<u64>, bool) {
         if let Some(prior) = self
             .candidates
             .iter()
-            .find(|prior| prior.raw.as_slice() == raw)
+            .find(|prior| &prior.raw[..usize::from(prior.len)] == raw)
         {
             return (prior.result, prior.unavailable);
         }
-        if self.candidates.len() >= MAX_CANDIDATES {
+        if self.candidates.len() + self.jwt_candidates.len() >= MAX_CANDIDATES {
             self.incomplete(1);
             return (None, false);
         }
+        if raw.len() != self.token_len || raw.len() > MAX_MASKED_BYTES {
+            return (None, false);
+        }
         let mut cached = Cached {
-            raw: [0; TOKEN_BYTES],
+            raw: [0; MAX_MASKED_BYTES],
+            len: raw.len() as u8,
             result: None,
             unavailable: false,
         };
-        if raw.len() != TOKEN_BYTES {
-            return (None, false);
-        }
-        cached.raw.copy_from_slice(raw);
-        let result = match Parsed::parse(raw) {
+        cached.raw[..raw.len()].copy_from_slice(raw);
+        let result = match Parsed::parse(raw, self.prefix()) {
             Err(reason) => Err(reason),
             Ok(parsed) => {
                 if !self.runtime.verification_quota() {
@@ -182,20 +192,23 @@ impl State {
         }
         self.remaining -= count;
         let bytes = &bytes[..count];
+        let plen = usize::from(self.token_prefix_len);
+        let prefix = self.token_prefix;
+        let prefix = &prefix[..plen];
         let mut start = 0;
-        while start + TOKEN_BYTES <= bytes.len() {
-            let Some(index) = bytes[start..].windows(5).position(|s| s == b"kdt1.") else {
+        while plen > 0 && start + self.token_len <= bytes.len() {
+            let Some(offset) = bytes[start..].windows(plen).position(|s| s == prefix) else {
                 break;
             };
-            let index = start + index;
-            if index + TOKEN_BYTES > bytes.len() {
+            let index = start + offset;
+            if index + self.token_len > bytes.len() {
                 break;
             }
-            let candidate = &bytes[index..index + TOKEN_BYTES];
+            let candidate = &bytes[index..index + self.token_len];
             if let (Some(age), _) = self.verify(candidate) {
                 self.evidence(candidate, age, location, false);
             }
-            start = index + 5;
+            start = index + plen;
         }
         let mut start = 0;
         while start + 3 <= bytes.len() {
@@ -241,6 +254,7 @@ impl State {
             prior = std::borrow::Cow::Owned(decoded);
         }
     }
+
     fn normalized(&mut self, bytes: &[u8], location: &'static str) {
         if location == "path"
             && self.remaining > 0
@@ -327,11 +341,19 @@ impl Drop for State {
             bump(&self.metrics.decoys.suppressed[1]);
             return;
         }
-        tracing::info!(site=%self.name, token_id=%evidence.id, client=%self.source.client_ip,peer=%self.source.peer,
-            age_seconds=evidence.age,context=if evidence.credential {"credential"} else {"occurrence"},
-            location=evidence.location,action=if self.reuse_block_configured && evidence.credential {"BLOCK"}else{"LOG"},
+        tracing::info!(
+            site=%self.name,
+            token_id=%evidence.id,
+            client=%self.source.client_ip,
+            peer=%self.source.peer,
+            age_seconds=evidence.age,
+            context=if evidence.credential {"credential"} else {"occurrence"},
+            location=evidence.location,
+            action=if evidence.credential { self.reuse_action.as_str() } else { "LOG" },
             enforced=self.block && evidence.credential,
-            incomplete=self.incomplete!=0,"decoy credential returned");
+            incomplete=self.incomplete!=0,
+            "decoy credential returned"
+        );
     }
 }
 
@@ -364,6 +386,7 @@ impl Observation {
     pub(crate) fn reclaimer(&self) -> Reclaim {
         Reclaim(Arc::downgrade(&self.0))
     }
+
     pub(crate) fn new(
         policy: &Policy,
         site: &Site,
@@ -373,6 +396,10 @@ impl Observation {
         protection: Arc<ProtectionState>,
         inspection: Option<crate::proxy::server::InspectionGuard>,
     ) -> Self {
+        let mut token_prefix = [0u8; MAX_PREFIX_BYTES];
+        let prefix_bytes = site.token_prefix.as_bytes();
+        let prefix_len = prefix_bytes.len().min(MAX_PREFIX_BYTES);
+        token_prefix[..prefix_len].copy_from_slice(&prefix_bytes[..prefix_len]);
         Self(Arc::new(Mutex::new(State {
             remaining: SCAN_BYTES,
             candidates: Vec::with_capacity(MAX_CANDIDATES),
@@ -383,13 +410,16 @@ impl Observation {
             evidence: None,
             runtime: Arc::clone(&policy.runtime),
             site: site.id,
+            token_prefix,
+            token_prefix_len: prefix_len as u8,
+            token_len: prefix_len + MASKED_BODY_LEN,
             name: site.name.clone(),
             source,
             source_key: key,
             metrics,
             protection,
             block: policy.block_reuse,
-            reuse_block_configured: policy.on_reuse == super::config::Action::Block,
+            reuse_action: policy.on_reuse,
             _inspection: inspection,
         })))
     }
@@ -444,7 +474,7 @@ impl Observation {
                 state.incomplete(0);
                 return (false, false);
             }
-        } else if raw.len() != TOKEN_BYTES || Parsed::parse(raw).is_err() {
+        } else if raw.len() != state.token_len || Parsed::parse(raw, state.prefix()).is_err() {
             return (false, false);
         }
         let (age, unavailable) = if jwt {

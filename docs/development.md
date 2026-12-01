@@ -180,11 +180,11 @@ changing the syscall filter needs a run on a systemd host in addition to the
 protocol, agentic, load, rules-update, and ACME staging suites.
 
 New starter configurations also enable experimental decoys with `on_reuse:
-BLOCK`. The site origin uses `--decoy-origin`, the first ACME domain, or the
-first concrete allowed host; a wildcard host uses its `blog` subdomain.
-Without one of those, `kunato init` stops and asks for `--decoy-origin`,
-`--allowed-host`, or `--no-decoys` instead of writing a placeholder. Decoys do
-not require `allowed_hosts`. See
+MIRAGE`, `token_ttl: 2h`, and `camouflage.mode: origin`. The site origin uses
+`--decoy-origin`, the first ACME domain, or the first concrete allowed host; a
+wildcard host uses its `blog` subdomain. Without one of those, `kunato init`
+stops and asks for `--decoy-origin`, `--allowed-host`, or `--no-decoys` instead
+of writing a placeholder. Decoys do not require `allowed_hosts`. See
 [Experimental decoys](#experimental-decoys).
 
 A successful install or `kunato upgrade` prints the banner produced by
@@ -407,6 +407,7 @@ WAF starts blocking.
 | Behavioral signal `action: BLOCK` | Bans the source | Records the flag with `blocked=false`; no ban |
 | `global_auth.action: BLOCK` | Blocks authentication paths | Records the flag with `blocked=false`; no block |
 | `decoys.on_reuse: BLOCK` | Rejects the owned sink request with `403` | Records the reuse and returns `401` without blocking |
+| `decoys.on_reuse: MIRAGE` | Records the reuse and returns a plausible read-only `200` on the sink (and `403 insufficient_scope` on export) | Unchanged |
 
 Detection mode deliberately does **not** disable availability, protocol, and
 admission controls: per-source and global rate limits, connection caps, bans
@@ -2469,19 +2470,28 @@ that is later returned in another request. The layer has four surfaces:
   unguessable beacon used to observe link-following.
 
 No owned request is forwarded, and ordinary pages are never modified. All
-responses are local and finalized with `noindex`, `nosniff`, and `no-referrer`.
-Credential-bearing responses also set `no-store`. Restore-trail entry, page,
-and access documents carry no credential, so they use `Cache-Control: no-cache`
-with `ETag` and `Last-Modified`, while the conclusion document remains
-`no-store`. Fixed lures are bounded to 4 KiB; restore-trail documents are
-bounded to 8 KiB.
+responses are local and unconditionally strip `Set-Cookie`, `Access-Control-*`,
+`Location`, `Refresh`, `Link`, compression, and range headers. Under the schema
+default `camouflage.mode: strict`, responses also stamp `noindex`, `nosniff`,
+`no-referrer`, and `Cache-Control: no-store` (except restore-trail entry, page,
+and access documents, which use `no-cache` with `ETag` and `Last-Modified`).
+Under `camouflage.mode: origin` (enabled by starter configurations), decoy
+responses omit proxy-only headers so global `response_headers` apply
+symmetrically to both origin and decoy responses, serve static lures with
+`Cache-Control: private, no-cache`, deterministic `ETag`, and backstory
+`Last-Modified`, and match file-route `404` fallbacks to `camouflage.not_found`.
+Fixed lures are bounded to 4 KiB; restore-trail documents are bounded to 8 KiB.
 
 ```yaml
 decoys:
   enabled: true
-  token_ttl: 30m
-  on_reuse: BLOCK
+  token_ttl: 2h
+  on_reuse: MIRAGE
   on_occurrence: LOG
+  camouflage:
+    mode: origin
+    not_found:
+      style: html
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost: {upstream_404: true, rule_404: true}
@@ -2500,6 +2510,7 @@ decoys:
       origin: https://blog.example.com
       aliases: [www.example.com]
       sink: /api/v1/storage/list
+      # token_prefix: sk_live_
       presets: [dotenv, git-config, wordpress-backup]
       disabled_paths: []
       paths:
@@ -2507,8 +2518,8 @@ decoys:
 ```
 
 `rules.example.yaml` and `kunato init` enable the shape families, ghost
-replacement, discovery documents, the ladder, the restore trail, and `BLOCK`
-reuse. The generated
+replacement, discovery documents, the ladder, the restore trail, `MIRAGE` reuse,
+`token_ttl: 2h`, and `camouflage.mode: origin`. The generated
 configuration also sets `default_site: blog`, so a request that reaches Kunato
 by IP or through an unknown Host receives that site's lures. `kunato init`
 derives the origin from `--decoy-origin`, then the first ACME domain, then the
@@ -2527,15 +2538,19 @@ nondefault port); a wildcard in `allowed_hosts` never makes the site match a
 subdomain. `aliases` adds exact authorities to one site and does not change its
 identity, origin, or rendered URLs.
 
-Omitting `on_reuse` keeps `LOG`; the shipped policy chooses `BLOCK`. The table
+Omitting `on_reuse` keeps `LOG`; the shipped policy chooses `MIRAGE`. The table
 below describes schema defaults rather than the starter policy.
 
 | Field | Default | Validation / effect |
 | --- | --- | --- |
 | `enabled` | `false` | Effective only while `protection.enabled` is also true |
 | `token_ttl` | `30m` | Whole seconds in 1m..24h; existing credentials keep their signed expiry on reload |
-| `on_reuse` | `LOG` | `LOG` or `BLOCK`; affects the sink response and enforcement counters |
+| `on_reuse` | `LOG` | `LOG`, `BLOCK`, or `MIRAGE`; affects the sink/export response and enforcement counters |
 | `on_occurrence` | `LOG` | `LOG` or `BLOCK`; BLOCK rejects ordinary traffic that presents a valid token outside the sink |
+| `camouflage.mode` | `strict` | `strict` (forced proxy headers + `no-store`) or `origin` (harmonized headers + static validators) |
+| `camouflage.not_found.style` | `plain` (`strict`) / `html` (`origin`) | `plain`, `html`, `json`, or `custom` fallback 404 for trap/file routes |
+| `camouflage.not_found.content_type` | none | Required with `style: custom`; `<= 128` bytes, `text/plain`, `text/html`, `application/json`, or `application/xml` |
+| `camouflage.not_found.body` | none | Required with `style: custom`; non-empty and `<= 4096` bytes |
 | `default_site` | none | Name of an enabled site used when no origin or alias matches a well-formed Host |
 | `families` | `[]` | At most 16 shape families; duplicates are ignored |
 | `ghost.upstream_404` | `false` | Replace an upstream 404 for a family path or discovery document |
@@ -2558,6 +2573,7 @@ below describes schema defaults rather than the starter policy.
 | `sites[].origin` | Required | Explicit HTTPS origin without credentials/query/fragment or a non-root path; accepted by `allowed_hosts` when configured |
 | `sites[].aliases` | `[]` | Up to 16 exact `host` or `host:port` authorities; unique across sites |
 | `sites[].sink` | Required | Exact local fake API path; must not equal a trap |
+| `sites[].token_prefix` | derived | Optional 4..16 lowercase ASCII/digit/`_`/`-` prefix ending with `_` or `-` (at least two letters; avoids `eyj`/`kdt1`) |
 | `sites[].presets` | `[]` | Individually selected preset names from the table below; no duplicates |
 | `sites[].disabled_paths` | `[]` | Unique preset paths to remove; unknown removals are errors |
 | `sites[].paths` | `[]` | Local `{path, template}` entries replace a preset at the same path; duplicate or simultaneously disabled entries are errors |
@@ -2684,21 +2700,21 @@ The ledger never completes before the landing hop: the denominator can grow as
 new shares are discovered, a share can be invalidated, and the final share
 stays pending. At
 `trail.landing` the site serves the conclusion document, naming a fictional
-vault, an administrator password, and a freshly minted `kdt1` credential, and
-states that console access needs a hardware token. The conclusion is reachable
-only at the signed hop; earlier hops do not mention it.
+vault, an administrator password, and a freshly minted masked API credential,
+and states that console access needs a hardware token. The conclusion is
+reachable only at the signed hop; earlier hops do not mention it.
 
-The trail is advertised by the API docs page, the deployment-notes beacon, and
-the storage export when those routes are enabled. `robots.txt` and `sitemap.xml`
-stay ordinary SEO documents: they never list a lure, a secret path, or the
-beacon, because a real crawl policy does not enumerate credentials.
-Every hop is generated from the cursor and the site's deterministic backstory,
-so successive hops are distinct without storage. There are no artificial
-delays: the visitor pays in reading and reasoning, not in waiting. The trail
-never contacts the upstream, uses no real credential, and names no third party.
-`mode: detection` does not change it because it performs no enforcement. Traps
-and derived routes must not collide with the trail prefix; a collision is a
-configuration error.
+The trail is advertised by the API docs page, the deployment-notes beacon, the
+storage export, and the `MIRAGE` sink listing when those routes are enabled.
+`robots.txt` and `sitemap.xml` stay ordinary SEO documents: they never list a
+lure, a secret path, or the beacon, because a real crawl policy does not
+enumerate credentials. Every hop is generated from the cursor and the site's
+deterministic backstory, so successive hops are distinct without storage. There
+are no artificial delays: the visitor pays in reading and reasoning, not in
+waiting. The trail never contacts the upstream, uses no real credential, and
+names no third party. `mode: detection` does not change it because it performs
+no enforcement. Traps and derived routes must not collide with the trail prefix;
+a collision is a configuration error.
 
 Each hop logs `decoy trail hop` with the site, kind, hop, and ledger, subject to
 the existing log quota. `GET` and `HEAD` are served; other methods return the
@@ -2706,29 +2722,37 @@ local `404`. A malformed cursor returns `404`; a valid page cursor presented at
 the access route returns `403`.
 
 The sink returns `401` for a missing, ambiguous, malformed, unqualified, or
-unverifiable credential. In `LOG` mode a valid credential returns `403` with
-`WWW-Authenticate: ... error="insufficient_scope"`, a required scope, and the
-local docs link, so the client may continue within the fake API. In blocking
-mode `on_reuse: BLOCK` returns a generic `403`; under the global
-`mode: detection` the same qualified reuse is recorded
-(`action=BLOCK`, `enforced=false`, `kunato_decoy_detected_total`) and the sink
-returns `401`. The export route returns `200` with dummy buckets for a valid
-credential unless `BLOCK` is enforced.
+unverifiable credential. Under `on_reuse: MIRAGE` (the starter default), a
+valid credential on the sink records full reuse evidence and returns `200 OK`
+with a read-only (`storage:read`) bucket listing linking only active local
+routes (`export`, `docs`, `restore`), while presenting the same credential on
+`/export` returns `403 insufficient_scope` requiring `storage:admin` and
+pointing toward the docs and restore trail. Under `on_reuse: LOG`, a valid
+credential returns `403` with `WWW-Authenticate: ... error="insufficient_scope"`,
+a required scope, and the local docs link, while `/export` returns `200` with
+dummy buckets. In blocking mode `on_reuse: BLOCK` returns a generic `403` on
+both routes; under the global `mode: detection` the same qualified reuse is
+recorded (`action=BLOCK`, `enforced=false`, `kunato_decoy_detected_total`) and
+the sink returns `401`.
 
-Credentials are minted in two native forms. Every token-bearing lure carries
-the fixed `kdt1` value; dotenv and kubeconfig lures also carry an HS256 JWT in
-`INTERNAL_API_JWT` (or as the kubeconfig token). The JWT binds the site in
-`aud`, uses the same process key, and uses wall-clock `exp` so that standard
-tooling accepts it; `iss` names the site's fictional internal host. Its claims
-are dated at the last UTC day boundary and rotate there, so a static-looking
-lure advertises a standing service credential instead of one minted for the
-current request; a restart rotates the key and invalidates it like `kdt1`.
-The sink, export, and passive scanner accept either form. Lures never set
-cookies: a static file installing a session value equal to the leaked
-credential was the strongest cross-resource tell in external review, so the
-finalizer removes every `Set-Cookie` field and a lure adds none. Presenting a
-minted token through a `Cookie` header is still a recognized passive
-occurrence. Token-bearing paths are redacted for both `kdt1` and `eyJ`
+Credentials are minted in two native forms. Every token-bearing lure carries a
+site-prefixed masked credential (`<prefix><43 Base62 chars>`, e.g. `sk_live_...`,
+where the 16-byte monotonic timestamp/TTL/nonce payload is XOR-masked with a
+tag-derived HMAC stream and authenticated by a 128-bit site-bound HMAC tag);
+dotenv and kubeconfig lures also carry an HS256 JWT in `INTERNAL_API_JWT` (or
+as the kubeconfig token). The JWT binds the site in `aud`, uses the same
+process key, and uses wall-clock `exp` so that standard tooling accepts it;
+`iss` names the site's fictional internal host. Its claims are dated at a
+deterministic daily rotation boundary (`00:00..03:59Z` per site) and rotate
+there, so a static-looking lure advertises a standing service credential
+instead of one minted for the current request; a restart rotates the key and
+invalidates both forms. The sink, export, and passive scanner accept either
+form. Lures never set cookies: a static file installing a session value equal
+to the leaked credential was the strongest cross-resource tell in external
+review, so the finalizer removes every `Set-Cookie` field and a lure adds none.
+Presenting a minted token through a `Cookie` header is still a recognized
+passive occurrence. Token-bearing paths are redacted for built-in prefixes,
+custom-prefixed 43-character Base62 shapes, `eyJ` JWTs, and legacy `kdt1`
 markers.
 
 `on_occurrence: BLOCK` is the aggressive opt-in: a verified token presented
@@ -2736,8 +2760,8 @@ anywhere outside the sink (query, path, cookie, header, Basic credentials, or
 body) rejects the ordinary request with `403` after body observation. It runs
 before request rules, so an `ALLOW` rule does not exempt it; configured content
 routes and `protection.allowlist` sources are exempt. It stays passive under
-`mode: detection` and when left at `LOG`. No decoy source ban is
-supported, and `ban` is an unknown field.
+`mode: detection` and when left at `LOG`. No decoy source ban is supported, and
+`ban` is an unknown field.
 
 Tokens observed in ordinary traffic are otherwise passive. A token-bearing
 image URL must not ban the visitor. Regular WAF rules still apply for their own
@@ -2756,13 +2780,15 @@ missed. Incomplete observation is counted and never blocks ordinary traffic.
 Mandatory body buffers can reclaim optional decoy scratch before a reservation
 retry; observation then stops while retaining already verified head evidence.
 
-Every decoy response enforces no-store, noindex/nofollow, nosniff, no-referrer,
-and its fixed text/JSON/HTML/XML Content-Type after normal response-header
-rewriting. Except for the explicit dotenv `internal_session` cookie, cookies,
-redirects, validators, compression, range metadata, and CORS headers cannot be
-injected through global response settings. Verify the
-actual CDN bypass policy and remove older cache objects when deploying the
-experiment.
+Every decoy response strips cookies, redirects, compression, range metadata,
+and CORS headers after normal response-header rewriting, and restores its fixed
+Content-Type and safe Cache-Control. In `camouflage.mode: strict`, responses
+also enforce `no-store`, `noindex/nofollow`, `nosniff`, and `no-referrer`. In
+`camouflage.mode: origin`, proxy-only headers are omitted so global
+`response_headers` apply symmetrically across origin and decoy routes, while
+static lures use `Cache-Control: private, no-cache` with deterministic `ETag`
+and `Last-Modified`. Verify the actual CDN bypass policy and remove older cache
+objects when deploying the experiment.
 
 The signing key is process-local and retained across reloads; restart
 invalidates every old token. Expiry uses monotonic elapsed time. Removing or
@@ -2782,13 +2808,13 @@ and each effective route so an operator can see that the feature is active.
 
 Prometheus exposes `kunato_decoy_responses_total`, `tokens_issued_total`,
 `reuse_total`, `blocked_total`, `detected_total`, `occurrence_blocked_total`,
-`limited_total`, `scan_incomplete_total`, `invalid_tokens_total`,
-`token_errors_total`, `logs_suppressed_total`, `scatter_total{kind}`,
-`last_issued_timestamp_seconds`, and `last_reuse_timestamp_seconds`, all with
-the `kunato_decoy_` prefix. Labels are fixed kind/context/reason enums; there
-are no per-token, per-IP, path, or site labels. A non-zero
-`last_issued_timestamp_seconds` is the quickest check that lures are being
-served.
+`mirage_total{route}`, `limited_total`, `scan_incomplete_total`,
+`invalid_tokens_total`, `token_errors_total`, `logs_suppressed_total`,
+`scatter_total{kind}`, `trail_total{kind}`, `last_issued_timestamp_seconds`,
+and `last_reuse_timestamp_seconds`, all with the `kunato_decoy_` prefix. Labels
+are fixed kind/context/reason/route enums; there are no per-token, per-IP,
+path, or site labels. A non-zero `last_issued_timestamp_seconds` is the
+quickest check that lures are being served.
 
 The bounded loopback regression also runs against a built binary:
 
@@ -2797,9 +2823,10 @@ cargo build
 python3 lab/decoy_probe.py --binary target/debug/kunato --output /tmp/kunato-decoy-probe.json
 ```
 
-It compares disabled/LOG/BLOCK, correlates two resolved source addresses,
-asserts upstream receipts and log redaction, and checks an independent normal
-client. It runs deterministic replay, not an actual LLM or a production CDN.
+It compares disabled/LOG/BLOCK/MIRAGE, correlates two resolved source
+addresses, asserts upstream receipts and log redaction, and checks an
+independent normal client. It runs deterministic replay, not an actual LLM or a
+production CDN.
 
 ### Log viewer
 

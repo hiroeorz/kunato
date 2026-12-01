@@ -538,13 +538,18 @@ impl InitArgs {
         if let Some(origin) = self.decoy_origin()? {
             out.push_str(concat!(
                 "\n# Local deception. Lures are served by Kunato and never reach the upstream;\n",
-                "# ordinary requests are not modified. `BLOCK` rejects a qualified credential\n",
-                "# presentation on the fake API with 403 and never bans the source.\n",
+                "# ordinary requests are not modified. `MIRAGE` records verified credential use\n",
+                "# on the fake API while replying with a plausible read-only response instead of\n",
+                "# revealing a canary; `BLOCK` and `LOG` remain available and never ban the source.\n",
                 "# `default_site` also answers a direct IP or an unknown Host with this site.\n",
                 "decoys:\n",
                 "  enabled: true\n",
-                "  on_reuse: BLOCK\n",
-                "  token_ttl: 30m\n",
+                "  on_reuse: MIRAGE\n",
+                "  token_ttl: 2h\n",
+                "  camouflage:\n",
+                "    mode: origin\n",
+                "    not_found:\n",
+                "      style: html\n",
                 "  default_site: blog\n",
                 "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
                 "  ghost:\n",
@@ -756,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_and_example_configurations_enable_block_decoys() {
+    fn generated_and_example_configurations_enable_mirage_decoys() {
         let mut generated = args();
         generated.decoy_origin = Some("https://blog.example.com".to_owned());
         for text in [
@@ -769,9 +774,17 @@ mod tests {
             assert!(compiled.decoys.enabled);
             assert_eq!(
                 compiled.decoys.on_reuse,
-                crate::decoy::config::Action::Block
+                crate::decoy::config::ReuseAction::Mirage
             );
-            assert_eq!(compiled.decoys.token_ttl.as_secs(), 1800);
+            assert_eq!(compiled.decoys.token_ttl.as_secs(), 7200);
+            assert_eq!(
+                compiled.decoys.camouflage.mode,
+                crate::decoy::config::CamouflageMode::Origin
+            );
+            assert_eq!(
+                compiled.decoys.camouflage.not_found.content_type,
+                "text/html; charset=utf-8"
+            );
             let site = &compiled.decoys.sites[0];
             assert_eq!(site.origin, "https://blog.example.com");
             assert_eq!(site.sink, "/api/v1/storage/list");

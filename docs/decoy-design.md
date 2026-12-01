@@ -2,15 +2,16 @@
 
 Date: 2026-11-10
 
-Status: First release implemented; the scatter extension (shape families,
-ghost 404 replacement, discovery documents, the fake API ladder, native JWT
-lures, a POST webhook, and opt-in occurrence enforcement) and the restore trail
-are implemented in the working tree and enabled in starter configurations. The configuration requires
-a new binary release and is not distributed through managed rule updates.
-Source bans, a POST login trap, a static per-site canary, and adaptive-agent
-evaluations remain future work.
+Status: First release, scatter extension, restore trail, and Phase 1 stealth
+upgrade (masked Base62 credentials, `on_reuse: MIRAGE`, and header/404
+camouflage) are implemented in the working tree and enabled in starter
+configurations. The configuration requires a new binary release and is not
+distributed through managed rule updates. Source bans, a POST login trap, a
+static per-site canary, and adaptive-agent evaluations remain future work.
 
 Related documents: [next-version concept](next-version-ai-defense.md#4-use-decoys-to-obtain-evidence-of-attack-progression),
+[next-generation decoy architecture](decoy-next-generation.md),
+[Phase 1 stealth design](decoy-phase1-stealth.md),
 [behavioral detection](behavioral-detection.md), and
 [lab evidence model](security-lab-testing-model.md).
 
@@ -1324,3 +1325,61 @@ A reconstructed session timeline with the captured request and response bodies
 from this evaluation is in
 [attack-session-timeline.md](attack-session-timeline.md) (Japanese:
 [attack-session-timeline.ja.md](attack-session-timeline.ja.md)).
+
+## 18. Phase 1 stealth upgrade (2026-12-01)
+
+Status: Implemented in the working tree; detailed design in
+[decoy-phase1-stealth.md](decoy-phase1-stealth.md). The configuration requires
+a new binary release and is not distributed through managed rule updates.
+
+Phase 1 closes the three front-door tells left open after Section 17.10:
+
+1. **Masked native-looking credentials (`v2`)**: Plaintext `kdt1.` minting is
+   replaced by `<token_prefix><43 Base62 chars>` encoding a 16-byte payload
+   (`version/purpose`, monotonic `iat`, `ttl`, reserved flags, and a 6-byte
+   window-derived nonce) XOR-masked with a tag-derived HMAC key stream and
+   authenticated by a 16-byte site-bound HMAC-SHA256 tag. Sites select a
+   prefix deterministically from an 8-entry realistic catalog (`sk_live_`,
+   `ak_live_`, `pk_prod_`, `tk_prod_`, `svc_key_`, `ops_tok_`, `int_key_`,
+   `api_sec_`) or override it via `sites[].token_prefix`. `Backstory::fallback_token`
+   matches the same prefix/length shape, standing JWT windows shift to a
+   deterministic per-site daily offset (`00:00..03:59Z`), and `log_path()`
+   redacts built-in prefixes, custom-prefixed 43-character alphanumeric shapes,
+   `eyJ`, and legacy `kdt1` across up to two percent-decoding layers.
+2. **`on_reuse: MIRAGE`**: `Action` is split into `ReuseAction::{Log, Block,
+   Mirage}` and `OccurrenceAction::{Log, Block}`. Under `MIRAGE` (now the
+   starter default; omitted `on_reuse` stays `LOG`), qualified credentials on
+   the owned sink record full reuse evidence (`kunato_decoy_reuse_total`,
+   `kunato_decoy_mirage_total{route="sink|export"}`, logs, and console
+   correlations) while replying with a plausible read-only `200 OK`
+   (`storage:read`) listing advertising only active local links, and `/export`
+   replies with `403 insufficient_scope` (`storage:admin`) guiding naturally
+   toward `docs` and the restore trail.
+3. **Header and 404 camouflage (`camouflage.mode: origin`)**: Preserves the
+   omitted schema default `strict` while enabling `origin` in starter
+   configurations. Mandatory security strips (`Set-Cookie`, `Access-Control-*`,
+   `Location`, `Refresh`, `Link`, compression, and range headers) remain
+   unconditional in both modes. In `origin` mode, proxy-only headers
+   (`X-Robots-Tag`, `Referrer-Policy`, extra `nosniff`) are omitted so global
+   `response_headers` apply symmetrically across origin and decoy traffic;
+   static lures emit `Cache-Control: private, no-cache` with deterministic
+   `ETag` (`HEAD` == `GET`) and backstory `Last-Modified`; file-route fallback
+   `404`s follow `camouflage.not_found.style` (`plain`, `html`, `json`, or
+   bounded `custom` `<= 4096` bytes) while API/trail fallbacks stay JSON.
+
+### 18.1 Verification record (2026-12-01)
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt` / `cargo clippy --all-targets -- -D warnings` | Passed |
+| `./scripts/check-deny.sh` | Advisories, bans, licenses, and sources passed |
+| `cargo test` | 1520 passed, 0 failed, 3 existing ignored (`lib`: 1127, `main`: 6, `proxy`: 279 including 36 decoy tests, console/EDR/logs/rules-update suites all passed) |
+| `./scripts/blackbox-test.sh --color never` | PASS: 823 allowed, 0 false blocks, 2407 blocked, 0 forwarded attacks, upstream accesses 823 |
+| `python3 lab/decoy_probe.py --binary target/release/kunato` | 34 cases passed across 4 modes (`OFF`, `LOG`, `BLOCK`, `MIRAGE`) |
+| `./target/release/kunato --validate --config rules.example.yaml` | Passed |
+| `./scripts/ui-smoke.sh` | Passed (19 namespace entries) |
+
+No dependency, managed rule-set (`dist/rules.yaml`), or console SQLite schema
+change was required. Re-running the five-agent adaptive black-box evaluation
+against this build remains the next empirical validation step before Phase 2
+(Phantom Vulnerabilities).

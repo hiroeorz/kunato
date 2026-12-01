@@ -155,24 +155,34 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(super) fn mint(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
+    pub(super) fn mint(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        ttl: u64,
+    ) -> Result<String, &'static str> {
         #[cfg(test)]
         if self.failures[1].load(std::sync::atomic::Ordering::Relaxed) {
             return Err("injected nonce entropy failure");
         }
         self.key()
             .ok_or("signing key unavailable")?
-            .mint(site, self.elapsed(), ttl)
+            .mint(prefix, site, self.elapsed(), ttl)
     }
 
-    pub(super) fn mint_stable(&self, site: [u8; 16], ttl: u64) -> Result<String, &'static str> {
+    pub(super) fn mint_stable(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        ttl: u64,
+    ) -> Result<String, &'static str> {
         #[cfg(test)]
         if self.failures[1].load(std::sync::atomic::Ordering::Relaxed) {
             return Err("injected token failure");
         }
         self.key()
             .ok_or("signing key unavailable")?
-            .mint_stable(site, self.elapsed(), ttl)
+            .mint_stable(prefix, site, self.elapsed(), ttl)
     }
 
     pub(super) fn mint_jwt_stable(

@@ -5,16 +5,17 @@ use http::{
     },
 };
 
+use super::config::CamouflageMode;
 use crate::proxy::{ProxyBody, full_body};
 
 #[derive(Clone)]
 struct Local {
-    content_type: &'static str,
+    content_type: String,
     length: usize,
     www_authenticate: Option<&'static str>,
-    /// Non-credential documents carry validators and `no-cache` instead of
-    /// `no-store`, so they behave like ordinary cacheable resources.
+    cache_control: &'static str,
     validators: Option<(String, String)>,
+    camouflage: CamouflageMode,
 }
 
 /// Marks a response produced entirely by the decoy module. The ghost hook
@@ -25,38 +26,55 @@ pub(crate) struct LocalResponse;
 pub(super) fn response(
     status: StatusCode,
     body: String,
-    content_type: &'static str,
+    content_type: impl Into<String>,
     head: bool,
     www_authenticate: Option<&'static str>,
+    camouflage: CamouflageMode,
+    cache_control: &'static str,
 ) -> Response<ProxyBody> {
-    build(status, body, content_type, head, www_authenticate, None)
+    build(
+        status,
+        body,
+        content_type.into(),
+        head,
+        www_authenticate,
+        cache_control,
+        None,
+        camouflage,
+    )
 }
 
 pub(super) fn response_validated(
     status: StatusCode,
     body: String,
-    content_type: &'static str,
+    content_type: impl Into<String>,
     head: bool,
-    etag: String,
-    last_modified: String,
+    validators: (String, String),
+    camouflage: CamouflageMode,
+    cache_control: &'static str,
 ) -> Response<ProxyBody> {
     build(
         status,
         body,
-        content_type,
+        content_type.into(),
         head,
         None,
-        Some((etag, last_modified)),
+        cache_control,
+        Some(validators),
+        camouflage,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     status: StatusCode,
     body: String,
-    content_type: &'static str,
+    content_type: String,
     head: bool,
     www_authenticate: Option<&'static str>,
+    cache_control: &'static str,
     validators: Option<(String, String)>,
+    camouflage: CamouflageMode,
 ) -> Response<ProxyBody> {
     let length = body.len();
     let mut response = Response::new(full_body(if head { String::new() } else { body }));
@@ -65,7 +83,9 @@ fn build(
         content_type,
         length,
         www_authenticate,
+        cache_control,
         validators,
+        camouflage,
     });
     response.extensions_mut().insert(LocalResponse);
     finalize(&mut response);
@@ -108,31 +128,30 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     if let Some(challenge) = local.www_authenticate {
         headers.insert("www-authenticate", HeaderValue::from_static(challenge));
     }
-    for (name, value) in [
-        ("x-robots-tag", "noindex, nofollow"),
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-        (CONTENT_TYPE.as_str(), local.content_type),
-    ] {
-        headers.insert(
-            http::header::HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
-    }
-    match &local.validators {
-        Some((etag, modified)) => {
-            for (name, value) in [
-                (CACHE_CONTROL.as_str(), "no-cache"),
-                (ETAG.as_str(), etag.as_str()),
-                (LAST_MODIFIED.as_str(), modified.as_str()),
-            ] {
-                if let Ok(value) = HeaderValue::from_str(value) {
-                    headers.insert(HeaderName::from_static(name), value);
-                }
-            }
+    if local.camouflage == CamouflageMode::Strict {
+        for (name, value) in [
+            ("x-robots-tag", "noindex, nofollow"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
         }
-        None => {
-            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if let Ok(content_type) = HeaderValue::from_str(&local.content_type) {
+        headers.insert(CONTENT_TYPE, content_type);
+    }
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(local.cache_control));
+    if let Some((etag, modified)) = &local.validators {
+        for (name, value) in [
+            (ETAG.as_str(), etag.as_str()),
+            (LAST_MODIFIED.as_str(), modified.as_str()),
+        ] {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(HeaderName::from_static(name), value);
+            }
         }
     }
     if let Ok(length) = HeaderValue::from_str(&local.length.to_string()) {

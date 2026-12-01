@@ -122,9 +122,41 @@ async fn request(
     )
 }
 
+const MASKED_PREFIXES: [&str; 8] = [
+    "sk_live_", "ak_live_", "pk_prod_", "tk_prod_", "svc_key_", "ops_tok_", "int_key_", "api_sec_",
+];
+
+fn extract_token_with_prefix(body: &str, prefix: &str) -> Option<String> {
+    let start = body.find(prefix)?;
+    let end = start + prefix.len() + 43;
+    let candidate = body.get(start..end)?;
+    candidate[prefix.len()..]
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric())
+        .then(|| candidate.to_owned())
+}
+
+fn find_token(body: &str) -> Option<String> {
+    MASKED_PREFIXES
+        .iter()
+        .find_map(|prefix| extract_token_with_prefix(body, prefix))
+}
+
 fn extract_token(body: &str) -> String {
-    let start = body.find("kdt1.").expect("response token");
-    body[start..start + 169].to_owned()
+    find_token(body).expect("response token")
+}
+
+fn percent_encode_prefix(token: &str) -> String {
+    let prefix = MASKED_PREFIXES
+        .iter()
+        .copied()
+        .find(|prefix| token.starts_with(prefix))
+        .expect("known prefix");
+    let encoded = prefix
+        .bytes()
+        .map(|byte| format!("%{byte:02x}"))
+        .collect::<String>();
+    token.replacen(prefix, &encoded, 1)
 }
 
 #[tokio::test]
@@ -222,7 +254,7 @@ async fn decoy_without_host_allowlisting_keeps_other_sites_on_normal_routing() {
         for path in ["/.env", SINK, "/healthy"] {
             let (status, body, _) = request(running.addr, Method::GET, path, &headers, &[]).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!body.contains("kdt1."));
+            assert!(find_token(&body).is_none());
         }
     }
     assert_eq!(count.load(Ordering::Relaxed), 9);
@@ -360,7 +392,8 @@ async fn decoy_all_owned_methods_and_aliases_stay_local_and_headers_are_final() 
         ] {
             assert!(!headers.contains_key(name), "{path} missing {name}");
         }
-        assert!(extract_token(&body).starts_with("kdt1."));
+        assert!(find_token(&body).is_some());
+        assert!(!body.contains("kdt1."));
         let issued = running.metrics.decoys.issued.load(Ordering::Relaxed);
         let (status, empty, headers) = request(running.addr, Method::HEAD, path, &[], &[]).await;
         assert_eq!(status, StatusCode::OK);
@@ -460,7 +493,12 @@ async fn decoy_head_checks_prioritize_credentials_over_fake_candidates_and_scope
             .await
             .1,
     );
-    let fake = "kdt1.0000000000000000.000000000000003c.00000000000000000000000000000000.00000000000000000000000000000000.0000000000000000000000000000000000000000000000000000000000000000";
+    let prefix = MASKED_PREFIXES
+        .iter()
+        .copied()
+        .find(|prefix| token.starts_with(prefix))
+        .expect("token prefix");
+    let fake = format!("{prefix}{}", "0".repeat(43));
     let path = format!(
         "{SINK}?noise={}",
         std::iter::repeat_n(fake, 20).collect::<Vec<_>>().join("-")
@@ -867,7 +905,7 @@ async fn decoy_http2_unread_body_does_not_stall_or_reset_other_streams() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&body).contains("kdt1."));
+    assert!(find_token(&String::from_utf8_lossy(&body)).is_some());
     let complete: kunato::proxy::ProxyBody = Full::new(Bytes::new()).boxed();
     let second = Request::builder()
         .uri(format!("http://{HOST}/healthy"))
@@ -908,7 +946,7 @@ async fn decoy_http3_returns_without_waiting_for_request_end() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("kdt1."));
+    assert!(find_token(&body).is_some());
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
@@ -926,7 +964,7 @@ async fn decoy_body_observation_reuses_decoding_and_keeps_content_routes_passive
             .await
             .1,
     );
-    let encoded = token.replace("kdt1.", "%6b%64%74%31%2e");
+    let encoded = percent_encode_prefix(&token);
     let auth = format!("Basic {}", basic64(format!("deploy:{token}").as_bytes()));
     assert_eq!(
         request(
@@ -1220,7 +1258,7 @@ async fn decoy_authored_and_urlencoded_content_are_observed_without_enforcement(
         ("application/json", format!("{{\"article\":\"{token}\"}}")),
         (
             "application/x-www-form-urlencoded",
-            format!("quoted={}", token.replace("kdt1.", "%6b%64%74%31%2e")),
+            format!("quoted={}", percent_encode_prefix(&token)),
         ),
     ] {
         let (status, echo, _) = request(
@@ -1339,7 +1377,9 @@ async fn decoy_families_own_sensitive_shapes_without_a_preset() {
     let (status, body, _) =
         request(running.addr, Method::GET, "/.env.production.bak", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("INTERNAL_API_TOKEN=kdt1."));
+    assert!(body.contains("INTERNAL_API_TOKEN="));
+    assert!(find_token(&body).is_some());
+    assert!(!body.contains("kdt1."));
     let (status, body, _) = request(running.addr, Method::GET, "/.git/HEAD", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("refs/heads/"));
@@ -1366,14 +1406,14 @@ async fn decoy_ghost_replaces_an_upstream_404_and_keeps_normal_404s() {
     let (status, body, headers) = request(running.addr, Method::GET, "/backup.sql", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("CREATE TABLE api_tokens"));
-    assert!(body.contains("kdt1."));
+    assert!(find_token(&body).is_some());
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
     let (status, body, _) = request(running.addr, Method::GET, "/missing", &[], &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(!body.contains("kdt1."));
+    assert!(find_token(&body).is_none());
     let (status, body, _) = request(running.addr, Method::GET, "/openapi.json", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"openapi\""));
@@ -1561,10 +1601,10 @@ async fn disabled_preset_paths_are_not_reowned_by_a_family() {
     let running = start_kunato(&config).await;
     let (status, body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("kdt1."));
+    assert!(find_token(&body).is_none());
     let (status, body, _) = request(running.addr, Method::GET, "/.env.production", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("kdt1."));
+    assert!(find_token(&body).is_some());
     assert_eq!(count.load(Ordering::Relaxed), 1);
     running.stop().await;
 }
@@ -1697,7 +1737,8 @@ async fn decoy_dotenv_sets_no_cookie_and_carries_a_standing_jwt() {
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("set-cookie"));
     let token = extract_token(&body);
-    assert!(token.starts_with("kdt1."));
+    assert!(!token.starts_with("kdt1."));
+    assert_eq!(token.len(), 51);
     let jwt = body
         .lines()
         .find_map(|line| line.strip_prefix("INTERNAL_API_JWT="))
@@ -1850,5 +1891,215 @@ async fn restore_trail_reconciliation_gate_has_one_active_path() {
     assert_eq!(headers["etag"], etag.as_str());
 
     assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_mirage_sink_returns_200_and_export_guides_toward_restore_trail() {
+    let (upstream, count) = scatter_receipts().await;
+    let config = scatter_config(upstream).replace(
+        "  on_reuse: LOG\n",
+        "  on_reuse: MIRAGE\n  camouflage: { mode: origin }\n  trail: { enabled: true, landing: 7 }\n",
+    );
+    let running = start_kunato(&config).await;
+
+    let (status, env_body, env_headers) =
+        request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!env_body.contains("kdt1."));
+    assert_eq!(env_headers["cache-control"], "private, no-cache");
+    assert!(env_headers.contains_key("etag"));
+    assert!(env_headers.contains_key("last-modified"));
+    assert!(!env_headers.contains_key("x-robots-tag"));
+    assert!(!env_headers.contains_key("referrer-policy"));
+    assert!(!env_headers.contains_key("set-cookie"));
+    let token = extract_token(&env_body);
+    let jwt = extract_jwt(&env_body);
+
+    let (head_status, head_body, head_headers) =
+        request(running.addr, Method::HEAD, "/.env", &[], &[]).await;
+    assert_eq!(head_status, StatusCode::OK);
+    assert!(head_body.is_empty());
+    assert_eq!(head_headers["etag"], env_headers["etag"]);
+    assert_eq!(
+        head_headers["content-length"],
+        env_headers["content-length"]
+    );
+    assert_eq!(running.metrics.decoys.issued.load(Ordering::Relaxed), 1);
+
+    // Follow the beacon to fetch the rotated fallback token and confirm it has
+    // the exact same prefix/length shape yet fails HMAC verification.
+    let beacon = env_body
+        .lines()
+        .find_map(|line| line.strip_prefix("# backup mirror: https://blog.example.test"))
+        .expect("beacon link");
+    let (status, notes, _) = request(running.addr, Method::GET, beacon, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let fallback = extract_token(&notes);
+    assert_eq!(fallback.len(), token.len());
+    assert_eq!(&fallback[..8], &token[..8]);
+    assert_ne!(fallback, token);
+
+    assert_eq!(
+        request(
+            running.addr,
+            Method::GET,
+            SINK,
+            &[("authorization", &format!("Bearer {fallback}"))],
+            &[]
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (status, body, headers) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", &format!("Bearer {token}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    assert!(body.contains("\"scope\":\"storage:read\""));
+    assert!(body.contains("/_decoy/api/v1/storage/export"));
+    assert!(body.contains("/_decoy/api/v1/storage/docs"));
+    assert!(body.contains("/_decoy/api/v1/storage/restore"));
+    assert_eq!(running.metrics.decoys.reuse[0].load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.decoys.mirage[0].load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.decoys.blocked.load(Ordering::Relaxed), 0);
+
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", &format!("Bearer {jwt}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.decoys.mirage[0].load(Ordering::Relaxed), 2);
+
+    let (status, body, headers) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/export",
+        &[("x-api-key", &token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("\"error\":\"insufficient_scope\""));
+    assert!(body.contains("\"required_scope\":\"storage:admin\""));
+    assert!(body.contains("/_decoy/api/v1/storage/restore"));
+    assert!(
+        headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("insufficient_scope")
+    );
+    assert_eq!(running.metrics.decoys.mirage[1].load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.decoys.blocked.load(Ordering::Relaxed), 0);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    // Without ladder or trail, Mirage sink must not advertise disabled routes.
+    let (upstream, _) = scatter_receipts().await;
+    let minimal = decoy_config(upstream)
+        .replace("on_reuse: BLOCK", "on_reuse: MIRAGE")
+        .replace("protection:", "mode: detection\nprotection:");
+    let running = start_kunato(&minimal).await;
+    let (_, env_body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    let token = extract_token(&env_body);
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("x-api-key", &token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"self\""));
+    assert!(!body.contains("\"export\""));
+    assert!(!body.contains("\"docs\""));
+    assert!(!body.contains("\"restore\""));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_origin_camouflage_and_custom_prefix_harmonize_headers_and_fallbacks() {
+    let (upstream, count) = scatter_receipts().await;
+    let config = format!(
+        "{}response_headers:\n  set:\n    server: webserver\n    x-content-type-options: nosniff\n    set-cookie: leaked=1\n    access-control-allow-origin: '*'\n",
+        scatter_config(upstream)
+            .replace(
+                "  on_reuse: LOG\n",
+                "  on_reuse: MIRAGE\n  camouflage:\n    mode: origin\n    not_found:\n      style: custom\n      content_type: 'text/html; charset=utf-8'\n      body: '<h1>Custom 404</h1>'\n",
+            )
+            .replace(
+                "      sink: /_decoy/api/v1/storage/list\n",
+                "      sink: /_decoy/api/v1/storage/list\n      token_prefix: acme_key_\n",
+            )
+    );
+    let running = start_kunato(&config).await;
+
+    let (status, body, headers) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["server"], "webserver");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert!(!headers.contains_key("set-cookie"));
+    assert!(!headers.contains_key("access-control-allow-origin"));
+    assert!(!headers.contains_key("x-robots-tag"));
+    assert!(!headers.contains_key("referrer-policy"));
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    let token = extract_token_with_prefix(&body, "acme_key_").expect("custom prefix token");
+    assert_eq!(token.len(), "acme_key_".len() + 43);
+
+    // Custom-prefixed token works on the sink and in passive query scanning.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("x-api-key", &token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("/public?k={token}"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.decoys.reuse[0].load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.decoys.reuse[1].load(Ordering::Relaxed), 1);
+
+    // Discovery docs under origin camouflage carry validators and no-cache.
+    let (status, _, headers) = request(running.addr, Method::GET, "/robots.txt", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert!(headers.contains_key("etag"));
+    assert!(!headers.contains_key("x-robots-tag"));
+
+    // File fallback 404 uses the configured custom HTML; API fallback uses JSON.
+    let (status, body, headers) =
+        request(running.addr, Method::POST, "/.env", &[], b"ignored").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(body, "<h1>Custom 404</h1>");
+
+    let (status, body, headers) = request(running.addr, Method::POST, SINK, &[], b"ignored").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(body, "{\"error\":\"not_found\"}\n");
+
+    // Only `/public` and `/robots.txt` (ghosted on upstream 404) touched upstream.
+    assert_eq!(count.load(Ordering::Relaxed), 2);
     running.stop().await;
 }

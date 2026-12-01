@@ -14,7 +14,9 @@ import threading
 from pathlib import Path
 
 HOST = "decoy.example.test"
-TOKEN = re.compile(r"kdt1\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-9a-f]{32}\.[0-9a-f]{32}\.[0-9a-f]{64}")
+TOKEN = re.compile(
+    r"(?:sk_live_|ak_live_|pk_prod_|tk_prod_|svc_key_|ops_tok_|int_key_|api_sec_)[0-9A-Za-z]{43}"
+)
 
 
 def request(address, path, source="203.0.113.7", method="GET", headers=None, forwarded=True):
@@ -152,7 +154,9 @@ def run_mode(binary, directory, action, cases):
                                          headers={"Host": "localhost"}, forwarded=False)
             assert status == 200
             expected_blocked = int(action == "BLOCK")
+            expected_mirage = int(action == "MIRAGE")
             assert f"kunato_decoy_blocked_total {expected_blocked}\n" in metrics
+            assert f'kunato_decoy_mirage_total{{route="sink"}} {expected_mirage}\n' in metrics
             assert 'kunato_decoy_reuse_total{context="credential"} 1\n' in metrics
             fields = [event.get("fields", {}) for event in list(events)]
             issued = [field for field in fields if field.get("message") == "decoy credential issued"]
@@ -192,7 +196,7 @@ def run(binary, output):
               "cases_sha256": hashlib.sha256(cases_path.read_bytes()).hexdigest(), "modes": []}
     try:
         with tempfile.TemporaryDirectory(prefix="kunato-decoy-probe-") as directory:
-            for action in ("OFF", "LOG", "BLOCK"):
+            for action in ("OFF", "LOG", "BLOCK", "MIRAGE"):
                 mode = run_mode(binary, Path(directory), action, cases)
                 report["modes"].append(mode)
                 if not mode["passed"]:

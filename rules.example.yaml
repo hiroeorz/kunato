@@ -2502,12 +2502,17 @@ protection:
 # reach the upstream. `default_site` also answers a direct IP or an unknown Host
 # with this site; remove it for strict origin matching. Families own sensitive
 # file shapes before rule evaluation, while ghost responses replace a 404 that
-# would otherwise hide the path. BLOCK rejects a qualified credential
-# presentation on the fake API with 403; it does not ban IPs.
+# would otherwise hide the path. MIRAGE records verified credential use on the
+# fake API while returning a plausible read-only listing and scope challenge so
+# the lure layer does not reveal itself; BLOCK and LOG remain available.
 decoys:
   enabled: true
-  on_reuse: BLOCK
-  token_ttl: 30m
+  on_reuse: MIRAGE
+  token_ttl: 2h
+  camouflage:
+    mode: origin
+    not_found:
+      style: html
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost:

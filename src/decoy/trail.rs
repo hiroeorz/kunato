@@ -989,7 +989,7 @@ pub(crate) fn http_date_now() -> String {
     http_date_seconds(i64::try_from(token::unix_now()).unwrap_or(i64::MAX))
 }
 
-fn http_date_seconds(seconds: i64) -> String {
+pub(crate) fn http_date_seconds(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let remainder = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -1093,13 +1093,15 @@ mod tests {
 
     fn site() -> Site {
         let id = token::site_id("blog", "https://blog.example.test");
-        let backstory = Backstory::new("blog", id);
+        let token_prefix = token::default_prefix(id).to_owned();
+        let backstory = Backstory::new("blog", id, &token_prefix);
         Site {
             name: "blog".to_owned(),
             origin: "https://blog.example.test".to_owned(),
             authority: ("blog.example.test".to_owned(), None),
             authorities: vec![("blog.example.test".to_owned(), None)],
             id,
+            token_prefix,
             sink: "/api/v1/storage/list".to_owned(),
             docs: "/api/v1/storage/docs".to_owned(),
             export: "/api/v1/storage/export".to_owned(),

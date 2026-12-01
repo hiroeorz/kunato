@@ -200,7 +200,7 @@ pub struct Backstory {
 }
 
 impl Backstory {
-    pub fn new(name: &str, id: [u8; 16]) -> Self {
+    pub fn new(name: &str, id: [u8; 16], token_prefix: &str) -> Self {
         let project = name
             .to_ascii_lowercase()
             .replace(['.', '_'], "-")
@@ -233,7 +233,10 @@ impl Backstory {
                 20,
                 b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%+",
             ),
-            fallback_token: derived(&id, "fallback-token", 40, ALNUM),
+            fallback_token: format!(
+                "{token_prefix}{}",
+                derived(&id, "fallback-token", super::token::MASKED_BODY_LEN, ALNUM)
+            ),
             ticket: format!("OPS-{}", 4000 + u16::from_be_bytes([id[6], id[7]]) % 1000),
             commit: derived(&id, "commit", 7, b"0123456789abcdef"),
             run: format!("{}", 2000 + u16::from_be_bytes([id[0], id[1]]) % 1000),
@@ -797,6 +800,72 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Render the `on_reuse: MIRAGE` 200 OK storage listing on the owned sink.
+/// Advertises only routes that are active for this site.
+pub fn render_mirage_sink(site: &super::config::Site, ladder: bool) -> String {
+    let b = &site.backstory;
+    let mut links = serde_json::Map::new();
+    links.insert("self".to_owned(), serde_json::Value::String(site.api_url()));
+    if ladder {
+        links.insert(
+            "export".to_owned(),
+            serde_json::Value::String(site.export_url()),
+        );
+        links.insert(
+            "docs".to_owned(),
+            serde_json::Value::String(site.docs_url()),
+        );
+    }
+    if !site.trail.is_empty() {
+        links.insert(
+            "restore".to_owned(),
+            serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
+        );
+    }
+    serde_json::json!({
+        "service": "storage",
+        "project": b.project,
+        "scope": "storage:read",
+        "buckets": [
+            {
+                "name": b.bucket,
+                "region": "ap-northeast-1",
+                "objects": 42,
+                "updated": "2026-11-18T00:00:00Z"
+            },
+            {
+                "name": format!("{}-exports", b.project),
+                "region": "ap-northeast-1",
+                "objects": 7,
+                "updated": "2026-11-17T22:15:00Z"
+            }
+        ],
+        "links": links
+    })
+    .to_string()
+}
+
+/// Render the `on_reuse: MIRAGE` 403 insufficient-scope body on the export
+/// endpoint, guiding the visitor naturally toward `docs` and the restore trail.
+pub fn render_mirage_export_scope(site: &super::config::Site) -> String {
+    let mut value = serde_json::json!({
+        "error": "insufficient_scope",
+        "scope": "storage:read",
+        "required_scope": "storage:admin",
+        "detail": "export requires an operator grant with storage:admin scope",
+        "docs": site.docs_url()
+    });
+    if !site.trail.is_empty()
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert(
+            "restore".to_owned(),
+            serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
+        );
+    }
+    value.to_string()
+}
+
 pub fn beacon_path(id: [u8; 16]) -> String {
     format!("/uploads/tmp/{}", hex(&id[..8]))
 }
@@ -879,8 +948,8 @@ mod tests {
 
     #[test]
     fn backstory_is_stable_and_derived_from_the_site() {
-        let first = Backstory::new("blog.example", id());
-        let second = Backstory::new("blog.example", id());
+        let first = Backstory::new("blog.example", id(), "sk_live_");
+        let second = Backstory::new("blog.example", id(), "sk_live_");
         assert_eq!(first.project, second.project);
         assert_eq!(first.bucket, "blog-example-backups");
         assert!(first.host.ends_with(".internal"));
@@ -898,14 +967,22 @@ mod tests {
         assert_ne!(first.account_id, "000000000000");
         assert_ne!(first.secret, first.access_key);
         assert_ne!(first.secret, first.aws_secret);
+        assert!(first.fallback_token.starts_with("sk_live_"));
+        assert_eq!(
+            first.fallback_token.len(),
+            "sk_live_".len() + super::super::token::MASKED_BODY_LEN
+        );
         assert!(first.ticket.starts_with("OPS-"));
         assert_eq!(first.commit.len(), 7);
     }
 
     #[test]
     fn production_templates_do_not_reuse_one_value_as_two_secret_kinds() {
-        let backstory = Backstory::new("blog", id());
-        let token = format!("kdt1.{}", "0".repeat(164));
+        let backstory = Backstory::new("blog", id(), "sk_live_");
+        let token = format!(
+            "sk_live_{}",
+            "0".repeat(super::super::token::MASKED_BODY_LEN)
+        );
         let context = LureContext {
             origin: "https://blog.example.test",
             api_url: "https://blog.example.test/api/v1/storage/list",
@@ -925,7 +1002,7 @@ mod tests {
         assert!(!dotenv.contains("changeme"));
         let aws = render(Template::AwsCredentials, &context);
         assert!(aws.contains(&format!("aws_secret_access_key = {}", backstory.aws_secret)));
-        assert!(!aws.contains("kdt1."));
+        assert!(!aws.contains(&token));
         assert!(!aws.contains("000000000000"));
         let config = render(Template::AwsConfig, &context);
         assert!(config.contains(&backstory.account_id));
@@ -939,13 +1016,16 @@ mod tests {
 
     #[test]
     fn every_template_stays_within_the_body_bound() {
-        let backstory = Backstory::new("blog", id());
+        let backstory = Backstory::new("blog", id(), "sk_live_");
         let origin = format!("https://{}", "a".repeat(253));
         let api_url = format!("https://{}/{}", "a".repeat(253), "b".repeat(512));
         let export_url = format!("https://{}/{}", "a".repeat(253), "b".repeat(512));
         let beacon_url = format!("/{}", "b".repeat(512));
         let path = format!("/{}", "b".repeat(500));
-        let token = format!("kdt1.{}", "0".repeat(164));
+        let token = format!(
+            "sk_live_{}",
+            "0".repeat(super::super::token::MASKED_BODY_LEN)
+        );
         let context = LureContext {
             origin: &origin,
             api_url: &api_url,

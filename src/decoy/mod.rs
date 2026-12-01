@@ -23,7 +23,7 @@ use crate::{
     protection::ProtectionState,
     proxy::{ProxyBody, server::InspectionGuard},
 };
-use config::{Action, Template};
+use config::{CamouflageMode, ReuseAction, Template};
 use http::{Method, Response, StatusCode, request::Parts};
 use lure::LureContext;
 use metrics::bump;
@@ -42,6 +42,12 @@ enum Route {
     Export,
     Webhook,
     Beacon,
+}
+
+impl Route {
+    fn is_api(self) -> bool {
+        matches!(self, Self::Sink | Self::Docs | Self::Export | Self::Webhook)
+    }
 }
 
 enum Issue {
@@ -64,11 +70,11 @@ fn issue_token(
         return Err(Issue::Limited(reason));
     }
     if head {
-        return Ok("0".repeat(token::TOKEN_BYTES));
+        return Ok("0".repeat(site.token_len()));
     }
     policy
         .runtime
-        .mint_stable(site.id, policy.token_ttl.as_secs())
+        .mint_stable(&site.token_prefix, site.id, policy.token_ttl.as_secs())
         .map_err(|_| Issue::Entropy)
 }
 
@@ -136,6 +142,107 @@ fn record_issue(
     }
 }
 
+fn api_cache_control(mode: CamouflageMode, status: StatusCode) -> &'static str {
+    match mode {
+        CamouflageMode::Strict => "no-store",
+        CamouflageMode::Origin if status.is_success() => "private, no-cache",
+        CamouflageMode::Origin => "private, no-store",
+    }
+}
+
+fn fallback_cache_control(mode: CamouflageMode) -> &'static str {
+    match mode {
+        CamouflageMode::Strict => "no-store",
+        CamouflageMode::Origin => "no-cache",
+    }
+}
+
+fn lure_response(
+    policy: &config::Policy,
+    site: &config::Site,
+    template: Template,
+    body: String,
+    head: bool,
+    discovery: bool,
+) -> Response<ProxyBody> {
+    let mode = policy.camouflage.mode;
+    if mode == CamouflageMode::Strict {
+        return response::response(
+            StatusCode::OK,
+            body,
+            template.content_type(),
+            head,
+            None,
+            mode,
+            "no-store",
+        );
+    }
+    let modified =
+        trail::http_date_seconds(token::lure_modified_seconds(site.id, token::unix_now()));
+    let (etag, cache_control) = if discovery {
+        (trail::etag(&body), "no-cache")
+    } else {
+        let window_start =
+            token::stable_iat(policy.runtime.elapsed(), policy.token_ttl.as_secs()).unwrap_or(0);
+        (
+            token::lure_etag(site.id, template.name(), window_start),
+            "private, no-cache",
+        )
+    };
+    response::response_validated(
+        StatusCode::OK,
+        body,
+        template.content_type(),
+        head,
+        (etag, modified),
+        mode,
+        cache_control,
+    )
+}
+
+fn fallback_response(
+    policy: &config::Policy,
+    metrics: &Metrics,
+    status: StatusCode,
+    head: bool,
+    api_route: bool,
+) -> Response<ProxyBody> {
+    bump(&metrics.decoys.responses[2]);
+    let mode = policy.camouflage.mode;
+    let cache = fallback_cache_control(mode);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return response::response(
+            status,
+            "service unavailable\n".to_owned(),
+            lure::TEXT,
+            head,
+            None,
+            mode,
+            cache,
+        );
+    }
+    if api_route && mode == CamouflageMode::Origin {
+        return response::response(
+            status,
+            "{\"error\":\"not_found\"}\n".to_owned(),
+            lure::JSON,
+            head,
+            None,
+            mode,
+            cache,
+        );
+    }
+    response::response(
+        status,
+        policy.camouflage.not_found.body.clone(),
+        policy.camouflage.not_found.content_type.clone(),
+        head,
+        None,
+        mode,
+        cache,
+    )
+}
+
 pub(crate) fn dispatch(
     parts: &mut Parts,
     config: &CompiledConfig,
@@ -151,21 +258,7 @@ pub(crate) fn dispatch(
     let policy = &config.decoys;
     let site = policy.site(&parts.headers)?;
     let head = parts.method == Method::HEAD;
-    let fallback = |status| {
-        bump(&metrics.decoys.responses[2]);
-        response::response(
-            status,
-            if status == StatusCode::SERVICE_UNAVAILABLE {
-                "service unavailable\n"
-            } else {
-                "not found\n"
-            }
-            .to_owned(),
-            lure::TEXT,
-            head,
-            None,
-        )
-    };
+    let mode = policy.camouflage.mode;
     let forms = crate::request_view::path_forms(parts.uri.path());
     if policy.trail.enabled
         && let Some(matched) = trail::classify(&forms, &site.trail)
@@ -174,17 +267,35 @@ pub(crate) fn dispatch(
             crate::protection::normalize_ip(source.client_ip),
             &config.protection.allowlist,
         ) {
-            return Some(fallback(StatusCode::NOT_FOUND));
+            return Some(fallback_response(
+                policy,
+                &metrics,
+                StatusCode::NOT_FOUND,
+                head,
+                true,
+            ));
         }
         if inspection.is_none() {
             bump(&metrics.decoys.incomplete[6]);
             bump(&metrics.decoys.limited[4]);
-            return Some(fallback(StatusCode::NOT_FOUND));
+            return Some(fallback_response(
+                policy,
+                &metrics,
+                StatusCode::NOT_FOUND,
+                head,
+                true,
+            ));
         }
         if parts.headers.contains_key("upgrade")
             || !matches!(parts.method, Method::GET | Method::HEAD)
         {
-            return Some(fallback(StatusCode::NOT_FOUND));
+            return Some(fallback_response(
+                policy,
+                &metrics,
+                StatusCode::NOT_FOUND,
+                head,
+                true,
+            ));
         }
         return Some(trail_response(
             matched,
@@ -234,13 +345,15 @@ pub(crate) fn dispatch(
         &config.protection.allowlist,
     );
     if exempt {
-        return route.map(|_| fallback(StatusCode::NOT_FOUND));
+        return route.map(|kind| {
+            fallback_response(policy, &metrics, StatusCode::NOT_FOUND, head, kind.is_api())
+        });
     }
     if inspection.is_none() {
         bump(&metrics.decoys.incomplete[6]);
-        return route.map(|_| {
+        return route.map(|kind| {
             bump(&metrics.decoys.limited[4]);
-            fallback(StatusCode::NOT_FOUND)
+            fallback_response(policy, &metrics, StatusCode::NOT_FOUND, head, kind.is_api())
         });
     }
     let observation = Observation::new(
@@ -265,10 +378,22 @@ pub(crate) fn dispatch(
     let kind = route?;
     let webhook = matches!(kind, Route::Webhook) && parts.method == Method::POST;
     if ambiguous || (!method && !webhook) {
-        return Some(fallback(StatusCode::NOT_FOUND));
+        return Some(fallback_response(
+            policy,
+            &metrics,
+            StatusCode::NOT_FOUND,
+            head,
+            !ambiguous && kind.is_api(),
+        ));
     }
     if matches!(kind, Route::Webhook) && !webhook {
-        return Some(fallback(StatusCode::NOT_FOUND));
+        return Some(fallback_response(
+            policy,
+            &metrics,
+            StatusCode::NOT_FOUND,
+            head,
+            true,
+        ));
     }
     let path: &str = match kind {
         Route::Trap(_) => trap_path.unwrap_or_else(|| parts.uri.path()),
@@ -286,7 +411,13 @@ pub(crate) fn dispatch(
                     Ok(token) => token,
                     Err(Issue::Limited(reason)) => {
                         bump(&metrics.decoys.limited[reason]);
-                        return Some(fallback(StatusCode::NOT_FOUND));
+                        return Some(fallback_response(
+                            policy,
+                            &metrics,
+                            StatusCode::NOT_FOUND,
+                            head,
+                            false,
+                        ));
                     }
                     Err(Issue::Entropy) => {
                         bump(&metrics.decoys.errors);
@@ -295,7 +426,13 @@ pub(crate) fn dispatch(
                         } else {
                             bump(&metrics.decoys.suppressed[2]);
                         }
-                        return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+                        return Some(fallback_response(
+                            policy,
+                            &metrics,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            head,
+                            false,
+                        ));
                     }
                 };
             let jwt = template
@@ -318,7 +455,7 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, Some(&token), jwt.as_deref(), path);
-            response::response(StatusCode::OK, body, template.content_type(), head, None)
+            lure_response(policy, site, template, body, head, false)
         }
         Route::Family(template) => {
             let token =
@@ -357,12 +494,18 @@ pub(crate) fn dispatch(
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
-            response::response(StatusCode::OK, body, template.content_type(), head, None)
+            lure_response(policy, site, template, body, head, false)
         }
         Route::Sink => {
             if unavailable {
                 bump(&metrics.decoys.limited[3]);
-                return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+                return Some(fallback_response(
+                    policy,
+                    &metrics,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    head,
+                    true,
+                ));
             }
             let blocked = credential && policy.block_reuse;
             if blocked {
@@ -375,8 +518,10 @@ pub(crate) fn dispatch(
                     lure::JSON,
                     head,
                     Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::FORBIDDEN),
                 )
-            } else if credential && policy.on_reuse == Action::Block {
+            } else if credential && policy.on_reuse == ReuseAction::Block {
                 bump(&metrics.decoys.detected);
                 bump(&metrics.decoys.responses[1]);
                 response::response(
@@ -385,6 +530,20 @@ pub(crate) fn dispatch(
                     lure::JSON,
                     head,
                     Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
+                )
+            } else if credential && policy.on_reuse == ReuseAction::Mirage {
+                bump(&metrics.decoys.mirage[0]);
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::OK,
+                    lure::render_mirage_sink(site, policy.ladder),
+                    lure::JSON,
+                    head,
+                    None,
+                    mode,
+                    api_cache_control(mode, StatusCode::OK),
                 )
             } else if credential {
                 bump(&metrics.decoys.responses[1]);
@@ -407,6 +566,8 @@ pub(crate) fn dispatch(
                     Some(
                         "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
                     ),
+                    mode,
+                    api_cache_control(mode, StatusCode::FORBIDDEN),
                 )
             } else {
                 bump(&metrics.decoys.responses[1]);
@@ -416,13 +577,21 @@ pub(crate) fn dispatch(
                     lure::JSON,
                     head,
                     Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
                 )
             }
         }
         Route::Export => {
             if unavailable {
                 bump(&metrics.decoys.limited[3]);
-                return Some(fallback(StatusCode::SERVICE_UNAVAILABLE));
+                return Some(fallback_response(
+                    policy,
+                    &metrics,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    head,
+                    true,
+                ));
             }
             if credential && policy.block_reuse {
                 bump(&metrics.decoys.blocked);
@@ -434,6 +603,22 @@ pub(crate) fn dispatch(
                     lure::JSON,
                     head,
                     Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::FORBIDDEN),
+                )
+            } else if credential && policy.on_reuse == ReuseAction::Mirage {
+                bump(&metrics.decoys.mirage[1]);
+                bump(&metrics.decoys.responses[1]);
+                response::response(
+                    StatusCode::FORBIDDEN,
+                    lure::render_mirage_export_scope(site),
+                    lure::JSON,
+                    head,
+                    Some(
+                        "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                    ),
+                    mode,
+                    api_cache_control(mode, StatusCode::FORBIDDEN),
                 )
             } else if credential {
                 bump(&metrics.decoys.responses[1]);
@@ -443,6 +628,8 @@ pub(crate) fn dispatch(
                     Template::StorageList.content_type(),
                     head,
                     None,
+                    mode,
+                    api_cache_control(mode, StatusCode::OK),
                 )
             } else {
                 bump(&metrics.decoys.responses[1]);
@@ -452,6 +639,8 @@ pub(crate) fn dispatch(
                     lure::JSON,
                     head,
                     Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
                 )
             }
         }
@@ -464,6 +653,8 @@ pub(crate) fn dispatch(
                 Template::ApiDocs.content_type(),
                 head,
                 None,
+                mode,
+                api_cache_control(mode, StatusCode::OK),
             )
         }
         Route::Webhook => {
@@ -480,6 +671,8 @@ pub(crate) fn dispatch(
                 Template::WebhookOk.content_type(),
                 head,
                 None,
+                mode,
+                api_cache_control(mode, StatusCode::OK),
             )
         }
         Route::Beacon => {
@@ -490,13 +683,8 @@ pub(crate) fn dispatch(
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
-            response::response(
-                StatusCode::OK,
-                render(Template::Notes, site, None, None, path),
-                Template::Notes.content_type(),
-                head,
-                None,
-            )
+            let body = render(Template::Notes, site, None, None, path);
+            lure_response(policy, site, Template::Notes, body, head, false)
         }
     };
     Some(result)
@@ -518,6 +706,7 @@ fn trail_response(
 ) -> Response<ProxyBody> {
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
     let base = format!("{}{}/", site.origin, site.trail);
+    let mode = policy.camouflage.mode;
     let unavailable = || {
         bump(&metrics.decoys.errors);
         response::response(
@@ -526,6 +715,8 @@ fn trail_response(
             lure::TEXT,
             head,
             None,
+            mode,
+            fallback_cache_control(mode),
         )
     };
     let not_found = || {
@@ -536,6 +727,8 @@ fn trail_response(
             lure::JSON,
             head,
             None,
+            mode,
+            fallback_cache_control(mode),
         )
     };
     let url_for = |cursor: &trail::Cursor| -> Option<String> {
@@ -572,8 +765,9 @@ fn trail_response(
                 rendered.body,
                 rendered.content_type,
                 head,
-                etag,
-                trail::http_date(0),
+                (etag, trail::http_date(0)),
+                mode,
+                "no-cache",
             )
         }
         trail::Matched::Page(raw) => {
@@ -628,12 +822,19 @@ fn trail_response(
                     policy,
                 );
                 let rendered = trail::render_conclusion(site, &cursor, token.as_deref());
+                let cache = if mode == CamouflageMode::Origin {
+                    "private, no-store"
+                } else {
+                    "no-store"
+                };
                 return response::response(
                     StatusCode::OK,
                     rendered.body,
                     rendered.content_type,
                     head,
                     None,
+                    mode,
+                    cache,
                 );
             }
             let Some(choice) = reconcile(&cursor) else {
@@ -649,8 +850,9 @@ fn trail_response(
                 rendered.body,
                 rendered.content_type,
                 head,
-                etag,
-                trail::http_date(cursor.hop),
+                (etag, trail::http_date(cursor.hop)),
+                mode,
+                "no-cache",
             )
         }
         trail::Matched::Share(raw) => {
@@ -664,6 +866,8 @@ fn trail_response(
                         lure::JSON,
                         head,
                         None,
+                        mode,
+                        api_cache_control(mode, StatusCode::FORBIDDEN),
                     );
                 }
             };
@@ -681,8 +885,9 @@ fn trail_response(
                 rendered.body,
                 rendered.content_type,
                 head,
-                etag,
-                trail::http_date(cursor.hop),
+                (etag, trail::http_date(cursor.hop)),
+                mode,
+                "no-cache",
             )
         }
         trail::Matched::Invalid => not_found(),
@@ -833,12 +1038,14 @@ pub(crate) fn ghost(
     }
     bump(&metrics.decoys.scatter[if discovery.is_some() { 2 } else { 1 }]);
     bump(&metrics.decoys.responses[0]);
-    let mut response = response::response(
-        StatusCode::OK,
-        render(template, site, token.as_deref(), jwt.as_deref(), path),
-        template.content_type(),
+    let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
+    let mut response = lure_response(
+        &config.decoys,
+        site,
+        template,
+        body,
         head,
-        None,
+        discovery.is_some(),
     );
     if matches!(
         parts.version,
@@ -863,14 +1070,41 @@ pub(crate) fn exempt(source: std::net::IpAddr, protection: &Protection) -> bool 
     )
 }
 
+fn contains_token_marker(value: &str) -> bool {
+    value.contains("kdt1")
+        || value.contains("eyJ")
+        || token::PREFIXES.iter().any(|prefix| value.contains(prefix))
+        || has_masked_token_shape(value)
+}
+
+fn has_masked_token_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index + 1 + token::MASKED_BODY_LEN <= bytes.len() {
+        if matches!(bytes[index], b'_' | b'-') {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - start >= token::MASKED_BODY_LEN {
+                return true;
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 pub(crate) fn log_path(path: &str) -> std::borrow::Cow<'_, str> {
     if path.len() > 32768
-        || path.contains("kdt1")
-        || path.contains("eyJ")
+        || contains_token_marker(path)
         || path.contains('%')
             && crate::decoding::percent_decode_forms(path)
                 .iter()
-                .any(|form| form.contains("kdt1") || form.contains("eyJ"))
+                .any(|form| contains_token_marker(form))
     {
         std::borrow::Cow::Borrowed("[redacted]")
     } else {

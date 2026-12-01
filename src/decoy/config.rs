@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{Uri, header::HOST};
+use http::{HeaderValue, Uri, header::HOST};
 use serde::Deserialize;
 
 use super::{
@@ -15,13 +15,91 @@ use crate::allowed_hosts::AllowedHosts;
 pub use super::lure::Template;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-pub enum Action {
+pub enum ReuseAction {
+    #[default]
+    #[serde(rename = "LOG")]
+    Log,
+    #[serde(rename = "BLOCK")]
+    Block,
+    #[serde(rename = "MIRAGE")]
+    Mirage,
+}
+
+impl ReuseAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "LOG",
+            Self::Block => "BLOCK",
+            Self::Mirage => "MIRAGE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum OccurrenceAction {
     #[default]
     #[serde(rename = "LOG")]
     Log,
     #[serde(rename = "BLOCK")]
     Block,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CamouflageMode {
+    #[default]
+    Strict,
+    Origin,
+}
+
+impl CamouflageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Origin => "origin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotFoundStyle {
+    Plain,
+    Html,
+    Json,
+    Custom,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotFoundSpec {
+    pub style: Option<NotFoundStyle>,
+    pub content_type: Option<String>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CamouflageSpec {
+    pub mode: CamouflageMode,
+    pub not_found: NotFoundSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotFound {
+    pub content_type: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Camouflage {
+    pub mode: CamouflageMode,
+    pub not_found: NotFound,
+}
+
+const DEFAULT_HTML_404: &str = "<!doctype html><html><head><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested resource was not found on this server.</p></body></html>\n";
+const DEFAULT_PLAIN_404: &str = "not found\n";
+const DEFAULT_JSON_404: &str = "{\"error\":\"not_found\"}\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -145,6 +223,10 @@ pub struct SiteSpec {
     pub name: String,
     pub origin: String,
     pub sink: String,
+    /// Optional per-site credential prefix overriding the deterministic
+    /// catalog entry (`4..=16` lowercase ASCII/digits ending in `_` or `-`).
+    #[serde(default)]
+    pub token_prefix: Option<String>,
     #[serde(default)]
     pub presets: Vec<Preset>,
     #[serde(default)]
@@ -164,8 +246,9 @@ pub struct Spec {
     pub enabled: bool,
     #[serde(deserialize_with = "crate::config::de_duration")]
     pub token_ttl: Duration,
-    pub on_reuse: Action,
-    pub on_occurrence: Action,
+    pub on_reuse: ReuseAction,
+    pub on_occurrence: OccurrenceAction,
+    pub camouflage: CamouflageSpec,
     /// Site used for a well-formed Host that matches no configured origin or
     /// alias. Omitted keeps strict origin matching.
     pub default_site: Option<String>,
@@ -186,8 +269,9 @@ impl Default for Spec {
         Self {
             enabled: false,
             token_ttl: Duration::from_secs(1800),
-            on_reuse: Action::Log,
-            on_occurrence: Action::Log,
+            on_reuse: ReuseAction::Log,
+            on_occurrence: OccurrenceAction::Log,
+            camouflage: CamouflageSpec::default(),
             default_site: None,
             families: Vec::new(),
             ghost: Ghost::default(),
@@ -209,6 +293,7 @@ pub struct Site {
     pub authority: (String, Option<u16>),
     pub authorities: Vec<(String, Option<u16>)>,
     pub id: [u8; 16],
+    pub token_prefix: String,
     pub sink: String,
     pub docs: String,
     pub export: String,
@@ -223,6 +308,10 @@ pub struct Site {
 }
 
 impl Site {
+    pub fn token_len(&self) -> usize {
+        self.token_prefix.len() + token::MASKED_BODY_LEN
+    }
+
     pub fn api_url(&self) -> String {
         format!("{}{}", self.origin, self.sink)
     }
@@ -248,12 +337,13 @@ impl Site {
 pub struct Policy {
     pub enabled: bool,
     pub token_ttl: Duration,
-    pub on_reuse: Action,
+    pub on_reuse: ReuseAction,
     /// Effective reuse rejection: `on_reuse: BLOCK` in blocking mode only.
     pub block_reuse: bool,
-    pub on_occurrence: Action,
+    pub on_occurrence: OccurrenceAction,
     /// Effective occurrence rejection: `on_occurrence: BLOCK` in blocking mode.
     pub block_occurrence: bool,
+    pub camouflage: Camouflage,
     pub families: Vec<Family>,
     pub ghost: Ghost,
     pub discovery: Discovery,
@@ -310,6 +400,7 @@ impl Policy {
         if spec.trail.enabled && !(4..=120).contains(&spec.trail.landing) {
             error("trail.landing must be in 4..=120");
         }
+        let camouflage = compile_camouflage(&spec.camouflage, &mut error);
         let mut families = Vec::new();
         for family in &spec.families {
             if !families.contains(family) {
@@ -369,6 +460,17 @@ impl Policy {
             if !ids.insert(id) {
                 error("site identity collision");
             }
+            let token_prefix = match &site.token_prefix {
+                Some(prefix) => {
+                    if !valid_token_prefix(prefix) {
+                        error(
+                            "token_prefix must be 4..=16 lowercase ASCII/digit/_/- bytes, contain at least two letters, end with '_' or '-', and avoid 'eyj'/'kdt1'",
+                        );
+                    }
+                    prefix.clone()
+                }
+                None => token::default_prefix(id).to_owned(),
+            };
             if !valid_path(&site.sink) {
                 error("sink must be a canonical literal path of at most 512 bytes");
             }
@@ -428,12 +530,14 @@ impl Policy {
                     error("restore trail prefix collides with a configured route");
                 }
             }
+            let backstory = Backstory::new(&site.name, id, &token_prefix);
             let compiled = Site {
                 name: site.name.clone(),
                 origin,
                 authority,
                 authorities: compiled_authorities,
                 id,
+                token_prefix,
                 sink: site.sink.clone(),
                 docs,
                 export,
@@ -444,11 +548,16 @@ impl Policy {
                 } else {
                     String::new()
                 },
-                backstory: Backstory::new(&site.name, id),
+                backstory,
                 traps,
                 disabled_paths: removed,
             };
-            let token = "0".repeat(token::TOKEN_BYTES);
+            let token = format!(
+                "{}{}",
+                compiled.token_prefix,
+                "0".repeat(token::MASKED_BODY_LEN)
+            );
+            let jwt = "0".repeat(256);
             let api_url = compiled.api_url();
             let export_url = compiled.export_url();
             let webhook_url = compiled.webhook_url();
@@ -463,7 +572,7 @@ impl Policy {
                 at: "Wed, 18 Nov 2026 04:41:00 GMT",
                 path: "/sample",
                 token: Some(&token),
-                jwt: Some(&token),
+                jwt: Some(&jwt),
                 backstory: &compiled.backstory,
             };
             for template in compiled.traps.values() {
@@ -503,9 +612,10 @@ impl Policy {
             enabled: spec.enabled,
             token_ttl: spec.token_ttl,
             on_reuse: spec.on_reuse,
-            block_reuse: enforce_blocks && spec.on_reuse == Action::Block,
+            block_reuse: enforce_blocks && spec.on_reuse == ReuseAction::Block,
             on_occurrence: spec.on_occurrence,
-            block_occurrence: enforce_blocks && spec.on_occurrence == Action::Block,
+            block_occurrence: enforce_blocks && spec.on_occurrence == OccurrenceAction::Block,
+            camouflage,
             families,
             ghost: spec.ghost,
             discovery: spec.discovery,
@@ -551,6 +661,90 @@ impl Policy {
         self.runtime.install(self.issuance, self.verification);
         Ok(())
     }
+}
+
+fn compile_camouflage(spec: &CamouflageSpec, error: &mut impl FnMut(&str)) -> Camouflage {
+    let style = spec.not_found.style.unwrap_or(match spec.mode {
+        CamouflageMode::Strict => NotFoundStyle::Plain,
+        CamouflageMode::Origin => NotFoundStyle::Html,
+    });
+    let not_found = match style {
+        NotFoundStyle::Plain => {
+            if spec.not_found.content_type.is_some() || spec.not_found.body.is_some() {
+                error("camouflage.not_found content_type and body require style: custom");
+            }
+            NotFound {
+                content_type: lure::TEXT.to_owned(),
+                body: DEFAULT_PLAIN_404.to_owned(),
+            }
+        }
+        NotFoundStyle::Html => {
+            if spec.not_found.content_type.is_some() || spec.not_found.body.is_some() {
+                error("camouflage.not_found content_type and body require style: custom");
+            }
+            NotFound {
+                content_type: lure::HTML.to_owned(),
+                body: DEFAULT_HTML_404.to_owned(),
+            }
+        }
+        NotFoundStyle::Json => {
+            if spec.not_found.content_type.is_some() || spec.not_found.body.is_some() {
+                error("camouflage.not_found content_type and body require style: custom");
+            }
+            NotFound {
+                content_type: lure::JSON.to_owned(),
+                body: DEFAULT_JSON_404.to_owned(),
+            }
+        }
+        NotFoundStyle::Custom => {
+            let content_type = match &spec.not_found.content_type {
+                Some(raw) if valid_not_found_content_type(raw) => raw.clone(),
+                _ => {
+                    error(
+                        "camouflage.not_found.content_type must be a valid text/plain, text/html, application/json, or application/xml header value of at most 128 bytes",
+                    );
+                    lure::TEXT.to_owned()
+                }
+            };
+            let body = match &spec.not_found.body {
+                Some(raw) if !raw.is_empty() && raw.len() <= 4096 => raw.clone(),
+                _ => {
+                    error("camouflage.not_found.body must be non-empty and at most 4096 bytes");
+                    DEFAULT_PLAIN_404.to_owned()
+                }
+            };
+            NotFound { content_type, body }
+        }
+    };
+    Camouflage {
+        mode: spec.mode,
+        not_found,
+    }
+}
+
+fn valid_not_found_content_type(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.contains(['\r', '\n']) {
+        return false;
+    }
+    if HeaderValue::from_str(raw).is_err() {
+        return false;
+    }
+    let media = raw.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("text/plain")
+        || media.eq_ignore_ascii_case("text/html")
+        || media.eq_ignore_ascii_case("application/json")
+        || media.eq_ignore_ascii_case("application/xml")
+}
+
+fn valid_token_prefix(prefix: &str) -> bool {
+    (4..=token::MAX_PREFIX_BYTES).contains(&prefix.len())
+        && (prefix.ends_with('_') || prefix.ends_with('-'))
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && prefix.bytes().filter(|b| b.is_ascii_lowercase()).count() >= 2
+        && !prefix.starts_with("eyj")
+        && !prefix.contains("kdt1")
 }
 
 fn representative_paths(family: Family) -> &'static [&'static str] {

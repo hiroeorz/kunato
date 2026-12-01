@@ -3,24 +3,61 @@ use ring::rand::SecureRandom;
 use ring::{digest, hmac, rand::SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const TOKEN_BYTES: usize = 169;
+pub const MASKED_BODY_LEN: usize = 43;
+pub const MAX_PREFIX_BYTES: usize = 16;
 pub const JWT_MAX_BYTES: usize = 1024;
 /// Lifetime of a fixed-lure JWT. The token mimics a standing service
-/// credential: it is dated at the last day boundary and rotates there, so a
-/// lure visitor never sees a `iat` that matches the request time.
+/// credential: it is dated at a deterministic daily rotation boundary and
+/// rotates there, so a lure visitor never sees an `iat` equal to request time.
 pub const JWT_WINDOW_SECONDS: u64 = 86_400;
 const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
 const JWT_SKEW_SECONDS: u64 = 60;
-const DOMAIN: &[u8] = b"kunato/decoy/credential/v1\0";
-const NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v1\0";
+const CRED_DOMAIN: &[u8] = b"kunato/decoy/cred/v2\0";
+const CRED_PAD_DOMAIN: &[u8] = b"kunato/decoy/cred-pad/v2\0";
+const NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v2\0";
+const JWT_NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v1\0";
+const ETAG_DOMAIN: &[u8] = b"kunato/decoy/etag/v1\0";
+const VERSION_PURPOSE_CRED: u8 = 0x21;
+const PAYLOAD_BYTES: usize = 16;
+const TAG_BYTES: usize = 16;
+const WIRE_BYTES: usize = PAYLOAD_BYTES + TAG_BYTES;
+const B62_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Realistic vendor-neutral prefixes used when a site does not declare a
+/// custom `token_prefix`. Selected deterministically from the site identity.
+pub const PREFIXES: [&str; 8] = [
+    "sk_live_", "ak_live_", "pk_prod_", "tk_prod_", "svc_key_", "ops_tok_", "int_key_", "api_sec_",
+];
+
+pub fn default_prefix(site: [u8; 16]) -> &'static str {
+    PREFIXES[usize::from(site[0]) % PREFIXES.len()]
+}
 
 pub struct Key(hmac::Key);
 
-fn stable_iat(now: u64, ttl: u64) -> Result<u64, &'static str> {
+pub fn stable_iat(now: u64, ttl: u64) -> Result<u64, &'static str> {
     if ttl == 0 || ttl > 86_400 {
         return Err("invalid token lifetime");
     }
     Ok(now - now % ttl)
+}
+
+fn jwt_window_offset(site: [u8; 16], ttl: u64) -> u64 {
+    if ttl < 14_400 {
+        return 0;
+    }
+    u64::from(u16::from_be_bytes([site[4], site[5]]) % 240) * 60
+}
+
+fn stable_iat_with_offset(now: u64, ttl: u64, offset: u64) -> Result<u64, &'static str> {
+    if ttl == 0 || ttl > 86_400 {
+        return Err("invalid token lifetime");
+    }
+    if offset == 0 || now < offset {
+        return Ok(now - now % ttl);
+    }
+    let shifted = now - offset;
+    Ok(shifted - shifted % ttl + offset)
 }
 
 impl Key {
@@ -31,43 +68,74 @@ impl Key {
     }
 
     #[cfg(test)]
-    pub fn mint(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
-        let mut nonce = [0; 16];
+    pub fn mint(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+    ) -> Result<String, &'static str> {
+        let mut nonce = [0; 6];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| "nonce entropy unavailable")?;
-        self.mint_with_nonce(site, now, ttl, nonce)
+        self.mint_with_nonce(prefix, site, now, ttl, nonce)
     }
 
     fn mint_with_nonce(
         &self,
+        prefix: &str,
         site: [u8; 16],
         now: u64,
         ttl: u64,
-        nonce: [u8; 16],
+        nonce: [u8; 6],
     ) -> Result<String, &'static str> {
-        let exp = now.checked_add(ttl).ok_or("token time overflow")?;
-        let message = message(now, exp, &site, &nonce);
-        let mac = hmac::sign(&self.0, &message);
-        Ok(format!(
-            "kdt1.{now:016x}.{exp:016x}.{}.{}.{}",
-            hex(&site),
-            hex(&nonce),
-            hex(mac.as_ref())
-        ))
+        if ttl == 0 || ttl > 86_400 {
+            return Err("invalid token lifetime");
+        }
+        let iat = u32::try_from(now).map_err(|_| "token time overflow")?;
+        let ttl_u32 = u32::try_from(ttl).map_err(|_| "invalid token lifetime")?;
+        now.checked_add(ttl).ok_or("token time overflow")?;
+        let ttl_be = ttl_u32.to_be_bytes();
+        let mut payload = [0u8; PAYLOAD_BYTES];
+        payload[0] = VERSION_PURPOSE_CRED;
+        payload[1..5].copy_from_slice(&iat.to_be_bytes());
+        payload[5..8].copy_from_slice(&ttl_be[1..4]);
+        payload[8] = 0;
+        payload[9] = 0;
+        payload[10..16].copy_from_slice(&nonce);
+
+        let tag_full = self.cred_tag(&site, &payload);
+        let mut tag = [0u8; TAG_BYTES];
+        tag.copy_from_slice(&tag_full[..TAG_BYTES]);
+        let pad_full = self.cred_pad(&site, &tag);
+
+        let mut raw = [0u8; WIRE_BYTES];
+        for index in 0..PAYLOAD_BYTES {
+            raw[index] = payload[index] ^ pad_full[index];
+        }
+        raw[PAYLOAD_BYTES..].copy_from_slice(&tag);
+        Ok(format!("{prefix}{}", b62_encode(&raw)))
     }
 
-    /// Mint a token that is stable inside a `ttl`-second window. Fixed lures
-    /// are static files, so repeated fetches must return the same credential;
-    /// only the window boundary rotates it.
-    pub fn mint_stable(&self, site: [u8; 16], now: u64, ttl: u64) -> Result<String, &'static str> {
+    /// Mint a masked token that is stable inside a `ttl`-second window. Fixed
+    /// lures are static files, so repeated fetches return identical credentials
+    /// until the window boundary rotates them.
+    pub fn mint_stable(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+    ) -> Result<String, &'static str> {
         let iat = stable_iat(now, ttl)?;
-        self.mint_with_nonce(site, iat, ttl, self.derive_nonce(&site, iat))
+        let iat_u32 = u32::try_from(iat).map_err(|_| "token time overflow")?;
+        self.mint_with_nonce(prefix, site, iat, ttl, self.derive_nonce_v2(&site, iat_u32))
     }
 
     /// Mint a JWT that is stable inside a `ttl`-second window. Fixed lures
-    /// present a standing service credential: the claims are dated at the
-    /// window start and only the boundary rotates them.
+    /// present a standing service credential dated at a deterministic daily
+    /// rotation boundary rather than the visiting request time.
     pub fn mint_jwt_stable(
         &self,
         site: [u8; 16],
@@ -75,13 +143,25 @@ impl Key {
         ttl: u64,
         issuer: &str,
     ) -> Result<String, &'static str> {
-        let iat = stable_iat(now, ttl)?;
-        self.mint_jwt_with_nonce(site, iat, ttl, issuer, self.derive_nonce(&site, iat))
+        let offset = jwt_window_offset(site, ttl);
+        let iat = stable_iat_with_offset(now, ttl, offset)?;
+        self.mint_jwt_with_nonce(site, iat, ttl, issuer, self.derive_jwt_nonce(&site, iat))
     }
 
-    fn derive_nonce(&self, site: &[u8; 16], iat: u64) -> [u8; 16] {
-        let mut message = Vec::with_capacity(NONCE_DOMAIN.len() + 24);
+    fn derive_nonce_v2(&self, site: &[u8; 16], iat: u32) -> [u8; 6] {
+        let mut message = Vec::with_capacity(NONCE_DOMAIN.len() + 20);
         message.extend_from_slice(NONCE_DOMAIN);
+        message.extend_from_slice(site);
+        message.extend_from_slice(&iat.to_be_bytes());
+        let tag = hmac::sign(&self.0, &message);
+        let mut nonce = [0; 6];
+        nonce.copy_from_slice(&tag.as_ref()[..6]);
+        nonce
+    }
+
+    fn derive_jwt_nonce(&self, site: &[u8; 16], iat: u64) -> [u8; 16] {
+        let mut message = Vec::with_capacity(JWT_NONCE_DOMAIN.len() + 24);
+        message.extend_from_slice(JWT_NONCE_DOMAIN);
         message.extend_from_slice(site);
         message.extend_from_slice(&iat.to_be_bytes());
         let tag = hmac::sign(&self.0, &message);
@@ -90,24 +170,46 @@ impl Key {
         nonce
     }
 
+    fn cred_tag(&self, site: &[u8; 16], payload: &[u8; PAYLOAD_BYTES]) -> [u8; 32] {
+        let mut message = Vec::with_capacity(CRED_DOMAIN.len() + site.len() + PAYLOAD_BYTES);
+        message.extend_from_slice(CRED_DOMAIN);
+        message.extend_from_slice(site);
+        message.extend_from_slice(payload);
+        self.sign(&message)
+    }
+
+    fn cred_pad(&self, site: &[u8; 16], tag: &[u8; TAG_BYTES]) -> [u8; 32] {
+        let mut message = Vec::with_capacity(CRED_PAD_DOMAIN.len() + site.len() + TAG_BYTES);
+        message.extend_from_slice(CRED_PAD_DOMAIN);
+        message.extend_from_slice(site);
+        message.extend_from_slice(tag);
+        self.sign(&message)
+    }
+
     pub fn verify(&self, token: &Parsed, site: [u8; 16], now: u64) -> Result<u64, Invalid> {
-        if token.site != site {
-            return Err(Invalid::Scope);
+        let pad = self.cred_pad(&site, &token.tag);
+        let mut payload = [0u8; PAYLOAD_BYTES];
+        for index in 0..PAYLOAD_BYTES {
+            payload[index] = token.masked[index] ^ pad[index];
         }
-        hmac::verify(
-            &self.0,
-            &message(token.iat, token.exp, &token.site, &token.nonce),
-            &token.mac,
-        )
-        .map_err(|_| Invalid::Mac)?;
-        if token.iat > now
-            || token.exp <= token.iat
-            || token.exp - token.iat > 86400
-            || now >= token.exp
-        {
+        let mut message = Vec::with_capacity(CRED_DOMAIN.len() + site.len() + PAYLOAD_BYTES);
+        message.extend_from_slice(CRED_DOMAIN);
+        message.extend_from_slice(&site);
+        message.extend_from_slice(&payload);
+        if !self.verify_tag(&message, &token.tag) {
+            return Err(Invalid::Mac);
+        }
+        if payload[0] != VERSION_PURPOSE_CRED || payload[8] != 0 || payload[9] != 0 {
+            return Err(Invalid::Syntax);
+        }
+        let iat = u64::from(u32::from_be_bytes([
+            payload[1], payload[2], payload[3], payload[4],
+        ]));
+        let ttl = u64::from(u32::from_be_bytes([0, payload[5], payload[6], payload[7]]));
+        if ttl == 0 || ttl > 86_400 || iat > now || now >= iat.saturating_add(ttl) {
             return Err(Invalid::Expired);
         }
-        Ok(now - token.iat)
+        Ok(now - iat)
     }
 
     /// Sign an arbitrary domain-separated message. The restore-trail cursor
@@ -159,7 +261,7 @@ impl Key {
 
     /// Verify a JWT minted by this process. Wall-clock `exp` is required for
     /// tool compatibility; a restart rotates the key and invalidates every
-    /// token, as with `kdt1`.
+    /// token, as with masked credentials.
     pub fn verify_jwt(&self, raw: &[u8], site: [u8; 16], now: u64) -> Result<u64, Invalid> {
         if raw.len() > JWT_MAX_BYTES || !raw.starts_with(b"eyJ") {
             return Err(Invalid::Syntax);
@@ -218,39 +320,22 @@ pub enum Invalid {
 }
 
 pub struct Parsed {
-    iat: u64,
-    exp: u64,
-    site: [u8; 16],
-    nonce: [u8; 16],
-    mac: [u8; 32],
+    masked: [u8; PAYLOAD_BYTES],
+    tag: [u8; TAG_BYTES],
 }
 
 impl Parsed {
-    pub fn parse(raw: &[u8]) -> Result<Self, Invalid> {
-        if raw.len() != TOKEN_BYTES
-            || !raw.starts_with(b"kdt1.")
-            || [21, 38, 71, 104].iter().any(|&i| raw[i] != b'.')
-        {
+    pub fn parse(raw: &[u8], prefix: &[u8]) -> Result<Self, Invalid> {
+        if raw.len() != prefix.len() + MASKED_BODY_LEN || !raw.starts_with(prefix) {
             return Err(Invalid::Syntax);
         }
-        Ok(Self {
-            iat: u64::from_be_bytes(unhex(&raw[5..21])?),
-            exp: u64::from_be_bytes(unhex(&raw[22..38])?),
-            site: unhex(&raw[39..71])?,
-            nonce: unhex(&raw[72..104])?,
-            mac: unhex(&raw[105..169])?,
-        })
+        let bytes = b62_decode(&raw[prefix.len()..]).ok_or(Invalid::Syntax)?;
+        let mut masked = [0u8; PAYLOAD_BYTES];
+        let mut tag = [0u8; TAG_BYTES];
+        masked.copy_from_slice(&bytes[..PAYLOAD_BYTES]);
+        tag.copy_from_slice(&bytes[PAYLOAD_BYTES..]);
+        Ok(Self { masked, tag })
     }
-}
-
-fn message(iat: u64, exp: u64, site: &[u8; 16], nonce: &[u8; 16]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(DOMAIN.len() + 48);
-    bytes.extend_from_slice(DOMAIN);
-    bytes.extend_from_slice(&iat.to_be_bytes());
-    bytes.extend_from_slice(&exp.to_be_bytes());
-    bytes.extend_from_slice(site);
-    bytes.extend_from_slice(nonce);
-    bytes
 }
 
 pub fn site_id(name: &str, origin: &str) -> [u8; 16] {
@@ -270,11 +355,78 @@ pub fn id(raw: &[u8]) -> String {
     hex(&digest::digest(&digest::SHA256, raw).as_ref()[..16])
 }
 
+/// Deterministic `ETag` for a static lure inside one `token_ttl` window so
+/// `HEAD` and `GET` return identical validators without minting or logging on
+/// `HEAD`.
+pub fn lure_etag(site: [u8; 16], template: &str, window_start: u64) -> String {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(ETAG_DOMAIN);
+    hash.update(&site);
+    hash.update(&(template.len() as u16).to_be_bytes());
+    hash.update(template.as_bytes());
+    hash.update(&window_start.to_be_bytes());
+    let digest = hash.finish();
+    format!("\"{}\"", hex(&digest.as_ref()[..16]))
+}
+
+/// Plausible deployment-artifact `Last-Modified` timestamp anchored 1..=14
+/// days prior to the current UTC day boundary.
+pub fn lure_modified_seconds(site: [u8; 16], now_unix: u64) -> i64 {
+    let day_start = now_unix - now_unix % 86_400;
+    let days_back = u64::from(site[2] % 14) + 1;
+    let time_of_day = u64::from(u16::from_be_bytes([site[3], site[4]]) % 1_440) * 60;
+    let ts = day_start
+        .saturating_sub(days_back * 86_400)
+        .saturating_add(time_of_day);
+    i64::try_from(ts).unwrap_or(i64::MAX)
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub fn b62_encode(bytes: &[u8; WIRE_BYTES]) -> String {
+    let mut num = *bytes;
+    let mut out = [0u8; MASKED_BODY_LEN];
+    for slot in out.iter_mut().rev() {
+        let mut rem = 0u16;
+        for byte in &mut num {
+            let acc = (rem << 8) | u16::from(*byte);
+            *byte = (acc / 62) as u8;
+            rem = acc % 62;
+        }
+        *slot = B62_ALPHABET[usize::from(rem)];
+    }
+    debug_assert!(num == [0; WIRE_BYTES]);
+    String::from_utf8(out.to_vec()).unwrap_or_default()
+}
+
+pub fn b62_decode(raw: &[u8]) -> Option<[u8; WIRE_BYTES]> {
+    if raw.len() != MASKED_BODY_LEN {
+        return None;
+    }
+    let mut num = [0u8; WIRE_BYTES];
+    for &ch in raw {
+        let digit = match ch {
+            b'0'..=b'9' => ch - b'0',
+            b'A'..=b'Z' => ch - b'A' + 10,
+            b'a'..=b'z' => ch - b'a' + 36,
+            _ => return None,
+        };
+        let mut carry = u16::from(digit);
+        for byte in num.iter_mut().rev() {
+            let acc = u16::from(*byte) * 62 + carry;
+            *byte = (acc & 0xff) as u8;
+            carry = acc >> 8;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some(num)
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -347,64 +499,74 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex<const N: usize>(raw: &[u8]) -> Result<[u8; N], Invalid> {
-    if raw.len() != N * 2 {
-        return Err(Invalid::Syntax);
-    }
-    let digit = |c| match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(Invalid::Syntax),
-    };
-    let mut out = [0; N];
-    for (dest, pair) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
-        *dest = digit(pair[0])? * 16 + digit(pair[1])?;
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fixed_token_authenticates_all_fields_and_expires_at_boundary() {
+    fn fixed_masked_token_authenticates_all_fields_and_expires_at_boundary() {
         let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[42; 32]));
         let site = site_id("blog", "https://example.test");
-        let raw = key.mint_with_nonce(site, 10, 60, [7; 16]).unwrap();
+        let prefix = "ak_prod_";
+        let raw = key.mint_with_nonce(prefix, site, 10, 60, [7; 6]).unwrap();
         assert_eq!(hex(&site), "c6643fdfd90d5540ab9c38eb95ee7f2a");
+        assert_eq!(raw, "ak_prod_TsQH0ASxSpbRqMdTWHEkYrrNuhwyfaSCnzWyczzbsDt");
+        assert_eq!(raw.len(), prefix.len() + MASKED_BODY_LEN);
         assert_eq!(
-            raw,
-            concat!(
-                "kdt1.000000000000000a.0000000000000046.",
-                "c6643fdfd90d5540ab9c38eb95ee7f2a.07070707070707070707070707070707.",
-                "55e22e7cbbeaf2ebecf62554ee4da28975e25bd2626bb9c5fef6ece780e40358"
-            )
-        );
-        assert_eq!(raw.len(), TOKEN_BYTES);
-        assert_eq!(
-            key.verify(&Parsed::parse(raw.as_bytes()).unwrap(), site, 69),
+            key.verify(
+                &Parsed::parse(raw.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                69
+            ),
             Ok(59)
         );
         assert_eq!(
-            key.verify(&Parsed::parse(raw.as_bytes()).unwrap(), site, 70),
+            key.verify(
+                &Parsed::parse(raw.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                70
+            ),
             Err(Invalid::Expired)
         );
         assert_eq!(
-            key.verify(&Parsed::parse(raw.as_bytes()).unwrap(), [0; 16], 11),
-            Err(Invalid::Scope)
+            key.verify(
+                &Parsed::parse(raw.as_bytes(), prefix.as_bytes()).unwrap(),
+                [0; 16],
+                11
+            ),
+            Err(Invalid::Mac)
         );
         assert_eq!(
-            key.verify(&Parsed::parse(raw.as_bytes()).unwrap(), site, 9),
+            key.verify(
+                &Parsed::parse(raw.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                9
+            ),
             Err(Invalid::Expired)
         );
-        for index in 0..TOKEN_BYTES {
+        for index in 0..raw.len() {
             let mut changed = raw.as_bytes().to_vec();
             changed[index] = if changed[index] == b'0' { b'1' } else { b'0' };
-            if let Ok(parsed) = Parsed::parse(&changed) {
+            if let Ok(parsed) = Parsed::parse(&changed, prefix.as_bytes()) {
                 assert!(key.verify(&parsed, site, 11).is_err(), "offset {index}");
             }
         }
+    }
+
+    #[test]
+    fn base62_codec_round_trips_extremes_and_rejects_overflow_and_bad_chars() {
+        for sample in [[0x00u8; 32], [0xffu8; 32], [0x5au8; 32]] {
+            let encoded = b62_encode(&sample);
+            assert_eq!(encoded.len(), MASKED_BODY_LEN);
+            assert_eq!(b62_decode(encoded.as_bytes()), Some(sample));
+        }
+        // `62^43 - 1` overflows 256 bits and must be rejected canonically.
+        assert_eq!(b62_decode(&[b'z'; MASKED_BODY_LEN]), None);
+        assert_eq!(b62_decode(&[b'0'; MASKED_BODY_LEN - 1]), None);
+        assert_eq!(b62_decode(&[b'0'; MASKED_BODY_LEN + 1]), None);
+        let mut bad = [b'0'; MASKED_BODY_LEN];
+        bad[10] = b'_';
+        assert_eq!(b62_decode(&bad), None);
     }
 
     #[test]
@@ -452,15 +614,24 @@ mod tests {
     fn stable_mints_are_constant_inside_the_window_and_rotate_at_the_boundary() {
         let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[9; 32]));
         let site = site_id("blog", "https://example.test");
-        let first = key.mint_stable(site, 1_000, 60).unwrap();
-        assert_eq!(first, key.mint_stable(site, 1_010, 60).unwrap());
-        assert_ne!(first, key.mint_stable(site, 1_020, 60).unwrap());
+        let prefix = default_prefix(site);
+        let first = key.mint_stable(prefix, site, 1_000, 60).unwrap();
+        assert_eq!(first, key.mint_stable(prefix, site, 1_010, 60).unwrap());
+        assert_ne!(first, key.mint_stable(prefix, site, 1_020, 60).unwrap());
         assert_eq!(
-            key.verify(&Parsed::parse(first.as_bytes()).unwrap(), site, 1_019),
+            key.verify(
+                &Parsed::parse(first.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                1_019
+            ),
             Ok(59)
         );
         assert_eq!(
-            key.verify(&Parsed::parse(first.as_bytes()).unwrap(), site, 1_020),
+            key.verify(
+                &Parsed::parse(first.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                1_020
+            ),
             Err(Invalid::Expired)
         );
         let jwt = key
@@ -477,39 +648,62 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(key.verify_jwt(jwt.as_bytes(), site, 1_019), Ok(59));
+
+        let offset = jwt_window_offset(site, JWT_WINDOW_SECONDS);
+        assert!(offset < 14_400);
+        let start = 86_400 + offset;
         let standing = key
-            .mint_jwt_stable(site, 90_000, JWT_WINDOW_SECONDS, "blog.internal")
+            .mint_jwt_stable(site, start + 1_200, JWT_WINDOW_SECONDS, "blog.internal")
             .unwrap();
         assert_eq!(
             standing,
-            key.mint_jwt_stable(site, 172_799, JWT_WINDOW_SECONDS, "blog.internal")
-                .unwrap(),
-            "the standing JWT must not rotate inside the day window"
+            key.mint_jwt_stable(
+                site,
+                start + JWT_WINDOW_SECONDS - 1,
+                JWT_WINDOW_SECONDS,
+                "blog.internal"
+            )
+            .unwrap(),
+            "the standing JWT must not rotate inside its daily window"
+        );
+        assert_ne!(
+            standing,
+            key.mint_jwt_stable(
+                site,
+                start + JWT_WINDOW_SECONDS,
+                JWT_WINDOW_SECONDS,
+                "blog.internal"
+            )
+            .unwrap()
         );
         let payload = standing.split('.').nth(1).expect("payload");
         let decoded = b64_decode(payload).expect("base64");
         let claims: serde_json::Value = serde_json::from_slice(&decoded).expect("claims");
-        assert_eq!(claims["iat"], 86_400);
-        assert_eq!(claims["exp"], 86_400 + JWT_WINDOW_SECONDS);
-        assert_eq!(key.verify_jwt(standing.as_bytes(), site, 90_000), Ok(3_600));
+        assert_eq!(claims["iat"], start);
+        assert_eq!(claims["exp"], start + JWT_WINDOW_SECONDS);
+        assert_eq!(
+            key.verify_jwt(standing.as_bytes(), site, start + 1_200),
+            Ok(1_200)
+        );
     }
 
     #[test]
     fn minting_is_unique_and_process_keys_are_isolated() {
         let key = Key::generate().unwrap();
         let other = Key::generate().unwrap();
-        let first = key.mint([1; 16], 0, 60).unwrap();
-        assert_ne!(first, key.mint([1; 16], 0, 60).unwrap());
+        let prefix = "sk_live_";
+        let first = key.mint(prefix, [1; 16], 0, 60).unwrap();
+        assert_ne!(first, key.mint(prefix, [1; 16], 0, 60).unwrap());
         assert_eq!(
-            other.verify(&Parsed::parse(first.as_bytes()).unwrap(), [1; 16], 0),
+            other.verify(
+                &Parsed::parse(first.as_bytes(), prefix.as_bytes()).unwrap(),
+                [1; 16],
+                0
+            ),
             Err(Invalid::Mac)
         );
         for ttl in [0, 86401] {
-            let raw = key.mint([1; 16], 0, ttl).unwrap();
-            assert!(
-                key.verify(&Parsed::parse(raw.as_bytes()).unwrap(), [1; 16], 0)
-                    .is_err()
-            );
+            assert!(key.mint(prefix, [1; 16], 0, ttl).is_err());
         }
     }
 }
