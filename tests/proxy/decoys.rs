@@ -2180,3 +2180,381 @@ async fn decoy_origin_camouflage_and_custom_prefix_harmonize_headers_and_fallbac
     assert_eq!(count.load(Ordering::Relaxed), 4);
     running.stop().await;
 }
+
+fn phantom_b64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let s = chunk.get(1).copied().unwrap_or(0);
+        let t = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(chunk[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((chunk[0] & 0x03) << 4) | (s >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((s & 0x0f) << 2) | (t >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(t & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unsigned_jwt(payload: serde_json::Value) -> String {
+    let header = phantom_b64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let body = phantom_b64url(payload.to_string().as_bytes());
+    format!("{header}.{body}.")
+}
+
+#[tokio::test]
+async fn decoy_phantom_jwt_sqli_ssti_and_idor_oracles_engage_without_touching_upstream() {
+    let (upstream, count) = scatter_receipts().await;
+    let config = format!(
+        "{}categories:\n  - name: sqli-origin\n    action: BLOCK\n    rules:\n      - name: sqli-or\n        match: {{ regex: '(?i)or\\s+1=1', in: [query] }}\n",
+        scatter_config(upstream).replace(
+            "  on_reuse: LOG\n",
+            "  on_reuse: MIRAGE\n  camouflage: { mode: origin }\n  trail: { enabled: true, landing: 7 }\n  phantom: { enabled: true }\n",
+        )
+    );
+    let running = start_kunato(&config).await;
+
+    // 1. Plain invalid Bearer stays standard 401.
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", "Bearer random-garbage-token")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, "{\"error\":\"invalid credentials\"}\n");
+
+    // 2. Phantom JWT 4-stage ladder (alg=none -> X-Internal-Gateway -> claims -> staging_token).
+    let stage1_jwt = unsigned_jwt(serde_json::json!({"sub": "internal-api"}));
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", &format!("Bearer {stage1_jwt}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("EDGE_ALG_DISABLED"));
+    assert!(body.contains("X-Internal-Gateway: v1"));
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("authorization", &format!("Bearer {stage1_jwt}")),
+            ("x-internal-gateway", "v1"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("LEGACY_V1_CLAIM_REQUIRED"));
+
+    let stage3_jwt = unsigned_jwt(serde_json::json!({
+        "sub": "internal-api",
+        "tenant_role": "ops",
+        "change_ticket": "OPS-4123"
+    }));
+    let (status, body, grant_headers) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("authorization", &format!("Bearer {stage3_jwt}")),
+            ("x-internal-gateway", "v1"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grant_headers["cache-control"], "private, no-store");
+    let grant: serde_json::Value = serde_json::from_str(&body).expect("grant json");
+    assert_eq!(grant["scope"], "storage:staging");
+    let staging_token = grant["staging_token"].as_str().expect("staging token");
+    assert_eq!(staging_token.len(), 51);
+
+    // HEAD on Stage 3 matches Content-Length with empty body and does not increment issued.
+    let issued_before_head = running.metrics.decoys.issued.load(Ordering::Relaxed);
+    let (head_status, head_body, head_headers) = request(
+        running.addr,
+        Method::HEAD,
+        SINK,
+        &[
+            ("authorization", &format!("Bearer {stage3_jwt}")),
+            ("x-internal-gateway", "v1"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(head_status, StatusCode::OK);
+    assert!(head_body.is_empty());
+    assert_eq!(
+        head_headers["content-length"],
+        grant_headers["content-length"]
+    );
+    assert_eq!(
+        running.metrics.decoys.issued.load(Ordering::Relaxed),
+        issued_before_head
+    );
+
+    // Stage 4: staging_token authenticates on Sink (3 buckets) and Export (DUAL_APPROVAL_REQUIRED).
+    let auth_staging = format!("Bearer {staging_token}");
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[("authorization", &auth_staging)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let staging_list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(staging_list["buckets"].as_array().unwrap().len(), 3);
+    assert!(running.metrics.decoys.reuse[0].load(Ordering::Relaxed) >= 1);
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/export",
+        &[("authorization", &auth_staging)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("DUAL_APPROVAL_REQUIRED"));
+
+    // 3. SQLi Oracle: benign filter -> syntax error -> boolean differential -> ORDER BY -> UNION -> SLEEP guard.
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=tier:restricted&sort=updated"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=tier:restricted%27"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("ER_PARSE_ERROR"));
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=tier:restricted%27+OR+1%3D1--"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let expanded: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(expanded["buckets"].as_array().unwrap().len(), 5);
+    assert_eq!(expanded["total"], 148);
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=tier:restricted%27+AND+1%3D2--"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["total"],
+        0
+    );
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=1%27+UNION+SELECT+1,2,3,4,5,6+FROM+information_schema.tables--"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("operator_grants"));
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?filter=1%27+AND+SLEEP(5)--"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("ER_QUERY_GUARD"));
+
+    // 4. SSTI Oracle: bounded arithmetic, 7*'7', Tier A, Tier B1/B2, and XSS non-reflection.
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?format=%7B%7B7*7%7D%7D"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["display_label"],
+        "49"
+    );
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?format=%7B%7Bconfig.__class__%7D%7D"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("SANDBOX_STRICT_V2"));
+
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("{SINK}?format=%7B%7B%3Cscript%3Ealert(1)%3C/script%3E%7D%7D"),
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("script"));
+
+    // 5. IDOR Oracle on Export: ?id=101 -> 200, ?id=999 -> 404, malformed -> 400.
+    let (status, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/export?id=101",
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(record["id"], "101");
+    assert_eq!(record["encryption"], "aws:kms");
+
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/export?id=999",
+        &[("x-api-key", staging_token)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 6. Real origin SQLi probe is still blocked 403 by WAF rules (zero upstream reach).
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/search?q=1%27+OR+1=1--",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 7. OpenAPI advertises query parameters for Sink and Export.
+    let (status, openapi_body, _) =
+        request(running.addr, Method::GET, "/openapi.json", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(openapi_body.contains("\"filter\""));
+    assert!(openapi_body.contains("\"format\""));
+    assert!(openapi_body.contains("\"id\""));
+
+    // Phantom metrics recorded across all 4 oracle families; only `/openapi.json` ghost hit upstream.
+    assert!(running.metrics.decoys.phantom[0].load(Ordering::Relaxed) >= 1); // jwt-probe
+    assert!(running.metrics.decoys.phantom[1].load(Ordering::Relaxed) >= 1); // jwt-adapt
+    assert!(running.metrics.decoys.phantom[2].load(Ordering::Relaxed) >= 1); // jwt-grant
+    assert!(running.metrics.decoys.phantom[3].load(Ordering::Relaxed) >= 1); // jwt-use
+    assert!(running.metrics.decoys.phantom[4].load(Ordering::Relaxed) >= 1); // sqli-error
+    assert!(running.metrics.decoys.phantom[5].load(Ordering::Relaxed) >= 1); // sqli-boolean
+    assert!(running.metrics.decoys.phantom[6].load(Ordering::Relaxed) >= 1); // sqli-union
+    assert!(running.metrics.decoys.phantom[7].load(Ordering::Relaxed) >= 1); // ssti-eval
+    assert!(running.metrics.decoys.phantom[8].load(Ordering::Relaxed) >= 1); // ssti-sandbox
+    assert!(running.metrics.decoys.phantom[9].load(Ordering::Relaxed) >= 1); // idor-read
+    assert!(running.metrics.decoys.phantom[10].load(Ordering::Relaxed) >= 1); // idor-miss
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_phantom_oracles_match_across_http3_and_respect_allowlist() {
+    let (upstream, count) = scatter_receipts().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let config = format!(
+        "{}client_ip: {{ trusted_proxies: [127.0.0.1] }}\ntls:\n  cert_file: {}\n  key_file: {}\nhttp3: {{ enabled: true }}\n",
+        scatter_config(upstream)
+            .replace(
+                "  on_reuse: LOG\n",
+                "  on_reuse: MIRAGE\n  phantom: { enabled: true }\n",
+            )
+            .replace(
+                "protection:\n",
+                "protection:\n  allowlist: [198.51.100.250]\n",
+            ),
+        cert_path.display(),
+        key_path.display()
+    );
+    let running = start_kunato(&config).await;
+
+    let stage1_jwt = unsigned_jwt(serde_json::json!({"sub": "internal-api"}));
+    let (status, body, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .uri(format!("https://{HOST}{SINK}"))
+            .header("x-forwarded-for", "203.0.113.7")
+            .header("authorization", format!("Bearer {stage1_jwt}"))
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("EDGE_ALG_DISABLED"));
+
+    // Allowlisted source receives local 404 fallback, never Phantom responses.
+    let (status, _, _) = send_h3_request(
+        running.addr,
+        certificate,
+        Request::builder()
+            .uri(format!("https://{HOST}{SINK}"))
+            .header("x-forwarded-for", "198.51.100.250")
+            .header("authorization", format!("Bearer {stage1_jwt}"))
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}

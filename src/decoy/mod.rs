@@ -3,6 +3,7 @@
 pub mod config;
 pub mod lure;
 pub mod metrics;
+mod phantom;
 mod response;
 mod runtime;
 mod scan;
@@ -63,6 +64,26 @@ fn issue_token(
     config: &Protection,
     head: bool,
 ) -> Result<String, Issue> {
+    issue_token_purpose(
+        policy,
+        site,
+        source,
+        protection,
+        config,
+        head,
+        token::TokenPurpose::Credential,
+    )
+}
+
+fn issue_token_purpose(
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    protection: &ProtectionState,
+    config: &Protection,
+    head: bool,
+    purpose: token::TokenPurpose,
+) -> Result<String, Issue> {
     let Some(quota) = policy.runtime.issue_quota() else {
         return Err(Issue::Limited(0));
     };
@@ -72,10 +93,19 @@ fn issue_token(
     if head {
         return Ok("0".repeat(site.token_len()));
     }
-    policy
-        .runtime
-        .mint_stable(&site.token_prefix, site.id, policy.token_ttl.as_secs())
-        .map_err(|_| Issue::Entropy)
+    let minted = match purpose {
+        token::TokenPurpose::Credential => {
+            policy
+                .runtime
+                .mint_stable(&site.token_prefix, site.id, policy.token_ttl.as_secs())
+        }
+        token::TokenPurpose::Phantom => policy.runtime.mint_phantom_stable(
+            &site.token_prefix,
+            site.id,
+            policy.token_ttl.as_secs(),
+        ),
+    };
+    minted.map_err(|_| Issue::Entropy)
 }
 
 fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) -> Option<String> {
@@ -387,7 +417,7 @@ pub(crate) fn dispatch(
     let (credential, unavailable) = if credential_route && method && !ambiguous {
         observation.credential(parts)
     } else {
-        (false, false)
+        (None, false)
     };
     observation.head(parts);
     parts.extensions.insert(observation);
@@ -523,80 +553,121 @@ pub(crate) fn dispatch(
                     true,
                 ));
             }
-            let blocked = credential && policy.block_reuse;
-            if blocked {
-                bump(&metrics.decoys.blocked);
-                crate::observations::reject(crate::console::model::RejectionReason::Decoy);
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::FORBIDDEN,
-                    "{\"error\":\"forbidden\"}\n".to_owned(),
-                    lure::JSON,
-                    head,
-                    Some("Bearer realm=\"internal-api\""),
-                    mode,
-                    api_cache_control(mode, StatusCode::FORBIDDEN),
-                )
-            } else if credential && policy.on_reuse == ReuseAction::Block {
-                bump(&metrics.decoys.detected);
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::UNAUTHORIZED,
-                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
-                    lure::JSON,
-                    head,
-                    Some("Bearer realm=\"internal-api\""),
-                    mode,
-                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
-                )
-            } else if credential && policy.on_reuse == ReuseAction::Mirage {
-                bump(&metrics.decoys.mirage[0]);
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::OK,
-                    lure::render_mirage_sink(site, policy.ladder),
-                    lure::JSON,
-                    head,
-                    None,
-                    mode,
-                    api_cache_control(mode, StatusCode::OK),
-                )
-            } else if credential {
-                bump(&metrics.decoys.responses[1]);
-                let body = if policy.ladder {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "error": "insufficient_scope",
-                            "required_scope": "storage:admin",
-                            "docs": site.docs_url()
-                        })
+            if let Some(purpose) = credential {
+                if policy.block_reuse {
+                    bump(&metrics.decoys.blocked);
+                    crate::observations::reject(crate::console::model::RejectionReason::Decoy);
+                    bump(&metrics.decoys.responses[1]);
+                    response::response(
+                        StatusCode::FORBIDDEN,
+                        "{\"error\":\"forbidden\"}\n".to_owned(),
+                        lure::JSON,
+                        head,
+                        Some("Bearer realm=\"internal-api\""),
+                        mode,
+                        api_cache_control(mode, StatusCode::FORBIDDEN),
+                    )
+                } else if policy.on_reuse == ReuseAction::Block {
+                    bump(&metrics.decoys.detected);
+                    bump(&metrics.decoys.responses[1]);
+                    response::response(
+                        StatusCode::UNAUTHORIZED,
+                        "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                        lure::JSON,
+                        head,
+                        Some("Bearer realm=\"internal-api\""),
+                        mode,
+                        api_cache_control(mode, StatusCode::UNAUTHORIZED),
                     )
                 } else {
-                    "{\"error\":\"insufficient_scope\",\"required_scope\":\"storage:admin\"}\n"
-                        .to_owned()
-                };
-                response::response(
-                    StatusCode::FORBIDDEN,
-                    body,
-                    lure::JSON,
-                    head,
-                    Some(
-                        "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
-                    ),
-                    mode,
-                    api_cache_control(mode, StatusCode::FORBIDDEN),
-                )
+                    let staging = purpose == token::TokenPurpose::Phantom;
+                    if let Some(mut outcome) = phantom::evaluate_query(
+                        parts.uri.query(),
+                        policy,
+                        site,
+                        phantom::ApiRoute::Sink,
+                        staging,
+                    ) {
+                        if staging && outcome.kind.is_none() {
+                            outcome.kind = Some(phantom::PhantomKind::JwtUse);
+                        }
+                        phantom_response(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            phantom::ApiRoute::Sink,
+                            outcome,
+                            head,
+                        )
+                    } else if staging {
+                        phantom_response(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            phantom::ApiRoute::Sink,
+                            phantom::Outcome {
+                                status: StatusCode::OK,
+                                body: phantom::render_staging_sink(site, policy.ladder),
+                                www_authenticate: None,
+                                kind: Some(phantom::PhantomKind::JwtUse),
+                                no_store: false,
+                            },
+                            head,
+                        )
+                    } else if policy.on_reuse == ReuseAction::Mirage {
+                        bump(&metrics.decoys.mirage[0]);
+                        bump(&metrics.decoys.responses[1]);
+                        response::response(
+                            StatusCode::OK,
+                            lure::render_mirage_sink(site, policy.ladder),
+                            lure::JSON,
+                            head,
+                            None,
+                            mode,
+                            api_cache_control(mode, StatusCode::OK),
+                        )
+                    } else {
+                        bump(&metrics.decoys.responses[1]);
+                        let body = if policy.ladder {
+                            format!(
+                                "{}\n",
+                                serde_json::json!({
+                                    "error": "insufficient_scope",
+                                    "required_scope": "storage:admin",
+                                    "docs": site.docs_url()
+                                })
+                            )
+                        } else {
+                            "{\"error\":\"insufficient_scope\",\"required_scope\":\"storage:admin\"}\n"
+                                .to_owned()
+                        };
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            body,
+                            lure::JSON,
+                            head,
+                            Some(
+                                "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                            ),
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        )
+                    }
+                }
             } else {
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::UNAUTHORIZED,
-                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
-                    lure::JSON,
+                handle_unauthenticated_api(
+                    parts,
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    &protection,
+                    &config.protection,
+                    phantom::ApiRoute::Sink,
+                    path,
                     head,
-                    Some("Bearer realm=\"internal-api\""),
-                    mode,
-                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
                 )
             }
         }
@@ -611,54 +682,109 @@ pub(crate) fn dispatch(
                     true,
                 ));
             }
-            if credential && policy.block_reuse {
-                bump(&metrics.decoys.blocked);
-                crate::observations::reject(crate::console::model::RejectionReason::Decoy);
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::FORBIDDEN,
-                    "{\"error\":\"forbidden\"}\n".to_owned(),
-                    lure::JSON,
-                    head,
-                    Some("Bearer realm=\"internal-api\""),
-                    mode,
-                    api_cache_control(mode, StatusCode::FORBIDDEN),
-                )
-            } else if credential && policy.on_reuse == ReuseAction::Mirage {
-                bump(&metrics.decoys.mirage[1]);
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::FORBIDDEN,
-                    lure::render_mirage_export_scope(site),
-                    lure::JSON,
-                    head,
-                    Some(
-                        "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
-                    ),
-                    mode,
-                    api_cache_control(mode, StatusCode::FORBIDDEN),
-                )
-            } else if credential {
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::OK,
-                    render(Template::StorageList, site, None, None, path),
-                    Template::StorageList.content_type(),
-                    head,
-                    None,
-                    mode,
-                    api_cache_control(mode, StatusCode::OK),
-                )
+            if let Some(purpose) = credential {
+                if policy.block_reuse {
+                    bump(&metrics.decoys.blocked);
+                    crate::observations::reject(crate::console::model::RejectionReason::Decoy);
+                    bump(&metrics.decoys.responses[1]);
+                    response::response(
+                        StatusCode::FORBIDDEN,
+                        "{\"error\":\"forbidden\"}\n".to_owned(),
+                        lure::JSON,
+                        head,
+                        Some("Bearer realm=\"internal-api\""),
+                        mode,
+                        api_cache_control(mode, StatusCode::FORBIDDEN),
+                    )
+                } else if policy.on_reuse == ReuseAction::Block {
+                    bump(&metrics.decoys.responses[1]);
+                    response::response(
+                        StatusCode::OK,
+                        render(Template::StorageList, site, None, None, path),
+                        Template::StorageList.content_type(),
+                        head,
+                        None,
+                        mode,
+                        api_cache_control(mode, StatusCode::OK),
+                    )
+                } else {
+                    let staging = purpose == token::TokenPurpose::Phantom;
+                    if let Some(mut outcome) = phantom::evaluate_query(
+                        parts.uri.query(),
+                        policy,
+                        site,
+                        phantom::ApiRoute::Export,
+                        staging,
+                    ) {
+                        if staging && outcome.kind.is_none() {
+                            outcome.kind = Some(phantom::PhantomKind::JwtUse);
+                        }
+                        phantom_response(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            phantom::ApiRoute::Export,
+                            outcome,
+                            head,
+                        )
+                    } else if staging {
+                        phantom_response(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            phantom::ApiRoute::Export,
+                            phantom::Outcome {
+                                status: StatusCode::FORBIDDEN,
+                                body: phantom::render_staging_export_gate(site),
+                                www_authenticate: Some(
+                                    "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                                ),
+                                kind: Some(phantom::PhantomKind::JwtUse),
+                                no_store: true,
+                            },
+                            head,
+                        )
+                    } else if policy.on_reuse == ReuseAction::Mirage {
+                        bump(&metrics.decoys.mirage[1]);
+                        bump(&metrics.decoys.responses[1]);
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            lure::render_mirage_export_scope(site),
+                            lure::JSON,
+                            head,
+                            Some(
+                                "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                            ),
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        )
+                    } else {
+                        bump(&metrics.decoys.responses[1]);
+                        response::response(
+                            StatusCode::OK,
+                            render(Template::StorageList, site, None, None, path),
+                            Template::StorageList.content_type(),
+                            head,
+                            None,
+                            mode,
+                            api_cache_control(mode, StatusCode::OK),
+                        )
+                    }
+                }
             } else {
-                bump(&metrics.decoys.responses[1]);
-                response::response(
-                    StatusCode::UNAUTHORIZED,
-                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
-                    lure::JSON,
+                handle_unauthenticated_api(
+                    parts,
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    &protection,
+                    &config.protection,
+                    phantom::ApiRoute::Export,
+                    path,
                     head,
-                    Some("Bearer realm=\"internal-api\""),
-                    mode,
-                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
                 )
             }
         }
@@ -706,6 +832,151 @@ pub(crate) fn dispatch(
         }
     };
     Some(result)
+}
+
+fn phantom_response(
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    metrics: &Metrics,
+    route: phantom::ApiRoute,
+    outcome: phantom::Outcome,
+    head: bool,
+) -> Response<ProxyBody> {
+    if let Some(kind) = outcome.kind {
+        bump(&metrics.decoys.phantom[kind.index()]);
+        if policy.runtime.log_quota(0) {
+            tracing::info!(
+                site = %site.name,
+                kind = kind.label(),
+                stage = kind.stage(),
+                route = route.as_str(),
+                status = outcome.status.as_u16(),
+                client = %source.client_ip,
+                peer = %source.peer,
+                "decoy phantom oracle triggered"
+            );
+        } else {
+            bump(&metrics.decoys.suppressed[0]);
+        }
+    }
+    bump(&metrics.decoys.responses[1]);
+    let mode = policy.camouflage.mode;
+    let cache = if outcome.no_store {
+        Some(if mode == CamouflageMode::Origin {
+            "private, no-store"
+        } else {
+            "no-store"
+        })
+    } else {
+        api_cache_control(mode, outcome.status)
+    };
+    response::response(
+        outcome.status,
+        outcome.body,
+        lure::JSON,
+        head,
+        outcome.www_authenticate,
+        mode,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_unauthenticated_api(
+    parts: &Parts,
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+    config: &Protection,
+    route: phantom::ApiRoute,
+    path: &str,
+    head: bool,
+) -> Response<ProxyBody> {
+    match phantom::evaluate_jwt_attack(parts, policy, site, route) {
+        phantom::JwtDecision::Unavailable => {
+            bump(&metrics.decoys.limited[3]);
+            fallback_response(policy, metrics, StatusCode::SERVICE_UNAVAILABLE, head, true)
+        }
+        phantom::JwtDecision::Outcome(outcome) => {
+            phantom_response(policy, site, source, metrics, route, outcome, head)
+        }
+        phantom::JwtDecision::Grant(grant) => {
+            let minted = match issue_token_purpose(
+                policy,
+                site,
+                source,
+                protection,
+                config,
+                head,
+                token::TokenPurpose::Phantom,
+            ) {
+                Ok(token) => Some(token),
+                Err(Issue::Limited(reason)) => {
+                    bump(&metrics.decoys.limited[reason]);
+                    None
+                }
+                Err(Issue::Entropy) => {
+                    bump(&metrics.decoys.errors);
+                    None
+                }
+            };
+            if let Some(token) = minted.as_deref()
+                && !head
+            {
+                record_issue(
+                    policy,
+                    site,
+                    source,
+                    metrics,
+                    &IssueRecord {
+                        template: "phantom-jwt",
+                        path,
+                        token,
+                        jwt: None,
+                    },
+                );
+            }
+            let token_value = minted.as_deref().unwrap_or(&site.backstory.fallback_token);
+            let body = phantom::render_jwt_grant(
+                site,
+                policy.ladder,
+                &grant,
+                token_value,
+                policy.token_ttl.as_secs(),
+            );
+            phantom_response(
+                policy,
+                site,
+                source,
+                metrics,
+                route,
+                phantom::Outcome {
+                    status: StatusCode::OK,
+                    body,
+                    www_authenticate: None,
+                    kind: Some(phantom::PhantomKind::JwtGrant),
+                    no_store: true,
+                },
+                head,
+            )
+        }
+        phantom::JwtDecision::None => {
+            bump(&metrics.decoys.responses[1]);
+            let mode = policy.camouflage.mode;
+            response::response(
+                StatusCode::UNAUTHORIZED,
+                "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                lure::JSON,
+                head,
+                Some("Bearer realm=\"internal-api\""),
+                mode,
+                api_cache_control(mode, StatusCode::UNAUTHORIZED),
+            )
+        }
+    }
 }
 
 /// Serve one restore-trail hop. Every page offers two reconciliation

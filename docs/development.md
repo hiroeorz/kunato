@@ -2495,6 +2495,8 @@ decoys:
     mode: origin
     not_found:
       style: html
+  phantom:
+    enabled: true
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost: {upstream_404: true, rule_404: true}
@@ -2522,7 +2524,7 @@ decoys:
 
 `rules.example.yaml` and `kunato init` enable the shape families, ghost
 replacement, discovery documents, the ladder, the restore trail, `MIRAGE` reuse,
-`token_ttl: 2h`, and `camouflage.mode: origin`. The generated
+`token_ttl: 2h`, `camouflage.mode: origin`, and `phantom.enabled: true`. The generated
 configuration also sets `default_site: blog`, so a request that reaches Kunato
 by IP or through an unknown Host receives that site's lures. `kunato init`
 derives the origin from `--decoy-origin`, then the first ACME domain, then the
@@ -2564,6 +2566,11 @@ below describes schema defaults rather than the starter policy.
 | `ladder` | `false` | Serve the fake API docs, export, webhook, and beacon routes |
 | `trail.enabled` | `false` | Serve the signed multi-hop restore trail under `<sink-parent>/restore` |
 | `trail.landing` | `40` | Hop that serves the conclusion document; 4..120 |
+| `phantom.enabled` | `false` | Enable stateless Phantom Vulnerability Mirage Oracles on owned API routes (`jwt`, `sqli`, `ssti`, `idor`); requires at least one oracle enabled |
+| `phantom.jwt` | `true` | 4-stage stateless JWT auth-bypass ladder (`alg: none`, `kid`, backstory-signed HS256, `X-Internal-Gateway: v1`, purpose-`0x22` staging grant) |
+| `phantom.sqli` | `true` | Authenticated query-parameter SQLi differential oracle (`ER_PARSE_ERROR`, boolean true/false, `ORDER BY`, 6-column `UNION`, zero-sleep guard) |
+| `phantom.ssti` | `true` | Authenticated bounded SSTI arithmetic/discriminator (`7*7`, `7*'7'`) and 2-tier sandbox rejection ladder (zero eval, zero raw reflection) |
+| `phantom.idor` | `true` | Authenticated single-object `?id=` metadata lookup on export with realistic numeric bounds (`1..=250`) and sparse `404` gaps |
 | `issuance.per_minute` | `60` | Global refill rate, 1..6000 tokens/minute, shared across sites |
 | `issuance.burst` | `10` | Global bucket capacity, 1..100 |
 | `issuance.per_source_per_minute` | `6` | Source refill rate, 1..600/minute, no greater than global |

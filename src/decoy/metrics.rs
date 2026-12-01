@@ -11,6 +11,9 @@ pub struct Metrics {
     pub trail: [AtomicU64; 4],
     /// sink, export
     pub mirage: [AtomicU64; 2],
+    /// jwt-probe, jwt-adapt, jwt-grant, jwt-use, sqli-error, sqli-boolean, sqli-union,
+    /// ssti-eval, ssti-sandbox, idor-read, idor-miss
+    pub phantom: [AtomicU64; 11],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -45,6 +48,24 @@ impl Metrics {
                 &self.trail[..],
             ),
             ("mirage", "route", &["sink", "export"][..], &self.mirage[..]),
+            (
+                "phantom",
+                "kind",
+                &[
+                    "jwt-probe",
+                    "jwt-adapt",
+                    "jwt-grant",
+                    "jwt-use",
+                    "sqli-error",
+                    "sqli-boolean",
+                    "sqli-union",
+                    "ssti-eval",
+                    "ssti-sandbox",
+                    "idor-read",
+                    "idor-miss",
+                ][..],
+                &self.phantom[..],
+            ),
             (
                 "responses",
                 "kind",

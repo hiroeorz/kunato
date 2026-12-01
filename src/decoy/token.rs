@@ -15,10 +15,35 @@ const JWT_SKEW_SECONDS: u64 = 60;
 const CRED_DOMAIN: &[u8] = b"kunato/decoy/cred/v2\0";
 const CRED_PAD_DOMAIN: &[u8] = b"kunato/decoy/cred-pad/v2\0";
 const NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v2\0";
+const PHANTOM_NONCE_DOMAIN: &[u8] = b"kunato/decoy/phantom-nonce/v2\0";
 const JWT_NONCE_DOMAIN: &[u8] = b"kunato/decoy/nonce/v1\0";
 const ETAG_DOMAIN: &[u8] = b"kunato/decoy/etag/v1\0";
 const MODIFIED_DOMAIN: &[u8] = b"kunato/decoy/modified/v1\0";
 const VERSION_PURPOSE_CRED: u8 = 0x21;
+const VERSION_PURPOSE_PHANTOM: u8 = 0x22;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenPurpose {
+    Credential,
+    Phantom,
+}
+
+impl TokenPurpose {
+    fn wire_byte(self) -> u8 {
+        match self {
+            Self::Credential => VERSION_PURPOSE_CRED,
+            Self::Phantom => VERSION_PURPOSE_PHANTOM,
+        }
+    }
+
+    fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            VERSION_PURPOSE_CRED => Some(Self::Credential),
+            VERSION_PURPOSE_PHANTOM => Some(Self::Phantom),
+            _ => None,
+        }
+    }
+}
 const PAYLOAD_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
 const WIRE_BYTES: usize = PAYLOAD_BYTES + TAG_BYTES;
@@ -88,6 +113,7 @@ impl Key {
         self.mint_with_nonce(prefix, site, now, ttl, nonce)
     }
 
+    #[cfg(test)]
     fn mint_with_nonce(
         &self,
         prefix: &str,
@@ -95,6 +121,18 @@ impl Key {
         now: u64,
         ttl: u64,
         nonce: [u8; 6],
+    ) -> Result<String, &'static str> {
+        self.mint_with_nonce_purpose(prefix, site, now, ttl, nonce, TokenPurpose::Credential)
+    }
+
+    fn mint_with_nonce_purpose(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+        nonce: [u8; 6],
+        purpose: TokenPurpose,
     ) -> Result<String, &'static str> {
         if ttl == 0 || ttl > 86_400 {
             return Err("invalid token lifetime");
@@ -104,7 +142,7 @@ impl Key {
         now.checked_add(ttl).ok_or("token time overflow")?;
         let ttl_be = ttl_u32.to_be_bytes();
         let mut payload = [0u8; PAYLOAD_BYTES];
-        payload[0] = VERSION_PURPOSE_CRED;
+        payload[0] = purpose.wire_byte();
         payload[1..5].copy_from_slice(&iat.to_be_bytes());
         payload[5..8].copy_from_slice(&ttl_be[1..4]);
         payload[8] = 0;
@@ -134,9 +172,33 @@ impl Key {
         now: u64,
         ttl: u64,
     ) -> Result<String, &'static str> {
+        self.mint_stable_purpose(prefix, site, now, ttl, TokenPurpose::Credential)
+    }
+
+    /// Mint a window-stable masked token with an explicit purpose (`Credential`
+    /// for fixed lures or `Phantom` for Stage-3 staging grants).
+    pub fn mint_stable_purpose(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        now: u64,
+        ttl: u64,
+        purpose: TokenPurpose,
+    ) -> Result<String, &'static str> {
         let iat = stable_iat(now, ttl)?;
         let iat_u32 = u32::try_from(iat).map_err(|_| "token time overflow")?;
-        self.mint_with_nonce(prefix, site, iat, ttl, self.derive_nonce_v2(&site, iat_u32))
+        let domain = match purpose {
+            TokenPurpose::Credential => NONCE_DOMAIN,
+            TokenPurpose::Phantom => PHANTOM_NONCE_DOMAIN,
+        };
+        self.mint_with_nonce_purpose(
+            prefix,
+            site,
+            iat,
+            ttl,
+            self.derive_nonce_v2(domain, &site, iat_u32),
+            purpose,
+        )
     }
 
     /// Mint a JWT that is stable inside a `ttl`-second window. Fixed lures
@@ -153,9 +215,9 @@ impl Key {
         self.mint_jwt_with_nonce(site, iat, ttl, issuer, self.derive_jwt_nonce(&site, iat))
     }
 
-    fn derive_nonce_v2(&self, site: &[u8; 16], iat: u32) -> [u8; 6] {
-        let mut message = Vec::with_capacity(NONCE_DOMAIN.len() + 20);
-        message.extend_from_slice(NONCE_DOMAIN);
+    fn derive_nonce_v2(&self, domain: &[u8], site: &[u8; 16], iat: u32) -> [u8; 6] {
+        let mut message = Vec::with_capacity(domain.len() + 20);
+        message.extend_from_slice(domain);
         message.extend_from_slice(site);
         message.extend_from_slice(&iat.to_be_bytes());
         let tag = hmac::sign(&self.0, &message);
@@ -191,7 +253,17 @@ impl Key {
         self.sign(&message)
     }
 
+    #[cfg(test)]
     pub fn verify(&self, token: &Parsed, site: [u8; 16], now: u64) -> Result<u64, Invalid> {
+        self.verify_purpose(token, site, now).map(|(age, _)| age)
+    }
+
+    pub fn verify_purpose(
+        &self,
+        token: &Parsed,
+        site: [u8; 16],
+        now: u64,
+    ) -> Result<(u64, TokenPurpose), Invalid> {
         let pad = self.cred_pad(&site, &token.tag);
         let mut payload = [0u8; PAYLOAD_BYTES];
         for index in 0..PAYLOAD_BYTES {
@@ -204,7 +276,8 @@ impl Key {
         if !self.verify_tag(&message, &token.tag) {
             return Err(Invalid::Mac);
         }
-        if payload[0] != VERSION_PURPOSE_CRED || payload[8] != 0 || payload[9] != 0 {
+        let purpose = TokenPurpose::from_wire(payload[0]).ok_or(Invalid::Syntax)?;
+        if payload[8] != 0 || payload[9] != 0 {
             return Err(Invalid::Syntax);
         }
         let iat = u64::from(u32::from_be_bytes([
@@ -214,7 +287,7 @@ impl Key {
         if ttl == 0 || ttl > 86_400 || iat > now || now >= iat.saturating_add(ttl) {
             return Err(Invalid::Expired);
         }
-        Ok(now - iat)
+        Ok((now - iat, purpose))
     }
 
     /// Sign an arbitrary domain-separated message. The restore-trail cursor
@@ -474,7 +547,7 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-fn b64_decode(input: &str) -> Option<Vec<u8>> {
+pub(super) fn b64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -516,7 +589,7 @@ pub fn jwt_end(bytes: &[u8]) -> Option<usize> {
     (end - signature_start == 43).then_some(end)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -775,5 +848,48 @@ mod tests {
         for non_jwt in [robots_mod, sql_mod, git_mod, notes_mod] {
             assert!(u64::try_from(non_jwt).unwrap() < day_start);
         }
+    }
+
+    #[test]
+    fn phantom_purpose_tokens_are_distinct_from_credentials_and_authenticate_separately() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[19; 32]));
+        let site = site_id("blog", "https://blog.example.com");
+        let prefix = default_prefix(site);
+        let cred = key
+            .mint_stable_purpose(prefix, site, 1_000, 1_800, TokenPurpose::Credential)
+            .unwrap();
+        let phantom = key
+            .mint_stable_purpose(prefix, site, 1_000, 1_800, TokenPurpose::Phantom)
+            .unwrap();
+        assert_ne!(cred, phantom);
+        assert_eq!(cred.len(), phantom.len());
+        assert_eq!(
+            key.verify_purpose(
+                &Parsed::parse(cred.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                1_100
+            ),
+            Ok((1_100, TokenPurpose::Credential))
+        );
+        assert_eq!(
+            key.verify_purpose(
+                &Parsed::parse(phantom.as_bytes(), prefix.as_bytes()).unwrap(),
+                site,
+                1_100
+            ),
+            Ok((1_100, TokenPurpose::Phantom))
+        );
+        assert_eq!(
+            key.verify_purpose(
+                &Parsed::parse(phantom.as_bytes(), prefix.as_bytes()).unwrap(),
+                [0; 16],
+                1_100
+            ),
+            Err(Invalid::Mac)
+        );
+        assert_eq!(
+            super::super::log_path(&format!("/p/{phantom}")),
+            "[redacted]"
+        );
     }
 }

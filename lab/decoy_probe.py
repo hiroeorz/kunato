@@ -49,6 +49,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 
 def configuration(upstream, enabled, action):
+    phantom = "  ladder: true\n  phantom: {enabled: true}\n" if action == "MIRAGE" else ""
     return f"""listen: 127.0.0.1:0
 upstream: http://127.0.0.1:{upstream}
 admin: {{listen: 127.0.0.1:0}}
@@ -62,7 +63,7 @@ admin_access: {{enabled: true, default: close}}
 decoys:
   enabled: {str(enabled).lower()}
   on_reuse: {action}
-  sites:
+{phantom}  sites:
     - name: loopback
       origin: https://{HOST}
       sink: /_decoy/api
@@ -158,6 +159,44 @@ def run_mode(binary, directory, action, cases):
             assert f"kunato_decoy_blocked_total {expected_blocked}\n" in metrics
             assert f'kunato_decoy_mirage_total{{route="sink"}} {expected_mirage}\n' in metrics
             assert 'kunato_decoy_reuse_total{context="credential"} 1\n' in metrics
+            if action == "MIRAGE":
+                import base64
+                b64 = lambda obj: base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode().rstrip("=")
+                jwt_hdr = b64({"alg": "none", "typ": "JWT"})
+                jwt_s1 = f"{jwt_hdr}.{b64({'sub': 'internal-api'})}."
+                st, b1, _ = request(addresses["main"], "/_decoy/api", source="198.51.100.90",
+                                    headers={"Authorization": f"Bearer {jwt_s1}", "X-Kunato-Lab-Case": "phantom-jwt-1"})
+                assert st == 401 and "EDGE_ALG_DISABLED" in b1
+                st, b2, _ = request(addresses["main"], "/_decoy/api", source="198.51.100.90",
+                                    headers={"Authorization": f"Bearer {jwt_s1}", "X-Internal-Gateway": "v1",
+                                             "X-Kunato-Lab-Case": "phantom-jwt-2"})
+                assert st == 403 and "LEGACY_V1_CLAIM_REQUIRED" in b2
+                jwt_s3 = f"{jwt_hdr}.{b64({'sub': 'internal-api', 'tenant_role': 'ops', 'change_ticket': 'OPS-4099'})}."
+                st, b3, _ = request(addresses["main"], "/_decoy/api", source="198.51.100.90",
+                                    headers={"Authorization": f"Bearer {jwt_s3}", "X-Internal-Gateway": "v1",
+                                             "X-Kunato-Lab-Case": "phantom-jwt-3"})
+                assert st == 200
+                staging_token = json.loads(b3)["staging_token"]
+                st, b_sqli, _ = request(addresses["main"], "/_decoy/api?filter=1%27+OR+1%3D1--",
+                                        source="198.51.100.90",
+                                        headers={"X-Api-Key": staging_token, "X-Kunato-Lab-Case": "phantom-sqli"})
+                assert st == 200 and json.loads(b_sqli)["total"] == 148
+                st, b_ssti, _ = request(addresses["main"], "/_decoy/api?format=%7B%7B7*7%7D%7D",
+                                        source="198.51.100.90",
+                                        headers={"X-Api-Key": staging_token, "X-Kunato-Lab-Case": "phantom-ssti"})
+                assert st == 200 and json.loads(b_ssti)["display_label"] == "49"
+                st, b_idor, _ = request(addresses["main"], "/_decoy/export?id=101",
+                                        source="198.51.100.90",
+                                        headers={"X-Api-Key": staging_token, "X-Kunato-Lab-Case": "phantom-idor"})
+                assert st == 200 and json.loads(b_idor)["id"] == "101"
+                for case_id in ("phantom-jwt-1", "phantom-jwt-2", "phantom-jwt-3", "phantom-sqli", "phantom-ssti", "phantom-idor"):
+                    assert case_id not in origin.receipts
+                    results.append({"id": case_id, "status": 200 if case_id != "phantom-jwt-1" and case_id != "phantom-jwt-2" else (401 if case_id == "phantom-jwt-1" else 403), "origin": False})
+                st, p_metrics, _ = request(addresses["admin"], "/metrics",
+                                           headers={"Host": "localhost"}, forwarded=False)
+                assert st == 200
+                for label in ("jwt-probe", "jwt-adapt", "jwt-grant", "sqli-boolean", "ssti-eval", "idor-read"):
+                    assert f'kunato_decoy_phantom_total{{kind="{label}"}} 1\n' in p_metrics
             fields = [event.get("fields", {}) for event in list(events)]
             issued = [field for field in fields if field.get("message") == "decoy credential issued"]
             reused = [field for field in fields if field.get("message") == "decoy credential returned"]
@@ -167,6 +206,8 @@ def run_mode(binary, directory, action, cases):
             serialized = json.dumps(list(events))
             for sensitive in (token, once, twice):
                 assert sensitive not in serialized, "token leaked into logs"
+            if action == "MIRAGE":
+                assert "OR 1=1" not in serialized and "{{7*7}}" not in serialized, "phantom payload leaked into logs"
             assert any(field.get("path") == "[redacted]" for field in fields)
         return {"action": action, "passed": True, "cases": results,
                 "origin_receipts": list(origin.receipts), "logs": list(events)}

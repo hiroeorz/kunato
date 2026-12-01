@@ -506,8 +506,68 @@ fn metrics_expose_scatter_mirage_and_last_used_gauges() {
     assert!(out.contains("kunato_decoy_scatter_total{kind=\"family\"}"));
     assert!(out.contains("kunato_decoy_mirage_total{route=\"sink\"}"));
     assert!(out.contains("kunato_decoy_mirage_total{route=\"export\"}"));
+    assert!(out.contains("kunato_decoy_phantom_total{kind=\"jwt-probe\"}"));
+    assert!(out.contains("kunato_decoy_phantom_total{kind=\"jwt-grant\"}"));
+    assert!(out.contains("kunato_decoy_phantom_total{kind=\"sqli-union\"}"));
+    assert!(out.contains("kunato_decoy_phantom_total{kind=\"ssti-sandbox\"}"));
+    assert!(out.contains("kunato_decoy_phantom_total{kind=\"idor-read\"}"));
     assert!(out.contains("kunato_decoy_last_issued_timestamp_seconds"));
     assert!(out.contains("kunato_decoy_last_reuse_timestamp_seconds"));
+}
+
+#[test]
+fn phantom_configuration_validates_oracles_summary_and_block_warning() {
+    let omitted = compiled();
+    assert!(!omitted.decoys.phantom.enabled);
+    assert!(
+        omitted
+            .decoy_summary()
+            .is_some_and(|summary| summary.contains("phantom=off"))
+    );
+
+    let enabled = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  on_reuse: MIRAGE\n  phantom: {{ enabled: true }}\n"
+    ))
+    .unwrap();
+    assert!(enabled.decoys.phantom.enabled);
+    assert!(enabled.decoys.phantom.jwt);
+    assert!(enabled.decoys.phantom.sqli);
+    assert!(enabled.decoys.phantom.ssti);
+    assert!(enabled.decoys.phantom.idor);
+    assert!(
+        enabled
+            .decoy_summary()
+            .is_some_and(|summary| summary.contains("phantom=jwt,sqli,ssti,idor"))
+    );
+    assert!(enabled.decoy_warnings().is_empty());
+
+    let blocked = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  on_reuse: BLOCK\n  phantom: {{ enabled: true, sqli: false }}\n"
+    ))
+    .unwrap();
+    assert!(
+        blocked
+            .decoy_summary()
+            .is_some_and(|summary| summary.contains("phantom=jwt,ssti,idor"))
+    );
+    assert!(
+        blocked
+            .decoy_warnings()
+            .iter()
+            .any(|warning| warning.contains("phantom query oracles"))
+    );
+
+    for invalid in [
+        format!(
+            "{BASE}{DECOYS}  phantom: {{ enabled: true, jwt: false, sqli: false, ssti: false, idor: false }}\n"
+        ),
+        format!("{BASE}{DECOYS}  phantom: {{ enabled: true, unknown: true }}\n"),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
 }
 
 #[test]

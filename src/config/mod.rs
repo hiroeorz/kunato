@@ -2466,10 +2466,11 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} on_reuse={} camouflage={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} phantom={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             self.decoys.on_reuse.as_str(),
             self.decoys.camouflage.mode.as_str(),
+            self.decoys.phantom.summary(),
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,
@@ -2490,6 +2491,14 @@ impl CompiledConfig {
         let mut warnings = Vec::new();
         if !self.protection.enabled {
             warnings.push("decoys are suppressed because protection is disabled; owned paths use normal routing".to_owned());
+        }
+        if self.decoys.phantom.enabled
+            && self.decoys.on_reuse == crate::decoy::config::ReuseAction::Block
+        {
+            warnings.push(
+                "decoys: phantom query oracles on authenticated routes are masked while on_reuse is BLOCK"
+                    .to_owned(),
+            );
         }
         for site in &self.decoys.sites {
             for path in

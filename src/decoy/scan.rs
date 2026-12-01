@@ -6,7 +6,7 @@ use http::request::Parts;
 use super::{
     config::{Policy, ReuseAction, Site},
     metrics::bump,
-    token::{self, Invalid, MASKED_BODY_LEN, MAX_PREFIX_BYTES, Parsed},
+    token::{self, Invalid, MASKED_BODY_LEN, MAX_PREFIX_BYTES, Parsed, TokenPurpose},
 };
 use crate::{client_ip::ClientSource, metrics::Metrics, protection::ProtectionState};
 
@@ -18,7 +18,7 @@ const MAX_MASKED_BYTES: usize = MAX_PREFIX_BYTES + MASKED_BODY_LEN;
 struct Cached {
     raw: [u8; MAX_MASKED_BYTES],
     len: u8,
-    result: Option<u64>,
+    result: Option<(u64, TokenPurpose)>,
     unavailable: bool,
 }
 
@@ -67,7 +67,7 @@ impl State {
         &self.token_prefix[..usize::from(self.token_prefix_len)]
     }
 
-    fn verify(&mut self, raw: &[u8]) -> (Option<u64>, bool) {
+    fn verify(&mut self, raw: &[u8]) -> (Option<(u64, TokenPurpose)>, bool) {
         if let Some(prior) = self
             .candidates
             .iter()
@@ -99,13 +99,13 @@ impl State {
                     return (None, true);
                 }
                 match self.runtime.key() {
-                    Some(key) => key.verify(&parsed, self.site, self.runtime.elapsed()),
+                    Some(key) => key.verify_purpose(&parsed, self.site, self.runtime.elapsed()),
                     None => Err(Invalid::Mac),
                 }
             }
         };
         match result {
-            Ok(age) => cached.result = Some(age),
+            Ok(verified) => cached.result = Some(verified),
             Err(reason) => bump(
                 &self.metrics.decoys.invalid[match reason {
                     Invalid::Syntax => 0,
@@ -205,7 +205,7 @@ impl State {
                 break;
             }
             let candidate = &bytes[index..index + self.token_len];
-            if let (Some(age), _) = self.verify(candidate) {
+            if let (Some((age, _)), _) = self.verify(candidate) {
                 self.evidence(candidate, age, location, false);
             }
             start = index + plen;
@@ -424,7 +424,7 @@ impl Observation {
         })))
     }
 
-    pub(crate) fn credential(&self, parts: &Parts) -> (bool, bool) {
+    pub(crate) fn credential(&self, parts: &Parts) -> (Option<TokenPurpose>, bool) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let auth = parts
             .headers
@@ -438,16 +438,16 @@ impl Observation {
             .collect::<Vec<_>>();
         if auth.len() > 1 || keys.len() > 1 || !auth.is_empty() && !keys.is_empty() {
             state.incomplete(5);
-            return (false, false);
+            return (None, false);
         }
         let (value, bearer) = match (auth.first(), keys.first()) {
             (Some(value), None) => (*value, true),
             (None, Some(value)) => (*value, false),
-            _ => return (false, false),
+            _ => return (None, false),
         };
         if value.as_bytes().len() > 512 {
             state.incomplete(0);
-            return (false, false);
+            return (None, false);
         }
         let value = value.as_bytes();
         let first = value
@@ -462,7 +462,7 @@ impl Observation {
         state.remaining = state.remaining.saturating_sub(value.len());
         let raw = if bearer {
             if value.len() < 7 || !value[..6].eq_ignore_ascii_case(b"Bearer") || value[6] != b' ' {
-                return (false, false);
+                return (None, false);
             }
             &value[7..]
         } else {
@@ -472,20 +472,22 @@ impl Observation {
         if jwt {
             if raw.len() > token::JWT_MAX_BYTES {
                 state.incomplete(0);
-                return (false, false);
+                return (None, false);
             }
         } else if raw.len() != state.token_len || Parsed::parse(raw, state.prefix()).is_err() {
-            return (false, false);
+            return (None, false);
         }
-        let (age, unavailable) = if jwt {
-            state.verify_jwt(raw)
+        let (verified, unavailable) = if jwt {
+            let (age, unavail) = state.verify_jwt(raw);
+            (age.map(|age| (age, TokenPurpose::Credential)), unavail)
         } else {
             state.verify(raw)
         };
-        if let Some(age) = age {
+        if let Some((age, purpose)) = verified {
             state.evidence(raw, age, "authentication", true);
+            return (Some(purpose), unavailable);
         }
-        (age.is_some(), unavailable)
+        (None, unavailable)
     }
 
     /// True when the request carried a valid credential outside a qualified

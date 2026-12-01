@@ -185,6 +185,27 @@ impl Runtime {
             .mint_stable(prefix, site, self.elapsed(), ttl)
     }
 
+    pub(super) fn mint_phantom_stable(
+        &self,
+        prefix: &str,
+        site: [u8; 16],
+        ttl: u64,
+    ) -> Result<String, &'static str> {
+        #[cfg(test)]
+        if self.failures[1].load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("injected token failure");
+        }
+        self.key()
+            .ok_or("signing key unavailable")?
+            .mint_stable_purpose(
+                prefix,
+                site,
+                self.elapsed(),
+                ttl,
+                token::TokenPurpose::Phantom,
+            )
+    }
+
     pub(super) fn mint_jwt_stable(
         &self,
         site: [u8; 16],

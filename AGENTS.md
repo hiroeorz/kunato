@@ -102,6 +102,7 @@ docs/
   decoy-design.md     # Experimental decoy protocol, scatter extension, restore trail, and evaluations
   decoy-next-generation.md # Architectural review and next-generation anti-AI decoy/labyrinth proposals
   decoy-phase1-stealth.md # Detailed design for Phase 1 stealth upgrade (masked tokens, MIRAGE, camouflage)
+  decoy-phase2-phantom.md # Detailed design for Phase 2 Phantom Vulnerabilities (Mirage Oracles)
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status
@@ -297,19 +298,24 @@ rule-set updates.
   protection is disabled. Issuance, verification, inspection scratch, and logs
   are bounded; local fallback paths never reach the upstream. The shipped and
   generated configurations enable the dotenv, git-config, and wordpress-backup
-  presets with `on_reuse: MIRAGE`, `token_ttl: 2h`, and `camouflage.mode:
-  origin`. Omitting the block keeps decoys disabled; omitting `on_reuse` keeps
-  `LOG` and omitting `camouflage.mode` keeps `strict`. `MIRAGE` records
+  presets with `on_reuse: MIRAGE`, `token_ttl: 2h`, `camouflage.mode: origin`,
+  and `phantom.enabled: true`. Omitting the block keeps decoys disabled;
+  omitting `on_reuse` keeps `LOG`, omitting `camouflage.mode` keeps `strict`,
+  and omitting `phantom` keeps Phantom Oracles disabled. `MIRAGE` records
   verified credential reuse while replying with a plausible read-only `200` on
-  the sink and `403 insufficient_scope` on export; `BLOCK` changes qualified
+  the sink and `403 insufficient_scope` on export; `phantom` adds stateless
+  zero-eval, zero-body-read Mirage Oracles (JWT auth-bypass ladder minting
+  purpose-`0x22` staging grants, SQLi differential, bounded SSTI arithmetic and
+  sandbox rejections, and IDOR metadata lookups) exclusively on the owned API
+  routes; `BLOCK` changes qualified
   Bearer/X-Api-Key presentations on the owned API to `403` (or `401` under
   `mode: detection`). Credentials use site-prefixed masked Base62 tokens
   (`<prefix><43 Base62>`) plus standing HS256 JWTs. Other token occurrences
   remain passive unless `on_occurrence: BLOCK` is opted in. Decoys add no
   source bans or Sequence scores. Keys survive valid reloads and reset on
   restart. See `docs/development.md`, "Experimental decoys",
-  `docs/decoy-design.md`, and `docs/decoy-phase1-stealth.md` for the token
-  protocol and limits.
+  `docs/decoy-design.md`, `docs/decoy-phase1-stealth.md`, and
+  `docs/decoy-phase2-phantom.md` for the token protocol and limits.
 - `protection.behavior` enables per-source behavioral detection over upstream
   responses: enumeration (`404` ratio and distinct paths) and authentication
   failures (`401`/`403` on login/token/session/MFA/SSO paths), plus a global

@@ -1442,3 +1442,59 @@ Verification after Phase 1.5 (2026-12-01): `cargo fmt --check`, `cargo clippy --
 `./scripts/blackbox-test.sh --color never` (823 allowed / 2407 blocked, 0 failures),
 `python3 lab/decoy_probe.py --binary target/release/kunato` (34 cases across 4 modes),
 and `kunato --validate --config rules.example.yaml` all passed.
+
+---
+
+## 19. Phase 2: Phantom Vulnerabilities (Mirage Oracles)
+
+Status: Implemented; detailed design in
+[decoy-phase2-phantom.md](decoy-phase2-phantom.md).
+
+Phase 2 adds `decoys.phantom` (`src/decoy/phantom.rs`, omitted schema default
+`enabled: false`; enabled in `rules.example.yaml` and `kunato init`) operating
+exclusively on decoy-owned API routes (`Route::Sink`, `Route::Export`) inside
+`decoy_head()` with zero request-body reads, zero dynamic evaluation, zero raw
+attacker input reflection, zero sleeps, and zero per-client state:
+
+1. **Phantom JWT & Auth-Bypass Ladder (`phantom.jwt`)**: Recognizes deliberate
+   JWT mutations (`alg: none`, empty signature, `kid`/`jku`/`x5u`/`jwk`
+   manipulation, tampered privilege claims, and HS256 tokens re-signed with
+   leaked site backstory secrets) and advances a 4-stage stateless ladder
+   (`401` contextual edge error -> `403` `X-Internal-Gateway: v1` policy ->
+   `200 OK` issuing a Kunato-signed masked `staging_token` with wire purpose
+   `0x22` -> Stage 4 staging listing / `DUAL_APPROVAL_REQUIRED` gate).
+2. **Phantom SQLi Mirage (`phantom.sqli`)**: On authenticated filter/sort/ID
+   query parameters (`<= 2048` bytes, `<= 16` params), pairs a benign
+   `filter=tier:<tier>` baseline with deterministic `ER_PARSE_ERROR`, boolean
+   true/false differentials (5 rows vs. 0 rows), 6-column `ORDER BY` and
+   `UNION SELECT` / `information_schema` / `ER_TABLEACCESS_DENIED_ERROR`
+   feedback, and an instant `ER_QUERY_GUARD` rejection for timing functions.
+3. **Phantom SSTI Mirage (`phantom.ssti`)**: On authenticated template/format
+   parameters, safely evaluates bounded 2-operand checked arithmetic
+   (`{{7*7}}`, `${1337*42}`, `<%=100-58%>`) and bounded Jinja2/Twig string
+   multiplication (`{{7*'7'}}`, `<= 32` alphanumeric chars), serves a benign
+   Tier A `<TemplateContext ...>` preview, and replies to dunder/RCE/filter-bypass
+   probes with a 2-tier sandbox rejection ladder (`SANDBOX_STRICT_V2` ->
+   `SANDBOX_AST_DEPTH_LIMIT`).
+4. **Phantom IDOR Mirage (`phantom.idor`)**: Contrasts bulk export `403`
+   rejection with deterministic `200 OK` single-object KMS metadata lookups on
+   `?id=<val>` (validated to `[A-Za-z0-9_-]{1,36}`, realistic numeric ceiling
+   `1..=250` with sparse `404` gaps and guaranteed `id=101`).
+5. **Discovery & Observability**: `Template::OpenApi` advertises natural
+   optional query parameters (`filter`, `sort`, `format`, `id`, `bucket`);
+   Prometheus exposes 11 fixed low-cardinality counters under
+   `kunato_decoy_phantom_total{kind="..."}` alongside rate-limited
+   `"decoy phantom oracle triggered"` audit logs that never retain raw
+   payloads.
+
+### 19.1 Verification record (2026-12-01)
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` | Passed |
+| `./scripts/check-deny.sh` | Advisories, bans, licenses, and sources passed |
+| `cargo test` | 1532 passed, 0 failed, 3 existing ignored (`lib`: 1137, `main`: 6, `proxy`: 281 including 38 decoy tests, console/EDR/logs/rules-update suites all passed) |
+| `./scripts/blackbox-test.sh --color never` | PASS: 823 allowed, 0 false blocks, 2407 blocked, 0 forwarded attacks, upstream accesses 823 |
+| `python3 lab/decoy_probe.py --binary target/release/kunato` | 40 cases passed across 4 modes (`OFF`, `LOG`, `BLOCK`, `MIRAGE` with Phantom JWT/SQLi/SSTI/IDOR + log non-leakage checks) |
+| `./target/release/kunato --validate --config rules.example.yaml` | Passed (`phantom=jwt,sqli,ssti,idor`) |
+| `./scripts/ui-smoke.sh` | Passed (19 namespace entries) |

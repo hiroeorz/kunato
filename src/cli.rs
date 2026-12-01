@@ -550,6 +550,8 @@ impl InitArgs {
                 "    mode: origin\n",
                 "    not_found:\n",
                 "      style: html\n",
+                "  phantom:\n",
+                "    enabled: true\n",
                 "  default_site: blog\n",
                 "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
                 "  ghost:\n",
@@ -872,6 +874,7 @@ mod tests {
         assert!(compiled.decoys.ladder);
         assert!(compiled.decoys.trail.enabled);
         assert_eq!(compiled.decoys.trail.landing, 40);
+        assert!(compiled.decoys.phantom.enabled);
         assert_eq!(
             compiled
                 .decoys

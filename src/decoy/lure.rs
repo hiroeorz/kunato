@@ -502,6 +502,11 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 serde_json::json!({
                     "get": {
                         "summary": "List storage buckets",
+                        "parameters": [
+                            {"name": "filter", "in": "query", "schema": {"type": "string"}, "description": "Filter expression (for example tier:restricted)"},
+                            {"name": "sort", "in": "query", "schema": {"type": "string"}, "description": "Sort field (updated, name, objects)"},
+                            {"name": "format", "in": "query", "schema": {"type": "string"}, "description": "Optional label template"}
+                        ],
                         "responses": {
                             "200": {"description": "Storage bucket listing"},
                             "401": {"description": "Authentication required"}
@@ -514,6 +519,10 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 serde_json::json!({
                     "get": {
                         "summary": "Export storage archive",
+                        "parameters": [
+                            {"name": "id", "in": "query", "schema": {"type": "string"}, "description": "Single export object identifier"},
+                            {"name": "bucket", "in": "query", "schema": {"type": "string"}, "description": "Target bucket name"}
+                        ],
                         "responses": {
                             "200": {"description": "Export manifest"},
                             "401": {"description": "Authentication required"},

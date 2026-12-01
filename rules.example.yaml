@@ -2513,6 +2513,8 @@ decoys:
     mode: origin
     not_found:
       style: html
+  phantom:
+    enabled: true
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost:

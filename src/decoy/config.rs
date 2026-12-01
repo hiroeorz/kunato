@@ -210,6 +210,54 @@ impl Default for Trail {
     }
 }
 
+/// Stateless Mirage Oracles on decoy-owned API routes (JWT auth-bypass ladder,
+/// SQLi differential, bounded SSTI arithmetic/sandbox, and IDOR metadata).
+/// Omitting the block keeps Phantom Oracles disabled for backward compatibility;
+/// enabling the block enables all four oracles unless individually toggled off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Phantom {
+    pub enabled: bool,
+    pub jwt: bool,
+    pub sqli: bool,
+    pub ssti: bool,
+    pub idor: bool,
+}
+
+impl Default for Phantom {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            jwt: true,
+            sqli: true,
+            ssti: true,
+            idor: true,
+        }
+    }
+}
+
+impl Phantom {
+    pub fn summary(self) -> String {
+        if !self.enabled {
+            return "off".to_owned();
+        }
+        let mut active = Vec::with_capacity(4);
+        if self.jwt {
+            active.push("jwt");
+        }
+        if self.sqli {
+            active.push("sqli");
+        }
+        if self.ssti {
+            active.push("ssti");
+        }
+        if self.idor {
+            active.push("idor");
+        }
+        active.join(",")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -258,6 +306,7 @@ pub struct Spec {
     /// Serve the fake API documentation, export route, and unguessable beacon.
     pub ladder: bool,
     pub trail: Trail,
+    pub phantom: Phantom,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -278,6 +327,7 @@ impl Default for Spec {
             discovery: Discovery::default(),
             ladder: false,
             trail: Trail::default(),
+            phantom: Phantom::default(),
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -349,6 +399,7 @@ pub struct Policy {
     pub discovery: Discovery,
     pub ladder: bool,
     pub trail: Trail,
+    pub phantom: Phantom,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -399,6 +450,11 @@ impl Policy {
         }
         if spec.trail.enabled && !(4..=120).contains(&spec.trail.landing) {
             error("trail.landing must be in 4..=120");
+        }
+        if spec.phantom.enabled
+            && !(spec.phantom.jwt || spec.phantom.sqli || spec.phantom.ssti || spec.phantom.idor)
+        {
+            error("phantom.enabled requires at least one oracle (jwt, sqli, ssti, or idor)");
         }
         let camouflage = compile_camouflage(&spec.camouflage, &mut error);
         let mut families = Vec::new();
@@ -621,6 +677,7 @@ impl Policy {
             discovery: spec.discovery,
             ladder: spec.ladder,
             trail: spec.trail,
+            phantom: spec.phantom,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,
