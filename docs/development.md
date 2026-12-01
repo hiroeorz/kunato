@@ -2497,6 +2497,12 @@ decoys:
       style: html
   phantom:
     enabled: true
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {enabled: true, requests_per_second: 2, burst: 4, exempt_static: true}
+    sequence: {enabled: true, weight: 4}
+    lock_admin_access: {enabled: false, scope: source, ttl: 30m}
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost: {upstream_404: true, rule_404: true}
@@ -2524,7 +2530,10 @@ decoys:
 
 `rules.example.yaml` and `kunato init` enable the shape families, ghost
 replacement, discovery documents, the ladder, the restore trail, `MIRAGE` reuse,
-`token_ttl: 2h`, `camouflage.mode: origin`, and `phantom.enabled: true`. The generated
+`token_ttl: 2h`, `camouflage.mode: origin`, `phantom.enabled: true`, and
+`coupling.enabled: true` (with origin-only `gravity` and deduplicated `sequence`
+scoring active, and `lock_admin_access.enabled: false` ready to enable alongside
+`admin_access`). The generated
 configuration also sets `default_site: blog`, so a request that reaches Kunato
 by IP or through an unknown Host receives that site's lures. `kunato init`
 derives the origin from `--decoy-origin`, then the first ACME domain, then the
@@ -2571,6 +2580,17 @@ below describes schema defaults rather than the starter policy.
 | `phantom.sqli` | `true` | Authenticated query-parameter SQLi differential oracle (`ER_PARSE_ERROR`, boolean true/false, `ORDER BY`, 6-column `UNION`, zero-sleep guard) |
 | `phantom.ssti` | `true` | Authenticated bounded SSTI arithmetic/discriminator (`7*7`, `7*'7'`) and 2-tier sandbox rejection ladder (zero eval, zero raw reflection) |
 | `phantom.idor` | `true` | Authenticated single-object `?id=` metadata lookup on export with realistic numeric bounds (`1..=250`) and sparse `404` gaps |
+| `coupling.enabled` | `false` | Enable Asymmetric Defense Coupling from active decoy engagement; requires at least one mechanism (`gravity`, `sequence`, or `lock_admin_access`) |
+| `coupling.engagement_ttl` | `15m` | Whole seconds in 1m..24h; how long active decoy engagement remains armed per source |
+| `coupling.gravity.enabled` | `true` | Apply origin-only soft throttling (`429`) to actively engaged sources while keeping decoy-owned routes unthrottled |
+| `coupling.gravity.requests_per_second` | `2.0` | Finite rate in 0.1..=100.0 requests/second for engaged sources on real-origin paths |
+| `coupling.gravity.burst` | `4.0` | Finite burst in 1.0..=100.0 tokens; never refilled by re-triggering decoys while active |
+| `coupling.gravity.exempt_static` | `true` | Exempt `GET`/`HEAD` (non-Upgrade) requests whose every decoded, normalized, and matrix-stripped path form matches `is_static_asset()` |
+| `coupling.sequence.enabled` | `true` | Feed one deduplicated `SequenceKind::DecoyEngagement` dimension per `sequence.short_window` |
+| `coupling.sequence.weight` | `4.0` | Finite continuity weight in 0.5..=12.0; cannot cross default `min_dimensions: 2` on decoy traffic alone |
+| `coupling.lock_admin_access.enabled` | `false` | Opt-in tripwire locking `admin_access` functions on CORS-immune active decoy signals (`CredentialReuse`, `PhantomOracle`) |
+| `coupling.lock_admin_access.scope` | `source` | `source` (engaged source IP / IPv6 `/64` only) or `global` (all non-allowlisted clients without a manual `--client` open) |
+| `coupling.lock_admin_access.ttl` | `30m` | Whole seconds in 1m..4h; automatic expiry of decoy-triggered `admin_access` lockdowns |
 | `issuance.per_minute` | `60` | Global refill rate, 1..6000 tokens/minute, shared across sites |
 | `issuance.burst` | `10` | Global bucket capacity, 1..100 |
 | `issuance.per_source_per_minute` | `6` | Source refill rate, 1..600/minute, no greater than global |
@@ -2777,7 +2797,34 @@ Tokens observed in ordinary traffic are otherwise passive. A token-bearing
 image URL must not ban the visitor. Regular WAF rules still apply for their own
 reasons. An `ALLOW` rule does not bypass owned routes. `protection.allowlist`
 skips observation/enforcement and receives token-free local `404`s on owned
-routes. Decoys add no behavioral score or continuity evidence.
+routes. Without `decoys.coupling.enabled`, decoys add no behavioral score,
+throttling, or continuity evidence.
+
+When `decoys.coupling.enabled` is true, **active decoy engagement** (beacon
+fetch, signed restore-trail `hop >= 2`, qualified `Authorization: Bearer` /
+`X-Api-Key` sink/export reuse, or Phantom Mirage Oracle probes — never passive
+`occurrence`, single lure fetches, docs, trail hops `< 2`, or webhook `POST`s)
+arms up to three bounded mechanisms, all honoring `protection.allowlist`,
+`protection.enabled: false`, and `mode: detection`:
+- **Asymmetric Gravity (`gravity`)**: enforces a tighter per-source token bucket
+  only on real-origin requests (after `decoy_head()` returns `None` and before
+  body reads), leaving decoy-owned routes fast and never incrementing ban
+  violations. With `exempt_static: true`, benign static asset loads behind a
+  shared NAT remain unaffected.
+- **Sequence continuity (`sequence`)**: records at most one `decoy-engagement`
+  dimension per `sequence.short_window` using a constant synthetic path; decoy
+  traffic alone cannot cross default `min_dimensions: 2`, while pivoting to real
+  WAF blocks, auth failures, or admin probes across windows triggers the
+  configured `sequence` ban.
+- **Admin tripwire (`lock_admin_access`)**: on CORS-immune signals
+  (`CredentialReuse` and `PhantomOracle`) only, inserts an auto-expiring lock
+  into an isolated bounded lane (`MAX_DECOY_ADMIN_LOCKS = 256` source slots + 1
+  global slot) in `AdminAccessState`. Manual `max_overrides` capacity is never
+  consumed, `protection.allowlist` and explicit manual
+  `kunato admin-access open --client <ip>` overrides always take precedence,
+  broad manual `open` clears a global decoy lock, and `GET /admin-access`
+  reports active `decoy_lock:` entries. See
+  [Phase 3 detailed design](decoy-phase3-coupling.md).
 
 The total scan budget is 32 KiB of representations with at most 16 distinct
 candidate/HMAC attempts. Exact sink authentication is checked first. Passive
@@ -2818,12 +2865,13 @@ and each effective route so an operator can see that the feature is active.
 
 Prometheus exposes `kunato_decoy_responses_total`, `tokens_issued_total`,
 `reuse_total`, `blocked_total`, `detected_total`, `occurrence_blocked_total`,
-`mirage_total{route}`, `limited_total`, `scan_incomplete_total`,
-`invalid_tokens_total`, `token_errors_total`, `logs_suppressed_total`,
-`scatter_total{kind}`, `trail_total{kind}`, `last_issued_timestamp_seconds`,
-and `last_reuse_timestamp_seconds`, all with the `kunato_decoy_` prefix. Labels
-are fixed kind/context/reason/route enums; there are no per-token, per-IP,
-path, or site labels. A non-zero `last_issued_timestamp_seconds` is the
+`mirage_total{route}`, `phantom_total{kind}`, `coupling_total{action}`,
+`limited_total`, `scan_incomplete_total`, `invalid_tokens_total`,
+`token_errors_total`, `logs_suppressed_total`, `scatter_total{kind}`,
+`trail_total{kind}`, `last_issued_timestamp_seconds`, and
+`last_reuse_timestamp_seconds`, all with the `kunato_decoy_` prefix. Labels
+are fixed kind/context/reason/route/action enums; there are no per-token,
+per-IP, path, or site labels. A non-zero `last_issued_timestamp_seconds` is the
 quickest check that lures are being served.
 
 The bounded loopback regression also runs against a built binary:

@@ -304,6 +304,25 @@ fn admin_access_status(config: &CompiledConfig, state: &AdminAccessState) -> Res
             whole_seconds(entry.remaining)
         );
     }
+    for lock in state.list_decoy_locks(Instant::now()) {
+        match lock.client {
+            None => {
+                let _ = writeln!(
+                    body,
+                    "decoy_lock: scope=global expires_in_seconds={}",
+                    whole_seconds(lock.remaining)
+                );
+            }
+            Some(client) => {
+                let _ = writeln!(
+                    body,
+                    "decoy_lock: scope=source client={} expires_in_seconds={}",
+                    client,
+                    whole_seconds(lock.remaining)
+                );
+            }
+        }
+    }
     text_response(StatusCode::OK, body)
 }
 

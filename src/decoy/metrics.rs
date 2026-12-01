@@ -2,6 +2,13 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) const COUPLING_ENGAGED: usize = 0;
+pub(crate) const COUPLING_GRAVITY_THROTTLED: usize = 1;
+pub(crate) const COUPLING_GRAVITY_DETECTED: usize = 2;
+pub(crate) const COUPLING_SEQUENCE_SCORED: usize = 3;
+pub(crate) const COUPLING_ADMIN_LOCKED: usize = 4;
+pub(crate) const COUPLING_ADMIN_DETECTED: usize = 5;
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub responses: [AtomicU64; 3],
@@ -14,6 +21,8 @@ pub struct Metrics {
     /// jwt-probe, jwt-adapt, jwt-grant, jwt-use, sqli-error, sqli-boolean, sqli-union,
     /// ssti-eval, ssti-sandbox, idor-read, idor-miss
     pub phantom: [AtomicU64; 11],
+    /// engaged, gravity-throttled, gravity-detected, sequence-scored, admin-locked, admin-detected
+    pub coupling: [AtomicU64; 6],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -28,7 +37,7 @@ pub struct Metrics {
     pub suppressed: [AtomicU64; 3],
 }
 
-pub(super) fn bump(counter: &AtomicU64) {
+pub(crate) fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -65,6 +74,19 @@ impl Metrics {
                     "idor-miss",
                 ][..],
                 &self.phantom[..],
+            ),
+            (
+                "coupling",
+                "action",
+                &[
+                    "engaged",
+                    "gravity-throttled",
+                    "gravity-detected",
+                    "sequence-scored",
+                    "admin-locked",
+                    "admin-detected",
+                ][..],
+                &self.coupling[..],
             ),
             (
                 "responses",

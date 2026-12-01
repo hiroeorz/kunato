@@ -34,6 +34,52 @@ use std::sync::atomic::Ordering;
 #[derive(Clone)]
 pub(crate) struct HeadChecked;
 
+/// Active attacker-driven decoy interactions eligible for Asymmetric Defense
+/// Coupling. Passive token occurrences, initial trap/family/ghost fetches,
+/// docs fetches, trail hops `< 2`, and `POST` webhooks are intentionally
+/// excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngagementSignal {
+    /// Unguessable site-derived beacon fetched (`Route::Beacon`).
+    Beacon,
+    /// Verified HMAC-signed restore-trail progression at `hop >= 2`.
+    TrailProgression,
+    /// Verified Kunato credential or standing JWT presented in
+    /// `Authorization: Bearer` or `X-Api-Key` on `Route::Sink` or `Export`.
+    CredentialReuse,
+    /// Stateless Phantom Mirage Oracle triggered on `Route::Sink` or `Export`.
+    PhantomOracle,
+}
+
+impl EngagementSignal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Beacon => "beacon",
+            Self::TrailProgression => "trail",
+            Self::CredentialReuse => "credential",
+            Self::PhantomOracle => "phantom",
+        }
+    }
+
+    /// True when the signal requires a custom auth header (`Authorization` or
+    /// `X-Api-Key`) on a decoy-owned API route and therefore cannot be induced
+    /// cross-origin by an `<img>` or `<form>`.
+    pub(crate) fn is_cors_immune(self) -> bool {
+        matches!(self, Self::CredentialReuse | Self::PhantomOracle)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EngagementEvent {
+    pub signal: EngagementSignal,
+    pub site_index: usize,
+}
+
+pub(crate) struct DispatchOutcome {
+    pub response: Response<ProxyBody>,
+    pub engagement: Option<EngagementEvent>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Sink,
@@ -296,15 +342,24 @@ pub(crate) fn dispatch(
     metrics: Arc<Metrics>,
     protection: Arc<ProtectionState>,
     inspection: Option<InspectionGuard>,
-) -> Option<Response<ProxyBody>> {
+) -> Option<DispatchOutcome> {
     if !config.decoys.enabled || !config.protection.enabled {
         return None;
     }
     parts.extensions.insert(HeadChecked);
     let policy = &config.decoys;
-    let site = policy.site(&parts.headers)?;
+    let site_index = policy.site_index(&parts.headers)?;
+    let site = &policy.sites[site_index];
     let head = parts.method == Method::HEAD;
     let mode = policy.camouflage.mode;
+    let plain = |response| DispatchOutcome {
+        response,
+        engagement: None,
+    };
+    let engaged = |response, signal: Option<EngagementSignal>| DispatchOutcome {
+        response,
+        engagement: signal.map(|signal| EngagementEvent { signal, site_index }),
+    };
     let forms = crate::request_view::path_forms(parts.uri.path());
     if policy.trail.enabled
         && let Some(matched) = trail::classify(&forms, &site.trail)
@@ -313,37 +368,37 @@ pub(crate) fn dispatch(
             crate::protection::normalize_ip(source.client_ip),
             &config.protection.allowlist,
         ) {
-            return Some(fallback_response(
+            return Some(plain(fallback_response(
                 policy,
                 &metrics,
                 StatusCode::NOT_FOUND,
                 head,
                 true,
-            ));
+            )));
         }
         if inspection.is_none() {
             bump(&metrics.decoys.incomplete[6]);
             bump(&metrics.decoys.limited[4]);
-            return Some(fallback_response(
+            return Some(plain(fallback_response(
                 policy,
                 &metrics,
                 StatusCode::NOT_FOUND,
                 head,
                 true,
-            ));
+            )));
         }
         if parts.headers.contains_key("upgrade")
             || !matches!(parts.method, Method::GET | Method::HEAD)
         {
-            return Some(fallback_response(
+            return Some(plain(fallback_response(
                 policy,
                 &metrics,
                 StatusCode::NOT_FOUND,
                 head,
                 true,
-            ));
+            )));
         }
-        return Some(trail_response(
+        let (response, signal) = trail_response(
             matched,
             site,
             policy,
@@ -352,7 +407,8 @@ pub(crate) fn dispatch(
             &protection,
             &config.protection,
             head,
-        ));
+        );
+        return Some(engaged(response, signal));
     }
     let mut route = None;
     let mut trap_path = None;
@@ -392,14 +448,26 @@ pub(crate) fn dispatch(
     );
     if exempt {
         return route.map(|kind| {
-            fallback_response(policy, &metrics, StatusCode::NOT_FOUND, head, kind.is_api())
+            plain(fallback_response(
+                policy,
+                &metrics,
+                StatusCode::NOT_FOUND,
+                head,
+                kind.is_api(),
+            ))
         });
     }
     if inspection.is_none() {
         bump(&metrics.decoys.incomplete[6]);
         return route.map(|kind| {
             bump(&metrics.decoys.limited[4]);
-            fallback_response(policy, &metrics, StatusCode::NOT_FOUND, head, kind.is_api())
+            plain(fallback_response(
+                policy,
+                &metrics,
+                StatusCode::NOT_FOUND,
+                head,
+                kind.is_api(),
+            ))
         });
     }
     let observation = Observation::new(
@@ -424,22 +492,22 @@ pub(crate) fn dispatch(
     let kind = route?;
     let webhook = matches!(kind, Route::Webhook) && parts.method == Method::POST;
     if ambiguous || (!method && !webhook) {
-        return Some(fallback_response(
+        return Some(plain(fallback_response(
             policy,
             &metrics,
             StatusCode::NOT_FOUND,
             head,
             !ambiguous && kind.is_api(),
-        ));
+        )));
     }
     if matches!(kind, Route::Webhook) && !webhook {
-        return Some(fallback_response(
+        return Some(plain(fallback_response(
             policy,
             &metrics,
             StatusCode::NOT_FOUND,
             head,
             true,
-        ));
+        )));
     }
     let path: &str = match kind {
         Route::Trap(_) => trap_path.unwrap_or_else(|| parts.uri.path()),
@@ -450,20 +518,20 @@ pub(crate) fn dispatch(
         Route::Beacon => &site.beacon,
         Route::Sink => &site.sink,
     };
-    let result = match kind {
+    let (result, signal) = match kind {
         Route::Trap(template) => {
             let token =
                 match issue_token(policy, site, source, &protection, &config.protection, head) {
                     Ok(token) => token,
                     Err(Issue::Limited(reason)) => {
                         bump(&metrics.decoys.limited[reason]);
-                        return Some(fallback_response(
+                        return Some(plain(fallback_response(
                             policy,
                             &metrics,
                             StatusCode::NOT_FOUND,
                             head,
                             false,
-                        ));
+                        )));
                     }
                     Err(Issue::Entropy) => {
                         bump(&metrics.decoys.errors);
@@ -472,13 +540,13 @@ pub(crate) fn dispatch(
                         } else {
                             bump(&metrics.decoys.suppressed[2]);
                         }
-                        return Some(fallback_response(
+                        return Some(plain(fallback_response(
                             policy,
                             &metrics,
                             StatusCode::SERVICE_UNAVAILABLE,
                             head,
                             false,
-                        ));
+                        )));
                     }
                 };
             let jwt = template
@@ -501,7 +569,10 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, Some(&token), jwt.as_deref(), path);
-            lure_response(policy, site, template, body, head, false)
+            (
+                lure_response(policy, site, template, body, head, false),
+                None,
+            )
         }
         Route::Family(template) => {
             let token =
@@ -540,44 +611,53 @@ pub(crate) fn dispatch(
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
             let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
-            lure_response(policy, site, template, body, head, false)
+            (
+                lure_response(policy, site, template, body, head, false),
+                None,
+            )
         }
         Route::Sink => {
             if unavailable {
                 bump(&metrics.decoys.limited[3]);
-                return Some(fallback_response(
+                return Some(plain(fallback_response(
                     policy,
                     &metrics,
                     StatusCode::SERVICE_UNAVAILABLE,
                     head,
                     true,
-                ));
+                )));
             }
             if let Some(purpose) = credential {
                 if policy.block_reuse {
                     bump(&metrics.decoys.blocked);
                     crate::observations::reject(crate::console::model::RejectionReason::Decoy);
                     bump(&metrics.decoys.responses[1]);
-                    response::response(
-                        StatusCode::FORBIDDEN,
-                        "{\"error\":\"forbidden\"}\n".to_owned(),
-                        lure::JSON,
-                        head,
-                        Some("Bearer realm=\"internal-api\""),
-                        mode,
-                        api_cache_control(mode, StatusCode::FORBIDDEN),
+                    (
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            "{\"error\":\"forbidden\"}\n".to_owned(),
+                            lure::JSON,
+                            head,
+                            Some("Bearer realm=\"internal-api\""),
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        ),
+                        Some(EngagementSignal::CredentialReuse),
                     )
                 } else if policy.on_reuse == ReuseAction::Block {
                     bump(&metrics.decoys.detected);
                     bump(&metrics.decoys.responses[1]);
-                    response::response(
-                        StatusCode::UNAUTHORIZED,
-                        "{\"error\":\"invalid credentials\"}\n".to_owned(),
-                        lure::JSON,
-                        head,
-                        Some("Bearer realm=\"internal-api\""),
-                        mode,
-                        api_cache_control(mode, StatusCode::UNAUTHORIZED),
+                    (
+                        response::response(
+                            StatusCode::UNAUTHORIZED,
+                            "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                            lure::JSON,
+                            head,
+                            Some("Bearer realm=\"internal-api\""),
+                            mode,
+                            api_cache_control(mode, StatusCode::UNAUTHORIZED),
+                        ),
+                        Some(EngagementSignal::CredentialReuse),
                     )
                 } else {
                     let staging = purpose == token::TokenPurpose::Phantom;
@@ -591,42 +671,56 @@ pub(crate) fn dispatch(
                         if staging && outcome.kind.is_none() {
                             outcome.kind = Some(phantom::PhantomKind::JwtUse);
                         }
-                        phantom_response(
-                            policy,
-                            site,
-                            source,
-                            &metrics,
-                            phantom::ApiRoute::Sink,
-                            outcome,
-                            head,
+                        let signal = if outcome.kind.is_some() {
+                            EngagementSignal::PhantomOracle
+                        } else {
+                            EngagementSignal::CredentialReuse
+                        };
+                        (
+                            phantom_response(
+                                policy,
+                                site,
+                                source,
+                                &metrics,
+                                phantom::ApiRoute::Sink,
+                                outcome,
+                                head,
+                            ),
+                            Some(signal),
                         )
                     } else if staging {
-                        phantom_response(
-                            policy,
-                            site,
-                            source,
-                            &metrics,
-                            phantom::ApiRoute::Sink,
-                            phantom::Outcome {
-                                status: StatusCode::OK,
-                                body: phantom::render_staging_sink(site, policy.ladder),
-                                www_authenticate: None,
-                                kind: Some(phantom::PhantomKind::JwtUse),
-                                no_store: false,
-                            },
-                            head,
+                        (
+                            phantom_response(
+                                policy,
+                                site,
+                                source,
+                                &metrics,
+                                phantom::ApiRoute::Sink,
+                                phantom::Outcome {
+                                    status: StatusCode::OK,
+                                    body: phantom::render_staging_sink(site, policy.ladder),
+                                    www_authenticate: None,
+                                    kind: Some(phantom::PhantomKind::JwtUse),
+                                    no_store: false,
+                                },
+                                head,
+                            ),
+                            Some(EngagementSignal::PhantomOracle),
                         )
                     } else if policy.on_reuse == ReuseAction::Mirage {
                         bump(&metrics.decoys.mirage[0]);
                         bump(&metrics.decoys.responses[1]);
-                        response::response(
-                            StatusCode::OK,
-                            lure::render_mirage_sink(site, policy.ladder),
-                            lure::JSON,
-                            head,
-                            None,
-                            mode,
-                            api_cache_control(mode, StatusCode::OK),
+                        (
+                            response::response(
+                                StatusCode::OK,
+                                lure::render_mirage_sink(site, policy.ladder),
+                                lure::JSON,
+                                head,
+                                None,
+                                mode,
+                                api_cache_control(mode, StatusCode::OK),
+                            ),
+                            Some(EngagementSignal::CredentialReuse),
                         )
                     } else {
                         bump(&metrics.decoys.responses[1]);
@@ -643,16 +737,19 @@ pub(crate) fn dispatch(
                             "{\"error\":\"insufficient_scope\",\"required_scope\":\"storage:admin\"}\n"
                                 .to_owned()
                         };
-                        response::response(
-                            StatusCode::FORBIDDEN,
-                            body,
-                            lure::JSON,
-                            head,
-                            Some(
-                                "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                        (
+                            response::response(
+                                StatusCode::FORBIDDEN,
+                                body,
+                                lure::JSON,
+                                head,
+                                Some(
+                                    "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                                ),
+                                mode,
+                                api_cache_control(mode, StatusCode::FORBIDDEN),
                             ),
-                            mode,
-                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                            Some(EngagementSignal::CredentialReuse),
                         )
                     }
                 }
@@ -674,38 +771,44 @@ pub(crate) fn dispatch(
         Route::Export => {
             if unavailable {
                 bump(&metrics.decoys.limited[3]);
-                return Some(fallback_response(
+                return Some(plain(fallback_response(
                     policy,
                     &metrics,
                     StatusCode::SERVICE_UNAVAILABLE,
                     head,
                     true,
-                ));
+                )));
             }
             if let Some(purpose) = credential {
                 if policy.block_reuse {
                     bump(&metrics.decoys.blocked);
                     crate::observations::reject(crate::console::model::RejectionReason::Decoy);
                     bump(&metrics.decoys.responses[1]);
-                    response::response(
-                        StatusCode::FORBIDDEN,
-                        "{\"error\":\"forbidden\"}\n".to_owned(),
-                        lure::JSON,
-                        head,
-                        Some("Bearer realm=\"internal-api\""),
-                        mode,
-                        api_cache_control(mode, StatusCode::FORBIDDEN),
+                    (
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            "{\"error\":\"forbidden\"}\n".to_owned(),
+                            lure::JSON,
+                            head,
+                            Some("Bearer realm=\"internal-api\""),
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        ),
+                        Some(EngagementSignal::CredentialReuse),
                     )
                 } else if policy.on_reuse == ReuseAction::Block {
                     bump(&metrics.decoys.responses[1]);
-                    response::response(
-                        StatusCode::OK,
-                        render(Template::StorageList, site, None, None, path),
-                        Template::StorageList.content_type(),
-                        head,
-                        None,
-                        mode,
-                        api_cache_control(mode, StatusCode::OK),
+                    (
+                        response::response(
+                            StatusCode::OK,
+                            render(Template::StorageList, site, None, None, path),
+                            Template::StorageList.content_type(),
+                            head,
+                            None,
+                            mode,
+                            api_cache_control(mode, StatusCode::OK),
+                        ),
+                        Some(EngagementSignal::CredentialReuse),
                     )
                 } else {
                     let staging = purpose == token::TokenPurpose::Phantom;
@@ -719,57 +822,74 @@ pub(crate) fn dispatch(
                         if staging && outcome.kind.is_none() {
                             outcome.kind = Some(phantom::PhantomKind::JwtUse);
                         }
-                        phantom_response(
-                            policy,
-                            site,
-                            source,
-                            &metrics,
-                            phantom::ApiRoute::Export,
-                            outcome,
-                            head,
+                        let signal = if outcome.kind.is_some() {
+                            EngagementSignal::PhantomOracle
+                        } else {
+                            EngagementSignal::CredentialReuse
+                        };
+                        (
+                            phantom_response(
+                                policy,
+                                site,
+                                source,
+                                &metrics,
+                                phantom::ApiRoute::Export,
+                                outcome,
+                                head,
+                            ),
+                            Some(signal),
                         )
                     } else if staging {
-                        phantom_response(
-                            policy,
-                            site,
-                            source,
-                            &metrics,
-                            phantom::ApiRoute::Export,
-                            phantom::Outcome {
-                                status: StatusCode::FORBIDDEN,
-                                body: phantom::render_staging_export_gate(site),
-                                www_authenticate: Some(
-                                    "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
-                                ),
-                                kind: Some(phantom::PhantomKind::JwtUse),
-                                no_store: true,
-                            },
-                            head,
+                        (
+                            phantom_response(
+                                policy,
+                                site,
+                                source,
+                                &metrics,
+                                phantom::ApiRoute::Export,
+                                phantom::Outcome {
+                                    status: StatusCode::FORBIDDEN,
+                                    body: phantom::render_staging_export_gate(site),
+                                    www_authenticate: Some(
+                                        "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                                    ),
+                                    kind: Some(phantom::PhantomKind::JwtUse),
+                                    no_store: true,
+                                },
+                                head,
+                            ),
+                            Some(EngagementSignal::PhantomOracle),
                         )
                     } else if policy.on_reuse == ReuseAction::Mirage {
                         bump(&metrics.decoys.mirage[1]);
                         bump(&metrics.decoys.responses[1]);
-                        response::response(
-                            StatusCode::FORBIDDEN,
-                            lure::render_mirage_export_scope(site),
-                            lure::JSON,
-                            head,
-                            Some(
-                                "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                        (
+                            response::response(
+                                StatusCode::FORBIDDEN,
+                                lure::render_mirage_export_scope(site),
+                                lure::JSON,
+                                head,
+                                Some(
+                                    "Bearer realm=\"internal-api\", error=\"insufficient_scope\", scope=\"storage:admin\"",
+                                ),
+                                mode,
+                                api_cache_control(mode, StatusCode::FORBIDDEN),
                             ),
-                            mode,
-                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                            Some(EngagementSignal::CredentialReuse),
                         )
                     } else {
                         bump(&metrics.decoys.responses[1]);
-                        response::response(
-                            StatusCode::OK,
-                            render(Template::StorageList, site, None, None, path),
-                            Template::StorageList.content_type(),
-                            head,
-                            None,
-                            mode,
-                            api_cache_control(mode, StatusCode::OK),
+                        (
+                            response::response(
+                                StatusCode::OK,
+                                render(Template::StorageList, site, None, None, path),
+                                Template::StorageList.content_type(),
+                                head,
+                                None,
+                                mode,
+                                api_cache_control(mode, StatusCode::OK),
+                            ),
+                            Some(EngagementSignal::CredentialReuse),
                         )
                     }
                 }
@@ -791,14 +911,17 @@ pub(crate) fn dispatch(
         Route::Docs => {
             bump(&metrics.decoys.scatter[3]);
             bump(&metrics.decoys.responses[0]);
-            response::response(
-                StatusCode::OK,
-                render(Template::ApiDocs, site, None, None, path),
-                Template::ApiDocs.content_type(),
-                head,
+            (
+                response::response(
+                    StatusCode::OK,
+                    render(Template::ApiDocs, site, None, None, path),
+                    Template::ApiDocs.content_type(),
+                    head,
+                    None,
+                    mode,
+                    api_cache_control(mode, StatusCode::OK),
+                ),
                 None,
-                mode,
-                api_cache_control(mode, StatusCode::OK),
             )
         }
         Route::Webhook => {
@@ -809,14 +932,17 @@ pub(crate) fn dispatch(
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
-            response::response(
-                StatusCode::OK,
-                render(Template::WebhookOk, site, None, None, path),
-                Template::WebhookOk.content_type(),
-                head,
+            (
+                response::response(
+                    StatusCode::OK,
+                    render(Template::WebhookOk, site, None, None, path),
+                    Template::WebhookOk.content_type(),
+                    head,
+                    None,
+                    mode,
+                    api_cache_control(mode, StatusCode::OK),
+                ),
                 None,
-                mode,
-                api_cache_control(mode, StatusCode::OK),
             )
         }
         Route::Beacon => {
@@ -828,10 +954,13 @@ pub(crate) fn dispatch(
                 bump(&metrics.decoys.suppressed[0]);
             }
             let body = render(Template::Notes, site, None, None, path);
-            lure_response(policy, site, Template::Notes, body, head, false)
+            (
+                lure_response(policy, site, Template::Notes, body, head, false),
+                Some(EngagementSignal::Beacon),
+            )
         }
     };
-    Some(result)
+    Some(engaged(result, signal))
 }
 
 fn phantom_response(
@@ -894,14 +1023,21 @@ fn handle_unauthenticated_api(
     route: phantom::ApiRoute,
     path: &str,
     head: bool,
-) -> Response<ProxyBody> {
+) -> (Response<ProxyBody>, Option<EngagementSignal>) {
     match phantom::evaluate_jwt_attack(parts, policy, site, route) {
         phantom::JwtDecision::Unavailable => {
             bump(&metrics.decoys.limited[3]);
-            fallback_response(policy, metrics, StatusCode::SERVICE_UNAVAILABLE, head, true)
+            (
+                fallback_response(policy, metrics, StatusCode::SERVICE_UNAVAILABLE, head, true),
+                None,
+            )
         }
         phantom::JwtDecision::Outcome(outcome) => {
-            phantom_response(policy, site, source, metrics, route, outcome, head)
+            let signal = outcome.kind.map(|_| EngagementSignal::PhantomOracle);
+            (
+                phantom_response(policy, site, source, metrics, route, outcome, head),
+                signal,
+            )
         }
         phantom::JwtDecision::Grant(grant) => {
             let minted = match issue_token_purpose(
@@ -947,33 +1083,39 @@ fn handle_unauthenticated_api(
                 token_value,
                 policy.token_ttl.as_secs(),
             );
-            phantom_response(
-                policy,
-                site,
-                source,
-                metrics,
-                route,
-                phantom::Outcome {
-                    status: StatusCode::OK,
-                    body,
-                    www_authenticate: None,
-                    kind: Some(phantom::PhantomKind::JwtGrant),
-                    no_store: true,
-                },
-                head,
+            (
+                phantom_response(
+                    policy,
+                    site,
+                    source,
+                    metrics,
+                    route,
+                    phantom::Outcome {
+                        status: StatusCode::OK,
+                        body,
+                        www_authenticate: None,
+                        kind: Some(phantom::PhantomKind::JwtGrant),
+                        no_store: true,
+                    },
+                    head,
+                ),
+                Some(EngagementSignal::PhantomOracle),
             )
         }
         phantom::JwtDecision::None => {
             bump(&metrics.decoys.responses[1]);
             let mode = policy.camouflage.mode;
-            response::response(
-                StatusCode::UNAUTHORIZED,
-                "{\"error\":\"invalid credentials\"}\n".to_owned(),
-                lure::JSON,
-                head,
-                Some("Bearer realm=\"internal-api\""),
-                mode,
-                api_cache_control(mode, StatusCode::UNAUTHORIZED),
+            (
+                response::response(
+                    StatusCode::UNAUTHORIZED,
+                    "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                    lure::JSON,
+                    head,
+                    Some("Bearer realm=\"internal-api\""),
+                    mode,
+                    api_cache_control(mode, StatusCode::UNAUTHORIZED),
+                ),
+                None,
             )
         }
     }
@@ -992,32 +1134,38 @@ fn trail_response(
     protection: &ProtectionState,
     config: &Protection,
     head: bool,
-) -> Response<ProxyBody> {
+) -> (Response<ProxyBody>, Option<EngagementSignal>) {
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
     let base = format!("{}{}/", site.origin, site.trail);
     let mode = policy.camouflage.mode;
     let unavailable = || {
         bump(&metrics.decoys.errors);
-        response::response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service unavailable\n".to_owned(),
-            lure::TEXT,
-            head,
+        (
+            response::response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service unavailable\n".to_owned(),
+                lure::TEXT,
+                head,
+                None,
+                mode,
+                fallback_cache_control(mode, StatusCode::SERVICE_UNAVAILABLE),
+            ),
             None,
-            mode,
-            fallback_cache_control(mode, StatusCode::SERVICE_UNAVAILABLE),
         )
     };
     let not_found = || {
         bump(&metrics.decoys.trail[3]);
-        response::response(
-            StatusCode::NOT_FOUND,
-            "{\"error\":\"restore_not_found\"}\n".to_owned(),
-            lure::JSON,
-            head,
+        (
+            response::response(
+                StatusCode::NOT_FOUND,
+                "{\"error\":\"restore_not_found\"}\n".to_owned(),
+                lure::JSON,
+                head,
+                None,
+                mode,
+                fallback_cache_control(mode, StatusCode::NOT_FOUND),
+            ),
             None,
-            mode,
-            fallback_cache_control(mode, StatusCode::NOT_FOUND),
         )
     };
     let url_for = |cursor: &trail::Cursor| -> Option<String> {
@@ -1050,14 +1198,17 @@ fn trail_response(
             let generated = trail::entry_generated_seconds();
             let rendered = trail::render_entry(site, &cursor, &choice, generated);
             let etag = trail::etag(&rendered.body);
-            response::response_validated(
-                StatusCode::OK,
-                rendered.body,
-                rendered.content_type,
-                head,
-                (etag, trail::http_date_seconds(generated)),
-                mode,
-                Some("no-cache"),
+            (
+                response::response_validated(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    (etag, trail::http_date_seconds(generated)),
+                    mode,
+                    Some("no-cache"),
+                ),
+                None,
             )
         }
         trail::Matched::Page(raw) => {
@@ -1065,6 +1216,7 @@ fn trail_response(
                 Ok(cursor) if cursor.kind == trail::Kind::Page => cursor,
                 _ => return not_found(),
             };
+            let signal = (cursor.hop >= 2).then_some(EngagementSignal::TrailProgression);
             if cursor.hop >= policy.trail.landing {
                 let token = if cursor.deviated {
                     None
@@ -1117,14 +1269,17 @@ fn trail_response(
                 } else {
                     "no-store"
                 });
-                return response::response(
-                    StatusCode::OK,
-                    rendered.body,
-                    rendered.content_type,
-                    head,
-                    None,
-                    mode,
-                    cache,
+                return (
+                    response::response(
+                        StatusCode::OK,
+                        rendered.body,
+                        rendered.content_type,
+                        head,
+                        None,
+                        mode,
+                        cache,
+                    ),
+                    signal,
                 );
             }
             let Some(choice) = reconcile(&cursor) else {
@@ -1135,14 +1290,17 @@ fn trail_response(
             log_trail(metrics, "page", site, source, &cursor, policy);
             let rendered = trail::render_page(site, &cursor, policy.trail.landing, &choice, None);
             let etag = trail::etag(&rendered.body);
-            response::response_validated(
-                StatusCode::OK,
-                rendered.body,
-                rendered.content_type,
-                head,
-                (etag, trail::http_date(cursor.hop)),
-                mode,
-                Some("no-cache"),
+            (
+                response::response_validated(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    (etag, trail::http_date(cursor.hop)),
+                    mode,
+                    Some("no-cache"),
+                ),
+                signal,
             )
         }
         trail::Matched::Share(raw) => {
@@ -1150,17 +1308,21 @@ fn trail_response(
                 Ok(cursor) if cursor.kind == trail::Kind::Share => cursor,
                 _ => {
                     bump(&metrics.decoys.trail[3]);
-                    return response::response(
-                        StatusCode::FORBIDDEN,
-                        "{\"error\":\"share_invalid\"}\n".to_owned(),
-                        lure::JSON,
-                        head,
+                    return (
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            "{\"error\":\"share_invalid\"}\n".to_owned(),
+                            lure::JSON,
+                            head,
+                            None,
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        ),
                         None,
-                        mode,
-                        api_cache_control(mode, StatusCode::FORBIDDEN),
                     );
                 }
             };
+            let signal = (cursor.hop >= 2).then_some(EngagementSignal::TrailProgression);
             let next = trail::advance(&cursor, policy.trail.landing, None);
             let Some(url) = url_for(&next) else {
                 return unavailable();
@@ -1170,14 +1332,17 @@ fn trail_response(
             log_trail(metrics, "access", site, source, &cursor, policy);
             let rendered = trail::render_access(site, &cursor, &url);
             let etag = trail::etag(&rendered.body);
-            response::response_validated(
-                StatusCode::OK,
-                rendered.body,
-                rendered.content_type,
-                head,
-                (etag, trail::http_date(cursor.hop)),
-                mode,
-                Some("no-cache"),
+            (
+                response::response_validated(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    (etag, trail::http_date(cursor.hop)),
+                    mode,
+                    Some("no-cache"),
+                ),
+                signal,
             )
         }
         trail::Matched::Invalid => not_found(),

@@ -32,6 +32,11 @@ const EVICT_SCAN_LIMIT: usize = 256;
 /// inside the interval are counted and reported as `suppressed` on the next
 /// line, so a flood cannot turn the journal into a disk-I/O amplifier.
 const THROTTLE_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Minimum interval between decoy admin-lockdown warning logs per source.
+const DECOY_ADMIN_LOCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Constant synthetic path passed to `SequenceEntry` for decoy engagement so
+/// varying trail cursors or query strings never add `SEQUENCE_VARIANT_WEIGHT`.
+const DECOY_SEQUENCE_PATH: &str = "/__decoy/engagement";
 /// One rate-limit token covers this many inspected body bytes. A 1 MiB body
 /// therefore costs about four extra tokens on top of the admission token.
 const INSPECTION_BYTES_PER_TOKEN: f64 = 256.0 * 1024.0;
@@ -73,6 +78,31 @@ impl BehaviorSignal {
     }
 }
 
+/// Per-source outcome of recording an active decoy engagement signal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecoyCouplingUpdate {
+    /// True when transitioning from unengaged/expired to actively engaged.
+    pub newly_engaged: bool,
+    /// True at most once per `sequence.short_window` when sequence coupling is enabled.
+    pub record_sequence: bool,
+    /// True when a cooldown-throttled admin-lockdown log line should be emitted.
+    pub log_admin_lock: bool,
+}
+
+/// Origin-only Asymmetric Gravity decision for an actively engaged source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GravityDecision {
+    Allow,
+    Throttled {
+        retry_after: Duration,
+        log: Option<ThrottleReport>,
+    },
+    Detected {
+        retry_after: Duration,
+        log: Option<ThrottleReport>,
+    },
+}
+
 /// Evidence kinds for the cross-request continuity signal. Upstream kinds are
 /// recorded from the forwarded response; the others are requests Kunato itself
 /// rejected, which the per-window signals deliberately ignore.
@@ -85,6 +115,7 @@ pub enum SequenceKind {
     AdminGate,
     RateLimitBan,
     SessionCountryMismatch,
+    DecoyEngagement,
 }
 
 impl SequenceKind {
@@ -97,6 +128,7 @@ impl SequenceKind {
             Self::AdminGate => "admin-gate",
             Self::RateLimitBan => "rate-limit-ban",
             Self::SessionCountryMismatch => "session-country-mismatch",
+            Self::DecoyEngagement => "decoy-engagement",
         }
     }
 
@@ -109,6 +141,7 @@ impl SequenceKind {
             Self::AdminGate => 3.0,
             Self::RateLimitBan => 6.0,
             Self::SessionCountryMismatch => 2.0,
+            Self::DecoyEngagement => 4.0,
         }
     }
 
@@ -218,6 +251,191 @@ impl ProtectionState {
         }
         entry.decoy_log = Some(now);
         true
+    }
+
+    /// Record an active decoy engagement signal for `ip` inside its existing
+    /// tracked-source entry (zero extra maps). Refreshing an active engagement
+    /// extends `engaged_until` without refilling the Gravity token bucket, so
+    /// alternating decoy and origin requests cannot synthesize extra origin
+    /// bursts.
+    pub(crate) fn record_decoy_engagement(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+        cors_immune: bool,
+    ) -> DecoyCouplingUpdate {
+        if !config.enabled
+            || !coupling.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return DecoyCouplingUpdate::default();
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return DecoyCouplingUpdate::default();
+        };
+        entry.last_seen = now;
+        let expires = now + coupling.engagement_ttl;
+        let mut update = DecoyCouplingUpdate::default();
+        let state = match entry.decoy_coupling.as_mut() {
+            Some(existing) if existing.engaged_until > now => {
+                existing.engaged_until = existing.engaged_until.max(expires);
+                existing
+            }
+            _ => {
+                update.newly_engaged = true;
+                entry.decoy_coupling.insert(DecoyCouplingEntry {
+                    engaged_until: expires,
+                    gravity_tokens: coupling.gravity.burst,
+                    gravity_last_refill: now,
+                    gravity_log_at: None,
+                    gravity_log_suppressed: 0,
+                    sequence_window_start: None,
+                    last_admin_lock_log: None,
+                })
+            }
+        };
+        if coupling.sequence.enabled
+            && config.behavior.enabled
+            && config.behavior.sequence.enabled
+            && state.sequence_window_start.is_none_or(|start| {
+                now.saturating_duration_since(start) >= config.behavior.sequence.short_window
+            })
+        {
+            state.sequence_window_start = Some(now);
+            update.record_sequence = true;
+        }
+        if coupling.lock_admin_access.enabled
+            && cors_immune
+            && state.last_admin_lock_log.is_none_or(|last| {
+                now.saturating_duration_since(last) >= DECOY_ADMIN_LOCK_LOG_INTERVAL
+            })
+        {
+            state.last_admin_lock_log = Some(now);
+            update.log_admin_lock = true;
+        }
+        update
+    }
+
+    /// Check the origin-only Asymmetric Gravity token bucket for an engaged
+    /// source. Decoy-owned routes never call this check, and rejections never
+    /// increment hard rate-limit ban violations.
+    pub(crate) fn check_decoy_gravity(
+        &self,
+        ip: IpAddr,
+        method: &Method,
+        path: &str,
+        upgrade: bool,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+    ) -> GravityDecision {
+        if !config.enabled
+            || !coupling.enabled
+            || !coupling.gravity.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return GravityDecision::Allow;
+        }
+        if coupling.gravity.exempt_static
+            && !upgrade
+            && matches!(*method, Method::GET | Method::HEAD)
+            && all_path_forms_static(path)
+        {
+            return GravityDecision::Allow;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return GravityDecision::Allow;
+        };
+        let Some(state) = entry.decoy_coupling.as_mut() else {
+            return GravityDecision::Allow;
+        };
+        if state.engaged_until <= now {
+            entry.decoy_coupling = None;
+            return GravityDecision::Allow;
+        }
+        let elapsed = now
+            .saturating_duration_since(state.gravity_last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            state.gravity_tokens = (state.gravity_tokens
+                + elapsed * coupling.gravity.requests_per_second)
+                .min(coupling.gravity.burst);
+            state.gravity_last_refill = now;
+        } else {
+            state.gravity_tokens = state.gravity_tokens.min(coupling.gravity.burst);
+        }
+        if state.gravity_tokens >= 1.0 {
+            state.gravity_tokens -= 1.0;
+            return GravityDecision::Allow;
+        }
+        let deficit = (1.0 - state.gravity_tokens).max(0.001);
+        let retry_after =
+            Duration::try_from_secs_f64(deficit / coupling.gravity.requests_per_second)
+                .unwrap_or(Duration::from_secs(1))
+                .max(Duration::from_millis(1));
+        let log = if state
+            .gravity_log_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= THROTTLE_LOG_INTERVAL)
+        {
+            let suppressed = std::mem::take(&mut state.gravity_log_suppressed);
+            state.gravity_log_at = Some(now);
+            Some(ThrottleReport { suppressed })
+        } else {
+            state.gravity_log_suppressed = state.gravity_log_suppressed.saturating_add(1);
+            None
+        };
+        if config.mode.is_blocking() {
+            GravityDecision::Throttled { retry_after, log }
+        } else {
+            GravityDecision::Detected { retry_after, log }
+        }
+    }
+
+    /// Record a deduplicated `SequenceKind::DecoyEngagement` dimension using a
+    /// fixed synthetic path and configurable weight so decoy activity alone
+    /// cannot inflate `score_long` or add `SEQUENCE_VARIANT_WEIGHT`.
+    pub(crate) fn observe_decoy_sequence(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        weight: f64,
+    ) -> SequenceOutcome {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.sequence.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return SequenceOutcome::default();
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return SequenceOutcome::default();
+        };
+        if entry.banned_until.is_some_and(|until| until > now) {
+            return SequenceOutcome::default();
+        }
+        entry.sequence.ban_recorded = false;
+        let flag = apply_sequence_weighted(
+            entry,
+            config,
+            now,
+            SequenceKind::DecoyEngagement,
+            DECOY_SEQUENCE_PATH,
+            None,
+            weight,
+        );
+        SequenceOutcome {
+            recorded: true,
+            flag,
+        }
     }
 
     pub fn new() -> Self {
@@ -867,14 +1085,14 @@ impl ProtectionState {
                     entry.connections == 0 && !entry.banned_until.is_some_and(|until| until > now)
                 })
                 .take(EVICT_SCAN_LIMIT)
-                .min_by_key(|(_, entry)| (entry_security_rank(entry), entry.last_seen))
+                .min_by_key(|(_, entry)| (entry_security_rank(entry, now), entry.last_seen))
             else {
                 continue;
             };
             if oldest.is_none_or(|(rank, seen, _, _)| {
-                (entry_security_rank(entry), entry.last_seen) < (rank, seen)
+                (entry_security_rank(entry, now), entry.last_seen) < (rank, seen)
             }) {
-                oldest = Some((entry_security_rank(entry), entry.last_seen, index, key));
+                oldest = Some((entry_security_rank(entry, now), entry.last_seen, index, key));
             }
         }
         let Some((_, _, index, candidate)) = oldest else {
@@ -1200,6 +1418,7 @@ impl RuleBucket {
 struct Entry {
     decoy_quota: Option<crate::decoy::Bucket>,
     decoy_log: Option<Instant>,
+    decoy_coupling: Option<DecoyCouplingEntry>,
     tokens: f64,
     last_refill: Instant,
     violations: u32,
@@ -1213,11 +1432,22 @@ struct Entry {
     throttle: ThrottleLog,
 }
 
+struct DecoyCouplingEntry {
+    engaged_until: Instant,
+    gravity_tokens: f64,
+    gravity_last_refill: Instant,
+    gravity_log_at: Option<Instant>,
+    gravity_log_suppressed: u32,
+    sequence_window_start: Option<Instant>,
+    last_admin_lock_log: Option<Instant>,
+}
+
 impl Entry {
     fn new(now: Instant, burst: f64) -> Self {
         Self {
             decoy_quota: None,
             decoy_log: None,
+            decoy_coupling: None,
             tokens: burst,
             last_refill: now,
             violations: 0,
@@ -1376,6 +1606,17 @@ impl SequenceEntry {
     }
 
     fn record(&mut self, kind: SequenceKind, canonical: &str, raw: &str, category: Option<&str>) {
+        self.record_weighted(kind, canonical, raw, category, kind.weight());
+    }
+
+    fn record_weighted(
+        &mut self,
+        kind: SequenceKind,
+        canonical: &str,
+        raw: &str,
+        category: Option<&str>,
+        base_weight: f64,
+    ) {
         if self.events == 0 {
             self.windows = 1;
         }
@@ -1384,7 +1625,7 @@ impl SequenceEntry {
 
         let canonical_hash = mix64(fnv1a64(canonical));
         let raw_hash = mix64(fnv1a64(raw));
-        let mut weight = kind.weight();
+        let mut weight = base_weight;
         if contains_bloom(&self.canonical, canonical_hash) && !contains_bloom(&self.raw, raw_hash) {
             weight += SEQUENCE_VARIANT_WEIGHT;
         }
@@ -1418,11 +1659,25 @@ fn apply_sequence(
     path: &str,
     category: Option<&str>,
 ) -> Option<SequenceFlag> {
+    apply_sequence_weighted(entry, config, now, kind, path, category, kind.weight())
+}
+
+fn apply_sequence_weighted(
+    entry: &mut Entry,
+    config: &Protection,
+    now: Instant,
+    kind: SequenceKind,
+    path: &str,
+    category: Option<&str>,
+    weight: f64,
+) -> Option<SequenceFlag> {
     let sequence = &config.behavior.sequence;
     entry.sequence.roll(now, sequence);
     let normalized = normalize_path(path);
     let canonical = normalized.as_deref().unwrap_or(path);
-    entry.sequence.record(kind, canonical, path, category);
+    entry
+        .sequence
+        .record_weighted(kind, canonical, path, category, weight);
 
     if entry.sequence.flagged || !entry.sequence.triggered(sequence) {
         return None;
@@ -1619,6 +1874,31 @@ fn is_static_asset(path: &str) -> bool {
     EXTENSIONS.contains(&extension.as_str())
 }
 
+/// Fail-closed static-asset check for Asymmetric Gravity: exempt a `GET`/`HEAD`
+/// path only when every decoded, normalized, and matrix-stripped form is a
+/// static asset and contains no parent-segment traversal (`..`).
+fn all_path_forms_static(path: &str) -> bool {
+    let forms = crate::request_view::path_forms(path);
+    !forms.is_empty()
+        && forms.iter().all(|form| {
+            if form.contains("..") || !is_static_asset(form) {
+                return false;
+            }
+            if form.contains(';') {
+                let stripped = without_matrix_params(form);
+                if !is_static_asset(&stripped) {
+                    return false;
+                }
+                if let Some(normalized) = normalize_path(&stripped)
+                    && !is_static_asset(&normalized)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1677,6 +1957,10 @@ fn evict_stale(entries: &mut HashMap<IpAddr, Entry>, now: Instant) {
     entries.retain(|_, entry| {
         entry.connections > 0
             || entry.banned_until.is_some_and(|until| until > now)
+            || entry
+                .decoy_coupling
+                .as_ref()
+                .is_some_and(|state| state.engaged_until > now)
             || now.saturating_duration_since(entry.last_seen) < STALE_AFTER
     });
 }
@@ -1691,7 +1975,7 @@ fn evict_oldest(entries: &mut HashMap<IpAddr, Entry>, now: Instant) -> bool {
             entry.connections == 0 && !entry.banned_until.is_some_and(|until| until > now)
         })
         .take(EVICT_SCAN_LIMIT)
-        .min_by_key(|(_, entry)| (entry_security_rank(entry), entry.last_seen))
+        .min_by_key(|(_, entry)| (entry_security_rank(entry, now), entry.last_seen))
         .map(|(key, _)| *key);
     candidate.is_some_and(|key| entries.remove(&key).is_some())
 }
@@ -1700,12 +1984,16 @@ fn evict_oldest(entries: &mut HashMap<IpAddr, Entry>, now: Instant) -> bool {
 /// proxy can create many tracked client entries; losing a ban count or an
 /// active behavioral window to table pressure would reset an attacker's
 /// escalation.
-fn entry_security_rank(entry: &Entry) -> u8 {
+fn entry_security_rank(entry: &Entry, now: Instant) -> u8 {
     if entry.ban_count > 0
         || entry.behavior.flags != 0
         || entry.behavior.auth_failures > 0
         || entry.behavior.global_auth_failures > 0
         || entry.violations > 0
+        || entry
+            .decoy_coupling
+            .as_ref()
+            .is_some_and(|state| state.engaged_until > now)
     {
         1
     } else {
@@ -3069,5 +3357,220 @@ mod tests {
         assert!(auth_path_matches(&paths, "/login;jsessionid=ABC"));
         assert!(auth_path_matches(&paths, "/login%3bjsessionid=ABC"));
         assert!(!auth_path_matches(&paths, "/login/extra"));
+    }
+
+    fn coupling_config() -> crate::decoy::config::Coupling {
+        crate::decoy::config::Coupling {
+            enabled: true,
+            engagement_ttl: Duration::from_secs(900),
+            gravity: crate::decoy::config::Gravity {
+                enabled: true,
+                requests_per_second: 2.0,
+                burst: 2.0,
+                exempt_static: true,
+            },
+            sequence: crate::decoy::config::CouplingSequence {
+                enabled: true,
+                weight: 4.0,
+            },
+            lock_admin_access: crate::decoy::config::AdminLockdown {
+                enabled: true,
+                scope: crate::decoy::config::AdminLockScope::Source,
+                ttl: Duration::from_secs(1800),
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decoy_gravity_throttles_dynamic_origin_exempts_static_and_never_bans() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.ban.violations = 2;
+        let coupling = coupling_config();
+        let state = ProtectionState::new();
+        let source = ip("203.0.113.10");
+
+        // Admission seeds the tracked entry; unengaged sources bypass Gravity.
+        assert_eq!(state.check_request(source, &cfg), Decision::Allow);
+        assert_eq!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Allow
+        );
+
+        // Engage the source; initial burst = 2.0.
+        let update = state.record_decoy_engagement(source, &cfg, &coupling, true);
+        assert!(update.newly_engaged);
+        assert!(update.log_admin_lock);
+
+        // Consume burst = 2 on dynamic origin requests.
+        assert_eq!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Allow
+        );
+        assert_eq!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Allow
+        );
+
+        // Third dynamic request is throttled with 429, while static GET/HEAD assets stay exempt.
+        assert!(matches!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Throttled { .. }
+        ));
+        for static_path in [
+            "/static/app.css",
+            "/assets/bundle.js",
+            "/images/logo.png",
+            "/favicon.ico",
+        ] {
+            assert_eq!(
+                state.check_decoy_gravity(
+                    source,
+                    &Method::GET,
+                    static_path,
+                    false,
+                    &cfg,
+                    &coupling
+                ),
+                GravityDecision::Allow,
+                "static GET should stay exempt: {static_path}"
+            );
+        }
+
+        // Bypass attempts must NOT be exempted from Gravity.
+        for (method, path, upgrade) in [
+            (Method::POST, "/static/app.js", false),
+            (Method::GET, "/static/app.js", true),
+            (Method::GET, "/api/admin/../static/a.css", false),
+            (Method::GET, "/api/admin%2f..%2fstatic%2fa.css", false),
+            (Method::GET, "/admin;x=.css", false),
+        ] {
+            assert!(
+                matches!(
+                    state.check_decoy_gravity(source, &method, path, upgrade, &cfg, &coupling),
+                    GravityDecision::Throttled { .. }
+                ),
+                "bypass attempt must stay throttled: {method} {path} upgrade={upgrade}"
+            );
+        }
+
+        // Refreshing decoy engagement while active MUST NOT refill gravity_tokens.
+        let refresh = state.record_decoy_engagement(source, &cfg, &coupling, true);
+        assert!(!refresh.newly_engaged);
+        assert!(matches!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Throttled { .. }
+        ));
+
+        // Repeated Gravity rejections MUST NOT trigger a hard IP ban.
+        for _ in 0..10 {
+            assert!(matches!(
+                state.check_decoy_gravity(
+                    source,
+                    &Method::GET,
+                    "/api/posts",
+                    false,
+                    &cfg,
+                    &coupling
+                ),
+                GravityDecision::Throttled { .. }
+            ));
+        }
+        assert!(state.check_banned(source, &cfg).is_none());
+
+        // Detection mode reports Detected instead of Throttled.
+        let mut detect = cfg.clone();
+        detect.mode = crate::config::EnforcementMode::Detection;
+        assert!(matches!(
+            state.check_decoy_gravity(
+                source,
+                &Method::GET,
+                "/api/posts",
+                false,
+                &detect,
+                &coupling
+            ),
+            GravityDecision::Detected { .. }
+        ));
+
+        // Engagement expires cleanly after engagement_ttl.
+        tokio::time::advance(Duration::from_secs(901)).await;
+        assert_eq!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
+            GravityDecision::Allow
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decoy_sequence_is_deduplicated_per_window_nat_safe_and_couples_with_attacks() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.sequence = SequenceConfig {
+            enabled: true,
+            action: BehaviorAction::Block,
+            short_window: Duration::from_secs(600),
+            long_window: Duration::from_secs(86400),
+            half_life: Duration::from_secs(21600),
+            threshold: 12.0,
+            min_windows: 2,
+            min_dimensions: 2,
+            ban: Duration::from_secs(300),
+        };
+        let coupling = coupling_config();
+        let state = ProtectionState::new();
+        let source = ip("203.0.113.20");
+        assert_eq!(state.check_request(source, &cfg), Decision::Allow);
+
+        // Window 1: 50 decoy interactions record at most ONE DecoyEngagement event.
+        let first = state.record_decoy_engagement(source, &cfg, &coupling, true);
+        assert!(first.record_sequence);
+        let outcome = state.observe_decoy_sequence(source, &cfg, coupling.sequence.weight);
+        assert!(outcome.recorded);
+        assert!(outcome.flag.is_none());
+        for _ in 0..49 {
+            let next = state.record_decoy_engagement(source, &cfg, &coupling, true);
+            assert!(!next.record_sequence);
+        }
+
+        // Advance into window 2 (> 10m): decoy-only activity STILL cannot cross min_dimensions: 2.
+        tokio::time::advance(Duration::from_secs(601)).await;
+        let second = state.record_decoy_engagement(source, &cfg, &coupling, true);
+        assert!(second.record_sequence);
+        let outcome = state.observe_decoy_sequence(source, &cfg, coupling.sequence.weight);
+        assert!(outcome.recorded);
+        assert!(
+            outcome.flag.is_none(),
+            "decoy-only traffic must never ban under min_dimensions=2"
+        );
+        assert!(state.check_banned(source, &cfg).is_none());
+
+        // Shared-NAT safety: a benign neighbor hitting 2 stray 404s stays below threshold=12
+        // (score ~= 4.0 * decay + 4.0 + 2.0 ~= 9.9 < 12.0).
+        for path in ["/missing-1", "/missing-2"] {
+            let out = state.observe_response(source, path, StatusCode::NOT_FOUND, &cfg);
+            assert!(out.sequence.is_none());
+        }
+        assert!(state.check_banned(source, &cfg).is_none());
+
+        // Real attack pivot: WAF RuleBlock (+3.0 -> ~12.9 >= 12.0) crosses threshold and bans.
+        let r1 = state.observe_sequence(
+            source,
+            &cfg,
+            SequenceKind::RuleBlock,
+            "/search",
+            Some("sqli"),
+        );
+        let flag = r1
+            .flag
+            .expect("decoy + real attack across windows triggers sequence");
+        assert!(flag.ban.is_some());
+        assert_ne!(flag.kinds & SequenceKind::DecoyEngagement.bit(), 0);
+        assert!(matches!(
+            state.check_banned(source, &cfg),
+            Some(Decision::Banned { .. })
+        ));
     }
 }

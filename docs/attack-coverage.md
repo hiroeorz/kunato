@@ -306,35 +306,55 @@ are integration-tested rather than claimed as request-corpus coverage.
 
 ## Experimental decoy evidence
 
-Experimental `decoys` adds local lures and bounded recognition of returned fictional
-HTTP API credentials. It does not change the bundled class counts or verdicts:
-ordinary occurrences are passive unless the owner sets `on_occurrence: BLOCK`,
-`on_reuse: BLOCK` affects only the owned fake API, and it creates no source ban
-or behavioral score. It cannot observe AWS, database, or external Git
-credential use outside Kunato's request path.
+Experimental `decoys` adds local lures, bounded recognition of returned
+fictional HTTP API credentials, stateless Phantom Vulnerability Mirage Oracles
+(`jwt`, `sqli`, `ssti`, `idor`), and opt-in Asymmetric Defense Coupling
+(`decoys.coupling`). It does not change the bundled class counts or verdicts:
+ordinary occurrences remain passive unless the owner sets `on_occurrence: BLOCK`,
+`on_reuse: MIRAGE` (or `LOG`/`BLOCK`) affects only the owned fake API, and
+passive occurrences never trigger bans, throttling, or admin lockdowns. When
+`decoys.coupling.enabled` is true, confirmed active decoy engagement (beacon,
+restore-trail `hop >= 2`, qualified sink/export credential reuse, or Phantom
+Mirage probes) applies origin-only soft Gravity throttling (`429`, without hard
+ban escalation), records one deduplicated `SequenceKind::DecoyEngagement`
+continuity dimension per `sequence.short_window` (requiring a second genuine
+attack signal under default `min_dimensions: 2`), and optionally arms a bounded
+auto-expiring `admin_access` lockdown on CORS-immune credential/Phantom probes.
+It cannot observe AWS, database, or external Git credential use outside
+Kunato's request path.
 
 The shipped and generated configurations enable shape families, ghost
-replacement of 404s, discovery documents, the fake API ladder, and
-`on_reuse: BLOCK`; set the site's public origin before use. `default_site` also
-answers a direct IP or an unknown Host with that site's lures, while
-`allowed_hosts` remains authoritative. Omitting `decoys` still disables it, so
-existing configurations do not acquire new routes. Confident families own
-sensitive path shapes before rule evaluation, so a request that would have been
-hidden by the `sensitive-files` rules now receives a local lure instead; the
-rule match is no longer recorded for that request. These defaults do not
-broaden the evidence into a general attack coverage verdict.
+replacement of 404s, discovery documents, the fake API ladder, the restore
+trail, `on_reuse: MIRAGE`, `camouflage.mode: origin`, `phantom.enabled: true`,
+and `coupling.enabled: true` (`gravity` + `sequence` active; `lock_admin_access`
+opt-in alongside `admin_access`); set the site's public origin before use.
+`default_site` also answers a direct IP or an unknown Host with that site's
+lures, while `allowed_hosts` remains authoritative. Omitting `decoys` (or
+omitting `phantom` / `coupling` inside `decoys`) keeps those subsystems
+disabled, so existing configurations do not acquire new routes or enforcement.
+Confident families own sensitive path shapes before rule evaluation, so a
+request that would have been hidden by the `sensitive-files` rules now receives
+a local lure instead; the rule match is no longer recorded for that request.
+These defaults do not broaden the evidence into a general attack coverage
+verdict.
 
 `tests/proxy/decoys.rs` exercises cross-source correlation, HTTP/1.1/2/3,
 normal-traffic preservation, route ownership, response-header finalization,
 quotas, incomplete observation, reload, family routes, ghost 404 replacement,
 discovery documents, the ladder, the POST webhook, native JWTs, the cookie-free
-dotenv lure with its standing JWT, `default_site`, and occurrence enforcement.
-`lab/decoy_probe.py` with `lab/cases/decoys.json` compares disabled/LOG/BLOCK
-and asserts per-case origin receipts, joins issuance/reuse by hashed token ID,
-and checks that raw and percent-encoded tokens do not appear in WAF logs. This
-is experimental mitigation/observation evidence, not proof of same-person
-attribution or effectiveness against adaptive AI agents. See
-[design and limits](decoy-design.md).
+dotenv lure with its standing JWT, `default_site`, occurrence enforcement,
+Phantom Mirage Oracles, and Asymmetric Defense Coupling (origin-only Gravity,
+deduplicated `sequence`, isolated `admin_access` lockdown precedence, NAT
+safety, and `mode: detection`). `lab/decoy_probe.py` with
+`lab/cases/decoys.json` compares disabled/LOG/BLOCK/MIRAGE and asserts per-case
+origin receipts, joins issuance/reuse by hashed token ID, and checks that raw
+and percent-encoded tokens do not appear in WAF logs. This is experimental
+mitigation/observation evidence, not proof of same-person attribution or
+guaranteed effectiveness against every adaptive AI agent. See
+[design and limits](decoy-design.md),
+[Phase 1 stealth](decoy-phase1-stealth.md),
+[Phase 2 Phantom Oracles](decoy-phase2-phantom.md), and
+[Phase 3 Asymmetric Defense Coupling](decoy-phase3-coupling.md).
 
 ## 11. Bot and Automation
 

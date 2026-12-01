@@ -2558,3 +2558,756 @@ async fn decoy_phantom_oracles_match_across_http3_and_respect_allowlist() {
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
+
+fn extract_beacon_path(body: &str) -> String {
+    let start = body
+        .find("/uploads/tmp/")
+        .expect("beacon path in dotenv lure");
+    let rest = &body[start..];
+    let end = rest
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\''))
+        .unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+fn trail_links_under(body: &str, marker: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find(marker) {
+        let tail = &rest[start..];
+        let after = &tail[marker.len()..];
+        let end = after
+            .find(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '/' && character != '_'
+            })
+            .unwrap_or(after.len());
+        let url = tail[..marker.len() + end].to_owned();
+        if !links.contains(&url) {
+            links.push(url);
+        }
+        rest = &after[end..];
+    }
+    links
+}
+
+async fn admin_request(addr: SocketAddr, method: Method, path: &str) -> (StatusCode, String) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender
+        .send_request(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", format!("127.0.0.1:{}", addr.port()))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn decoy_coupling_gravity_throttles_origin_keeps_decoys_and_static_fast_and_excludes_passive()
+{
+    let (upstream, count) = scatter_receipts().await;
+    let config = format!(
+        "{}client_ip: {{ trusted_proxies: [127.0.0.1] }}\n",
+        scatter_config(upstream).replace(
+            "  on_reuse: LOG\n",
+            "  on_reuse: MIRAGE\n  trail: { enabled: true, landing: 6 }\n  phantom: { enabled: true }\n  coupling:\n    enabled: true\n    engagement_ttl: 15m\n    gravity: { enabled: true, requests_per_second: 0.5, burst: 2, exempt_static: true }\n    sequence: { enabled: false }\n    lock_admin_access: { enabled: false }\n",
+        )
+    );
+    let running = start_kunato(&config).await;
+
+    let passive_ip = &[("x-forwarded-for", "203.0.113.41")];
+    // 1. Fetch /.env, /robots.txt, docs, POST webhook, passive occurrence, and trail entry/hop 1:
+    // NONE of these may arm coupling.
+    let (status, env_body, _) = request(running.addr, Method::GET, "/.env", passive_ip, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let beacon_path = extract_beacon_path(&env_body);
+
+    let (status, _, _) = request(running.addr, Method::GET, "/robots.txt", passive_ip, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/docs",
+        passive_ip,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/_decoy/api/v1/storage/hook",
+        passive_ip,
+        b"{\"ok\":true}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Passive token occurrences (query + cookie + body) on real origin must stay passive.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("/public?q={token}"),
+        passive_ip,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/public",
+        &[
+            ("x-forwarded-for", "203.0.113.41"),
+            ("cookie", &format!("ref={token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Trail entry (hop 0) and first hop (hop 1) do NOT yet qualify.
+    let trail_marker = "https://blog.example.test/_decoy/api/v1/storage/restore/";
+    let (status, entry_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/restore",
+        passive_ip,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hop1_url = trail_links_under(&entry_body, trail_marker)[0].clone();
+    let hop1_path = hop1_url.strip_prefix("https://blog.example.test").unwrap();
+    let (status, hop1_body, _) =
+        request(running.addr, Method::GET, hop1_path, passive_ip, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        running.metrics.decoys.coupling[0].load(Ordering::Relaxed),
+        0
+    );
+    // Passive IP can send 6 consecutive dynamic origin requests without hitting Gravity (burst=2).
+    for _ in 0..6 {
+        let (status, _, _) =
+            request(running.addr, Method::GET, "/api/v1/posts", passive_ip, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(
+        running.metrics.decoys.coupling[1].load(Ordering::Relaxed),
+        0
+    );
+
+    // 2. Trail hop 2 DOES qualify as active engagement (Tier 1).
+    let hop2_url = trail_links_under(&hop1_body, trail_marker)[0].clone();
+    let hop2_path = hop2_url.strip_prefix("https://blog.example.test").unwrap();
+    let (status, _, _) = request(running.addr, Method::GET, hop2_path, passive_ip, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        running.metrics.decoys.coupling[0].load(Ordering::Relaxed),
+        1
+    );
+
+    // 3. Beacon fetch on a separate IP arms Gravity (burst = 2).
+    let attacker_ip = &[("x-forwarded-for", "203.0.113.42")];
+    let (status, _, _) = request(running.addr, Method::GET, &beacon_path, attacker_ip, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        running.metrics.decoys.coupling[0].load(Ordering::Relaxed),
+        2
+    );
+
+    // First 2 dynamic origin requests pass (consuming burst = 2).
+    for _ in 0..2 {
+        let (status, _, _) =
+            request(running.addr, Method::GET, "/api/v1/posts", attacker_ip, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let upstream_before = count.load(Ordering::Relaxed);
+
+    // Third dynamic origin request hits indistinguishable 429 + Retry-After before upstream.
+    let (status, _, headers) =
+        request(running.addr, Method::GET, "/api/v1/posts", attacker_ip, &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    assert_eq!(count.load(Ordering::Relaxed), upstream_before);
+
+    // Decoy-owned routes stay fast (200) even while origin Gravity bucket is empty!
+    for decoy_path in ["/.env", &beacon_path, "/_decoy/api/v1/storage/restore"] {
+        let (status, _, _) = request(running.addr, Method::GET, decoy_path, attacker_ip, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "decoy route must bypass Gravity: {decoy_path}"
+        );
+    }
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", "203.0.113.42"),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Re-triggering decoys above MUST NOT have refilled the Gravity bucket.
+    let (status, _, _) =
+        request(running.addr, Method::GET, "/api/v1/posts", attacker_ip, &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Shared-NAT benign static assets stay 200 (exempt_static: true).
+    for static_path in ["/static/app.css", "/favicon.ico", "/images/hero.png"] {
+        let (status, _, _) =
+            request(running.addr, Method::GET, static_path, attacker_ip, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "static asset should stay exempt: {static_path}"
+        );
+    }
+
+    // Static bypasses (POST, traversal, matrix param, WebSocket upgrade) hit 429.
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/static/app.js",
+        attacker_ip,
+        b"x=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/admin/../static/a.css",
+        attacker_ip,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _, _) =
+        request(running.addr, Method::GET, "/admin;x=.css", attacker_ip, &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/static/app.js",
+        &[
+            ("x-forwarded-for", "203.0.113.42"),
+            ("upgrade", "websocket"),
+            ("connection", "upgrade"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Repeated Gravity 429s never cause a hard IP ban.
+    assert_eq!(running.metrics.banned.load(Ordering::Relaxed), 0);
+    assert!(running.metrics.decoys.coupling[1].load(Ordering::Relaxed) >= 6);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_coupling_sequence_and_admin_lockdown_respect_cors_tier_owner_precedence_and_reload()
+{
+    let (upstream, count) = receipts().await;
+    let base_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+admin: {{ enabled: true, listen: 127.0.0.1:0 }}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+admin_access:
+  enabled: true
+  default: open
+protection:
+  enabled: true
+  allowlist: [198.51.100.250]
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    sequence:
+      enabled: true
+      action: BLOCK
+      threshold: 6.5
+      min_dimensions: 2
+      min_windows: 1
+      ban: 60s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  ladder: true
+  phantom: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: true, weight: 4 }}
+    lock_admin_access: {{ enabled: true, scope: source, ttl: 30m }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+"
+    );
+    let running = start_kunato_with_admin(&base_yaml).await;
+
+    let attacker = "203.0.113.55";
+    let bystander = "203.0.113.56";
+    let owner = "203.0.113.57";
+    let allowlisted = "198.51.100.250";
+
+    // Extract token and beacon path.
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let beacon_path = extract_beacon_path(&env_body);
+
+    // Tier-1 Beacon engages + scores sequence (weight 4), but MUST NOT arm admin lockdown.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        &beacon_path,
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Tier-1 beacon must not lock admin_access"
+    );
+
+    // Tier-2 CORS-immune CredentialReuse arms source-scoped admin lockdown.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", attacker),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bystander IP still accesses /wp-admin (scope: source).
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", bystander)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Admin status lists the source decoy lock cleanly.
+    let (status, admin_status) =
+        admin_request(running.admin_addr, Method::GET, "/admin-access").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        admin_status.contains(&format!("decoy_lock: scope=source client={attacker} ")),
+        "admin status missing source decoy_lock: {admin_status}"
+    );
+
+    // Attacker pivoting to /wp-admin gets 404 before upstream AND completes sequence (4 + 3 = 7 -> ban!).
+    let upstream_before = count.load(Ordering::Relaxed);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), upstream_before);
+
+    // Next request from attacker is banned by Sequence (DecoyEngagement + AdminGate).
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/public",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Now test scope: global with owner --client open + allowlist + manual open + reload recovery.
+    let global_yaml = base_yaml.replace("scope: source", "scope: global");
+    let next = config::parse(&global_yaml).unwrap();
+    config::watcher::apply(
+        std::path::Path::new("global-lock.yaml"),
+        next,
+        &running.config,
+        &Metrics::new(),
+        false,
+    )
+    .unwrap();
+
+    // Owner opens their own IP explicitly BEFORE global Tripwire fires.
+    let (status, _) = admin_request(
+        running.admin_addr,
+        Method::PUT,
+        &format!("/admin-access/open?client={owner}&ttl=10m"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Another attacker triggers Phantom JWT probe -> arms global decoy lock!
+    let stage1_jwt = unsigned_jwt(serde_json::json!({"sub": "internal-api"}));
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", "203.0.113.58"),
+            ("authorization", &format!("Bearer {stage1_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Bystander is now locked out of /wp-admin by the global Tripwire.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", bystander)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Owner (--client open) AND allowlisted IP remain 200 on /wp-admin!
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", owner)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", allowlisted)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, admin_status) =
+        admin_request(running.admin_addr, Method::GET, "/admin-access").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admin_status.contains("decoy_lock: scope=global "));
+
+    // Hot-reloading lock_admin_access.enabled: false immediately reopens /wp-admin without restart.
+    let unlocked_yaml = global_yaml.replace(
+        "lock_admin_access: { enabled: true",
+        "lock_admin_access: { enabled: false",
+    );
+    let next = config::parse(&unlocked_yaml).unwrap();
+    config::watcher::apply(
+        std::path::Path::new("unlock.yaml"),
+        next,
+        &running.config,
+        &Metrics::new(),
+        false,
+    )
+    .unwrap();
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", bystander)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Re-enable global lock and verify broad manual `PUT /admin-access/open` clears it.
+    let next = config::parse(&global_yaml).unwrap();
+    config::watcher::apply(
+        std::path::Path::new("relock.yaml"),
+        next,
+        &running.config,
+        &Metrics::new(),
+        false,
+    )
+    .unwrap();
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", bystander)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = admin_request(running.admin_addr, Method::PUT, "/admin-access/open").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin",
+        &[("x-forwarded-for", bystander)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_coupling_mode_detection_records_without_enforcing() {
+    let (upstream, _) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: detection
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+admin_access: {{ enabled: true, default: open }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    sequence:
+      enabled: true
+      action: BLOCK
+      threshold: 4
+      min_dimensions: 1
+      min_windows: 1
+      ban: 60s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  ladder: true
+  phantom: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: true, requests_per_second: 0.5, burst: 1, exempt_static: true }}
+    sequence: {{ enabled: true, weight: 4 }}
+    lock_admin_access: {{ enabled: true, scope: global, ttl: 30m }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker = &[("x-forwarded-for", "203.0.113.70")];
+
+    let (_, env_body, _) = request(running.addr, Method::GET, "/.env", attacker, &[]).await;
+    let token = extract_token(&env_body);
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", "203.0.113.70"),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // In detection mode: Gravity does NOT return 429, Sequence does NOT ban,
+    // and lock_admin_access does NOT deny /wp-admin.
+    for _ in 0..4 {
+        let (status, _, _) =
+            request(running.addr, Method::GET, "/api/v1/posts", attacker, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _, _) = request(running.addr, Method::GET, "/wp-admin", attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        running.metrics.decoys.coupling[0].load(Ordering::Relaxed),
+        1
+    ); // engaged
+    assert_eq!(
+        running.metrics.decoys.coupling[1].load(Ordering::Relaxed),
+        0
+    ); // gravity-throttled
+    assert!(running.metrics.decoys.coupling[2].load(Ordering::Relaxed) >= 3); // gravity-detected
+    assert_eq!(
+        running.metrics.decoys.coupling[3].load(Ordering::Relaxed),
+        1
+    ); // sequence-scored
+    assert_eq!(
+        running.metrics.decoys.coupling[4].load(Ordering::Relaxed),
+        0
+    ); // admin-locked
+    assert_eq!(
+        running.metrics.decoys.coupling[5].load(Ordering::Relaxed),
+        1
+    ); // admin-detected
+    assert_eq!(running.metrics.banned.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_coupling_gravity_applies_on_http3_and_respects_allowlist() {
+    let (upstream, count) = scatter_receipts().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let config = format!(
+        "{}client_ip: {{ trusted_proxies: [127.0.0.1] }}\ntls:\n  cert_file: {}\n  key_file: {}\nhttp3: {{ enabled: true }}\n",
+        scatter_config(upstream)
+            .replace(
+                "  on_reuse: LOG\n",
+                "  on_reuse: MIRAGE\n  phantom: { enabled: true }\n  coupling:\n    enabled: true\n    gravity: { enabled: true, requests_per_second: 0.5, burst: 1, exempt_static: true }\n    sequence: { enabled: false }\n    lock_admin_access: { enabled: false }\n",
+            )
+            .replace(
+                "protection:\n",
+                "protection:\n  allowlist: [198.51.100.250]\n",
+            ),
+        cert_path.display(),
+        key_path.display()
+    );
+    let running = start_kunato(&config).await;
+
+    let stage1_jwt = unsigned_jwt(serde_json::json!({"sub": "internal-api"}));
+    // Engage over HTTP/3 via Phantom JWT probe.
+    let (status, _, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .uri(format!("https://{HOST}{SINK}"))
+            .header("x-forwarded-for", "203.0.113.88")
+            .header("authorization", format!("Bearer {stage1_jwt}"))
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Burst = 1 passes on real origin over HTTP/3; second hits 429 before upstream.
+    let (status, _, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .uri(format!("https://{HOST}/api/v1/posts"))
+            .header("x-forwarded-for", "203.0.113.88")
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upstream_after_first = count.load(Ordering::Relaxed);
+
+    let (status, _, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .uri(format!("https://{HOST}/api/v1/posts"))
+            .header("x-forwarded-for", "203.0.113.88")
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(count.load(Ordering::Relaxed), upstream_after_first);
+
+    // Decoy route over HTTP/3 stays unthrottled.
+    let (status, _, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .uri(format!("https://{HOST}/.env"))
+            .header("x-forwarded-for", "203.0.113.88")
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Allowlisted source is never throttled over HTTP/3.
+    for _ in 0..3 {
+        let (status, _, _) = send_h3_request(
+            running.addr,
+            certificate.clone(),
+            Request::builder()
+                .uri(format!("https://{HOST}/api/v1/posts"))
+                .header("x-forwarded-for", "198.51.100.250")
+                .body(())
+                .unwrap(),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    assert_eq!(
+        running.metrics.decoys.coupling[0].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        running.metrics.decoys.coupling[1].load(Ordering::Relaxed),
+        1
+    );
+    running.stop().await;
+}

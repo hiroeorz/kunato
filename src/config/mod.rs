@@ -2466,11 +2466,12 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} on_reuse={} camouflage={} phantom={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             self.decoys.on_reuse.as_str(),
             self.decoys.camouflage.mode.as_str(),
             self.decoys.phantom.summary(),
+            self.decoys.coupling.summary(),
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,
@@ -2499,6 +2500,42 @@ impl CompiledConfig {
                 "decoys: phantom query oracles on authenticated routes are masked while on_reuse is BLOCK"
                     .to_owned(),
             );
+        }
+        if self.decoys.coupling.enabled {
+            let coupling = &self.decoys.coupling;
+            if coupling.sequence.enabled
+                && (!self.protection.behavior.enabled || !self.protection.behavior.sequence.enabled)
+            {
+                warnings.push(
+                    "decoys: coupling.sequence is enabled but protection.behavior.sequence is disabled; decoy engagement will not score sequence"
+                        .to_owned(),
+                );
+            }
+            if coupling.lock_admin_access.enabled && !self.admin_access.enabled {
+                warnings.push(
+                    "decoys: coupling.lock_admin_access is enabled but admin_access is disabled; decoy engagement will not lock administrative routes"
+                        .to_owned(),
+                );
+            }
+            if coupling.lock_admin_access.enabled
+                && self.admin_access.enabled
+                && coupling.lock_admin_access.scope == crate::decoy::config::AdminLockScope::Global
+                && self.protection.allowlist.is_empty()
+                && !self.admin.enabled
+            {
+                warnings.push(
+                    "decoys: coupling.lock_admin_access uses scope=global without protection.allowlist or the admin listener; an active decoy event will temporarily lock all clients out of admin_access routes until ttl expires"
+                        .to_owned(),
+                );
+            }
+            if coupling.gravity.enabled
+                && coupling.gravity.requests_per_second >= self.protection.requests_per_second
+            {
+                warnings.push(
+                    "decoys: coupling.gravity.requests_per_second is not lower than protection.requests_per_second; baseline rate limiting takes precedence"
+                        .to_owned(),
+                );
+            }
         }
         for site in &self.decoys.sites {
             for path in

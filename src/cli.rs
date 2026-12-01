@@ -552,6 +552,21 @@ impl InitArgs {
                 "      style: html\n",
                 "  phantom:\n",
                 "    enabled: true\n",
+                "  coupling:\n",
+                "    enabled: true\n",
+                "    engagement_ttl: 15m\n",
+                "    gravity:\n",
+                "      enabled: true\n",
+                "      requests_per_second: 2\n",
+                "      burst: 4\n",
+                "      exempt_static: true\n",
+                "    sequence:\n",
+                "      enabled: true\n",
+                "      weight: 4\n",
+                "    lock_admin_access:\n",
+                "      enabled: false\n",
+                "      scope: source\n",
+                "      ttl: 30m\n",
                 "  default_site: blog\n",
                 "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
                 "  ghost:\n",
@@ -875,6 +890,11 @@ mod tests {
         assert!(compiled.decoys.trail.enabled);
         assert_eq!(compiled.decoys.trail.landing, 40);
         assert!(compiled.decoys.phantom.enabled);
+        assert!(compiled.decoys.coupling.enabled);
+        assert!(compiled.decoys.coupling.gravity.enabled);
+        assert!(compiled.decoys.coupling.sequence.enabled);
+        assert!(!compiled.decoys.coupling.lock_admin_access.enabled);
+        assert!(compiled.decoy_warnings().is_empty());
         assert_eq!(
             compiled
                 .decoys

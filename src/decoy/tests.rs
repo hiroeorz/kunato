@@ -142,7 +142,8 @@ async fn entropy_or_tracking_failure_returns_local_fallback_without_minting() {
         protection.clone(),
         budget.reserve(65536),
     )
-    .unwrap();
+    .unwrap()
+    .response;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     drop(head);
     protection.check_request(source.client_ip, &config.protection);
@@ -156,7 +157,8 @@ async fn entropy_or_tracking_failure_returns_local_fallback_without_minting() {
         protection,
         budget.reserve(65536),
     )
-    .unwrap();
+    .unwrap()
+    .response;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(metrics.decoys.issued.load(Ordering::Relaxed), 0);
     assert_eq!(metrics.decoys.errors.load(Ordering::Relaxed), 1);
@@ -389,6 +391,7 @@ fn scratch_exhaustion_is_visible_without_owning_ordinary_routes() {
             None
         )
         .unwrap()
+        .response
         .status(),
         StatusCode::NOT_FOUND
     );
@@ -653,7 +656,8 @@ async fn head_and_get_lures_match_etag_and_length_in_origin_camouflage() {
         protection.clone(),
         budget.reserve(65536),
     )
-    .unwrap();
+    .unwrap()
+    .response;
     assert_eq!(head_resp.status(), StatusCode::OK);
     assert_eq!(metrics.decoys.issued.load(Ordering::Relaxed), 0);
 
@@ -666,7 +670,8 @@ async fn head_and_get_lures_match_etag_and_length_in_origin_camouflage() {
         protection,
         budget.reserve(65536),
     )
-    .unwrap();
+    .unwrap()
+    .response;
     assert_eq!(get_resp.status(), StatusCode::OK);
     assert_eq!(metrics.decoys.issued.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -722,6 +727,110 @@ fn trail_configuration_is_default_off_bounded_and_collision_checked() {
         assert!(
             crate::config::parse(&invalid).is_err(),
             "accepted: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn coupling_configuration_defaults_off_validates_bounds_and_emits_warnings() {
+    let default_cfg = compiled();
+    assert!(!default_cfg.decoys.coupling.enabled);
+    assert_eq!(default_cfg.decoys.coupling.summary(), "off");
+    assert!(
+        default_cfg
+            .decoy_summary()
+            .unwrap()
+            .contains("coupling=off")
+    );
+
+    let enabled = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  coupling:\n    enabled: true\n    engagement_ttl: 10m\n    gravity: {{enabled: true, requests_per_second: 1.5, burst: 3, exempt_static: true}}\n    sequence: {{enabled: true, weight: 5}}\n    lock_admin_access: {{enabled: true, scope: global, ttl: 20m}}\n"
+    ))
+    .unwrap();
+    assert!(enabled.decoys.coupling.enabled);
+    assert_eq!(enabled.decoys.coupling.engagement_ttl.as_secs(), 600);
+    assert_eq!(enabled.decoys.coupling.gravity.requests_per_second, 1.5);
+    assert_eq!(enabled.decoys.coupling.gravity.burst, 3.0);
+    assert_eq!(enabled.decoys.coupling.sequence.weight, 5.0);
+    assert!(enabled.decoys.coupling.lock_admin_access.enabled);
+    assert_eq!(
+        enabled.decoys.coupling.lock_admin_access.scope,
+        config::AdminLockScope::Global
+    );
+    assert_eq!(
+        enabled.decoys.coupling.lock_admin_access.ttl.as_secs(),
+        1200
+    );
+    // Warning for disabled admin_access (protection.behavior.sequence defaults enabled).
+    let warnings = enabled.decoy_warnings().join("\n");
+    assert!(warnings.contains("admin_access is disabled"));
+
+    // Warning for disabled sequence when explicitly turned off.
+    let seq_warn = crate::config::parse(&format!(
+        "{BASE}protection: {{behavior: {{sequence: {{enabled: false}}}}}}\n{DECOYS}  coupling: {{enabled: true}}\n"
+    ))
+    .unwrap();
+    assert!(
+        seq_warn
+            .decoy_warnings()
+            .iter()
+            .any(|w| w.contains("protection.behavior.sequence is disabled"))
+    );
+
+    // Warning for global lock without allowlist or admin listener when admin_access IS enabled.
+    let global_warn = crate::config::parse(&format!(
+        "{BASE}admin: {{enabled: false}}\nadmin_access: {{enabled: true}}\n{DECOYS}  coupling:\n    enabled: true\n    sequence: {{enabled: false}}\n    lock_admin_access: {{enabled: true, scope: global}}\n"
+    ))
+    .unwrap();
+    assert!(
+        global_warn
+            .decoy_warnings()
+            .iter()
+            .any(|w| w.contains("scope=global without protection.allowlist"))
+    );
+
+    for invalid in [
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{enabled: false}}, sequence: {{enabled: false}}, lock_admin_access: {{enabled: false}}}}\n"
+        ),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, engagement_ttl: 59s}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, engagement_ttl: 25h}}\n"),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{requests_per_second: 0.05}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{requests_per_second: 101}}}}\n"
+        ),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{burst: 0.5}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 0.1}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 13}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, lock_admin_access: {{ttl: 59s}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, lock_admin_access: {{ttl: 5h}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, unknown: true}}\n"),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
+
+    // Metrics exposition renders all 6 coupling labels cleanly.
+    let metrics = crate::metrics::Metrics::new();
+    let mut rendered = String::new();
+    metrics.decoys.render(&mut rendered);
+    for action in [
+        "engaged",
+        "gravity-throttled",
+        "gravity-detected",
+        "sequence-scored",
+        "admin-locked",
+        "admin-detected",
+    ] {
+        assert!(
+            rendered.contains(&format!(
+                "kunato_decoy_coupling_total{{action=\"{action}\"}} 0"
+            )),
+            "missing coupling metric label: {action}"
         );
     }
 }

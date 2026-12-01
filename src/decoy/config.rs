@@ -258,6 +258,146 @@ impl Phantom {
     }
 }
 
+/// Origin-only soft rate throttling applied while a source is actively engaged
+/// in decoys. Decoy-owned routes bypass this bucket completely, and rejections
+/// never increment hard rate-limit ban violations.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Gravity {
+    pub enabled: bool,
+    pub requests_per_second: f64,
+    pub burst: f64,
+    pub exempt_static: bool,
+}
+
+impl Default for Gravity {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            requests_per_second: 2.0,
+            burst: 4.0,
+            exempt_static: true,
+        }
+    }
+}
+
+/// Conditional `SequenceKind::DecoyEngagement` continuity dimension. Deduplicated
+/// to at most one contribution per `sequence.short_window`, so decoy-only
+/// exploration never crosses `min_dimensions: 2` on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CouplingSequence {
+    pub enabled: bool,
+    pub weight: f64,
+}
+
+impl Default for CouplingSequence {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            weight: 4.0,
+        }
+    }
+}
+
+/// Scope of automatic `admin_access` lockdown when a CORS-immune active decoy
+/// signal fires.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdminLockScope {
+    /// Lock `admin_access` functions only for the engaged source IP / IPv6 `/64`.
+    #[default]
+    Source,
+    /// Lock `admin_access` functions for all non-allowlisted clients without an
+    /// explicit manual `--client` open override.
+    Global,
+}
+
+impl AdminLockScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Global => "global",
+        }
+    }
+}
+
+/// Opt-in tripwire integration with `admin_access`. Fires only on CORS-immune
+/// active decoy signals (`CredentialReuse` and `PhantomOracle`) and uses an
+/// isolated bounded lock lane that never consumes manual `max_overrides` slots
+/// or overrides `protection.allowlist` / manual `--client` open overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminLockdown {
+    pub enabled: bool,
+    pub scope: AdminLockScope,
+    #[serde(deserialize_with = "crate::config::de_duration")]
+    pub ttl: Duration,
+}
+
+impl Default for AdminLockdown {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scope: AdminLockScope::Source,
+            ttl: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// Asymmetric Defense Coupling between active decoy engagement and Kunato's
+/// real-origin protection layers (origin-only Gravity throttling, `sequence`
+/// continuity scoring, and opt-in `admin_access` auto-lockdown). Omitting the
+/// block keeps coupling disabled for backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Coupling {
+    pub enabled: bool,
+    #[serde(deserialize_with = "crate::config::de_duration")]
+    pub engagement_ttl: Duration,
+    pub gravity: Gravity,
+    pub sequence: CouplingSequence,
+    pub lock_admin_access: AdminLockdown,
+}
+
+impl Default for Coupling {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            engagement_ttl: Duration::from_secs(15 * 60),
+            gravity: Gravity::default(),
+            sequence: CouplingSequence::default(),
+            lock_admin_access: AdminLockdown::default(),
+        }
+    }
+}
+
+impl Coupling {
+    pub fn summary(self) -> String {
+        if !self.enabled {
+            return "off".to_owned();
+        }
+        let mut parts = Vec::with_capacity(3);
+        if self.gravity.enabled {
+            parts.push(format!(
+                "gravity({}rps/{})",
+                self.gravity.requests_per_second, self.gravity.burst
+            ));
+        }
+        if self.sequence.enabled {
+            parts.push(format!("sequence(w={})", self.sequence.weight));
+        }
+        if self.lock_admin_access.enabled {
+            parts.push(format!(
+                "admin-lock({},{}s)",
+                self.lock_admin_access.scope.as_str(),
+                self.lock_admin_access.ttl.as_secs()
+            ));
+        }
+        parts.join(",")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -307,6 +447,7 @@ pub struct Spec {
     pub ladder: bool,
     pub trail: Trail,
     pub phantom: Phantom,
+    pub coupling: Coupling,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -328,6 +469,7 @@ impl Default for Spec {
             ladder: false,
             trail: Trail::default(),
             phantom: Phantom::default(),
+            coupling: Coupling::default(),
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -400,6 +542,7 @@ pub struct Policy {
     pub ladder: bool,
     pub trail: Trail,
     pub phantom: Phantom,
+    pub coupling: Coupling,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -455,6 +598,33 @@ impl Policy {
             && !(spec.phantom.jwt || spec.phantom.sqli || spec.phantom.ssti || spec.phantom.idor)
         {
             error("phantom.enabled requires at least one oracle (jwt, sqli, ssti, or idor)");
+        }
+        let c = spec.coupling;
+        if c.enabled && !(c.gravity.enabled || c.sequence.enabled || c.lock_admin_access.enabled) {
+            error(
+                "coupling.enabled requires at least one mechanism (gravity, sequence, or lock_admin_access)",
+            );
+        }
+        if !(60..=86400).contains(&c.engagement_ttl.as_secs())
+            || c.engagement_ttl.subsec_nanos() != 0
+        {
+            error("coupling.engagement_ttl must be whole seconds in 1m..24h");
+        }
+        if !c.gravity.requests_per_second.is_finite()
+            || !(0.1..=100.0).contains(&c.gravity.requests_per_second)
+        {
+            error("coupling.gravity.requests_per_second must be finite in 0.1..=100.0");
+        }
+        if !c.gravity.burst.is_finite() || !(1.0..=100.0).contains(&c.gravity.burst) {
+            error("coupling.gravity.burst must be finite in 1.0..=100.0");
+        }
+        if !c.sequence.weight.is_finite() || !(0.5..=12.0).contains(&c.sequence.weight) {
+            error("coupling.sequence.weight must be finite in 0.5..=12.0");
+        }
+        if !(60..=14400).contains(&c.lock_admin_access.ttl.as_secs())
+            || c.lock_admin_access.ttl.subsec_nanos() != 0
+        {
+            error("coupling.lock_admin_access.ttl must be whole seconds in 1m..4h");
         }
         let camouflage = compile_camouflage(&spec.camouflage, &mut error);
         let mut families = Vec::new();
@@ -678,6 +848,7 @@ impl Policy {
             ladder: spec.ladder,
             trail: spec.trail,
             phantom: spec.phantom,
+            coupling: spec.coupling,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,
@@ -691,12 +862,21 @@ impl Policy {
         self.resolve(headers).map(|(site, _)| site)
     }
 
+    pub(crate) fn site_index(&self, headers: &http::HeaderMap) -> Option<usize> {
+        self.resolve_index(headers).map(|(index, _)| index)
+    }
+
     /// Resolve the site for a request. The second value is true when the
     /// configured `default_site` was used instead of an exact authority.
     pub fn resolve(&self, headers: &http::HeaderMap) -> Option<(&Site, bool)> {
+        self.resolve_index(headers)
+            .map(|(index, fallback)| (&self.sites[index], fallback))
+    }
+
+    fn resolve_index(&self, headers: &http::HeaderMap) -> Option<(usize, bool)> {
         let raw = headers.get(HOST)?.to_str().ok()?;
         let (host, port) = crate::allowed_hosts::normalized_authority(raw)?;
-        for site in &self.sites {
+        for (index, site) in self.sites.iter().enumerate() {
             if site
                 .authorities
                 .iter()
@@ -704,10 +884,10 @@ impl Policy {
                     authority_host == &host && authority_port.unwrap_or(443) == port.unwrap_or(443)
                 })
             {
-                return Some((site, false));
+                return Some((index, false));
             }
         }
-        self.default_site.map(|index| (&self.sites[index], true))
+        self.default_site.map(|index| (index, true))
     }
 
     pub fn adopt_runtime(&mut self, prior: &Self, protection: bool) -> Result<(), &'static str> {

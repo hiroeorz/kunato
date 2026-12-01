@@ -2515,6 +2515,27 @@ decoys:
       style: html
   phantom:
     enabled: true
+  # Asymmetric Defense Coupling: active decoy engagement (beacon, trail hop >= 2,
+  # verified credential use, or Mirage Oracle probes) applies origin-only soft
+  # Gravity throttling and feeds one deduplicated `decoy-engagement` dimension
+  # into `protection.behavior.sequence`. Passive token occurrences never qualify.
+  # Enable `lock_admin_access` alongside `admin_access` below to automatically
+  # close admin panels on CORS-immune decoy reuse/exploit probes.
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 2
+      burst: 4
+      exempt_static: true
+    sequence:
+      enabled: true
+      weight: 4
+    lock_admin_access:
+      enabled: false
+      scope: source # or global for single-owner servers with allowlist/SSH
+      ttl: 30m
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost:

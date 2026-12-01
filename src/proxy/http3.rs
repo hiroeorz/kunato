@@ -337,6 +337,9 @@ async fn handle_request(
         } else if let Some(response) = server::decoy_head(&context, &config, source, &mut parts) {
             recv.stop_sending(Code::H3_NO_ERROR);
             response
+        } else if let Some(err) = server::decoy_gravity_error(&context, &config, source, &parts) {
+            recv.stop_sending(Code::H3_NO_ERROR);
+            server::rejected(source, &err, accepts_html)
         } else if let Some(inspection) = server::request_inspection(&context, source, &parts) {
             match read_prefix(recv, &config, source, inspection, &context).await {
                 Ok((payload, inspection)) => {

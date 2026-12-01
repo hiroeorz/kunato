@@ -32,8 +32,8 @@ use crate::geoip::CountryPolicyDecision;
 use crate::maintenance::MaintenanceState;
 use crate::metrics::Metrics;
 use crate::protection::{
-    BehaviorSignal, ConnectionGuard, Decision, ProtectionState, SequenceFlag, SequenceKind,
-    normalize_ip, tracking_key,
+    BehaviorSignal, ConnectionGuard, Decision, GravityDecision, ProtectionState, SequenceFlag,
+    SequenceKind, normalize_ip, tracking_key,
 };
 use crate::proxy::client::UpstreamClient;
 use crate::proxy::forward::{self, HttpError};
@@ -1229,6 +1229,8 @@ async fn handle_request_inner(
         Ok(response)
     } else if let Some(response) = decoy_head(&context, &config, source, &mut parts) {
         Ok(response)
+    } else if let Some(err) = decoy_gravity_error(&context, &config, source, &parts) {
+        Err(err)
     } else if upgrade.is_some()
         && !parts.headers.contains_key(CONTENT_LENGTH)
         && !parts.headers.contains_key(TRANSFER_ENCODING)
@@ -1314,7 +1316,7 @@ pub(crate) fn decoy_head(
     } else {
         None
     };
-    let mut response = crate::decoy::dispatch(
+    let outcome = crate::decoy::dispatch(
         parts,
         config,
         source,
@@ -1322,6 +1324,10 @@ pub(crate) fn decoy_head(
         Arc::clone(&context.protection),
         inspection,
     )?;
+    if let Some(event) = outcome.engagement {
+        apply_decoy_coupling(context, config, source, event);
+    }
+    let mut response = outcome.response;
     drop(parts.extensions.remove::<crate::decoy::Observation>());
     if matches!(
         parts.version,
@@ -1337,6 +1343,183 @@ pub(crate) fn decoy_head(
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     Some(response)
+}
+
+fn apply_decoy_coupling(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    event: crate::decoy::EngagementEvent,
+) {
+    let coupling = &config.decoys.coupling;
+    if !coupling.enabled
+        || !config.protection.enabled
+        || crate::decoy::exempt(source.client_ip, &config.protection)
+    {
+        return;
+    }
+    let site = &config.decoys.sites[event.site_index];
+    let cors_immune = event.signal.is_cors_immune();
+    let update = context.protection.record_decoy_engagement(
+        source.client_ip,
+        &config.protection,
+        coupling,
+        cors_immune,
+    );
+    if update.newly_engaged {
+        crate::decoy::metrics::bump(
+            &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ENGAGED],
+        );
+        info!(
+            site = %site.name,
+            signal = event.signal.as_str(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            ttl_seconds = coupling.engagement_ttl.as_secs(),
+            "decoy active engagement started"
+        );
+    }
+    if update.record_sequence {
+        let outcome = context.protection.observe_decoy_sequence(
+            source.client_ip,
+            &config.protection,
+            coupling.sequence.weight,
+        );
+        if outcome.recorded {
+            context
+                .metrics
+                .behavior_sequence_events
+                .fetch_add(1, Ordering::Relaxed);
+            crate::decoy::metrics::bump(
+                &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_SEQUENCE_SCORED],
+            );
+        }
+        if let Some(flag) = outcome.flag {
+            record_sequence_flag(context, source, config, "/__decoy/engagement", flag);
+        }
+    }
+    if coupling.lock_admin_access.enabled && config.admin_access.enabled && cors_immune {
+        let scope = coupling.lock_admin_access.scope;
+        let ttl = coupling.lock_admin_access.ttl;
+        if config.mode().is_blocking() {
+            let key = match scope {
+                crate::decoy::config::AdminLockScope::Source => {
+                    Some(tracking_key(source.client_ip, &config.protection))
+                }
+                crate::decoy::config::AdminLockScope::Global => None,
+            };
+            let newly_armed =
+                context
+                    .admin_access
+                    .set_decoy_lock(key, ttl, std::time::Instant::now());
+            if newly_armed {
+                crate::decoy::metrics::bump(
+                    &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ADMIN_LOCKED],
+                );
+            }
+            if newly_armed || update.log_admin_lock {
+                warn!(
+                    site = %site.name,
+                    signal = event.signal.as_str(),
+                    scope = scope.as_str(),
+                    ttl_seconds = ttl.as_secs(),
+                    enforced = true,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    "decoy admin access lockdown active"
+                );
+            }
+        } else if update.log_admin_lock {
+            crate::decoy::metrics::bump(
+                &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ADMIN_DETECTED],
+            );
+            warn!(
+                site = %site.name,
+                signal = event.signal.as_str(),
+                scope = scope.as_str(),
+                ttl_seconds = ttl.as_secs(),
+                enforced = false,
+                client = %source.client_ip,
+                peer = %source.peer,
+                "decoy admin access lockdown detected"
+            );
+        }
+    }
+}
+
+/// Apply origin-only Asymmetric Gravity throttling to sources currently
+/// engaged in decoys. Called strictly after `decoy_head()` returns `None` so
+/// decoy-owned routes stay fast while real-origin probing hits `429`.
+pub(crate) fn decoy_gravity_error(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &http::request::Parts,
+) -> Option<HttpError> {
+    if !crate::decoy::active(config)
+        || !config.decoys.coupling.enabled
+        || !config.decoys.coupling.gravity.enabled
+    {
+        return None;
+    }
+    let upgrade = parts.headers.contains_key("upgrade");
+    match context.protection.check_decoy_gravity(
+        source.client_ip,
+        &parts.method,
+        parts.uri.path(),
+        upgrade,
+        &config.protection,
+        &config.decoys.coupling,
+    ) {
+        GravityDecision::Allow => None,
+        GravityDecision::Throttled { retry_after, log } => {
+            crate::decoy::metrics::bump(
+                &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_THROTTLED],
+            );
+            crate::observations::reject(crate::console::model::RejectionReason::RateLimit);
+            if let Some(report) = log {
+                info!(
+                    event = "decoy.gravity",
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    retry_after_ms = duration_millis(retry_after),
+                    suppressed = report.suppressed,
+                    limit_rps = config.decoys.coupling.gravity.requests_per_second,
+                    enforced = true,
+                    method = parts.method.as_str(),
+                    path = %crate::decoy::log_path(parts.uri.path()),
+                    "decoy gravity rate limit exceeded"
+                );
+            }
+            Some(HttpError::with_retry_after(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded",
+                retry_after,
+            ))
+        }
+        GravityDecision::Detected { retry_after, log } => {
+            crate::decoy::metrics::bump(
+                &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_DETECTED],
+            );
+            if let Some(report) = log {
+                info!(
+                    event = "decoy.gravity",
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    retry_after_ms = duration_millis(retry_after),
+                    suppressed = report.suppressed,
+                    limit_rps = config.decoys.coupling.gravity.requests_per_second,
+                    enforced = false,
+                    method = parts.method.as_str(),
+                    path = %crate::decoy::log_path(parts.uri.path()),
+                    "decoy gravity rate limit exceeded"
+                );
+            }
+            None
+        }
+    }
 }
 
 pub(crate) fn resolve_source(
@@ -1489,12 +1672,20 @@ pub(crate) fn admin_access_response(
         return None;
     }
     let forms = crate::request_view::path_forms(parts.uri.path());
-    match config.admin_access.decide(
+    let decoy_key = (crate::decoy::active(config)
+        && config.decoys.coupling.enabled
+        && config.decoys.coupling.lock_admin_access.enabled
+        && config.mode().is_blocking()
+        && !crate::decoy::exempt(source.client_ip, &config.protection))
+    .then(|| tracking_key(source.client_ip, &config.protection));
+    let decision = config.admin_access.decide_with_decoy(
         &context.admin_access,
-        source.client_ip,
+        normalize_ip(source.client_ip),
+        decoy_key,
         &forms,
         std::time::Instant::now(),
-    ) {
+    );
+    match decision {
         AdminAccessDecision::NotGated => None,
         AdminAccessDecision::Allowed(function) => {
             context
@@ -1510,7 +1701,8 @@ pub(crate) fn admin_access_response(
             );
             None
         }
-        AdminAccessDecision::Denied(function) => {
+        AdminAccessDecision::Denied(function) | AdminAccessDecision::DeniedByDecoy(function) => {
+            let decoy_locked = matches!(decision, AdminAccessDecision::DeniedByDecoy(_));
             crate::observations::reject(crate::console::model::RejectionReason::AdminAccess);
             context
                 .metrics
@@ -1521,6 +1713,7 @@ pub(crate) fn admin_access_response(
                 method = %parts.method,
                 path = %crate::decoy::log_path(parts.uri.path()),
                 function = %function,
+                decoy_lock = decoy_locked,
                 "administrative access denied; the effective state is closed"
             );
             record_sequence(
@@ -2568,6 +2761,9 @@ async fn process_inner(
         }
         if let Some(response) = decoy_head(context, config, source, &mut parts) {
             return Ok(response);
+        }
+        if let Some(error) = decoy_gravity_error(context, config, source, &parts) {
+            return Err(error);
         }
     }
     let decoy_observation = parts.extensions.remove::<crate::decoy::Observation>();

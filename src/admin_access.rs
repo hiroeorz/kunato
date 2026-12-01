@@ -14,7 +14,7 @@
 //! time it takes to use it. The table resets when the process restarts.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,10 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_TTL: Duration = Duration::from_secs(60 * 60);
 /// Default bound on the number of overrides held at once.
 pub const DEFAULT_MAX_OVERRIDES: usize = 64;
+/// Bound on the number of per-source automatic decoy lockdowns held at once.
+/// Isolated from `admin_access.max_overrides` so decoy events can never exhaust
+/// manual operator override capacity.
+pub const MAX_DECOY_ADMIN_LOCKS: usize = 256;
 
 /// Effective access state of a matching administrative function.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -248,13 +252,34 @@ impl AdminAccess {
         self.functions.iter().find(|function| function.name == name)
     }
 
-    /// Resolve the effective state for every matching function. A path that
-    /// matches several functions is open only when all of them are open, so a
-    /// close override cannot be bypassed through an overlapping function.
+    /// Resolve the effective state for every matching function using manual
+    /// overrides and the configured default only (no automatic decoy locks).
     pub fn decide<'a>(
         &'a self,
         state: &AdminAccessState,
         client: IpAddr,
+        path_forms: &[Cow<'_, str>],
+        now: Instant,
+    ) -> Decision<'a> {
+        self.decide_with_decoy(state, client, None, path_forms, now)
+    }
+
+    /// Resolve the effective state for every matching function, optionally
+    /// honoring automatic decoy lockdowns for `decoy_key`.
+    ///
+    /// Precedence per matching function:
+    /// 1. Explicit manual per-client `open` (`--client <ip>`) always wins over
+    ///    any automatic decoy lock (past or future).
+    /// 2. Explicit manual `close` always denies.
+    /// 3. Broad manual `open` yields to a newer decoy lock (`lock_seq > manual_seq`),
+    ///    and stays open if issued at or after the decoy lock.
+    /// 4. With no manual override: `default: close` denies normally; `default: open`
+    ///    denies with `DeniedByDecoy` while a matching global or source decoy lock is active.
+    pub fn decide_with_decoy<'a>(
+        &'a self,
+        state: &AdminAccessState,
+        client: IpAddr,
+        decoy_key: Option<IpAddr>,
         path_forms: &[Cow<'_, str>],
         now: Instant,
     ) -> Decision<'a> {
@@ -269,11 +294,28 @@ impl AdminAccess {
             if first.is_none() {
                 first = Some(function.name.as_str());
             }
-            let effective = state
-                .state_for(client, &function.name, now)
-                .unwrap_or(self.default);
-            if effective == AccessState::Close {
-                return Decision::Denied(&function.name);
+            match state.state_with_meta(client, &function.name, now) {
+                Some((AccessState::Open, _, true)) => {}
+                Some((AccessState::Close, _, _)) => return Decision::Denied(&function.name),
+                Some((AccessState::Open, manual_seq, false)) => {
+                    if decoy_key
+                        .and_then(|key| state.decoy_lock_for(key, now))
+                        .is_some_and(|lock_seq| lock_seq > manual_seq)
+                    {
+                        return Decision::DeniedByDecoy(&function.name);
+                    }
+                }
+                None => {
+                    if self.default == AccessState::Close {
+                        return Decision::Denied(&function.name);
+                    }
+                    if decoy_key
+                        .and_then(|key| state.decoy_lock_for(key, now))
+                        .is_some()
+                    {
+                        return Decision::DeniedByDecoy(&function.name);
+                    }
+                }
             }
         }
         match first {
@@ -290,8 +332,11 @@ pub enum Decision<'a> {
     NotGated,
     /// Every matching function resolves to the open state.
     Allowed(&'a str),
-    /// A matching function resolves to the closed state.
+    /// A matching function resolves to the closed state via policy default or
+    /// manual override.
     Denied(&'a str),
+    /// A matching function was closed by an active automatic decoy lockdown.
+    DeniedByDecoy(&'a str),
 }
 
 /// One unexpired open or close override, as reported to the admin listener.
@@ -300,6 +345,13 @@ pub struct ActiveOverride {
     pub client: Option<IpAddr>,
     pub function: Option<String>,
     pub state: AccessState,
+    pub remaining: Duration,
+}
+
+/// One unexpired automatic decoy lockdown, as reported to the admin listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDecoyLock {
+    pub client: Option<IpAddr>,
     pub remaining: Duration,
 }
 
@@ -332,6 +384,19 @@ type OverrideMap = BTreeMap<OverrideKey, OverrideEntry>;
 pub struct AdminAccessState {
     overrides: Mutex<OverrideMap>,
     sequence: AtomicU64,
+    decoy_locks: Mutex<DecoyLockTable>,
+}
+
+#[derive(Debug, Default)]
+struct DecoyLockTable {
+    global: Option<DecoyLockEntry>,
+    sources: HashMap<IpAddr, DecoyLockEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecoyLockEntry {
+    expires: Instant,
+    sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -352,12 +417,28 @@ impl AdminAccessState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn lock_decoys(&self) -> std::sync::MutexGuard<'_, DecoyLockTable> {
+        self.decoy_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Return the active override for this client and function. The most
     /// recently issued matching override wins, so a broad `close` closes
     /// existing narrow opens and a later narrow `open` can reopen one device.
     pub fn state_for(&self, client: IpAddr, function: &str, now: Instant) -> Option<AccessState> {
+        self.state_with_meta(client, function, now)
+            .map(|(state, _, _)| state)
+    }
+
+    fn state_with_meta(
+        &self,
+        client: IpAddr,
+        function: &str,
+        now: Instant,
+    ) -> Option<(AccessState, u64, bool)> {
         let overrides = self.lock();
-        let mut best: Option<(u64, u8, AccessState)> = None;
+        let mut best: Option<(u64, u8, AccessState, bool)> = None;
         for ((override_client, override_function), entry) in overrides.iter() {
             if entry.expires <= now {
                 continue;
@@ -370,14 +451,119 @@ impl AdminAccessState {
             {
                 continue;
             }
-            let rank =
-                u8::from(override_client.is_some()) * 2 + u8::from(override_function.is_some());
-            let candidate = (entry.sequence, rank, entry.state);
+            let client_scoped = override_client.is_some();
+            let rank = u8::from(client_scoped) * 2 + u8::from(override_function.is_some());
+            let candidate = (entry.sequence, rank, entry.state, client_scoped);
             if best.is_none_or(|current| (candidate.0, candidate.1) > (current.0, current.1)) {
                 best = Some(candidate);
             }
         }
-        best.map(|(_, _, state)| state)
+        best.map(|(seq, _, state, client_scoped)| (state, seq, client_scoped))
+    }
+
+    fn decoy_lock_for(&self, key: IpAddr, now: Instant) -> Option<u64> {
+        let table = self.lock_decoys();
+        let global = table
+            .global
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.sequence);
+        let source = table
+            .sources
+            .get(&key)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.sequence);
+        match (global, source) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Arm or extend an automatic decoy lockdown. Pass `None` for a global
+    /// lockdown or `Some(tracking_key)` for a source-scoped lockdown. Returns
+    /// `true` when the lock transitions from inactive/expired to active.
+    pub fn set_decoy_lock(&self, key: Option<IpAddr>, ttl: Duration, now: Instant) -> bool {
+        let Some(expires) = now.checked_add(ttl) else {
+            return false;
+        };
+        let mut table = self.lock_decoys();
+        match key {
+            None => {
+                if let Some(existing) = table.global.as_mut()
+                    && existing.expires > now
+                {
+                    existing.expires = existing.expires.max(expires);
+                    return false;
+                }
+                let sequence = self
+                    .sequence
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                table.global = Some(DecoyLockEntry { expires, sequence });
+                true
+            }
+            Some(client_key) => {
+                if let Some(existing) = table.sources.get_mut(&client_key)
+                    && existing.expires > now
+                {
+                    existing.expires = existing.expires.max(expires);
+                    return false;
+                }
+                if !table.sources.contains_key(&client_key)
+                    && table.sources.len() >= MAX_DECOY_ADMIN_LOCKS
+                {
+                    table.sources.retain(|_, entry| entry.expires > now);
+                    if table.sources.len() >= MAX_DECOY_ADMIN_LOCKS
+                        && let Some(oldest_key) = table
+                            .sources
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.expires)
+                            .map(|(&k, _)| k)
+                    {
+                        table.sources.remove(&oldest_key);
+                    }
+                }
+                let sequence = self
+                    .sequence
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                table
+                    .sources
+                    .insert(client_key, DecoyLockEntry { expires, sequence });
+                true
+            }
+        }
+    }
+
+    /// List active automatic decoy lockdowns, pruning expired entries. Global
+    /// lockdown appears first if active, followed by source locks in IP order.
+    pub fn list_decoy_locks(&self, now: Instant) -> Vec<ActiveDecoyLock> {
+        let mut table = self.lock_decoys();
+        if table.global.is_some_and(|entry| entry.expires <= now) {
+            table.global = None;
+        }
+        table.sources.retain(|_, entry| entry.expires > now);
+        let mut listed =
+            Vec::with_capacity(table.sources.len() + usize::from(table.global.is_some()));
+        if let Some(global) = table.global {
+            listed.push(ActiveDecoyLock {
+                client: None,
+                remaining: global.expires.saturating_duration_since(now),
+            });
+        }
+        let mut sources: Vec<(IpAddr, Duration)> = table
+            .sources
+            .iter()
+            .map(|(&ip, entry)| (ip, entry.expires.saturating_duration_since(now)))
+            .collect();
+        sources.sort_by_key(|(ip, _)| *ip);
+        for (ip, remaining) in sources {
+            listed.push(ActiveDecoyLock {
+                client: Some(ip),
+                remaining,
+            });
+        }
+        listed
     }
 
     /// Add or replace an override and return its lifetime. Expired entries are
@@ -396,21 +582,31 @@ impl AdminAccessState {
             .sequence
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        let mut overrides = self.lock();
-        overrides.retain(|_, entry| entry.expires > now);
-        let key = (client, function.map(str::to_owned));
-        let is_new = !overrides.contains_key(&key);
-        if is_new && overrides.len() >= max_overrides {
-            return Err(OverrideError::Capacity);
+        {
+            let mut overrides = self.lock();
+            overrides.retain(|_, entry| entry.expires > now);
+            let key = (client, function.map(str::to_owned));
+            let is_new = !overrides.contains_key(&key);
+            if is_new && overrides.len() >= max_overrides {
+                return Err(OverrideError::Capacity);
+            }
+            overrides.insert(
+                key,
+                OverrideEntry {
+                    state,
+                    expires,
+                    sequence,
+                },
+            );
         }
-        overrides.insert(
-            key,
-            OverrideEntry {
-                state,
-                expires,
-                sequence,
-            },
-        );
+        if state == AccessState::Open {
+            let mut decoys = self.lock_decoys();
+            if client.is_none() && function.is_none() {
+                decoys.global = None;
+            } else if let Some(ip) = client {
+                decoys.sources.remove(&ip);
+            }
+        }
         Ok(ttl)
     }
 
@@ -988,5 +1184,141 @@ mod tests {
         assert!(wordpress.matches(&path_forms("/wp-admin/admin-ajax.php%2f..%2fpost.php")));
         // The canonical public form is the only one that is excluded.
         assert!(!wordpress.matches(&path_forms("/wp-admin/admin-ajax.php")));
+    }
+
+    #[test]
+    fn decoy_locks_respect_owner_precedence_and_isolate_manual_capacity() {
+        let policy = policy();
+        let state = AdminAccessState::new();
+        let now = Instant::now();
+        let owner = ip("198.51.100.5");
+        let attacker = ip("203.0.113.9");
+        let bystander = ip("203.0.113.10");
+        let wp = path_forms("/wp-admin");
+
+        // Case A: default open + source decoy lock denies only the engaged source.
+        assert!(state.set_decoy_lock(Some(attacker), Duration::from_secs(600), now));
+        assert!(!state.set_decoy_lock(Some(attacker), Duration::from_secs(900), now));
+        assert_eq!(
+            policy.decide_with_decoy(&state, attacker, Some(attacker), &wp, now),
+            Decision::DeniedByDecoy("wordpress-admin")
+        );
+        assert_eq!(
+            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+        // Case B: decoy_key = None (allowlist / disabled / detection mode) ignores decoy locks.
+        assert_eq!(
+            policy.decide_with_decoy(&state, attacker, None, &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+
+        // Case C: explicit manual --client open BEFORE a global decoy lock survives.
+        state
+            .set(
+                Some(owner),
+                None,
+                AccessState::Open,
+                Duration::from_secs(600),
+                2,
+                now,
+            )
+            .expect("owner open");
+        assert!(state.set_decoy_lock(None, Duration::from_secs(600), now));
+        assert_eq!(
+            policy.decide_with_decoy(&state, owner, Some(owner), &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+        assert_eq!(
+            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            Decision::DeniedByDecoy("wordpress-admin")
+        );
+
+        // Case K: explicit manual broad close STILL overrides earlier manual --client open.
+        state
+            .set(
+                None,
+                None,
+                AccessState::Close,
+                Duration::from_secs(60),
+                2,
+                now,
+            )
+            .expect("manual broad close");
+        assert_eq!(
+            policy.decide_with_decoy(&state, owner, Some(owner), &wp, now),
+            Decision::Denied("wordpress-admin")
+        );
+
+        // Case E: explicit manual broad open lifts active global decoy lock.
+        state
+            .set(
+                None,
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                2,
+                now,
+            )
+            .expect("manual broad open");
+        assert_eq!(
+            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+        // And a fresh global lock fired AFTER the broad open closes non-allowlisted clients again.
+        assert!(state.set_decoy_lock(None, Duration::from_secs(600), now));
+        assert_eq!(
+            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            Decision::DeniedByDecoy("wordpress-admin")
+        );
+
+        // Case D: explicit manual --client open AFTER a global decoy lock reopens only that client.
+        state
+            .set(
+                Some(bystander),
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                4,
+                now,
+            )
+            .expect("reopen bystander");
+        assert_eq!(
+            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+
+        // Case H: filling > MAX_DECOY_ADMIN_LOCKS source locks stays bounded and
+        // consumes zero manual override slots.
+        let fresh = AdminAccessState::new();
+        for index in 0..(MAX_DECOY_ADMIN_LOCKS + 32) {
+            let addr = IpAddr::V4(std::net::Ipv4Addr::new(
+                198,
+                18,
+                (index / 256) as u8,
+                (index % 256) as u8,
+            ));
+            fresh.set_decoy_lock(Some(addr), Duration::from_secs(60 + index as u64), now);
+        }
+        let listed = fresh.list_decoy_locks(now);
+        assert_eq!(listed.len(), MAX_DECOY_ADMIN_LOCKS);
+        // Manual override table with max_overrides=1 still has full capacity.
+        fresh
+            .set(
+                Some(owner),
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                1,
+                now,
+            )
+            .expect("decoy locks never exhaust manual override capacity");
+
+        // Expiry clears decoy locks cleanly.
+        assert!(
+            fresh
+                .list_decoy_locks(now + Duration::from_secs(1000))
+                .is_empty()
+        );
     }
 }
