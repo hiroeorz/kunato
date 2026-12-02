@@ -26,10 +26,24 @@ from a later module leaves the consumer holding `undefined`.
 and that no module reads a namespace entry before its provider publishes it.
 
 Data comes from the loopback `/console/snapshot` source through the console's
-own `/api/v1/health`, `/api/v1/history`, `/api/v1/correlations`, `/api/v1/edr`,
-`/api/v1/ip-info`, `/api/v1/rdap`, and `/api/v1/live` endpoints. All event values are rendered
-with `textContent`; the page makes no external requests. The ASN lookup is
-served entirely from the embedded or configured local DB-IP database.
+own `/api/v1/health`, `/api/v1/history`, `/api/v1/correlations`,
+`/api/v1/deception`, `/api/v1/edr`, `/api/v1/ip-info`, `/api/v1/rdap`, and
+`/api/v1/live` endpoints. All event and session values are rendered with
+`textContent`; the page makes no external requests. The ASN lookup is served
+entirely from the embedded or configured local DB-IP database.
+
+## Active deception timeline
+
+- **Real-time monitor.** Renders live bounded decoy sessions directly from SSE
+  `snapshot.decoy_sessions` (no extra polling) with adaptivity tier badges
+  (`ADAPTIVE`, `SCRIPTED`, `BLIND`), clickable client IPs opening the Source
+  detail drawer, site/scenario world tags, and structured progression summaries.
+- **Metrics view.** Queries `GET /api/v1/deception` for the selected reporting
+  period with tier filter buttons (`All`, `Adaptive`, `Scripted`, `Blind`) and
+  summary KPIs (absorbed requests, tier breakdown, Phantom probes, semantic
+  gates, `/admin` locks, and origin pivots).
+- Tier badges summarize observable multi-turn behavioral progression only and do
+  not attribute human versus automated identity.
 
 ## EDR view
 
@@ -37,14 +51,16 @@ The sidebar adds **EDR** under Observe. The page shows the console's live
 in-memory EDR (`console.edr`) over the latest complete hour; it does not run the
 offline `kunato edr` command.
 
-- **Detection lamps.** Four cards: slow authentication, reverse brute force,
-  success after failures, and campaign success. A finding in the latest
-  evaluated window gives a red pulsing lamp; a complete evaluation with no
-  finding gives a gray unlit lamp; a detector that cannot be evaluated gives an
-  amber dashed card with the reason. `unknown` is deliberately distinct from
-  `quiet`: the success detectors are unknown unless
-  `protection.behavior.auth.success` is configured, and the page never implies
-  that missing success telemetry means "no successful login."
+- **Detection lamps.** Five cards: slow authentication, reverse brute force,
+  success after failures, campaign success, and adaptive deception recon. A
+  finding in the latest evaluated window gives a red pulsing lamp; a complete
+  evaluation with no finding gives a gray unlit lamp; a detector that cannot be
+  evaluated gives an amber dashed card with the reason. `unknown` is
+  deliberately distinct from `quiet`: the success detectors are unknown unless
+  `protection.behavior.auth.success` is configured, and the adaptive deception
+  detector is unknown when decoy adaptivity telemetry is missing or incomplete
+  (pre-v4 buckets or decoys disabled). The page never implies that missing
+  telemetry means "no activity."
 - **Status strip.** Task state, last evaluation and data window, next
   evaluation, and the configured window/baseline. When the API marks the view
   `stale` (last window older than expected, next evaluation overdue, or a

@@ -329,7 +329,7 @@ async fn authentication_failures_are_attributed_to_the_source_minute() {
 
     let packet = running.metrics.observations.snapshot(0).unwrap();
     let values = additional(&packet);
-    assert_eq!(values.version, 3);
+    assert_eq!(values.version, 4);
     assert_eq!(values.auth_failures, 2);
     assert_eq!(values.auth_sources.entries[0].key, "127.0.0.1");
     assert_eq!(values.auth_sources.entries[0].estimate, 2);

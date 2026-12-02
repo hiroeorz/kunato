@@ -4,11 +4,13 @@ Date: 2026-11-10
 
 Status: First release, scatter extension, restore trail, Phase 1/1.5 stealth
 upgrade, Phase 2 Phantom Vulnerabilities (Mirage Oracles), Phase 3 Asymmetric
-Defense Coupling, and Phase 4 Semantic Steering (polymorphic multi-axis trail,
-high-density technical artifacts, intermediate milestones, and deterrence) are
-implemented and enabled in starter configurations. The configuration requires a
-new binary release and is not distributed through managed rule updates. Phase 5
-AI adaptivity telemetry and Console/EDR integration remain future work.
+Defense Coupling, Phase 4 Semantic Steering (polymorphic multi-axis trail,
+high-density technical artifacts, intermediate milestones, and deterrence), and
+Phase 5 AI Adaptivity Telemetry & Monitoring Console / EDR Integration are
+implemented. Starter configurations enable Phases 1–4 by default, and Phase 5
+telemetry exports automatically whenever decoys are active. The configuration
+requires a new binary release and is not distributed through managed rule
+updates.
 
 Related documents: [next-version concept](next-version-ai-defense.md#4-use-decoys-to-obtain-evidence-of-attack-progression),
 [next-generation decoy architecture](decoy-next-generation.md),
@@ -16,6 +18,7 @@ Related documents: [next-version concept](next-version-ai-defense.md#4-use-decoy
 [Phase 2 Phantom design](decoy-phase2-phantom.md),
 [Phase 3 coupling design](decoy-phase3-coupling.md),
 [Phase 4 steering design](decoy-phase4-steering.md),
+[Phase 5 adaptivity telemetry design](decoy-phase5-telemetry.md),
 [behavioral detection](behavioral-detection.md), and
 [lab evidence model](security-lab-testing-model.md).
 

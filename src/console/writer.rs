@@ -646,6 +646,7 @@ mod tests {
             },
             events: Vec::new(),
             metrics: Vec::new(),
+            sessions: Vec::new(),
         }
     }
 

@@ -31,6 +31,8 @@ pub struct Metrics {
     pub coupling: [AtomicU64; 6],
     /// milestone-1, milestone-2, milestone-3, artifact, deterrence
     pub steering: [AtomicU64; 5],
+    /// blind, scripted, adaptive
+    pub adaptivity: [AtomicU64; 3],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -107,6 +109,12 @@ impl Metrics {
                     "deterrence",
                 ][..],
                 &self.steering[..],
+            ),
+            (
+                "adaptivity",
+                "tier",
+                &["blind", "scripted", "adaptive"][..],
+                &self.adaptivity[..],
             ),
             (
                 "responses",

@@ -2,7 +2,7 @@
 //!
 //! The live EDR task owns the detection state. This module turns the latest
 //! hourly report and the persisted finding ring into one small JSON view: the
-//! four detector lamps, the latest findings with their age and recurrence, and
+//! five detector lamps, the latest findings with their age and recurrence, and
 //! the telemetry states that explain when a lamp cannot be evaluated.
 //!
 //! Country codes come from the console's GeoIP database at view-build time.
@@ -22,11 +22,12 @@ pub const REPORT_DELAY_MS: u64 = 5 * 60 * 1000;
 pub const VIEW_VERSION: u32 = 1;
 
 /// The detector cards, in display order.
-pub const DETECTOR_KINDS: [FindingKind; 4] = [
+pub const DETECTOR_KINDS: [FindingKind; 5] = [
     FindingKind::SlowAuthentication,
     FindingKind::ReverseBruteForce,
     FindingKind::AuthSuccessAfterFailures,
     FindingKind::CampaignSuccess,
+    FindingKind::AdaptiveReconSession,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -89,6 +90,7 @@ pub struct TaskView {
 pub struct TelemetryView {
     pub failure: TelemetryState,
     pub success: TelemetryState,
+    pub decoy: TelemetryState,
     pub summary: Option<Summary>,
 }
 
@@ -146,6 +148,7 @@ pub fn failed(config: ConsoleEdr, error: &str) -> EdrView {
         telemetry: TelemetryView {
             failure: TelemetryState::Missing,
             success: TelemetryState::Missing,
+            decoy: TelemetryState::Missing,
             summary: None,
         },
         detectors: DETECTOR_KINDS
@@ -177,14 +180,21 @@ pub struct ViewInput<'a> {
 pub fn build(input: ViewInput<'_>) -> EdrView {
     let stored = input.live.last_report();
     let last_report_at = input.live.last_report_at_ms();
-    let (failure, success, summary, pinned) = match stored {
+    let (failure, success, decoy, summary, pinned) = match stored {
         Some(value) => (
             value.report.telemetry,
             value.report.success_telemetry,
+            value.report.decoy_telemetry,
             Some(value.report.summary.clone()),
             Some(value),
         ),
-        None => (TelemetryState::Missing, TelemetryState::Missing, None, None),
+        None => (
+            TelemetryState::Missing,
+            TelemetryState::Missing,
+            TelemetryState::Missing,
+            None,
+            None,
+        ),
     };
     let detectors = DETECTOR_KINDS
         .iter()
@@ -220,6 +230,7 @@ pub fn build(input: ViewInput<'_>) -> EdrView {
         telemetry: TelemetryView {
             failure,
             success,
+            decoy,
             summary,
         },
         detectors,
@@ -258,32 +269,50 @@ fn detector_view(
     } else if count != 0 {
         (DetectorState::Detected, None)
     } else {
-        let telemetry = if success_kind(kind) {
-            stored.map(|value| value.report.success_telemetry)
-        } else {
-            stored.map(|value| value.report.telemetry)
+        let telemetry = match kind {
+            FindingKind::AuthSuccessAfterFailures | FindingKind::CampaignSuccess => {
+                stored.map(|value| value.report.success_telemetry)
+            }
+            FindingKind::AdaptiveReconSession => stored.map(|value| value.report.decoy_telemetry),
+            FindingKind::SlowAuthentication | FindingKind::ReverseBruteForce => {
+                stored.map(|value| value.report.telemetry)
+            }
         };
         match telemetry {
             Some(TelemetryState::Present) => (DetectorState::Quiet, None),
             Some(TelemetryState::Partial) => (
                 DetectorState::Unknown,
-                Some(if success_kind(kind) {
-                    "Authentication-success telemetry is incomplete; no finding is a lower bound."
-                        .to_owned()
-                } else {
-                    "Authentication-failure telemetry is incomplete; no finding is a lower bound."
-                        .to_owned()
-                }),
+                Some(
+                    match kind {
+                        FindingKind::AuthSuccessAfterFailures | FindingKind::CampaignSuccess => {
+                            "Authentication-success telemetry is incomplete; no finding is a lower bound."
+                        }
+                        FindingKind::AdaptiveReconSession => {
+                            "Decoy adaptivity telemetry is incomplete; no finding is a lower bound."
+                        }
+                        FindingKind::SlowAuthentication | FindingKind::ReverseBruteForce => {
+                            "Authentication-failure telemetry is incomplete; no finding is a lower bound."
+                        }
+                    }
+                    .to_owned(),
+                ),
             ),
             Some(TelemetryState::Missing) | None => (
                 DetectorState::Unknown,
-                Some(if success_kind(kind) {
-                    "Authentication-success telemetry is missing or not configured; this detector cannot run."
-                        .to_owned()
-                } else {
-                    "Authentication-failure telemetry is missing; this detector cannot run."
-                        .to_owned()
-                }),
+                Some(
+                    match kind {
+                        FindingKind::AuthSuccessAfterFailures | FindingKind::CampaignSuccess => {
+                            "Authentication-success telemetry is missing or not configured; this detector cannot run."
+                        }
+                        FindingKind::AdaptiveReconSession => {
+                            "Decoy adaptivity telemetry is missing or decoys are not configured; this detector cannot run."
+                        }
+                        FindingKind::SlowAuthentication | FindingKind::ReverseBruteForce => {
+                            "Authentication-failure telemetry is missing; this detector cannot run."
+                        }
+                    }
+                    .to_owned(),
+                ),
             ),
         }
     };
@@ -297,6 +326,7 @@ fn detector_view(
     }
 }
 
+#[cfg(test)]
 fn success_kind(kind: FindingKind) -> bool {
     matches!(
         kind,
@@ -382,6 +412,7 @@ mod tests {
             },
             telemetry: TelemetryState::Present,
             success_telemetry: TelemetryState::Present,
+            decoy_telemetry: TelemetryState::Present,
             summary: Summary {
                 buckets: 60,
                 minutes_covered: 60,
@@ -520,6 +551,40 @@ mod tests {
         });
         for detector in &view.detectors {
             let expected = if success_kind(detector.kind) {
+                DetectorState::Unknown
+            } else {
+                DetectorState::Quiet
+            };
+            assert_eq!(detector.state, expected, "{:?}", detector.kind);
+        }
+    }
+
+    #[test]
+    fn missing_decoy_telemetry_makes_only_adaptive_lamp_unknown() {
+        let mut live = LiveEdr::new(LiveConfig {
+            window: Duration::from_secs(3600),
+            baseline: Duration::from_secs(3600),
+            poll_interval: Duration::from_secs(1),
+            ring: Duration::from_secs(720),
+            thresholds: Default::default(),
+        })
+        .expect("live state");
+        let mut value = report(1_700_000_000_000, Vec::new());
+        value.decoy_telemetry = TelemetryState::Missing;
+        live.record_report(value, 1_700_000_300_000);
+        let geoip = geoip();
+        let view = build(ViewInput {
+            enabled: true,
+            state: TaskState::Running,
+            error: None,
+            config: config(),
+            live: &live,
+            geoip: &geoip,
+            next_evaluation_at_ms: Some(1_700_003_900_000),
+        });
+        assert_eq!(view.telemetry.decoy, TelemetryState::Missing);
+        for detector in &view.detectors {
+            let expected = if detector.kind == FindingKind::AdaptiveReconSession {
                 DetectorState::Unknown
             } else {
                 DetectorState::Quiet

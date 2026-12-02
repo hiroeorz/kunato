@@ -11,6 +11,7 @@ pub mod model;
 pub mod rdap;
 pub mod runtime;
 pub mod server;
+pub mod sessions;
 pub mod storage;
 pub mod writer;
 

@@ -13,7 +13,9 @@
   var decoyUsage = K.decoyUsage;
   var percent = K.percent;
   var utc = K.utc;
+  var utcMinute = K.utcMinute;
   var utcClock = K.utcClock;
+  var plural = K.plural;
   var emptyNode = K.emptyNode;
   var formatDurationMs = K.formatDurationMs;
   var countryName = K.countryName;
@@ -363,7 +365,272 @@
       }
     }
     renderEvents();
+    renderLiveDeception(snapshot);
     updateTopology();
+  }
+
+  function decodePhantomFamilies(session) {
+    if (Array.isArray(session.phantom_families)) {
+      return session.phantom_families;
+    }
+    var mask = Number(session.phantom_kinds_mask || 0);
+    var families = [];
+    if (mask & 0x00f) {
+      families.push("jwt");
+    }
+    if (mask & 0x070) {
+      families.push("sqli");
+    }
+    if (mask & 0x180) {
+      families.push("ssti");
+    }
+    if (mask & 0x600) {
+      families.push("idor");
+    }
+    return families;
+  }
+
+  function formatSessionSpan(firstMs, lastMs) {
+    if (!firstMs || !lastMs || lastMs <= firstMs) {
+      return "<1s";
+    }
+    var sec = Math.round((lastMs - firstMs) / 1000);
+    if (sec < 60) {
+      return sec + "s";
+    }
+    var min = Math.round(sec / 60);
+    if (min < 60) {
+      return min + "m";
+    }
+    return (sec / 3600).toFixed(1) + "h";
+  }
+
+  function deceptionProgressionText(session) {
+    var stages = [];
+    stages.push(session.entry_lure || "decoy");
+    if ((session.beacon_hits || 0) > 0) {
+      stages.push(plural(session.beacon_hits, "beacon", "beacons"));
+    }
+    if ((session.credential_uses || 0) > 0) {
+      stages.push(plural(session.credential_uses, "key use", "key uses"));
+    }
+    if ((session.trail_hops || 0) > 0) {
+      var trailDetail = [];
+      if ((session.semantic_gates_passed || 0) > 0) {
+        trailDetail.push(plural(session.semantic_gates_passed, "gate", "gates"));
+      }
+      if ((session.highest_milestone || 0) > 0) {
+        trailDetail.push("M" + session.highest_milestone);
+      }
+      stages.push(
+        plural(session.trail_hops, "trail hop", "trail hops") +
+          (trailDetail.length ? " (" + trailDetail.join(", ") + ")" : "")
+      );
+    }
+    if ((session.phantom_probes || 0) > 0) {
+      var families = decodePhantomFamilies(session).map(function (f) {
+        return String(f).toUpperCase();
+      });
+      stages.push(
+        number(session.phantom_probes) +
+          " phantom" +
+          (families.length ? " (" + families.join(", ") + ")" : "")
+      );
+    }
+    var coupling = [];
+    if ((session.gravity_throttled || 0) > 0) {
+      coupling.push("gravity " + number(session.gravity_throttled));
+    }
+    if (session.admin_locked) {
+      coupling.push("/admin locked");
+    }
+    if (coupling.length) {
+      stages.push(coupling.join(" · "));
+    }
+    var pivots = session.origin_pivot_hits || 0;
+    stages.push(plural(pivots, "origin pivot", "origin pivots"));
+    return stages.join(" → ");
+  }
+
+  function deceptionCard(session) {
+    var tier = String(session.tier || "blind");
+    var card = document.createElement("article");
+    card.className = "deception-card tier-" + tier;
+
+    var head = document.createElement("div");
+    head.className = "deception-card-head";
+
+    var badge = document.createElement("span");
+    badge.className = "tier-badge tier-" + tier;
+    badge.textContent = tier.toUpperCase();
+    head.appendChild(badge);
+
+    if (session.client) {
+      var ipBtn = document.createElement("button");
+      ipBtn.type = "button";
+      ipBtn.className = "source-link";
+      ipBtn.textContent = String(session.client);
+      ipBtn.title = "Open source details";
+      ipBtn.setAttribute("data-source-ip", String(session.client));
+      ipBtn.setAttribute("data-source-role", "client");
+      ipBtn.setAttribute("aria-haspopup", "dialog");
+      ipBtn.setAttribute("aria-controls", "source-drawer");
+      ipBtn.setAttribute(
+        "aria-expanded",
+        state.sourceDetail.open &&
+          state.sourceDetail.ip === String(session.client) &&
+          state.sourceDetail.role === "client"
+          ? "true"
+          : "false"
+      );
+      ipBtn.addEventListener("click", function () {
+        openSourceDetail("client", String(session.client), null);
+      });
+      head.appendChild(ipBtn);
+    }
+
+    if (session.country) {
+      var country = document.createElement("span");
+      country.className = "chip";
+      country.textContent = countryName(session.country) || session.country;
+      head.appendChild(country);
+    }
+
+    var scope = document.createElement("span");
+    scope.className = "chip";
+    scope.textContent = String(session.site || "site") + " · " + String(session.world || "classic");
+    head.appendChild(scope);
+
+    var absorbed = document.createElement("span");
+    absorbed.className = "deception-absorbed";
+    absorbed.textContent =
+      number(session.absorbed_requests || 0) +
+      " absorbed · " +
+      formatSessionSpan(session.first_seen_ms, session.last_seen_ms);
+    head.appendChild(absorbed);
+
+    card.appendChild(head);
+
+    var flow = document.createElement("p");
+    flow.className = "deception-flow";
+    flow.textContent = deceptionProgressionText(session);
+    card.appendChild(flow);
+
+    var meta = document.createElement("p");
+    meta.className = "deception-meta";
+    var metaParts = [
+      (session.first_seen_ms ? utcMinute(session.first_seen_ms) : "unknown") +
+        "–" +
+        (session.last_seen_ms ? utcMinute(session.last_seen_ms) : "unknown") +
+        " UTC",
+      "session " + String(session.session_id || "").slice(0, 12),
+    ];
+    if ((session.trail_deviations || 0) > 0) {
+      metaParts.push(plural(session.trail_deviations, "deviation", "deviations"));
+    }
+    if ((session.subsec_intervals || 0) > 0 || (session.paced_intervals || 0) > 0) {
+      metaParts.push(
+        "intervals " +
+          number(session.paced_intervals || 0) +
+          " paced / " +
+          number(session.subsec_intervals || 0) +
+          " sub-1s"
+      );
+    }
+    meta.textContent = metaParts.join(" · ");
+    card.appendChild(meta);
+
+    return card;
+  }
+
+  function renderLiveDeception(snapshot) {
+    var list = $("live-deception-list");
+    var summary = $("live-deception-summary");
+    if (!list) {
+      return;
+    }
+    emptyNode(list);
+    var sessions =
+      snapshot && Array.isArray(snapshot.decoy_sessions) ? snapshot.decoy_sessions : [];
+    if (!sessions.length) {
+      text(summary, "0 active sessions");
+      var empty = document.createElement("p");
+      empty.className = "deception-empty";
+      empty.textContent = snapshot
+        ? "No active decoy sessions in the current snapshot."
+        : "Waiting for the first snapshot.";
+      list.appendChild(empty);
+      return;
+    }
+    var adaptive = sessions.filter(function (s) {
+      return s.tier === "adaptive";
+    }).length;
+    var summaryText = plural(sessions.length, "active session", "active sessions");
+    if (adaptive > 0) {
+      summaryText += " · " + adaptive + " adaptive";
+    }
+    text(summary, summaryText);
+    sessions.slice(0, 32).forEach(function (session) {
+      list.appendChild(deceptionCard(session));
+    });
+    syncSourceLinks();
+  }
+
+  function renderMetricsDeception() {
+    var list = $("metrics-deception-list");
+    var kpis = $("metrics-deception-kpis");
+    if (!list || !kpis) {
+      return;
+    }
+    emptyNode(list);
+    emptyNode(kpis);
+    var data = state.deception;
+    if (!data) {
+      var empty = document.createElement("p");
+      empty.className = "deception-empty";
+      empty.textContent = state.metrics
+        ? "Deception session history is unavailable."
+        : "No history loaded.";
+      list.appendChild(empty);
+      return;
+    }
+    var summary = data.summary || {};
+    var kpiItems = [
+      ["Absorbed", number(summary.absorbed_requests || 0)],
+      ["Adaptive", number(summary.adaptive || 0)],
+      ["Scripted", number(summary.scripted || 0)],
+      ["Blind", number(summary.blind || 0)],
+      ["Phantom probes", number(summary.phantom_probes || 0)],
+      ["Semantic gates", number(summary.semantic_gates_passed || 0)],
+      ["/admin locks", number(summary.admin_locked_sessions || 0)],
+      ["Origin pivots", number(summary.origin_pivot_sessions || 0)],
+    ];
+    kpiItems.forEach(function (entry) {
+      var item = document.createElement("div");
+      item.className = "deception-kpi";
+      var label = document.createElement("span");
+      label.textContent = entry[0];
+      var value = document.createElement("strong");
+      value.textContent = entry[1];
+      item.appendChild(label);
+      item.appendChild(value);
+      kpis.appendChild(item);
+    });
+    var sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    if (!sessions.length) {
+      var none = document.createElement("p");
+      none.className = "deception-empty";
+      none.textContent =
+        state.deceptionTier === "all"
+          ? "No decoy sessions retained in the selected period."
+          : "No " + state.deceptionTier + " decoy sessions retained in the selected period.";
+      list.appendChild(none);
+      return;
+    }
+    sessions.forEach(function (session) {
+      list.appendChild(deceptionCard(session));
+    });
+    syncSourceLinks();
   }
 
   function renderEvents() {
@@ -1327,9 +1594,42 @@
     }
   }
 
+  async function fetchDeception(from, until, request) {
+    try {
+      var tier = state.deceptionTier || "all";
+      var query = "?from_ms=" + from + "&until_ms=" + until + "&limit=64";
+      if (tier !== "all") {
+        query += "&tier=" + encodeURIComponent(tier);
+      }
+      var response = await fetch("/api/v1/deception" + query, { credentials: "same-origin" });
+      if (!response.ok) {
+        throw new Error("deception request failed with " + response.status);
+      }
+      var page = await response.json();
+      if (request === metricsRequest) {
+        state.deception = page;
+        renderMetricsDeception();
+      }
+    } catch (error) {
+      if (request === metricsRequest) {
+        state.deception = null;
+        renderMetricsDeception();
+      }
+    }
+  }
+
+  function syncTierButtons() {
+    document.querySelectorAll("[data-deception-tier]").forEach(function (button) {
+      var active = button.getAttribute("data-deception-tier") === state.deceptionTier;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
   function loadMetrics() {
     var request = ++metricsRequest;
     state.correlations = null;
+    state.deception = null;
     fetchHistory(state.rangeMs)
       .then(function (data) {
         if (request !== metricsRequest) {
@@ -1338,6 +1638,7 @@
         state.metrics = data;
         renderMetrics();
         fetchCorrelations(data.from_ms, data.until_ms, request);
+        fetchDeception(data.from_ms, data.until_ms, request);
       })
       .catch(function (error) {
         if (request !== metricsRequest) {
@@ -1350,7 +1651,7 @@
   }
 
   function showView(name) {
-    if (name !== "live" && state.sourceDetail.open) {
+    if (name !== state.view && state.sourceDetail.open) {
       closeSourceDetail(true);
     }
     state.view = name;
@@ -1369,7 +1670,7 @@
       live: "Latest state from the WAF; UTC timestamps. Read-only.",
       metrics:
         "Retained UTC history; chart display grain, storage grain, and coverage are shown with the data.",
-      edr: "Hourly authentication-abuse analysis over the latest evaluated window. Read-only.",
+      edr: "Hourly authentication-abuse and adaptive deception analysis over the latest evaluated window. Read-only.",
     };
     text($("page-title"), titles[name] || "EDR");
     text($("page-subtitle"), subtitles[name] || "");
@@ -1399,6 +1700,20 @@
       state.rangeMs = rangeMs;
       syncPeriodButtons();
       loadMetrics();
+    });
+  });
+
+  document.querySelectorAll("[data-deception-tier]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var tier = button.getAttribute("data-deception-tier") || "all";
+      if (state.deceptionTier === tier) {
+        return;
+      }
+      state.deceptionTier = tier;
+      syncTierButtons();
+      if (state.metrics) {
+        fetchDeception(state.metrics.from_ms, state.metrics.until_ms, metricsRequest);
+      }
     });
   });
 
@@ -1436,6 +1751,7 @@
   });
 
   syncPeriodButtons();
+  syncTierButtons();
 
   buildTopology();
   updateTopologyScrollHint();

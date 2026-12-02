@@ -145,6 +145,7 @@ fn snapshot(poll_ms: u64, sequence: u64, minutes: &[Minute]) -> StatisticsSnapsh
         events_omitted: 0,
         event_sequence: 0,
         additional_missed_updates: Some(0),
+        decoy_sessions: Vec::new(),
     }
 }
 
@@ -176,6 +177,7 @@ fn write_offline_database(temp: &tempfile::TempDir, minutes: &[Minute]) -> std::
                 },
                 events: Vec::<EventRecord>::new(),
                 metrics,
+                sessions: Vec::new(),
             })
             .unwrap();
     }
@@ -419,6 +421,7 @@ fn seven_days_of_hourly_evidence_stays_small() {
             events_omitted: 0,
             event_sequence: 0,
             additional_missed_updates: Some(0),
+            decoy_sessions: Vec::new(),
         };
         live.ingest(&snapshot).unwrap();
         poll += 5 * MINUTE_MS;
@@ -455,4 +458,110 @@ fn four_minute_poll_cadence_survives_one_missed_poll() {
             .unwrap();
     }
     assert!(live.gaps().is_empty(), "{:?}", live.gaps());
+}
+
+#[test]
+fn live_edr_detects_adaptive_recon_session_and_loads_v2_state() {
+    let mut live = LiveEdr::new(config()).unwrap();
+    let until = BASE + HOUR_MS;
+    let mut buckets = Vec::new();
+    for minute in 0..60_u64 {
+        let start = BASE + minute * MINUTE_MS;
+        let mut additional = AdditionalMeasurements::measured();
+        additional.completed_requests = 5;
+        let mut activity = kunato::console::measurements::DecoyActivity::default();
+        if minute == 12 {
+            activity.absorbed_requests = 14;
+            activity.phantom_probes = 3;
+            activity.phantom_adaptations = 2;
+            activity.trail_hops = 4;
+            activity.semantic_gates_passed = 4;
+            activity.milestones_reached = 1;
+            activity.admin_locks = 1;
+            activity
+                .adaptive_sources
+                .record("203.0.113.88", false, false);
+            activity.pivot_sources.record("203.0.113.88", false, false);
+        }
+        additional.decoy_activity = Some(activity);
+        additional.validate().unwrap();
+        buckets.push(MetricBucket {
+            start_ms: start,
+            site: None,
+            revision: minute + 1,
+            counters: Counters {
+                requests: Some(5),
+                ..Counters::default()
+            },
+            connections: None,
+            coverage: Coverage {
+                observed_ms: MINUTE_MS as u32,
+                incomplete: false,
+                omitted_events: None,
+            },
+            outcomes: None,
+            additional: Some(Box::new(additional)),
+        });
+    }
+    for (idx, chunk) in buckets.chunks(9).enumerate() {
+        let seq = idx as u64 + 1;
+        let observed = chunk.last().unwrap().start_ms + MINUTE_MS;
+        let mut chunk = chunk.to_vec();
+        for bucket in &mut chunk {
+            bucket.revision = seq;
+        }
+        live.ingest(&StatisticsSnapshot {
+            version: 3,
+            source: SourceIdentity {
+                instance: "live-test".into(),
+                generation: "g1".into(),
+            },
+            sequence: seq,
+            observed_at_ms: observed,
+            started_at_ms: BASE,
+            clock_discontinuity: false,
+            counters: Counters::default(),
+            active_connections: 0,
+            missed_updates: 0,
+            buckets: chunk,
+            events: Vec::new(),
+            events_omitted: 0,
+            event_sequence: 0,
+            additional_missed_updates: Some(0),
+            decoy_sessions: Vec::new(),
+        })
+        .unwrap();
+    }
+    let report = live.report(until).unwrap();
+    assert_eq!(report.decoy_telemetry, kunato::edr::TelemetryState::Present);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::AdaptiveReconSession)
+        .expect("live adaptive recon finding");
+    assert_eq!(finding.severity, kunato::edr::Severity::High);
+    assert_eq!(finding.source, Some("203.0.113.88".parse().unwrap()));
+
+    // Verify smooth load of a v2 edr-state.json file (without decoy_telemetry on saved report).
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("edr-state.json");
+    live.record_report(report, until + 300_000);
+    live.save(&state_path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    json["version"] = serde_json::json!(2);
+    if let Some(report_obj) = json
+        .get_mut("last_report")
+        .and_then(|v| v.get_mut("report"))
+        .and_then(|v| v.as_object_mut())
+    {
+        report_obj.remove("decoy_telemetry");
+    }
+    std::fs::write(&state_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let restored = LiveEdr::load(&state_path, config()).unwrap().unwrap();
+    let stored = restored.last_report().expect("restored report");
+    assert_eq!(
+        stored.report.decoy_telemetry,
+        kunato::edr::TelemetryState::Missing
+    );
 }

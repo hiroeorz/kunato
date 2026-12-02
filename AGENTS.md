@@ -105,6 +105,7 @@ docs/
   decoy-phase2-phantom.md # Detailed design for Phase 2 Phantom Vulnerabilities (Mirage Oracles)
   decoy-phase3-coupling.md # Detailed design for Phase 3 Asymmetric Defense Coupling (Gravity, Sequence, Admin Lock)
   decoy-phase4-steering.md # Detailed design for Phase 4 Semantic Steering, polymorphic multi-axis trail, and high-CoT artifacts
+  decoy-phase5-telemetry.md # Detailed design and verification for Phase 5 AI Adaptivity Telemetry & Console/EDR Integration
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status
@@ -332,8 +333,15 @@ rule-set updates.
   scores. Keys survive valid reloads and reset on restart. See
   `docs/development.md`, "Experimental decoys", `docs/decoy-design.md`,
   `docs/decoy-phase1-stealth.md`, `docs/decoy-phase2-phantom.md`,
-  `docs/decoy-phase3-coupling.md`, and `docs/decoy-phase4-steering.md` for the
-  token protocol and limits.
+  `docs/decoy-phase3-coupling.md`, `docs/decoy-phase4-steering.md`, and
+  `docs/decoy-phase5-telemetry.md` for the token protocol, adaptivity telemetry,
+  and limits. Phase 5 adds fixed-memory (`MAX_DECOY_SESSIONS = 128`, top 32
+  exported per snapshot) adaptivity session tracking (`AdaptivityTier`:
+  `blind`/`scripted`/`adaptive`), Prometheus
+  `kunato_decoy_adaptivity_total{tier}`, v4 `AdditionalMeasurements.decoy_activity`,
+  SQLite schema v5 `decoy_sessions` (`<= 2,048` rows / `<= 2 MiB`, 30d
+  retention), read-only `GET /api/v1/deception`, Console Active Deception
+  Timeline UI, and the 5th LOG-only EDR detector (`adaptive_recon_session`).
 - `protection.behavior` enables per-source behavioral detection over upstream
   responses: enumeration (`404` ratio and distinct paths) and authentication
   failures (`401`/`403` on login/token/session/MFA/SSO paths), plus a global

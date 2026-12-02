@@ -2889,3 +2889,155 @@ th.num {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* Active Deception Timeline (Phase 5) */
+
+.deception-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.deception-head h2 {
+  margin-bottom: 4px;
+}
+
+.tier-filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tier-filter {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tier-filter.is-active {
+  border-color: var(--orange);
+  background: var(--orange-wash);
+  color: var(--orange-dark);
+  font-weight: 600;
+}
+
+.deception-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.deception-kpi {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.deception-kpi span {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.deception-kpi strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.deception-list {
+  display: grid;
+  gap: 10px;
+}
+
+.deception-empty {
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.deception-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #9aa6b2;
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.deception-card.tier-adaptive {
+  border-left-color: var(--red);
+}
+
+.deception-card.tier-scripted {
+  border-left-color: #3d6fb6;
+}
+
+.deception-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.tier-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  border: 1px solid var(--border);
+  color: var(--subtle);
+  background: #f3f5f8;
+}
+
+.tier-badge.tier-adaptive {
+  border-color: #e6b9b7;
+  background: #fdf1f0;
+  color: #a44341;
+}
+
+.tier-badge.tier-scripted {
+  border-color: #b9cde6;
+  background: #f0f5fd;
+  color: #2f558c;
+}
+
+.deception-absorbed {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.deception-flow {
+  margin: 0 0 4px;
+  color: var(--subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.deception-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}

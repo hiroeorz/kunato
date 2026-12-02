@@ -79,7 +79,8 @@ async fn start(
         .console;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (_edr, edr_rx) = watch::channel(None);
-    let server = ConsoleServer::bind(&console, live, edr_rx, reader, shutdown_rx.clone())
+    let geoip = kunato::geoip::GeoIp::embedded().expect("embedded geoip");
+    let server = ConsoleServer::bind(&console, live, edr_rx, reader, geoip, shutdown_rx.clone())
         .await
         .expect("bind console");
     let address = server.local_addr().expect("address");
@@ -193,9 +194,17 @@ async fn edr_api_serves_the_published_view_and_rejects_writes() {
         ))))
         .expect("view");
     let (shutdown, shutdown_rx) = watch::channel(false);
-    let server = ConsoleServer::bind(&console, live_rx, edr_rx, reader, shutdown_rx.clone())
-        .await
-        .expect("bind");
+    let geoip = kunato::geoip::GeoIp::embedded().expect("embedded geoip");
+    let server = ConsoleServer::bind(
+        &console,
+        live_rx,
+        edr_rx,
+        reader,
+        geoip,
+        shutdown_rx.clone(),
+    )
+    .await
+    .expect("bind");
     let address = server.local_addr().expect("address");
     let task = tokio::spawn(server.run(shutdown_rx));
     let client = client();
@@ -208,7 +217,7 @@ async fn edr_api_serves_the_published_view_and_rejects_writes() {
     assert!(value["now_ms"].is_u64());
     assert_eq!(value["view"]["state"], "failed");
     assert_eq!(value["view"]["error"], "test failure");
-    assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(4));
+    assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(5));
 
     let (status, _, _) = request(&client, address, Method::POST, "/api/v1/edr", &[], None).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
@@ -950,7 +959,7 @@ console:
     let value: serde_json::Value = serde_json::from_str(&body).expect("EDR view");
     assert_eq!(value["enabled"], true);
     assert!(value["view"].is_object(), "published EDR view: {body}");
-    assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(4));
+    assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(5));
     assert!(
         matches!(
             value["view"]["state"].as_str(),
@@ -1189,4 +1198,220 @@ async fn rdap_api_reports_non_global_addresses_without_a_network_query() {
     assert!(value["record"].is_null());
 
     running.stop().await;
+}
+
+#[tokio::test]
+async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let storage = StorageConfig::new(temp.path().join("history"));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let session_time = now_ms.saturating_sub(60_000);
+    {
+        let mut store = kunato::console::Store::open(storage.clone()).expect("open store");
+        let source = kunato::console::model::SourceIdentity {
+            instance: "test-console".into(),
+            generation: "g1".into(),
+        };
+        let adaptive = kunato::decoy::telemetry::DecoySession {
+            session_id: "a1b2c3d4e5f60708".into(),
+            site: "blog".into(),
+            client: "8.8.8.8".parse().unwrap(),
+            first_seen_ms: session_time.saturating_sub(30_000),
+            last_seen_ms: session_time,
+            tier: kunato::decoy::telemetry::AdaptivityTier::Adaptive,
+            world: "ci-release".into(),
+            entry_lure: Some("dotenv".into()),
+            absorbed_requests: 24,
+            lure_hits: 2,
+            beacon_hits: 1,
+            credential_uses: 3,
+            trail_hops: 8,
+            max_trail_hop: 8,
+            semantic_gates_passed: 6,
+            trail_deviations: 1,
+            highest_milestone: 2,
+            phantom_probes: 5,
+            phantom_kinds_mask: (1 << 0) | (1 << 2) | (1 << 4),
+            gravity_throttled: 3,
+            admin_locked: true,
+            origin_pivot_hits: 1,
+            subsec_intervals: 1,
+            paced_intervals: 22,
+        };
+        let blind = kunato::decoy::telemetry::DecoySession {
+            session_id: "fedcba9876543210".into(),
+            site: "blog".into(),
+            client: "203.0.113.10".parse().unwrap(),
+            first_seen_ms: session_time.saturating_sub(5_000),
+            last_seen_ms: session_time.saturating_sub(2_000),
+            tier: kunato::decoy::telemetry::AdaptivityTier::Blind,
+            world: "ci-release".into(),
+            entry_lure: Some("git-config".into()),
+            absorbed_requests: 2,
+            lure_hits: 2,
+            beacon_hits: 0,
+            credential_uses: 0,
+            trail_hops: 0,
+            max_trail_hop: 0,
+            semantic_gates_passed: 0,
+            trail_deviations: 0,
+            highest_milestone: 0,
+            phantom_probes: 0,
+            phantom_kinds_mask: 0,
+            gravity_throttled: 0,
+            admin_locked: false,
+            origin_pivot_hits: 0,
+            subsec_intervals: 0,
+            paced_intervals: 1,
+        };
+        store
+            .write_batch(&kunato::console::model::WriteBatch {
+                checkpoint: kunato::console::model::Checkpoint {
+                    source,
+                    sequence: 1,
+                    cursor: None,
+                    snapshot: None,
+                },
+                events: Vec::new(),
+                metrics: Vec::new(),
+                sessions: vec![adaptive, blind],
+            })
+            .expect("write sessions");
+    }
+    let collector = Collector::start(
+        storage,
+        fast_writer(),
+        CollectorConfig {
+            instance: "test-console".into(),
+            ..CollectorConfig::default()
+        },
+    )
+    .await
+    .expect("collector");
+    let reader = collector.history_reader();
+    let token_path = temp.path().join("token");
+    let token_value = "phase5-console-secret-token-value-123456";
+    std::fs::write(&token_path, format!("{token_value}\n")).expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+    }
+    let yaml = console_yaml(
+        temp.path(),
+        &format!(
+            "  auth:\n    enabled: true\n    token_file: {}\n",
+            token_path.display()
+        ),
+    );
+    let (_live_tx, live_rx) = watch::channel(None);
+    let running = start(&yaml, live_rx, reader).await;
+    let client = client();
+
+    // Unauthenticated request is rejected with 401.
+    let (status, _, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/deception",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let auth = [("authorization", format!("Bearer {token_value}"))];
+
+    // Write methods are rejected with 405 Allow: GET.
+    let post_req = Request::builder()
+        .uri(format!("http://{}/api/v1/deception", running.address))
+        .method(Method::POST)
+        .header("authorization", auth[0].1.as_str())
+        .body(Full::new(Bytes::new()))
+        .expect("post request");
+    let post_resp = client.request(post_req).await.expect("post response");
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        post_resp
+            .headers()
+            .get(http::header::ALLOW)
+            .and_then(|v| v.to_str().ok()),
+        Some("GET")
+    );
+
+    // Invalid tier and inverted range return 400.
+    let (status, _, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/deception?tier=human",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/deception?from_ms=2000&until_ms=1000",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Default query returns both sessions and accurate summary counts.
+    let (status, body, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/deception",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["summary"]["sessions"], 2);
+    assert_eq!(value["summary"]["adaptive"], 1);
+    assert_eq!(value["summary"]["blind"], 1);
+    assert_eq!(value["summary"]["absorbed_requests"], 26);
+    assert_eq!(value["summary"]["phantom_probes"], 5);
+    assert_eq!(value["summary"]["semantic_gates_passed"], 6);
+    assert_eq!(value["summary"]["milestones_reached"], 2);
+    assert_eq!(value["summary"]["gravity_throttled"], 3);
+    assert_eq!(value["summary"]["admin_locked_sessions"], 1);
+    assert_eq!(value["summary"]["origin_pivot_sessions"], 1);
+
+    // Filtered query returns only the adaptive session with GeoIP country & decoded phantom_families.
+    let (status, body, _) = request(
+        &client,
+        running.address,
+        Method::GET,
+        "/api/v1/deception?tier=adaptive&limit=10",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let filtered: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(filtered["summary"]["sessions"], 1);
+    let session = &filtered["sessions"][0];
+    assert_eq!(session["session_id"], "a1b2c3d4e5f60708");
+    assert_eq!(session["tier"], "adaptive");
+    assert_eq!(session["country"], "US");
+    assert_eq!(
+        session["phantom_families"],
+        serde_json::json!(["jwt", "sqli"])
+    );
+    assert_eq!(session["admin_locked"], true);
+
+    running.stop().await;
+    collector.shutdown(Duration::from_secs(1)).await.unwrap();
 }

@@ -102,6 +102,7 @@ fn batch(generation: &str, sequence: u64, mut metrics: Vec<MetricBucket>) -> Wri
         },
         metrics,
         events: vec![],
+        sessions: vec![],
     }
 }
 
@@ -238,7 +239,7 @@ fn version_three_migration_preserves_checkpoints_and_unknown_extrema() {
         .unwrap();
     connection
         .execute_batch(
-            "DROP TABLE decoy_correlations; DROP TABLE correlation_state; PRAGMA user_version=3;",
+            "DROP TABLE decoy_sessions; DROP TABLE session_state; DROP TABLE decoy_correlations; DROP TABLE correlation_state; PRAGMA user_version=3;",
         )
         .unwrap();
     drop(connection);
@@ -254,7 +255,85 @@ fn version_three_migration_preserves_checkpoints_and_unknown_extrema() {
         page.buckets[0].outcomes.as_ref().unwrap().latency_min_us,
         None
     );
+    assert_eq!(sql_count(&config, "PRAGMA user_version"), 5);
+}
+
+#[test]
+fn version_four_migration_preserves_prior_tables_and_adds_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = config(&temp, early);
+    let mut store = Store::open(config.clone()).unwrap();
+    let value = batch("a", 1, vec![minute(BASE, 5, RejectionReason::Rule, 2)]);
+    store.write_batch(&value).unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(config.directory.join("history.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE decoy_sessions; DROP TABLE session_state; PRAGMA user_version=4;",
+        )
+        .unwrap();
+    // Simulate a conflicting table to prove the v4 -> v5 migration rolls back atomically.
+    connection
+        .execute_batch("CREATE TABLE session_state(unexpected INTEGER);")
+        .unwrap();
+    assert!(matches!(
+        Store::open(config.clone()),
+        Err(Error::Database(_))
+    ));
     assert_eq!(sql_count(&config, "PRAGMA user_version"), 4);
+    connection
+        .execute_batch("DROP TABLE session_state;")
+        .unwrap();
+    drop(connection);
+
+    let mut store = Store::open(config.clone()).unwrap();
+    assert_eq!(
+        store.checkpoint(&value.checkpoint.source).unwrap(),
+        Some(value.checkpoint)
+    );
+    assert_eq!(sql_count(&config, "PRAGMA user_version"), 5);
+
+    // Persisted sessions work immediately after migration.
+    let mut next = batch("a", 2, Vec::new());
+    next.sessions.push(kunato::decoy::telemetry::DecoySession {
+        session_id: "0123456789abcdef".into(),
+        site: "blog".into(),
+        client: "203.0.113.55".parse().unwrap(),
+        first_seen_ms: BASE,
+        last_seen_ms: BASE + 10_000,
+        tier: kunato::decoy::telemetry::AdaptivityTier::Adaptive,
+        world: "ci-release".into(),
+        entry_lure: Some("dotenv".into()),
+        absorbed_requests: 12,
+        lure_hits: 1,
+        beacon_hits: 1,
+        credential_uses: 2,
+        trail_hops: 5,
+        max_trail_hop: 5,
+        semantic_gates_passed: 4,
+        trail_deviations: 0,
+        highest_milestone: 1,
+        phantom_probes: 3,
+        phantom_kinds_mask: 0b000_0001_0011,
+        gravity_throttled: 1,
+        admin_locked: true,
+        origin_pivot_hits: 0,
+        subsec_intervals: 0,
+        paced_intervals: 11,
+    });
+    store.write_batch(&next).unwrap();
+    let page = store
+        .sessions(&kunato::console::sessions::SessionQuery {
+            source: "waf".into(),
+            tier: Some(kunato::decoy::telemetry::AdaptivityTier::Adaptive),
+            from_ms: BASE - MINUTE_MS,
+            until_ms: BASE + MINUTE_MS,
+            limit: 16,
+        })
+        .unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].session_id, "0123456789abcdef");
+    assert_eq!(page.records[0].phantom_families(), vec!["jwt", "sqli"]);
 }
 
 fn sql_count(config: &StorageConfig, sql: &str) -> u64 {
@@ -849,7 +928,7 @@ fn version_two_migration_backfills_without_losing_raw_rows_or_checkpoints() {
     store.write_batch(&value).unwrap();
     drop(store);
     let connection = rusqlite::Connection::open(config.directory.join("history.sqlite3")).unwrap();
-    connection.execute_batch("DROP TABLE decoy_correlations; DROP TABLE correlation_state; DROP TABLE rejection_buckets; DROP TABLE history_buckets; DROP TABLE history_dirty; DROP TABLE history_state; DROP TABLE history_sources; DROP INDEX metric_scope_time; DROP INDEX metric_expiry; DROP INDEX events_expiry; PRAGMA user_version=2;").unwrap();
+    connection.execute_batch("DROP TABLE decoy_sessions; DROP TABLE session_state; DROP TABLE decoy_correlations; DROP TABLE correlation_state; DROP TABLE rejection_buckets; DROP TABLE history_buckets; DROP TABLE history_dirty; DROP TABLE history_state; DROP TABLE history_sources; DROP INDEX metric_scope_time; DROP INDEX metric_expiry; DROP INDEX events_expiry; PRAGMA user_version=2;").unwrap();
     connection
         .execute_batch("CREATE TABLE history_dirty(unexpected INTEGER);")
         .unwrap();
@@ -888,7 +967,7 @@ fn version_two_migration_backfills_without_losing_raw_rows_or_checkpoints() {
         page.buckets[0].reasons[&RejectionReason::Rule].total(),
         Some(2)
     );
-    assert_eq!(sql_count(&config, "PRAGMA user_version"), 4);
+    assert_eq!(sql_count(&config, "PRAGMA user_version"), 5);
 }
 
 #[test]

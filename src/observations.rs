@@ -200,6 +200,8 @@ pub struct StatisticsSnapshot {
     pub event_sequence: u64,
     #[serde(default)]
     pub additional_missed_updates: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decoy_sessions: Vec<crate::decoy::telemetry::DecoySession>,
 }
 
 impl StatisticsSnapshot {
@@ -212,8 +214,12 @@ impl StatisticsSnapshot {
             || self.buckets.is_empty()
             || self.buckets.len() > MINUTE_SLOTS
             || self.events.len() > 64
+            || self.decoy_sessions.len() > crate::decoy::telemetry::MAX_SNAPSHOT_SESSIONS
         {
             return Err(Error::Invalid("invalid statistics snapshot envelope"));
+        }
+        for session in &self.decoy_sessions {
+            session.validate()?;
         }
         crate::console::model::timestamp(self.observed_at_ms)?;
         let mut starts = std::collections::HashSet::new();
@@ -276,6 +282,7 @@ impl Detail {
 
 pub struct Observations {
     additional: additional::Recorder,
+    decoy_sessions: crate::decoy::telemetry::DecoyTelemetry,
     enabled: bool,
     source: SourceIdentity,
     started: Instant,
@@ -332,6 +339,7 @@ impl Observations {
             .min(i64::MAX as u128) as u64;
         Self {
             additional: additional::Recorder::new(&generation),
+            decoy_sessions: crate::decoy::telemetry::DecoyTelemetry::new(&generation),
             enabled: true,
             source: SourceIdentity {
                 instance: "waf".into(),
@@ -884,7 +892,10 @@ impl Observations {
         }
         let events = export.events.clone();
         let event_sequence = export.event_sequence;
-        let packet = StatisticsSnapshot {
+        let decoy_sessions = self
+            .decoy_sessions
+            .top_sessions(crate::decoy::telemetry::MAX_SNAPSHOT_SESSIONS, now);
+        let mut packet = StatisticsSnapshot {
             version: 3,
             source: self.source.clone(),
             sequence,
@@ -899,11 +910,147 @@ impl Observations {
             events_omitted: self.detail_omitted.load(Ordering::Relaxed),
             event_sequence,
             additional_missed_updates: Some(self.additional.missed()),
+            decoy_sessions,
         };
+        while !packet.decoy_sessions.is_empty()
+            && serde_json::to_vec(&packet).map_or(usize::MAX, |bytes| bytes.len())
+                > MAX_SNAPSHOT_BYTES
+        {
+            packet.decoy_sessions.pop();
+        }
         packet.validate()?;
         export.sequence = sequence;
         export.previous = packet.buckets.clone();
         Ok(packet)
+    }
+
+    pub(crate) fn record_decoy_activity(
+        &self,
+        site: &str,
+        world: &str,
+        client: std::net::IpAddr,
+        event: crate::decoy::telemetry::DecoyEventKind,
+        decoy_metrics: &crate::decoy::metrics::Metrics,
+    ) {
+        let now = self.now_ms();
+        let update = self
+            .decoy_sessions
+            .record_decoy(site, world, client, now, event);
+        if update.contended {
+            self.additional.record_miss(now);
+            return;
+        }
+        if let Some(tier) = update.promoted_tier {
+            decoy_metrics.adaptivity[tier.index()].fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.enabled {
+            return;
+        }
+        let partition = self.additional.next_partition();
+        let client_str = client.to_string();
+        self.additional.decoy_activity(now, partition, |activity| {
+            activity.absorbed_requests = activity.absorbed_requests.saturating_add(1);
+            if let Some(tier) = update.promoted_tier {
+                match tier {
+                    crate::decoy::telemetry::AdaptivityTier::Blind => {
+                        activity.adaptivity_blind = activity.adaptivity_blind.saturating_add(1);
+                    }
+                    crate::decoy::telemetry::AdaptivityTier::Scripted => {
+                        activity.adaptivity_scripted =
+                            activity.adaptivity_scripted.saturating_add(1);
+                    }
+                    crate::decoy::telemetry::AdaptivityTier::Adaptive => {
+                        activity.adaptivity_adaptive =
+                            activity.adaptivity_adaptive.saturating_add(1);
+                    }
+                }
+            }
+            match event {
+                crate::decoy::telemetry::DecoyEventKind::TrailHop {
+                    hop,
+                    deviated,
+                    milestone,
+                    is_share,
+                } => {
+                    activity.trail_hops = activity.trail_hops.saturating_add(1);
+                    if !deviated && !is_share && hop >= 1 {
+                        activity.semantic_gates_passed =
+                            activity.semantic_gates_passed.saturating_add(1);
+                    }
+                    if !deviated && milestone > 0 {
+                        activity.milestones_reached = activity.milestones_reached.saturating_add(1);
+                    }
+                }
+                crate::decoy::telemetry::DecoyEventKind::Phantom {
+                    kind_index,
+                    credential_used: _,
+                } => {
+                    activity.phantom_probes = activity.phantom_probes.saturating_add(1);
+                    // Adaptation kinds: jwt-adapt (1), jwt-grant (2), jwt-use (3),
+                    // sqli-boolean (5), sqli-union (6), ssti-sandbox (8).
+                    if matches!(kind_index, 1 | 2 | 3 | 5 | 6 | 8) {
+                        activity.phantom_adaptations =
+                            activity.phantom_adaptations.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+            if update.is_adaptive {
+                activity.adaptive_sources.record(&client_str, false, false);
+            }
+        });
+    }
+
+    pub(crate) fn record_decoy_gravity(&self, client: std::net::IpAddr) {
+        let now = self.now_ms();
+        if self
+            .decoy_sessions
+            .record_gravity_throttle(client, now)
+            .is_none()
+        {
+            self.additional.record_miss(now);
+        }
+        if !self.enabled {
+            return;
+        }
+        let partition = self.additional.next_partition();
+        self.additional.decoy_activity(now, partition, |activity| {
+            activity.gravity_throttled = activity.gravity_throttled.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_decoy_admin_lock(&self, client: std::net::IpAddr) {
+        let now = self.now_ms();
+        if self.decoy_sessions.record_admin_lock(client, now).is_none() {
+            self.additional.record_miss(now);
+        }
+        if !self.enabled {
+            return;
+        }
+        let partition = self.additional.next_partition();
+        self.additional.decoy_activity(now, partition, |activity| {
+            activity.admin_locks = activity.admin_locks.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_origin_pivot_if_engaged(
+        &self,
+        at: u64,
+        partition: usize,
+        client: std::net::IpAddr,
+    ) {
+        match self.decoy_sessions.record_origin_pivot(client, at) {
+            Some(true) => {
+                if self.enabled {
+                    let key = client.to_string();
+                    self.additional.decoy_activity(at, partition, |activity| {
+                        activity.pivot_sources.record(&key, false, false);
+                    });
+                }
+            }
+            Some(false) => {}
+            None => self.additional.record_miss(at),
+        }
     }
 }
 
@@ -1167,6 +1314,20 @@ impl RequestMeasurement {
                 upstream_timeout: self.upstream_timeout,
             },
         );
+        if let Some(client) = self.client
+            && (self.auth_failure
+                || matches!(
+                    self.reason,
+                    Some(
+                        RejectionReason::AdminAccess
+                            | RejectionReason::Rule
+                            | RejectionReason::Behavior
+                    )
+                ))
+        {
+            self.history
+                .record_origin_pivot_if_engaged(self.start, self.partition, client);
+        }
     }
 }
 impl Drop for RequestMeasurement {

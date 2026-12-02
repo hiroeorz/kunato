@@ -33,7 +33,9 @@ use crate::console::asn::AsnDb;
 use crate::console::collector::HistoryReader;
 use crate::console::edr::EdrView;
 use crate::console::rdap::RdapService;
+use crate::decoy::telemetry::AdaptivityTier;
 use crate::error::Error;
+use crate::geoip::GeoIp;
 use crate::proxy::server::drain_connections;
 use crate::proxy::{BodyExt, BoxError, ProxyBody, full_body};
 
@@ -53,6 +55,8 @@ const MAX_LOGIN_BODY: usize = 4 * 1024;
 const MAX_QUERY_BYTES: usize = 1024;
 const MAX_HISTORY_LIMIT: usize = 128;
 const MAX_CORRELATION_LIMIT: usize = 128;
+const MAX_DECEPTION_LIMIT: usize = 128;
+const DEFAULT_DECEPTION_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 const STREAM_CHANNEL: usize = 8;
 /// A subscriber whose bounded channel stays full this long is disconnected.
 const SLOW_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
@@ -69,6 +73,7 @@ struct Context {
     live: watch::Receiver<Option<Arc<LiveState>>>,
     edr: watch::Receiver<Option<Arc<EdrView>>>,
     reader: HistoryReader,
+    geoip: Arc<GeoIp>,
     asn: Arc<AsnDb>,
     rdap: Arc<RdapService>,
     auth: Option<Arc<Auth>>,
@@ -99,6 +104,7 @@ impl ConsoleServer {
         live: watch::Receiver<Option<Arc<LiveState>>>,
         edr: watch::Receiver<Option<Arc<EdrView>>>,
         reader: HistoryReader,
+        geoip: Arc<GeoIp>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self, Error> {
         let listener = TcpListener::bind(console.listen)
@@ -124,6 +130,7 @@ impl ConsoleServer {
                 live,
                 edr,
                 reader,
+                geoip,
                 asn,
                 rdap,
                 auth,
@@ -316,6 +323,7 @@ async fn route(request: Request<Incoming>, connection: Connection) -> Response<P
                 ("GET", "/api/v1/health") => health(&connection),
                 ("GET", "/api/v1/history") => history(request, &connection).await,
                 ("GET", "/api/v1/correlations") => correlations(request, &connection).await,
+                ("GET", "/api/v1/deception") => deception(request, &connection).await,
                 ("GET", "/api/v1/edr") => edr(&connection),
                 ("GET", "/api/v1/ip-info") => ip_info(request, &connection),
                 ("GET", "/api/v1/rdap") => rdap(request, &connection).await,
@@ -333,6 +341,7 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
         "/api/v1/health"
         | "/api/v1/history"
         | "/api/v1/correlations"
+        | "/api/v1/deception"
         | "/api/v1/edr"
         | "/api/v1/ip-info"
         | "/api/v1/rdap"
@@ -566,6 +575,80 @@ async fn correlations(request: Request<Incoming>, connection: &Connection) -> Re
             error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "correlation evidence is unavailable",
+            )
+        }
+    }
+}
+
+async fn deception(request: Request<Incoming>, connection: &Connection) -> Response<ProxyBody> {
+    let params = match query_params(
+        request.uri().query(),
+        &["from_ms", "until_ms", "tier", "limit"],
+    ) {
+        Ok(params) => params,
+        Err(message) => return bad_request(message),
+    };
+    let now_ms = system_time_ms();
+    let until_ms = match optional_u64(&params, "until_ms") {
+        Ok(Some(value)) => value,
+        Ok(None) => now_ms,
+        Err(message) => return bad_request(message),
+    };
+    let from_ms = match optional_u64(&params, "from_ms") {
+        Ok(Some(value)) => value,
+        Ok(None) => until_ms.saturating_sub(DEFAULT_DECEPTION_WINDOW_MS),
+        Err(message) => return bad_request(message),
+    };
+    if from_ms >= until_ms {
+        return bad_request("`from_ms` must be less than `until_ms`");
+    }
+    let tier = match params.get("tier").copied() {
+        None => None,
+        Some("blind") => Some(AdaptivityTier::Blind),
+        Some("scripted") => Some(AdaptivityTier::Scripted),
+        Some("adaptive") => Some(AdaptivityTier::Adaptive),
+        Some(_) => return bad_request("`tier` must be one of: blind, scripted, adaptive"),
+    };
+    let limit = match optional_usize(&params, "limit", 32) {
+        Ok(value) if (1..=MAX_DECEPTION_LIMIT).contains(&value) => value,
+        Ok(_) => return bad_request("`limit` must be between 1 and 128"),
+        Err(message) => return bad_request(message),
+    };
+    let query = crate::console::sessions::SessionQuery {
+        source: connection.context.console.instance.clone(),
+        from_ms,
+        until_ms,
+        tier,
+        limit,
+    };
+    match connection.context.reader.sessions(query).await {
+        Ok(page) => {
+            match dto::deception(&page, &connection.context.geoip, now_ms, from_ms, until_ms) {
+                Ok(json) if json.len() <= dto::MAX_DECEPTION_BYTES => json_response(json),
+                Ok(_) => error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "deception page exceeds the response bound",
+                ),
+                Err(_) => error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to encode deception sessions",
+                ),
+            }
+        }
+        Err(crate::console::Error::Busy | crate::console::Error::OperationTimeout) => {
+            let mut response =
+                error_json(StatusCode::SERVICE_UNAVAILABLE, "deception reads are busy");
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            response
+        }
+        Err(crate::console::Error::Invalid(message)) => bad_request(message),
+        Err(error) => {
+            warn!(error = %error, "console deception session read failed");
+            error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "deception sessions are unavailable",
             )
         }
     }

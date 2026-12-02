@@ -373,6 +373,56 @@ impl CountryCounts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecoyActivity {
+    pub absorbed_requests: u64,
+    pub phantom_probes: u64,
+    pub phantom_adaptations: u64,
+    pub trail_hops: u64,
+    pub semantic_gates_passed: u64,
+    pub milestones_reached: u64,
+    pub gravity_throttled: u64,
+    pub admin_locks: u64,
+    pub adaptivity_blind: u64,
+    pub adaptivity_scripted: u64,
+    pub adaptivity_adaptive: u64,
+    /// Top sources producing adaptive decoy signals (bounded Space-Saving ranking).
+    pub adaptive_sources: Ranking,
+    /// Top decoy-engaged sources that pivoted to real-origin auth/admin/rule rejections.
+    pub pivot_sources: Ranking,
+}
+
+impl DecoyActivity {
+    pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
+        self.absorbed_requests = add(self.absorbed_requests, other.absorbed_requests)?;
+        self.phantom_probes = add(self.phantom_probes, other.phantom_probes)?;
+        self.phantom_adaptations = add(self.phantom_adaptations, other.phantom_adaptations)?;
+        self.trail_hops = add(self.trail_hops, other.trail_hops)?;
+        self.semantic_gates_passed = add(self.semantic_gates_passed, other.semantic_gates_passed)?;
+        self.milestones_reached = add(self.milestones_reached, other.milestones_reached)?;
+        self.gravity_throttled = add(self.gravity_throttled, other.gravity_throttled)?;
+        self.admin_locks = add(self.admin_locks, other.admin_locks)?;
+        self.adaptivity_blind = add(self.adaptivity_blind, other.adaptivity_blind)?;
+        self.adaptivity_scripted = add(self.adaptivity_scripted, other.adaptivity_scripted)?;
+        self.adaptivity_adaptive = add(self.adaptivity_adaptive, other.adaptivity_adaptive)?;
+        self.adaptive_sources.merge(&other.adaptive_sources)?;
+        self.pivot_sources.merge(&other.pivot_sources)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.phantom_adaptations > self.phantom_probes
+            || self.semantic_gates_passed > self.trail_hops
+        {
+            return Err(Error::Invalid("invalid decoy activity measurements"));
+        }
+        self.adaptive_sources.validate()?;
+        self.pivot_sources.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdditionalMeasurements {
     pub version: u32,
@@ -402,6 +452,10 @@ pub struct AdditionalMeasurements {
     /// failure ranking so the success side costs one fixed-size list.
     #[serde(default)]
     pub auth_success_sources: Ranking,
+    /// Per-minute aggregated decoy adaptivity, Phantom, steering, coupling, and
+    /// pivot telemetry (introduced in supplementary version 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy_activity: Option<DecoyActivity>,
     pub upstream_statuses: BTreeMap<u16, u64>,
     pub reason_latency: BTreeMap<RejectionReason, LatencyMeasurements>,
     pub sources: Ranking,
@@ -419,7 +473,7 @@ pub struct AdditionalMeasurements {
 impl AdditionalMeasurements {
     pub fn measured() -> Self {
         Self {
-            version: 3,
+            version: 4,
             missed_updates: Some(0),
             ..Self::default()
         }
@@ -481,7 +535,12 @@ impl AdditionalMeasurements {
 
     pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
         other.validate()?;
+        let mixed_decoy_version =
+            (self.version >= 4 && other.version < 4) || (self.version < 4 && other.version >= 4);
         self.version = self.version.max(other.version);
+        if mixed_decoy_version {
+            self.incomplete = true;
+        }
         self.completed_requests = add(self.completed_requests, other.completed_requests)?;
         self.dimension_overflow = add(self.dimension_overflow, other.dimension_overflow)?;
         self.missed_updates = match (self.missed_updates, other.missed_updates) {
@@ -511,6 +570,11 @@ impl AdditionalMeasurements {
         self.auth_successes = add(self.auth_successes, other.auth_successes)?;
         self.auth_success_sources
             .merge(&other.auth_success_sources)?;
+        if let Some(other_decoy) = &other.decoy_activity {
+            self.decoy_activity
+                .get_or_insert_with(DecoyActivity::default)
+                .merge(other_decoy)?;
+        }
         for (status, count) in &other.upstream_statuses {
             *self.upstream_statuses.entry(*status).or_default() = add(
                 self.upstream_statuses.get(status).copied().unwrap_or(0),
@@ -577,6 +641,28 @@ impl AdditionalMeasurements {
         {
             self.countries.remove(&code);
             self.country_overflow = self.country_overflow.saturating_add(counts.requests);
+        } else if let Some(entry) = self
+            .decoy_activity
+            .as_mut()
+            .and_then(|activity| activity.pivot_sources.entries.pop())
+        {
+            if let Some(activity) = &mut self.decoy_activity {
+                activity.pivot_sources.omitted_upper_bound = activity
+                    .pivot_sources
+                    .omitted_upper_bound
+                    .max(entry.estimate);
+            }
+        } else if let Some(entry) = self
+            .decoy_activity
+            .as_mut()
+            .and_then(|activity| activity.adaptive_sources.entries.pop())
+        {
+            if let Some(activity) = &mut self.decoy_activity {
+                activity.adaptive_sources.omitted_upper_bound = activity
+                    .adaptive_sources
+                    .omitted_upper_bound
+                    .max(entry.estimate);
+            }
         } else if let Some(entry) = self.auth_paths.entries.pop() {
             self.auth_paths.omitted_upper_bound =
                 self.auth_paths.omitted_upper_bound.max(entry.estimate);
@@ -596,7 +682,7 @@ impl AdditionalMeasurements {
         true
     }
     pub fn validate(&self) -> Result<(), Error> {
-        if !(1..=3).contains(&self.version)
+        if !(1..=4).contains(&self.version)
             || self.dimensions.len() > MAX_DIMENSIONS
             || self.countries.len() > MAX_COUNTRIES
             || self.countries.iter().any(|(code, counts)| {
@@ -645,6 +731,9 @@ impl AdditionalMeasurements {
         self.auth_paths.validate()?;
         self.unique_auth_sources.validate()?;
         self.auth_success_sources.validate()?;
+        if let Some(activity) = &self.decoy_activity {
+            activity.validate()?;
+        }
         self.sources.validate()?;
         self.paths.validate()?;
         self.unique_sources.validate()?;
@@ -865,7 +954,7 @@ mod tests {
 
         first.merge(&second).unwrap();
         first.validate().unwrap();
-        assert_eq!(first.version, 3);
+        assert_eq!(first.version, 4);
         assert_eq!(first.auth_failures, 3);
         assert_eq!(first.auth_sources.entries.len(), 2);
         assert_eq!(first.auth_paths.entries.len(), 2);
@@ -969,7 +1058,7 @@ mod tests {
             .auth_success_sources
             .record("198.51.100.9", false, false);
         first.validate().unwrap();
-        assert_eq!(first.version, 3);
+        assert_eq!(first.version, 4);
 
         let mut second = AdditionalMeasurements::measured();
         second.completed_requests = 2;

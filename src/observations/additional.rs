@@ -246,6 +246,18 @@ impl Partition {
             Ok(())
         });
     }
+    pub fn decoy_activity(&self, at: u64, apply: impl FnOnce(&mut DecoyActivity)) {
+        self.update(at, |values| {
+            let activity = values
+                .decoy_activity
+                .get_or_insert_with(DecoyActivity::default);
+            apply(activity);
+            Ok(())
+        });
+    }
+    pub fn record_miss(&self, at: u64) {
+        self.lost(at / MINUTE_MS * MINUTE_MS);
+    }
     pub fn configure(&self, at: u64, config: &crate::config::CompiledConfig) {
         if let Ok(mut state) = self.state.lock() {
             state.state.observed_at_ms = at;
@@ -365,6 +377,17 @@ impl Recorder {
     }
     pub fn credential(&self, at: u64, partition: usize, id: &str) {
         self.partitions[partition % 8].credential(at, id);
+    }
+    pub fn decoy_activity(
+        &self,
+        at: u64,
+        partition: usize,
+        apply: impl FnOnce(&mut DecoyActivity),
+    ) {
+        self.partitions[partition % 8].decoy_activity(at, apply);
+    }
+    pub fn record_miss(&self, at: u64) {
+        self.partitions[0].record_miss(at);
     }
     pub fn configure(&self, at: u64, config: &crate::config::CompiledConfig) {
         self.partitions[0].configure(at, config);

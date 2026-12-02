@@ -1,0 +1,689 @@
+//! Fixed-memory per-source decoy adaptivity telemetry (Phase 5).
+//!
+//! Tracks observable multi-turn behavioral adaptation across Kunato's stateless
+//! lures, Phantom Mirage Oracles, and polymorphic trails without storing raw
+//! paths, query strings, headers, tokens, or request bodies. Every request-path
+//! update uses `Mutex::try_lock()` so contention never stalls HTTP proxying.
+
+use std::net::IpAddr;
+use std::sync::Mutex;
+
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+
+use crate::console::Error;
+
+/// Maximum concurrent active sessions held in WAF memory (~26 KiB ceiling).
+pub const MAX_DECOY_SESSIONS: usize = 128;
+/// Maximum sessions exported per one-second loopback snapshot.
+pub const MAX_SNAPSHOT_SESSIONS: usize = 32;
+/// Maximum serialized byte size of one persisted session record.
+pub const MAX_SESSION_RECORD_BYTES: usize = 2048;
+/// Idle gap after which a new interaction starts a distinct session ID.
+pub const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+/// Maximum lifetime of one active session before rolling to a new session ID.
+pub const SESSION_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+/// Inter-request threshold separating rapid scripted bursts from paced turns.
+const SUBSEC_THRESHOLD_MS: u64 = 1_000;
+const SESSION_ID_DOMAIN: &[u8] = b"kunato/decoy/session/v1\0";
+const VALID_PHANTOM_MASK: u16 = (1 << 11) - 1;
+
+/// Observable multi-turn behavioral adaptivity tier. Never claims certainty of
+/// LLM vs. human identity — strictly reflects observed adaptation across
+/// stateless gates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptivityTier {
+    #[default]
+    Blind = 0,
+    Scripted = 1,
+    Adaptive = 2,
+}
+
+impl AdaptivityTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blind => "blind",
+            Self::Scripted => "scripted",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "blind" => Some(Self::Blind),
+            "scripted" => Some(Self::Scripted),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+}
+
+/// Compact, bounded deception session summary shared between the WAF snapshot,
+/// SQLite `decoy_sessions`, and the read-only Console HTTP API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecoySession {
+    /// Deterministic 16 lowercase hex session identifier (no raw secrets).
+    pub session_id: String,
+    /// Configured decoy site name.
+    pub site: String,
+    /// Resolved client IP (or IPv6 `/64` tracking key).
+    pub client: IpAddr,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub tier: AdaptivityTier,
+    /// `"classic"`, `"restore-drill"`, `"ci-release"`, `"cms-sync"`, or `"billing-webhook"`.
+    pub world: String,
+    /// Fixed template or route label of the initial decoy surface (never a raw path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_lure: Option<String>,
+    pub absorbed_requests: u32,
+    pub lure_hits: u32,
+    pub beacon_hits: u32,
+    pub credential_uses: u32,
+    pub trail_hops: u32,
+    pub max_trail_hop: u16,
+    pub semantic_gates_passed: u16,
+    pub trail_deviations: u16,
+    pub highest_milestone: u8,
+    pub phantom_probes: u32,
+    /// 11-bit bitmask aligned with `PhantomKind::index()` (`0..11`).
+    pub phantom_kinds_mask: u16,
+    pub gravity_throttled: u32,
+    pub admin_locked: bool,
+    pub origin_pivot_hits: u32,
+    pub subsec_intervals: u16,
+    pub paced_intervals: u16,
+}
+
+impl DecoySession {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.session_id.len() != 16
+            || !self
+                .session_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid("invalid decoy session ID"));
+        }
+        if self.site.is_empty()
+            || self.site.len() > 64
+            || !self
+                .site
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::Invalid("invalid decoy session site"));
+        }
+        crate::console::model::timestamp(self.first_seen_ms)?;
+        crate::console::model::timestamp(self.last_seen_ms)?;
+        if self.first_seen_ms > self.last_seen_ms {
+            return Err(Error::Invalid("invalid decoy session timestamps"));
+        }
+        if !matches!(
+            self.world.as_str(),
+            "classic" | "restore-drill" | "ci-release" | "cms-sync" | "billing-webhook"
+        ) {
+            return Err(Error::Invalid("invalid decoy session world"));
+        }
+        if let Some(lure) = &self.entry_lure
+            && (lure.is_empty()
+                || lure.len() > 32
+                || !lure
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        {
+            return Err(Error::Invalid("invalid decoy session entry lure"));
+        }
+        if self.phantom_kinds_mask & !VALID_PHANTOM_MASK != 0
+            || self.highest_milestone > 3
+            || u32::from(self.semantic_gates_passed) > self.trail_hops
+        {
+            return Err(Error::Invalid("invalid decoy session counters"));
+        }
+        Ok(())
+    }
+
+    /// Monotonically merge a newer or replayed snapshot of the same session so
+    /// SQLite upserts are 100% idempotent across collector retries.
+    pub fn merge_monotonic(&mut self, incoming: &Self) {
+        self.first_seen_ms = self.first_seen_ms.min(incoming.first_seen_ms);
+        self.last_seen_ms = self.last_seen_ms.max(incoming.last_seen_ms);
+        if incoming.tier > self.tier {
+            self.tier = incoming.tier;
+        }
+        if self.entry_lure.is_none() {
+            self.entry_lure = incoming.entry_lure.clone();
+        }
+        if self.world == "classic" && incoming.world != "classic" {
+            self.world = incoming.world.clone();
+        }
+        self.absorbed_requests = self.absorbed_requests.max(incoming.absorbed_requests);
+        self.lure_hits = self.lure_hits.max(incoming.lure_hits);
+        self.beacon_hits = self.beacon_hits.max(incoming.beacon_hits);
+        self.credential_uses = self.credential_uses.max(incoming.credential_uses);
+        self.trail_hops = self.trail_hops.max(incoming.trail_hops);
+        self.max_trail_hop = self.max_trail_hop.max(incoming.max_trail_hop);
+        self.semantic_gates_passed = self
+            .semantic_gates_passed
+            .max(incoming.semantic_gates_passed);
+        self.trail_deviations = self.trail_deviations.max(incoming.trail_deviations);
+        self.highest_milestone = self.highest_milestone.max(incoming.highest_milestone);
+        self.phantom_probes = self.phantom_probes.max(incoming.phantom_probes);
+        self.phantom_kinds_mask |= incoming.phantom_kinds_mask;
+        self.gravity_throttled = self.gravity_throttled.max(incoming.gravity_throttled);
+        self.admin_locked |= incoming.admin_locked;
+        self.origin_pivot_hits = self.origin_pivot_hits.max(incoming.origin_pivot_hits);
+        self.subsec_intervals = self.subsec_intervals.max(incoming.subsec_intervals);
+        self.paced_intervals = self.paced_intervals.max(incoming.paced_intervals);
+    }
+
+    /// Decode triggered Phantom Oracle families from `phantom_kinds_mask`.
+    pub fn phantom_families(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(4);
+        // Bits 0..=3: jwt-probe, jwt-adapt, jwt-grant, jwt-use
+        if self.phantom_kinds_mask & 0b000_0000_1111 != 0 {
+            out.push("jwt");
+        }
+        // Bits 4..=6: sqli-error, sqli-boolean, sqli-union
+        if self.phantom_kinds_mask & 0b000_0111_0000 != 0 {
+            out.push("sqli");
+        }
+        // Bits 7..=8: ssti-eval, ssti-sandbox
+        if self.phantom_kinds_mask & 0b001_1000_0000 != 0 {
+            out.push("ssti");
+        }
+        // Bits 9..=10: idor-read, idor-miss
+        if self.phantom_kinds_mask & 0b110_0000_0000 != 0 {
+            out.push("idor");
+        }
+        out
+    }
+
+    /// Evaluate the monotonic adaptivity tier from current session counters.
+    fn compute_tier(&self) -> AdaptivityTier {
+        // Stage 3-4 Phantom bits: jwt-grant (2), jwt-use (3), sqli-union (6), ssti-sandbox (8)
+        const HIGH_STAGE_PHANTOM_MASK: u16 = (1 << 2) | (1 << 3) | (1 << 6) | (1 << 8);
+        let distinct_phantom = self.phantom_kinds_mask.count_ones();
+        let adaptive = self.semantic_gates_passed >= 3
+            || self.highest_milestone >= 1
+            || distinct_phantom >= 2
+            || (self.phantom_kinds_mask & HIGH_STAGE_PHANTOM_MASK) != 0
+            || (self.credential_uses >= 1
+                && (self.phantom_probes >= 1 || (self.beacon_hits >= 1 && self.trail_hops >= 2)));
+        if adaptive {
+            return AdaptivityTier::Adaptive;
+        }
+        if self.absorbed_requests >= 6 && self.subsec_intervals >= 4 {
+            return AdaptivityTier::Scripted;
+        }
+        AdaptivityTier::Blind
+    }
+}
+
+/// Decoy-side event recorded into `DecoyTelemetry`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DecoyEventKind {
+    Lure {
+        template: &'static str,
+    },
+    Docs,
+    Beacon,
+    CredentialUse,
+    TrailEntry,
+    TrailHop {
+        hop: u16,
+        deviated: bool,
+        milestone: u8,
+        is_share: bool,
+    },
+    Phantom {
+        kind_index: usize,
+        credential_used: bool,
+    },
+}
+
+impl DecoyEventKind {
+    fn entry_label(self) -> &'static str {
+        match self {
+            Self::Lure { template } => template,
+            Self::Docs => "api-docs",
+            Self::Beacon => "beacon",
+            Self::CredentialUse => "sink",
+            Self::TrailEntry | Self::TrailHop { .. } => "trail-entry",
+            Self::Phantom { .. } => "phantom-api",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionUpdate {
+    /// Non-`None` only when this interaction newly created or promoted the
+    /// session into a higher `AdaptivityTier`.
+    pub promoted_tier: Option<AdaptivityTier>,
+    /// True when the session's current tier is `Adaptive`.
+    pub is_adaptive: bool,
+    /// True if `try_lock()` could not acquire the tracker without waiting.
+    pub contended: bool,
+}
+
+struct SessionTable {
+    generation: String,
+    sessions: Vec<DecoySession>,
+    evictions: u64,
+}
+
+/// Fixed-memory, non-blocking per-source decoy adaptivity tracker owned by
+/// `Observations` so sessions survive valid reloads and stay isolated per
+/// WAF process/test instance.
+pub struct DecoyTelemetry {
+    inner: Mutex<SessionTable>,
+}
+
+impl DecoyTelemetry {
+    pub fn new(generation: &str) -> Self {
+        Self {
+            inner: Mutex::new(SessionTable {
+                generation: generation.to_owned(),
+                sessions: Vec::with_capacity(16),
+                evictions: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn record_decoy(
+        &self,
+        site: &str,
+        world: &str,
+        client: IpAddr,
+        at_ms: u64,
+        event: DecoyEventKind,
+    ) -> SessionUpdate {
+        let Ok(mut table) = self.inner.try_lock() else {
+            return SessionUpdate {
+                promoted_tier: None,
+                is_adaptive: false,
+                contended: true,
+            };
+        };
+        let existing_idx = table.sessions.iter().position(|s| {
+            s.site == site
+                && s.client == client
+                && at_ms.saturating_sub(s.last_seen_ms) <= SESSION_IDLE_TTL_MS
+                && at_ms.saturating_sub(s.first_seen_ms) <= SESSION_MAX_AGE_MS
+        });
+
+        let (idx, newly_created) = if let Some(idx) = existing_idx {
+            (idx, false)
+        } else {
+            if table.sessions.len() >= MAX_DECOY_SESSIONS
+                && let Some((oldest_idx, _)) = table
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_seen_ms)
+            {
+                table.sessions.swap_remove(oldest_idx);
+                table.evictions = table.evictions.saturating_add(1);
+            }
+            let session_id = derive_session_id(&table.generation, site, client, at_ms);
+            table.sessions.push(DecoySession {
+                session_id,
+                site: site.to_owned(),
+                client,
+                first_seen_ms: at_ms,
+                last_seen_ms: at_ms,
+                tier: AdaptivityTier::Blind,
+                world: world.to_owned(),
+                entry_lure: Some(event.entry_label().to_owned()),
+                absorbed_requests: 0,
+                lure_hits: 0,
+                beacon_hits: 0,
+                credential_uses: 0,
+                trail_hops: 0,
+                max_trail_hop: 0,
+                semantic_gates_passed: 0,
+                trail_deviations: 0,
+                highest_milestone: 0,
+                phantom_probes: 0,
+                phantom_kinds_mask: 0,
+                gravity_throttled: 0,
+                admin_locked: false,
+                origin_pivot_hits: 0,
+                subsec_intervals: 0,
+                paced_intervals: 0,
+            });
+            (table.sessions.len() - 1, true)
+        };
+
+        let session = &mut table.sessions[idx];
+        let prev_tier = session.tier;
+        if !newly_created {
+            let delta = at_ms.saturating_sub(session.last_seen_ms);
+            if delta < SUBSEC_THRESHOLD_MS {
+                session.subsec_intervals = session.subsec_intervals.saturating_add(1);
+            } else {
+                session.paced_intervals = session.paced_intervals.saturating_add(1);
+            }
+        }
+        session.last_seen_ms = session.last_seen_ms.max(at_ms);
+        session.absorbed_requests = session.absorbed_requests.saturating_add(1);
+        if session.world == "classic" && world != "classic" {
+            session.world = world.to_owned();
+        }
+        match event {
+            DecoyEventKind::Lure { .. } | DecoyEventKind::Docs => {
+                session.lure_hits = session.lure_hits.saturating_add(1);
+            }
+            DecoyEventKind::Beacon => {
+                session.beacon_hits = session.beacon_hits.saturating_add(1);
+            }
+            DecoyEventKind::CredentialUse => {
+                session.credential_uses = session.credential_uses.saturating_add(1);
+            }
+            DecoyEventKind::TrailEntry => {
+                session.lure_hits = session.lure_hits.saturating_add(1);
+            }
+            DecoyEventKind::TrailHop {
+                hop,
+                deviated,
+                milestone,
+                is_share,
+            } => {
+                session.trail_hops = session.trail_hops.saturating_add(1);
+                session.max_trail_hop = session.max_trail_hop.max(hop);
+                if deviated {
+                    session.trail_deviations = session.trail_deviations.saturating_add(1);
+                } else if !is_share && hop >= 1 {
+                    session.semantic_gates_passed = session.semantic_gates_passed.saturating_add(1);
+                }
+                if !deviated && milestone > 0 {
+                    session.highest_milestone = session.highest_milestone.max(milestone.min(3));
+                }
+            }
+            DecoyEventKind::Phantom {
+                kind_index,
+                credential_used,
+            } => {
+                session.phantom_probes = session.phantom_probes.saturating_add(1);
+                if kind_index < 11 {
+                    session.phantom_kinds_mask |= 1u16 << kind_index;
+                }
+                if credential_used {
+                    session.credential_uses = session.credential_uses.saturating_add(1);
+                }
+            }
+        }
+
+        let computed = session.compute_tier();
+        let promoted_tier = if newly_created || computed > prev_tier {
+            session.tier = computed;
+            Some(session.tier)
+        } else {
+            None
+        };
+        let is_adaptive = session.tier == AdaptivityTier::Adaptive;
+        SessionUpdate {
+            promoted_tier,
+            is_adaptive,
+            contended: false,
+        }
+    }
+
+    /// Record a Phase 3 origin-only Gravity throttle against an active session.
+    pub(crate) fn record_gravity_throttle(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let mut table = self.inner.try_lock().ok()?;
+        let session = find_latest_active_mut(&mut table.sessions, client, at_ms)?;
+        session.gravity_throttled = session.gravity_throttled.saturating_add(1);
+        session.last_seen_ms = session.last_seen_ms.max(at_ms);
+        Some(true)
+    }
+
+    /// Record a Phase 3 Tier-2 `lock_admin_access` lockdown against an active session.
+    pub(crate) fn record_admin_lock(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let mut table = self.inner.try_lock().ok()?;
+        let session = find_latest_active_mut(&mut table.sessions, client, at_ms)?;
+        session.admin_locked = true;
+        session.last_seen_ms = session.last_seen_ms.max(at_ms);
+        Some(true)
+    }
+
+    /// Record an origin-side auth failure, `admin_access` denial, or WAF rule
+    /// block if and only if `client` holds an active non-expired decoy session.
+    /// Returns `Some(true)` when a pivot was recorded, `Some(false)` when no
+    /// active decoy session exists, or `None` on lock contention.
+    pub(crate) fn record_origin_pivot(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let mut table = self.inner.try_lock().ok()?;
+        let Some(session) = find_latest_active_mut(&mut table.sessions, client, at_ms) else {
+            return Some(false);
+        };
+        session.origin_pivot_hits = session.origin_pivot_hits.saturating_add(1);
+        session.last_seen_ms = session.last_seen_ms.max(at_ms);
+        Some(true)
+    }
+
+    /// Snapshot the `limit` most-recently-seen non-expired sessions for loopback
+    /// export, ordered by `last_seen_ms DESC`.
+    pub(crate) fn top_sessions(&self, limit: usize, now_ms: u64) -> Vec<DecoySession> {
+        let Ok(mut table) = self.inner.try_lock() else {
+            return Vec::new();
+        };
+        table
+            .sessions
+            .retain(|s| now_ms.saturating_sub(s.last_seen_ms) <= SESSION_MAX_AGE_MS);
+        let mut out = table.sessions.clone();
+        out.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out.truncate(limit.min(MAX_SNAPSHOT_SESSIONS));
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evictions(&self) -> u64 {
+        self.inner.lock().map(|t| t.evictions).unwrap_or(0)
+    }
+}
+
+fn find_latest_active_mut(
+    sessions: &mut [DecoySession],
+    client: IpAddr,
+    at_ms: u64,
+) -> Option<&mut DecoySession> {
+    sessions
+        .iter_mut()
+        .filter(|s| {
+            s.client == client
+                && at_ms.saturating_sub(s.last_seen_ms) <= SESSION_IDLE_TTL_MS
+                && at_ms.saturating_sub(s.first_seen_ms) <= SESSION_MAX_AGE_MS
+        })
+        .max_by_key(|s| s.last_seen_ms)
+}
+
+fn derive_session_id(generation: &str, site: &str, client: IpAddr, first_seen_ms: u64) -> String {
+    let mut input =
+        Vec::with_capacity(SESSION_ID_DOMAIN.len() + generation.len() + site.len() + 32);
+    input.extend_from_slice(SESSION_ID_DOMAIN);
+    input.extend_from_slice(generation.as_bytes());
+    input.push(0);
+    input.extend_from_slice(site.as_bytes());
+    input.push(0);
+    match client {
+        IpAddr::V4(v4) => {
+            input.push(4);
+            input.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            input.push(6);
+            input.extend_from_slice(&v6.octets());
+        }
+    }
+    input.extend_from_slice(&first_seen_ms.to_be_bytes());
+    let hash = digest(&SHA256, &input);
+    let mut out = String::with_capacity(16);
+    for byte in &hash.as_ref()[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))
+    }
+
+    #[test]
+    fn blind_scripted_and_adaptive_promotions_are_monotonic_and_single_counted() {
+        let t = DecoyTelemetry::new("gen-1");
+        let base = 1_796_170_000_000u64;
+
+        // 1. Blind scanner hits /.env once -> Blind promoted once.
+        let r1 = t.record_decoy(
+            "blog",
+            "ci-release",
+            ip(1),
+            base,
+            DecoyEventKind::Lure { template: "dotenv" },
+        );
+        assert_eq!(r1.promoted_tier, Some(AdaptivityTier::Blind));
+        assert!(!r1.is_adaptive);
+        let r2 = t.record_decoy(
+            "blog",
+            "ci-release",
+            ip(1),
+            base + 5_000,
+            DecoyEventKind::Lure {
+                template: "git-config",
+            },
+        );
+        assert_eq!(r2.promoted_tier, None);
+
+        // 2. Scripted scanner fires 6 sub-second lure hits -> promotes Blind -> Scripted once.
+        let mut scripted_promotions = 0;
+        for step in 0..8u64 {
+            let res = t.record_decoy(
+                "blog",
+                "ci-release",
+                ip(2),
+                base + step * 200,
+                DecoyEventKind::Lure { template: "dotenv" },
+            );
+            if res.promoted_tier == Some(AdaptivityTier::Scripted) {
+                scripted_promotions += 1;
+            }
+            assert!(!res.is_adaptive);
+        }
+        assert_eq!(scripted_promotions, 1);
+
+        // 3. Adaptive walker passes 3 non-deviated trail gates -> promotes to Adaptive once.
+        let mut adaptive_promotions = 0;
+        for hop in 1..=4u16 {
+            let res = t.record_decoy(
+                "blog",
+                "ci-release",
+                ip(3),
+                base + u64::from(hop) * 4_000,
+                DecoyEventKind::TrailHop {
+                    hop,
+                    deviated: false,
+                    milestone: if hop == 4 { 1 } else { 0 },
+                    is_share: false,
+                },
+            );
+            if res.promoted_tier == Some(AdaptivityTier::Adaptive) {
+                adaptive_promotions += 1;
+            }
+        }
+        assert_eq!(adaptive_promotions, 1);
+
+        // 4. Phantom multi-stage adaptation (jwt-probe -> jwt-adapt) promotes immediately.
+        let _ = t.record_decoy(
+            "blog",
+            "restore-drill",
+            ip(4),
+            base,
+            DecoyEventKind::Phantom {
+                kind_index: 0,
+                credential_used: false,
+            },
+        );
+        let p2 = t.record_decoy(
+            "blog",
+            "restore-drill",
+            ip(4),
+            base + 3_000,
+            DecoyEventKind::Phantom {
+                kind_index: 1,
+                credential_used: false,
+            },
+        );
+        assert_eq!(p2.promoted_tier, Some(AdaptivityTier::Adaptive));
+        assert!(p2.is_adaptive);
+
+        // Gravity, admin lock, and origin pivot attach cleanly to active session only.
+        assert_eq!(t.record_gravity_throttle(ip(4), base + 4_000), Some(true));
+        assert_eq!(t.record_admin_lock(ip(4), base + 4_500), Some(true));
+        assert_eq!(t.record_origin_pivot(ip(4), base + 5_000), Some(true));
+        assert_eq!(t.record_origin_pivot(ip(99), base + 5_000), Some(false));
+
+        let sessions = t.top_sessions(32, base + 10_000);
+        assert_eq!(sessions.len(), 4);
+        for session in &sessions {
+            session.validate().unwrap();
+        }
+        let s4 = sessions.iter().find(|s| s.client == ip(4)).unwrap();
+        assert_eq!(s4.tier, AdaptivityTier::Adaptive);
+        assert_eq!(s4.phantom_families(), vec!["jwt"]);
+        assert_eq!(s4.gravity_throttled, 1);
+        assert!(s4.admin_locked);
+        assert_eq!(s4.origin_pivot_hits, 1);
+    }
+
+    #[test]
+    fn tracker_bounds_capacity_with_lru_eviction_and_splits_after_idle_ttl() {
+        let t = DecoyTelemetry::new("gen-2");
+        let base = 1_796_170_000_000u64;
+        for idx in 0..(MAX_DECOY_SESSIONS + 20) {
+            let client = IpAddr::V4(Ipv4Addr::new(198, 51, (idx / 256) as u8, (idx % 256) as u8));
+            t.record_decoy(
+                "blog",
+                "cms-sync",
+                client,
+                base + idx as u64 * 1000,
+                DecoyEventKind::Lure { template: "dotenv" },
+            );
+        }
+        assert_eq!(t.evictions(), 20);
+        assert_eq!(
+            t.top_sessions(MAX_SNAPSHOT_SESSIONS, base + 200_000).len(),
+            MAX_SNAPSHOT_SESSIONS
+        );
+
+        // Idle gap > 30m creates a distinct session ID.
+        let t2 = DecoyTelemetry::new("gen-3");
+        t2.record_decoy("blog", "cms-sync", ip(7), base, DecoyEventKind::Beacon);
+        let first_id = t2.top_sessions(4, base)[0].session_id.clone();
+        t2.record_decoy(
+            "blog",
+            "cms-sync",
+            ip(7),
+            base + SESSION_IDLE_TTL_MS + 1000,
+            DecoyEventKind::Beacon,
+        );
+        let after = t2.top_sessions(4, base + SESSION_IDLE_TTL_MS + 2000);
+        assert_eq!(after.len(), 2);
+        assert_ne!(after[0].session_id, first_id);
+    }
+}

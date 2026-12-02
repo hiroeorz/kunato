@@ -2883,13 +2883,24 @@ and each effective route so an operator can see that the feature is active.
 Prometheus exposes `kunato_decoy_responses_total`, `tokens_issued_total`,
 `reuse_total`, `blocked_total`, `detected_total`, `occurrence_blocked_total`,
 `mirage_total{route}`, `phantom_total{kind}`, `coupling_total{action}`,
-`steering_total{kind}`, `limited_total`, `scan_incomplete_total`,
-`invalid_tokens_total`, `token_errors_total`, `logs_suppressed_total`,
-`scatter_total{kind}`, `trail_total{kind}`, `last_issued_timestamp_seconds`, and
-`last_reuse_timestamp_seconds`, all with the `kunato_decoy_` prefix. Labels
-are fixed kind/context/reason/route/action enums; there are no per-token,
-per-IP, path, or site labels. A non-zero `last_issued_timestamp_seconds` is the
-quickest check that lures are being served.
+`steering_total{kind}`, `adaptivity_total{tier}`, `limited_total`,
+`scan_incomplete_total`, `invalid_tokens_total`, `token_errors_total`,
+`logs_suppressed_total`, `scatter_total{kind}`, `trail_total{kind}`,
+`last_issued_timestamp_seconds`, and `last_reuse_timestamp_seconds`, all with
+the `kunato_decoy_` prefix. Labels are fixed kind/context/reason/route/action/tier
+enums; there are no per-token, per-IP, path, or site labels. A non-zero
+`last_issued_timestamp_seconds` is the quickest check that lures are being
+served.
+
+When decoys are active, Kunato also tracks up to 128 bounded per-source decoy
+adaptivity sessions in memory (exporting the top 32 per snapshot under the 256
+KiB packet guard), aggregates per-minute `decoy_activity` in supplementary v4
+measurements, persists bounded sessions in the console SQLite database (schema
+v5, `<= 2,048` rows / `<= 2 MiB`, 30-day retention), serves them via read-only
+`GET /api/v1/deception`, renders the Active Deception Timeline in the console
+UI, and feeds the 5th LOG-only EDR detector (`adaptive_recon_session`). See
+[Phase 5 adaptivity telemetry](decoy-phase5-telemetry.md) for bounds, tier
+classification rules, and attribution boundaries.
 
 The bounded loopback regression also runs against a built binary:
 

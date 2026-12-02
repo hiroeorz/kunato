@@ -101,11 +101,17 @@ runtime checks, not offline CLI update commands.
 ## Persistence, correlation, and retention
 
 Schema version 4 adds `decoy_correlations` and `correlation_state` through a
-transactional migration from versions 1, 2, or 3. Existing payloads/checkpoints
-remain intact; missing supplementary fields and old exact extrema remain
-unknown. Mixed old/new history preserves known contributions and marks
-supplementary coverage incomplete. Extrema become unknown when an old
-nonempty contributing latency population lacks them.
+transactional migration from versions 1, 2, or 3. Schema version 5 (Phase 5
+adaptivity telemetry; see [decoy Phase 5 design](decoy-phase5-telemetry.md))
+adds `decoy_sessions` and `session_state` (`<= 2,048` rows / `<= 2 MiB`, 30-day
+retention, monotonic upsert, LRU eviction) through a transactional migration
+from versions 1..=4, advances `AdditionalMeasurements::version` to `4` with
+optional per-minute `decoy_activity`, and exposes read-only
+`GET /api/v1/deception` (`MAX_DECEPTION_BYTES = 512 KiB`, GeoIP country
+enrichment). Existing payloads/checkpoints remain intact; missing supplementary
+fields and old exact extrema remain unknown. Mixed old/new history preserves
+known contributions and marks supplementary coverage incomplete. Extrema become
+unknown when an old nonempty contributing latency population lacks them.
 
 Country counts merge by summing request and rejection counts and are trimmed
 last when an oversized record must be shrunk, after the optional dimension,

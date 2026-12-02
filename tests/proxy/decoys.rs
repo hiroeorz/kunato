@@ -3938,3 +3938,117 @@ async fn phase4_reload_changing_world_or_branching_fails_closed_on_prior_cursors
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn phase5_telemetry_exports_adaptive_sessions_decoy_activity_and_prometheus_metrics() {
+    let (upstream, _count) = receipts().await;
+    let config = steered_config(upstream, 20, "restore-drill", 3);
+    let running = start_kunato(&config).await;
+    let attacker = [("x-forwarded-for", "203.0.113.55")];
+    let prefix = format!("https://{HOST}");
+
+    // 1. Entry lure (/.env) + Phase 4 trail entry + 3 semantic hops (promotes to Adaptive).
+    let (status, _, _) = request(running.addr, Method::GET, "/.env", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, mut body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &attacker,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..3 {
+        let (_, next_url) = pick_semantic_candidate(&body, "ops-oncall", "re-collected");
+        let next = next_url
+            .strip_prefix(&prefix)
+            .expect("site origin")
+            .to_owned();
+        let (st, next_body, _) = request(running.addr, Method::GET, &next, &attacker, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        body = next_body;
+    }
+
+    // 2. Phantom JWT probe (triggers Tier-2 admin lockdown).
+    let stage1_jwt = unsigned_jwt(serde_json::json!({"sub": "internal-api"}));
+    let auth = format!("Bearer {stage1_jwt}");
+    let phantom_headers = [
+        ("x-forwarded-for", "203.0.113.55"),
+        ("authorization", auth.as_str()),
+    ];
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &phantom_headers,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Pivot to real /admin -> blocked with 404 by admin_access lockdown -> recorded as origin pivot!
+    let (status, _, _) = request(running.addr, Method::GET, "/admin", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 4. Verify StatisticsSnapshot exports the Adaptive DecoySession + v4 DecoyActivity.
+    let snapshot = running.metrics.observations.snapshot(0).expect("snapshot");
+    snapshot.validate().expect("valid snapshot");
+    let session = snapshot
+        .decoy_sessions
+        .iter()
+        .find(|s| s.client == "203.0.113.55".parse::<std::net::IpAddr>().unwrap())
+        .expect("exported decoy session");
+    assert_eq!(
+        session.tier,
+        kunato::decoy::telemetry::AdaptivityTier::Adaptive
+    );
+    assert_eq!(session.world, "restore-drill");
+    assert_eq!(session.entry_lure.as_deref(), Some("dotenv"));
+    assert!(session.semantic_gates_passed >= 3);
+    assert_eq!(session.phantom_probes, 1);
+    assert_eq!(session.phantom_families(), vec!["jwt"]);
+    assert!(session.admin_locked);
+    assert!(session.origin_pivot_hits >= 1);
+
+    let activity = snapshot
+        .buckets
+        .iter()
+        .filter_map(|b| b.additional.as_deref())
+        .filter_map(|a| a.decoy_activity.as_ref())
+        .fold(
+            kunato::console::measurements::DecoyActivity::default(),
+            |mut acc, item| {
+                acc.merge(item).unwrap();
+                acc
+            },
+        );
+    assert!(activity.absorbed_requests >= 6);
+    assert!(activity.semantic_gates_passed >= 3);
+    assert!(activity.phantom_probes >= 1);
+    assert!(activity.admin_locks >= 1);
+    assert!(
+        activity
+            .adaptive_sources
+            .entries
+            .iter()
+            .any(|e| e.key == "203.0.113.55")
+    );
+    assert!(
+        activity
+            .pivot_sources
+            .entries
+            .iter()
+            .any(|e| e.key == "203.0.113.55")
+    );
+
+    // 5. Verify Prometheus metric kunato_decoy_adaptivity_total{tier="adaptive"} is rendered.
+    let prom = running.metrics.render(0);
+    assert!(
+        prom.contains("kunato_decoy_adaptivity_total{tier=\"adaptive\"} 1"),
+        "{prom}"
+    );
+
+    running.stop().await;
+}

@@ -19,7 +19,7 @@ use super::model::{
 use super::{Error, validate_duration};
 
 const APPLICATION_ID: i64 = 0x4b55_4e43;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const PAGE_BYTES: u64 = 4096;
 const JOURNAL_RESERVE: u64 = 65_536;
 const SCHEMA: &str = "
@@ -130,6 +130,9 @@ impl PreparedBatch {
         }
         for metric in &batch.metrics {
             bounded_json(metric)?;
+        }
+        for session in &batch.sessions {
+            bounded_json(session)?;
         }
         let payload = serde_json::to_vec(batch)
             .map_err(|_| Error::Invalid("observation serialization failed"))?;
@@ -251,6 +254,7 @@ impl Store {
             transaction.execute_batch(SCHEMA)?;
             transaction.execute_batch(super::history_store::HISTORY_SCHEMA)?;
             transaction.execute_batch(super::correlations::SCHEMA)?;
+            transaction.execute_batch(super::sessions::SCHEMA)?;
             transaction.execute_batch("CREATE INDEX metric_scope_time ON metric_buckets(source,site,start_ms,generation); CREATE INDEX metric_expiry ON metric_buckets(start_ms); CREATE INDEX events_expiry ON events(occurred_at); CREATE INDEX history_expiry ON history_buckets(start_ms);")?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -272,7 +276,12 @@ impl Store {
                     [(self.config.clock)() as i64],
                 )?;
             }
-            transaction.execute_batch(super::correlations::SCHEMA)?;
+            if version < 4 {
+                transaction.execute_batch(super::correlations::SCHEMA)?;
+            }
+            if version < 5 {
+                transaction.execute_batch(super::sessions::SCHEMA)?;
+            }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
         }
@@ -285,6 +294,10 @@ impl Store {
             .prepare("SELECT payload FROM decoy_correlations WHERE source=?1 AND first_seen>=?2")?;
         self.connection
             .prepare("SELECT evictions FROM correlation_state WHERE singleton=1")?;
+        self.connection
+            .prepare("SELECT payload FROM decoy_sessions WHERE source=?1 AND last_seen>=?2")?;
+        self.connection
+            .prepare("SELECT evictions FROM session_state WHERE singleton=1")?;
         self.connection.prepare(
             "SELECT grain_ms,payload FROM history_buckets WHERE source=?1 AND site=?2 AND start_ms>=?3 LIMIT 1",
         )?;
@@ -583,6 +596,9 @@ fn apply_prepared(
             "INSERT INTO history_dirty(source,site,start_ms) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
             params![source.instance, site, metric.start_ms as i64],
         )?;
+    }
+    for session in &batch.sessions {
+        super::sessions::record(connection, source, session, expiry)?;
     }
     connection.execute(
         "INSERT INTO checkpoints(source,generation,sequence,payload,fingerprint) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(source,generation) DO UPDATE SET sequence=excluded.sequence,payload=excluded.payload,fingerprint=excluded.fingerprint",

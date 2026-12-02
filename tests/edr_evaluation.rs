@@ -154,6 +154,7 @@ fn write_database(temp: &tempfile::TempDir) -> std::path::PathBuf {
                 },
                 events: Vec::<EventRecord>::new(),
                 metrics,
+                sessions: Vec::new(),
             })
             .unwrap();
     }
@@ -255,6 +256,15 @@ fn hourly_analysis_finds_both_patterns_with_one_known_false_positive() {
                     "       campaign success failures={} sources={:.0} mean={:.2}",
                     evidence.failures, evidence.distinct_sources, evidence.mean_failures_per_source
                 ),
+                Evidence::AdaptiveReconSession(evidence) => println!(
+                    "       adaptive recon events={} pivots={} auth_failures={} buckets={} gates={} milestones={}",
+                    evidence.adaptive_events,
+                    evidence.origin_pivots,
+                    evidence.auth_failures,
+                    evidence.active_buckets,
+                    evidence.semantic_gates_passed,
+                    evidence.milestones_reached
+                ),
             }
         }
     }
@@ -317,6 +327,7 @@ fn write_scenario_version(
                 },
                 events: Vec::<EventRecord>::new(),
                 metrics,
+                sessions: Vec::new(),
             })
             .unwrap();
     }

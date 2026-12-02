@@ -31,7 +31,7 @@ use super::{
 const MAX_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MIN_RING: Duration = Duration::from_secs(10 * 60);
 const MAX_POLL: Duration = Duration::from_secs(60 * 60);
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const MIN_STATE_VERSION: u32 = 1;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STATE_MINUTES: usize = 100_000;
@@ -443,6 +443,7 @@ impl LiveEdr {
                 observed_ms: HOUR_MS,
                 incomplete: false,
                 telemetry_version: Some(2),
+                decoy: Default::default(),
             })
             .collect()
     }
@@ -500,6 +501,7 @@ impl LiveEdr {
         {
             findings.push(finding);
         }
+        findings.extend(data.adaptive_recon_findings(&self.config.thresholds));
         findings.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)
@@ -508,6 +510,7 @@ impl LiveEdr {
         });
         let telemetry = data.telemetry_state();
         let success_telemetry = data.success_telemetry_state();
+        let decoy_telemetry = data.decoy_telemetry_state();
         let mut notes = data.notes(&baseline, telemetry, success_telemetry);
         notes.push(
             "Live in-memory source: the baseline is restored from the saved state when present; otherwise it begins at process start."
@@ -556,6 +559,7 @@ impl LiveEdr {
             window,
             telemetry,
             success_telemetry,
+            decoy_telemetry,
             summary,
             findings,
             notes,
@@ -1023,6 +1027,7 @@ mod tests {
             events_omitted: 0,
             event_sequence: 0,
             additional_missed_updates: Some(0),
+            decoy_sessions: Vec::new(),
         })
         .unwrap();
         let report = live.report(observed).unwrap();
@@ -1053,6 +1058,7 @@ mod tests {
             },
             telemetry: TelemetryState::Present,
             success_telemetry: TelemetryState::Present,
+            decoy_telemetry: TelemetryState::Present,
             summary: Summary {
                 buckets: 60,
                 minutes_covered: 60,
@@ -1245,6 +1251,7 @@ mod tests {
             events_omitted: 0,
             event_sequence: 0,
             additional_missed_updates: Some(0),
+            decoy_sessions: Vec::new(),
         };
         live.ingest(&first).unwrap();
         let second = StatisticsSnapshot {
@@ -1262,6 +1269,7 @@ mod tests {
             events_omitted: 0,
             event_sequence: 0,
             additional_missed_updates: Some(0),
+            decoy_sessions: Vec::new(),
         };
         live.ingest(&second).unwrap();
         assert!(!live.gaps().is_empty());

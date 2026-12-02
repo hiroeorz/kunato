@@ -99,11 +99,12 @@ pub(super) fn compacted(
 
 /// Expiry deletes that share the statistics cutoff. Each statement mutates a
 /// bounded row budget per maintenance transaction.
-const EXPIRY_DELETES: [&str; 4] = [
+const EXPIRY_DELETES: [&str; 5] = [
     "DELETE FROM history_buckets WHERE rowid IN (SELECT rowid FROM history_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 8)",
     "DELETE FROM metric_buckets WHERE rowid IN (SELECT rowid FROM metric_buckets WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
     "DELETE FROM history_dirty WHERE rowid IN (SELECT rowid FROM history_dirty WHERE start_ms<?1 ORDER BY start_ms LIMIT 64)",
     "DELETE FROM decoy_correlations WHERE rowid IN (SELECT rowid FROM decoy_correlations WHERE first_seen<?1 ORDER BY first_seen LIMIT 16)",
+    "DELETE FROM decoy_sessions WHERE rowid IN (SELECT rowid FROM decoy_sessions WHERE last_seen<?1 ORDER BY last_seen LIMIT 16)",
 ];
 
 impl Store {

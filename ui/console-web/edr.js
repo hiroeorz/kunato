@@ -19,6 +19,7 @@
     "reverse_brute_force",
     "auth_success_after_failures",
     "campaign_success",
+    "adaptive_recon_session",
   ];
 
   var EDR_DETECTOR_LABELS = {
@@ -37,6 +38,11 @@
     campaign_success: {
       title: "Campaign success",
       detail: "A distributed campaign produced a successful response.",
+    },
+    adaptive_recon_session: {
+      title: "Adaptive deception recon",
+      detail:
+        "Observable multi-turn adaptation across decoy gates, Phantom Oracles, or post-engagement origin pivots.",
     },
   };
 
@@ -554,6 +560,49 @@
             "."
         );
       }
+    } else if (finding.kind === "adaptive_recon_session") {
+      lines.push(
+        "Adaptive decoy signals: " +
+          number(evidence.adaptive_events) +
+          " over " +
+          plural(evidence.active_buckets || 0, "active minute", "active minutes") +
+          "; origin pivots " +
+          number(evidence.origin_pivots) +
+          ", auth failures " +
+          number(evidence.auth_failures) +
+          "."
+      );
+      if (evidence.first_seen_ms) {
+        lines.push(
+          "Activity range: " +
+            utcMinute(evidence.first_seen_ms) +
+            "–" +
+            (evidence.last_seen_ms ? utcMinute(evidence.last_seen_ms) : "unknown") +
+            " UTC."
+        );
+      }
+      lines.push(
+        "Window deception context: " +
+          number(evidence.absorbed_requests) +
+          " absorbed, " +
+          number(evidence.phantom_probes) +
+          " Phantom probes (" +
+          number(evidence.phantom_adaptations) +
+          " adaptations), " +
+          number(evidence.semantic_gates_passed) +
+          " semantic gates, " +
+          number(evidence.milestones_reached) +
+          " milestones."
+      );
+      if ((evidence.gravity_throttled || 0) > 0 || (evidence.admin_locks || 0) > 0) {
+        lines.push(
+          "Asymmetric coupling: " +
+            number(evidence.gravity_throttled) +
+            " Gravity throttles, " +
+            number(evidence.admin_locks) +
+            " /admin locks."
+        );
+      }
     }
     if (!lines.length) {
       lines.push("No structured evidence is available for this finding.");
@@ -572,6 +621,7 @@
     var telemetry = view.telemetry || {};
     setEdrTelemetry("edr-failure-telemetry", telemetry.failure, false);
     setEdrTelemetry("edr-success-telemetry", telemetry.success, true);
+    setEdrTelemetry("edr-decoy-telemetry", telemetry.decoy, true);
     var summary = telemetry.summary;
     if (!summary) {
       text($("edr-summary"), "Unavailable");
@@ -661,14 +711,16 @@
     text($("edr-findings-note"), "Enable console.edr to run the hourly analysis.");
     text($("edr-failure-telemetry"), "Not collected");
     text($("edr-success-telemetry"), "Not collected");
+    text($("edr-decoy-telemetry"), "Not collected");
     $("edr-failure-telemetry").classList.add("is-unavailable");
     $("edr-success-telemetry").classList.add("is-unavailable");
+    $("edr-decoy-telemetry").classList.add("is-unavailable");
     text($("edr-summary"), "Unavailable");
     text($("edr-task-detail"), "EDR task is not running.");
     var notes = $("edr-notes");
     emptyNode(notes);
     var item = document.createElement("li");
-    item.textContent = "Set console.edr.enabled: true to evaluate the four detectors.";
+    item.textContent = "Set console.edr.enabled: true to evaluate the five detectors.";
     notes.appendChild(item);
   }
 
@@ -690,6 +742,7 @@
     text($("edr-findings-note"), "The latest hourly window only.");
     text($("edr-failure-telemetry"), "Unavailable");
     text($("edr-success-telemetry"), "Unavailable");
+    text($("edr-decoy-telemetry"), "Unavailable");
     text($("edr-summary"), "Unavailable");
     text($("edr-task-detail"), "EDR task is starting.");
     var notes = $("edr-notes");

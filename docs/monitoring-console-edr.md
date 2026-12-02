@@ -44,9 +44,10 @@ WAF accepted snapshots
   -> console EDR view (60-second refresh while visible)
 ```
 
-The report itself is unchanged from the offline analyzer: the four detectors,
-their evidence, severity, and recommendations. The view adds the ring metadata
-(age, observed evaluations, episodes) and the country codes.
+The report itself is unchanged from the offline analyzer: the five detectors
+(the four authentication-abuse detectors plus `adaptive_recon_session` added in
+Phase 5), their evidence, severity, and recommendations. The view adds the ring
+metadata (age, observed evaluations, episodes) and the country codes.
 
 ## 3. API
 
@@ -80,9 +81,14 @@ other console APIs, and returns a bounded JSON object:
 
 - `state` is `starting`, `running`, `failed`, or `stopped`. A disabled EDR is
   represented by top-level `enabled: false` with no view.
-- `detectors` always contains the four implemented kinds in display order.
+- `detectors` always contains the five implemented kinds in display order
+  (`slow_authentication`, `reverse_brute_force`, `auth_success_after_failures`,
+  `campaign_success`, `adaptive_recon_session`).
 - Each detector has `state` (`detected`, `quiet`, `unknown`), `count`,
   `severity`, `last_detected_at_ms`, and a `reason` for `unknown`.
+- `telemetry` reports `failure`, `success`, and `decoy` (`present`, `partial`,
+  or `missing`). `adaptive_recon_session` stays `unknown` when decoy adaptivity
+  telemetry is missing or incomplete (pre-v4 buckets or decoys disabled).
 - `findings` contains at most 50 entries. Detector counts come from the full
   report and stay exact when the list is capped.
 - `now_ms` is the server clock used for the overdue check. `stale` is computed
@@ -94,7 +100,7 @@ other console APIs, and returns a bounded JSON object:
   page explains how to enable it instead of showing gray lamps.
 
 The response is guarded by a 1 MiB outer bound. The view itself is bounded by
-its construction: 50 findings, 20 notes, four detectors, and fixed evidence
+its construction: 50 findings, 20 notes, five detectors, and fixed evidence
 fields.
 
 ## 4. Lamp semantics
@@ -143,8 +149,9 @@ country distribution is not retained in the current telemetry.
 ## 6. Persistence and bounds
 
 The latest report and the finding ring are stored in the existing
-`<storage_dir>/edr-state.json` (mode 0600). The state version is 2; version-1
-files load with an empty view history. The ring:
+`<storage_dir>/edr-state.json` (mode 0600). The state version is 3; version-1
+files load with an empty view history, and version-2 files load with
+`decoy_telemetry: missing`. The ring:
 
 - keeps the most recent 7 days of findings;
 - holds at most 256 records;
@@ -176,10 +183,10 @@ The page contains:
 
 1. a status strip with task state, last evaluation and window, next evaluation,
    and the configured window/baseline;
-2. the four lamp cards;
+2. the five lamp cards;
 3. the latest findings with evidence and recommendations;
-4. telemetry/evaluation health (failure and success telemetry, window summary,
-   task retention, and analyzer notes);
+4. telemetry/evaluation health (failure, success, and decoy adaptivity
+   telemetry, window summary, task retention, and analyzer notes);
 5. a footnote covering hourly cadence, LOG-only findings, and the GeoIP
    limitation.
 

@@ -8,6 +8,7 @@ mod response;
 mod runtime;
 mod scan;
 mod steering;
+pub mod telemetry;
 #[cfg(test)]
 mod tests;
 mod token;
@@ -166,6 +167,27 @@ fn issue_jwt(policy: &config::Policy, site: &config::Site, metrics: &Metrics) ->
             None
         }
     }
+}
+
+fn record_telemetry(
+    policy: &config::Policy,
+    site: &config::Site,
+    source: ClientSource,
+    metrics: &Metrics,
+    event: telemetry::DecoyEventKind,
+) {
+    let world = if policy.steering.enabled {
+        site.world.as_str()
+    } else {
+        "classic"
+    };
+    metrics.observations.record_decoy_activity(
+        &site.name,
+        world,
+        source.client_ip,
+        event,
+        &metrics.decoys,
+    );
 }
 
 struct IssueRecord<'a> {
@@ -569,6 +591,15 @@ pub(crate) fn dispatch(
                 );
             }
             bump(&metrics.decoys.responses[0]);
+            record_telemetry(
+                policy,
+                site,
+                source,
+                &metrics,
+                telemetry::DecoyEventKind::Lure {
+                    template: template.name(),
+                },
+            );
             let body = render(
                 template,
                 site,
@@ -618,6 +649,15 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
+            record_telemetry(
+                policy,
+                site,
+                source,
+                &metrics,
+                telemetry::DecoyEventKind::Lure {
+                    template: template.name(),
+                },
+            );
             let body = render(
                 template,
                 site,
@@ -647,6 +687,13 @@ pub(crate) fn dispatch(
                     bump(&metrics.decoys.blocked);
                     crate::observations::reject(crate::console::model::RejectionReason::Decoy);
                     bump(&metrics.decoys.responses[1]);
+                    record_telemetry(
+                        policy,
+                        site,
+                        source,
+                        &metrics,
+                        telemetry::DecoyEventKind::CredentialUse,
+                    );
                     (
                         response::response(
                             StatusCode::FORBIDDEN,
@@ -662,6 +709,13 @@ pub(crate) fn dispatch(
                 } else if policy.on_reuse == ReuseAction::Block {
                     bump(&metrics.decoys.detected);
                     bump(&metrics.decoys.responses[1]);
+                    record_telemetry(
+                        policy,
+                        site,
+                        source,
+                        &metrics,
+                        telemetry::DecoyEventKind::CredentialUse,
+                    );
                     (
                         response::response(
                             StatusCode::UNAUTHORIZED,
@@ -699,6 +753,7 @@ pub(crate) fn dispatch(
                                 &metrics,
                                 phantom::ApiRoute::Sink,
                                 outcome,
+                                true,
                                 head,
                             ),
                             Some(signal),
@@ -718,6 +773,7 @@ pub(crate) fn dispatch(
                                     kind: Some(phantom::PhantomKind::JwtUse),
                                     no_store: false,
                                 },
+                                true,
                                 head,
                             ),
                             Some(EngagementSignal::PhantomOracle),
@@ -725,6 +781,13 @@ pub(crate) fn dispatch(
                     } else if policy.on_reuse == ReuseAction::Mirage {
                         bump(&metrics.decoys.mirage[0]);
                         bump(&metrics.decoys.responses[1]);
+                        record_telemetry(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            telemetry::DecoyEventKind::CredentialUse,
+                        );
                         (
                             response::response(
                                 StatusCode::OK,
@@ -743,6 +806,13 @@ pub(crate) fn dispatch(
                         )
                     } else {
                         bump(&metrics.decoys.responses[1]);
+                        record_telemetry(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            telemetry::DecoyEventKind::CredentialUse,
+                        );
                         let body = if policy.ladder {
                             format!(
                                 "{}\n",
@@ -803,6 +873,13 @@ pub(crate) fn dispatch(
                     bump(&metrics.decoys.blocked);
                     crate::observations::reject(crate::console::model::RejectionReason::Decoy);
                     bump(&metrics.decoys.responses[1]);
+                    record_telemetry(
+                        policy,
+                        site,
+                        source,
+                        &metrics,
+                        telemetry::DecoyEventKind::CredentialUse,
+                    );
                     (
                         response::response(
                             StatusCode::FORBIDDEN,
@@ -817,6 +894,13 @@ pub(crate) fn dispatch(
                     )
                 } else if policy.on_reuse == ReuseAction::Block {
                     bump(&metrics.decoys.responses[1]);
+                    record_telemetry(
+                        policy,
+                        site,
+                        source,
+                        &metrics,
+                        telemetry::DecoyEventKind::CredentialUse,
+                    );
                     (
                         response::response(
                             StatusCode::OK,
@@ -861,6 +945,7 @@ pub(crate) fn dispatch(
                                 &metrics,
                                 phantom::ApiRoute::Export,
                                 outcome,
+                                true,
                                 head,
                             ),
                             Some(signal),
@@ -882,6 +967,7 @@ pub(crate) fn dispatch(
                                     kind: Some(phantom::PhantomKind::JwtUse),
                                     no_store: true,
                                 },
+                                true,
                                 head,
                             ),
                             Some(EngagementSignal::PhantomOracle),
@@ -889,6 +975,13 @@ pub(crate) fn dispatch(
                     } else if policy.on_reuse == ReuseAction::Mirage {
                         bump(&metrics.decoys.mirage[1]);
                         bump(&metrics.decoys.responses[1]);
+                        record_telemetry(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            telemetry::DecoyEventKind::CredentialUse,
+                        );
                         (
                             response::response(
                                 StatusCode::FORBIDDEN,
@@ -908,6 +1001,13 @@ pub(crate) fn dispatch(
                         )
                     } else {
                         bump(&metrics.decoys.responses[1]);
+                        record_telemetry(
+                            policy,
+                            site,
+                            source,
+                            &metrics,
+                            telemetry::DecoyEventKind::CredentialUse,
+                        );
                         (
                             response::response(
                                 StatusCode::OK,
@@ -947,6 +1047,13 @@ pub(crate) fn dispatch(
         Route::Docs => {
             bump(&metrics.decoys.scatter[3]);
             bump(&metrics.decoys.responses[0]);
+            record_telemetry(
+                policy,
+                site,
+                source,
+                &metrics,
+                telemetry::DecoyEventKind::Docs,
+            );
             (
                 response::response(
                     StatusCode::OK,
@@ -998,6 +1105,13 @@ pub(crate) fn dispatch(
         Route::Beacon => {
             bump(&metrics.decoys.scatter[4]);
             bump(&metrics.decoys.responses[0]);
+            record_telemetry(
+                policy,
+                site,
+                source,
+                &metrics,
+                telemetry::DecoyEventKind::Beacon,
+            );
             if policy.runtime.log_quota(0) {
                 tracing::info!(site=%site.name,path,client=%source.client_ip,peer=%source.peer,"decoy beacon followed");
             } else {
@@ -1020,6 +1134,7 @@ pub(crate) fn dispatch(
     Some(engaged(result, signal))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn phantom_response(
     policy: &config::Policy,
     site: &config::Site,
@@ -1027,10 +1142,21 @@ fn phantom_response(
     metrics: &Metrics,
     route: phantom::ApiRoute,
     outcome: phantom::Outcome,
+    credential_used: bool,
     head: bool,
 ) -> Response<ProxyBody> {
     if let Some(kind) = outcome.kind {
         bump(&metrics.decoys.phantom[kind.index()]);
+        record_telemetry(
+            policy,
+            site,
+            source,
+            metrics,
+            telemetry::DecoyEventKind::Phantom {
+                kind_index: kind.index(),
+                credential_used,
+            },
+        );
         if policy.runtime.log_quota(0) {
             tracing::info!(
                 site = %site.name,
@@ -1045,6 +1171,14 @@ fn phantom_response(
         } else {
             bump(&metrics.decoys.suppressed[0]);
         }
+    } else if credential_used {
+        record_telemetry(
+            policy,
+            site,
+            source,
+            metrics,
+            telemetry::DecoyEventKind::CredentialUse,
+        );
     }
     bump(&metrics.decoys.responses[1]);
     let mode = policy.camouflage.mode;
@@ -1092,7 +1226,7 @@ fn handle_unauthenticated_api(
         phantom::JwtDecision::Outcome(outcome) => {
             let signal = outcome.kind.map(|_| EngagementSignal::PhantomOracle);
             (
-                phantom_response(policy, site, source, metrics, route, outcome, head),
+                phantom_response(policy, site, source, metrics, route, outcome, false, head),
                 signal,
             )
         }
@@ -1154,6 +1288,7 @@ fn handle_unauthenticated_api(
                         kind: Some(phantom::PhantomKind::JwtGrant),
                         no_store: true,
                     },
+                    false,
                     head,
                 ),
                 Some(EngagementSignal::PhantomOracle),
@@ -1815,6 +1950,28 @@ fn log_trail(
     cursor: &trail::Cursor,
     policy: &config::Policy,
 ) {
+    let event = match kind {
+        "entry" => telemetry::DecoyEventKind::TrailEntry,
+        "access" => telemetry::DecoyEventKind::TrailHop {
+            hop: cursor.hop,
+            deviated: cursor.deviated,
+            milestone: 0,
+            is_share: true,
+        },
+        _ => telemetry::DecoyEventKind::TrailHop {
+            hop: cursor.hop,
+            deviated: cursor.deviated,
+            milestone,
+            is_share: false,
+        },
+    };
+    metrics.observations.record_decoy_activity(
+        &site.name,
+        world,
+        source.client_ip,
+        event,
+        &metrics.decoys,
+    );
     if policy.runtime.log_quota(0) {
         tracing::info!(
             site=%site.name,
@@ -1955,6 +2112,17 @@ pub(crate) fn ghost(
     }
     bump(&metrics.decoys.scatter[if discovery.is_some() { 2 } else { 1 }]);
     bump(&metrics.decoys.responses[0]);
+    if discovery.is_none() {
+        record_telemetry(
+            &config.decoys,
+            site,
+            source,
+            metrics,
+            telemetry::DecoyEventKind::Lure {
+                template: template.name(),
+            },
+        );
+    }
     let body = render(
         template,
         site,

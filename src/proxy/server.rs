@@ -1416,6 +1416,10 @@ fn apply_decoy_coupling(
                 crate::decoy::metrics::bump(
                     &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ADMIN_LOCKED],
                 );
+                context
+                    .metrics
+                    .observations
+                    .record_decoy_admin_lock(source.client_ip);
             }
             if newly_armed || update.log_admin_lock {
                 warn!(
@@ -1476,6 +1480,10 @@ pub(crate) fn decoy_gravity_error(
             crate::decoy::metrics::bump(
                 &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_THROTTLED],
             );
+            context
+                .metrics
+                .observations
+                .record_decoy_gravity(source.client_ip);
             crate::observations::reject(crate::console::model::RejectionReason::RateLimit);
             if let Some(report) = log {
                 info!(

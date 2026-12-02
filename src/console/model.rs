@@ -308,6 +308,8 @@ pub struct WriteBatch {
     pub checkpoint: Checkpoint,
     pub events: Vec<EventRecord>,
     pub metrics: Vec<MetricBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<crate::decoy::telemetry::DecoySession>,
 }
 
 impl WriteBatch {
@@ -315,12 +317,13 @@ impl WriteBatch {
         self.events
             .len()
             .saturating_add(self.metrics.len())
+            .saturating_add(self.sessions.len())
             .saturating_add(1)
     }
 
     pub fn validate(&self) -> Result<(), Error> {
         self.checkpoint.validate()?;
-        if self.record_count() > MAX_BATCH_RECORDS {
+        if self.record_count() > MAX_BATCH_RECORDS || self.sessions.len() > 64 {
             return Err(Error::Invalid("too many records in one batch"));
         }
         for event in &self.events {
@@ -337,6 +340,13 @@ impl WriteBatch {
             }
             if metric.revision > self.checkpoint.sequence {
                 return Err(Error::Invalid("metric exceeds checkpoint position"));
+            }
+        }
+        let mut session_ids = std::collections::HashSet::new();
+        for session in &self.sessions {
+            session.validate()?;
+            if !session_ids.insert(session.session_id.as_str()) {
+                return Err(Error::Invalid("duplicate deception session in one batch"));
             }
         }
         Ok(())

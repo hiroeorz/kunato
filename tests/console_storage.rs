@@ -75,6 +75,7 @@ fn batch(sequence: u64) -> WriteBatch {
                 omitted_events: None,
             },
         }],
+        sessions: Vec::new(),
     }
 }
 
@@ -500,7 +501,7 @@ fn version_one_history_migrates_without_inventing_new_measurements() {
         )
         .unwrap();
     connection.pragma_update(None, "user_version", 1).unwrap();
-    connection.execute_batch("DROP TABLE decoy_correlations; DROP TABLE correlation_state; DROP TABLE rejection_buckets; DROP TABLE history_buckets; DROP TABLE history_dirty; DROP TABLE history_state; DROP TABLE history_sources; DROP INDEX metric_scope_time; DROP INDEX metric_expiry; DROP INDEX events_expiry;").unwrap();
+    connection.execute_batch("DROP TABLE decoy_sessions; DROP TABLE session_state; DROP TABLE decoy_correlations; DROP TABLE correlation_state; DROP TABLE rejection_buckets; DROP TABLE history_buckets; DROP TABLE history_dirty; DROP TABLE history_state; DROP TABLE history_sources; DROP INDEX metric_scope_time; DROP INDEX metric_expiry; DROP INDEX events_expiry;").unwrap();
     drop(connection);
     let mut store = Store::open(config.clone()).unwrap();
     let rows = store.metrics(&source(), window()).unwrap();
@@ -533,7 +534,7 @@ fn version_one_history_migrates_without_inventing_new_measurements() {
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 

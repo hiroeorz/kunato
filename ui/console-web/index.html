@@ -257,6 +257,23 @@
             </div>
           </section>
 
+          <section class="panel" aria-labelledby="live-deception-title">
+            <div class="deception-head">
+              <div>
+                <h2 id="live-deception-title">Active deception timeline</h2>
+                <p class="muted small">
+                  Live multi-turn decoy engagement from the bounded source snapshot.
+                  Tier badges summarize observable behavioral progression only and
+                  do not attribute human versus automated identity.
+                </p>
+              </div>
+              <span id="live-deception-summary" class="chip">0 active sessions</span>
+            </div>
+            <div id="live-deception-list" class="deception-list">
+              <p class="deception-empty">No active decoy sessions in the current snapshot.</p>
+            </div>
+          </section>
+
           <section class="panel" aria-labelledby="live-health-title">
             <h2 id="live-health-title">Collection health</h2>
             <dl class="health" id="live-health">
@@ -459,6 +476,30 @@
             </section>
           </div>
 
+          <section class="panel" aria-labelledby="metrics-deception-title">
+            <div class="deception-head">
+              <div>
+                <h2 id="metrics-deception-title">Active deception sessions</h2>
+                <p class="muted small">
+                  Retained multi-turn decoy engagement in the selected reporting
+                  period (bounded to 2,048 sessions and 30 days). Tier badges
+                  summarize observable behavioral progression only and do not
+                  attribute human versus automated identity.
+                </p>
+              </div>
+              <div class="tier-filters" role="group" aria-label="Filter deception sessions by adaptivity tier">
+                <button type="button" class="tier-filter is-active" data-deception-tier="all" aria-pressed="true">All</button>
+                <button type="button" class="tier-filter" data-deception-tier="adaptive" aria-pressed="false">Adaptive</button>
+                <button type="button" class="tier-filter" data-deception-tier="scripted" aria-pressed="false">Scripted</button>
+                <button type="button" class="tier-filter" data-deception-tier="blind" aria-pressed="false">Blind</button>
+              </div>
+            </div>
+            <div id="metrics-deception-kpis" class="deception-kpis"></div>
+            <div id="metrics-deception-list" class="deception-list">
+              <p class="deception-empty">No history loaded.</p>
+            </div>
+          </section>
+
           <section class="panel" aria-labelledby="correlations-title">
             <h2 id="correlations-title">Decoy correlation</h2>
             <p class="muted small">
@@ -545,6 +586,11 @@
                 <h3>Success telemetry</h3>
                 <p id="edr-success-telemetry" class="edr-telemetry-value is-unavailable">Unavailable</p>
                 <p class="detail">Configured success outcomes; opt-in per endpoint.</p>
+              </article>
+              <article class="edr-telemetry-card">
+                <h3>Decoy adaptivity telemetry</h3>
+                <p id="edr-decoy-telemetry" class="edr-telemetry-value is-unavailable">Unavailable</p>
+                <p class="detail">Decoy adaptivity, Phantom, and coupling summaries from v4 buckets.</p>
               </article>
               <article class="edr-telemetry-card">
                 <h3>Window summary</h3>

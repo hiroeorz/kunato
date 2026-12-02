@@ -63,6 +63,7 @@ fn write_database(temp: &tempfile::TempDir, buckets: Vec<MetricBucket>) -> std::
         },
         events: Vec::<EventRecord>::new(),
         metrics: buckets,
+        sessions: Vec::new(),
     };
     store.write_batch(&batch).unwrap();
     temp.path().join("history").join("history.sqlite3")
@@ -169,4 +170,92 @@ fn analyzer_rejects_an_unrelated_sqlite_database() {
     drop(connection);
     let error = edr::analyze(&Options::new(path, window())).unwrap_err();
     assert!(error.to_string().contains("not a Kunato console database"));
+}
+
+#[test]
+fn adaptive_recon_session_reports_high_on_pivot_and_medium_on_absorbed_and_missing_on_pre_v4() {
+    // Pre-v4 buckets keep decoy_telemetry Missing and never fabricate findings.
+    let pre_v4 = tempfile::tempdir().unwrap();
+    let v3_buckets: Vec<MetricBucket> = (0..60)
+        .map(|m| bucket(NOW - HOUR_MS + m * MINUTE_MS, 0, "198.51.100.1", 3))
+        .collect();
+    let db_v3 = write_database(&pre_v4, v3_buckets);
+    let report_v3 = edr::analyze(&Options::new(db_v3, window())).unwrap();
+    assert_eq!(report_v3.decoy_telemetry, TelemetryState::Missing);
+    assert!(report_v3.findings.is_empty());
+
+    // v4 buckets with two Adaptive sources:
+    // - 203.0.113.55: adaptive + origin pivot -> High severity
+    // - 198.51.100.77: sustained absorbed adaptive (3 adaptive signals across 3 minutes, 0 pivots) -> Medium severity
+    let temp = tempfile::tempdir().unwrap();
+    let mut buckets = Vec::new();
+    for minute in 0..60 {
+        let start = NOW - HOUR_MS + minute * MINUTE_MS;
+        let mut b = bucket(start, 0, "198.51.100.1", 4);
+        let additional = b.additional.as_mut().unwrap();
+        let mut activity = kunato::console::measurements::DecoyActivity::default();
+        if minute == 10 {
+            activity.absorbed_requests = 12;
+            activity.phantom_probes = 4;
+            activity.phantom_adaptations = 2;
+            activity.trail_hops = 5;
+            activity.semantic_gates_passed = 5;
+            activity.milestones_reached = 1;
+            activity.gravity_throttled = 2;
+            activity.admin_locks = 1;
+            activity
+                .adaptive_sources
+                .record("203.0.113.55", false, false);
+            activity.pivot_sources.record("203.0.113.55", false, false);
+        }
+        if matches!(minute, 20..=22) {
+            activity.absorbed_requests = 8;
+            activity.trail_hops = 3;
+            activity.semantic_gates_passed = 3;
+            activity
+                .adaptive_sources
+                .record("198.51.100.77", false, false);
+        }
+        additional.decoy_activity = Some(activity);
+        additional.validate().unwrap();
+        buckets.push(b);
+    }
+
+    let db_v4 = write_database(&temp, buckets);
+    let report = edr::analyze(&Options::new(db_v4, window())).unwrap();
+    assert_eq!(report.decoy_telemetry, TelemetryState::Present);
+
+    let high = report
+        .findings
+        .iter()
+        .find(|f| {
+            f.kind == edr::FindingKind::AdaptiveReconSession
+                && f.source == Some("203.0.113.55".parse().unwrap())
+        })
+        .expect("high adaptive pivot finding");
+    assert_eq!(high.severity, edr::Severity::High);
+    if let Evidence::AdaptiveReconSession(ev) = &high.evidence {
+        assert_eq!(ev.origin_pivots, 1);
+        assert_eq!(ev.admin_locks, 1);
+        assert_eq!(ev.gravity_throttled, 2);
+    } else {
+        panic!("expected AdaptiveReconSession evidence");
+    }
+
+    let medium = report
+        .findings
+        .iter()
+        .find(|f| {
+            f.kind == edr::FindingKind::AdaptiveReconSession
+                && f.source == Some("198.51.100.77".parse().unwrap())
+        })
+        .expect("medium absorbed adaptive finding");
+    assert_eq!(medium.severity, edr::Severity::Medium);
+    if let Evidence::AdaptiveReconSession(ev) = &medium.evidence {
+        assert_eq!(ev.origin_pivots, 0);
+        assert_eq!(ev.adaptive_events, 3);
+        assert_eq!(ev.active_buckets, 3);
+    } else {
+        panic!("expected AdaptiveReconSession evidence");
+    }
 }

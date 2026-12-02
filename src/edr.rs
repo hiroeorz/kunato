@@ -27,7 +27,7 @@ use crate::console::model::{MINUTE_MS, MetricBucket};
 use crate::error::Error;
 
 const APPLICATION_ID: i64 = 0x4b55_4e43;
-const MAX_SCHEMA_VERSION: i64 = 4;
+const MAX_SCHEMA_VERSION: i64 = 5;
 const MAX_BUCKETS: usize = 100_000;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const DEFAULT_BASELINE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -70,6 +70,9 @@ pub struct Thresholds {
     pub campaign_success_min_sources: f64,
     pub campaign_success_max_mean_per_source: f64,
     pub campaign_success_max_gap_minutes: u32,
+    pub adaptive_min_events: u64,
+    pub adaptive_min_active_buckets: u32,
+    pub adaptive_pivot_min_events: u64,
 }
 
 impl Default for Thresholds {
@@ -96,6 +99,9 @@ impl Default for Thresholds {
             campaign_success_min_sources: 10.0,
             campaign_success_max_mean_per_source: 4.0,
             campaign_success_max_gap_minutes: 15,
+            adaptive_min_events: 3,
+            adaptive_min_active_buckets: 2,
+            adaptive_pivot_min_events: 1,
         }
     }
 }
@@ -119,12 +125,13 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryState {
-    /// The window contains records written with the authentication fields.
+    /// The window contains records written with the required fields.
     Present,
-    /// Every record predates the authentication fields.
+    /// Every record predates the fields or the feature is disabled.
+    #[default]
     Missing,
     /// Only some records carry the fields, or the database has no records.
     Partial,
@@ -145,6 +152,7 @@ pub enum FindingKind {
     ReverseBruteForce,
     AuthSuccessAfterFailures,
     CampaignSuccess,
+    AdaptiveReconSession,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,12 +232,30 @@ pub struct CampaignSuccessEvidence {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdaptiveReconEvidence {
+    pub adaptive_events: u64,
+    pub absorbed_requests: u64,
+    pub phantom_probes: u64,
+    pub phantom_adaptations: u64,
+    pub semantic_gates_passed: u64,
+    pub milestones_reached: u64,
+    pub gravity_throttled: u64,
+    pub admin_locks: u64,
+    pub origin_pivots: u64,
+    pub auth_failures: u64,
+    pub active_buckets: u32,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Evidence {
     SlowAuthentication(SlowEvidence),
     ReverseBruteForce(ReverseEvidence),
     AuthSuccessAfterFailures(AuthSuccessEvidence),
     CampaignSuccess(CampaignSuccessEvidence),
+    AdaptiveReconSession(AdaptiveReconEvidence),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,6 +276,8 @@ pub struct Report {
     pub window: Window,
     pub telemetry: TelemetryState,
     pub success_telemetry: TelemetryState,
+    #[serde(default)]
+    pub decoy_telemetry: TelemetryState,
     pub summary: Summary,
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
@@ -310,6 +338,7 @@ pub fn analyze(options: &Options) -> Result<Report, Error> {
     if let Some(finding) = window.campaign_success_finding(&flagged_sources, &options.thresholds) {
         findings.push(finding);
     }
+    findings.extend(window.adaptive_recon_findings(&options.thresholds));
     findings.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -319,6 +348,7 @@ pub fn analyze(options: &Options) -> Result<Report, Error> {
 
     let telemetry = window.telemetry_state();
     let success_telemetry = window.success_telemetry_state();
+    let decoy_telemetry = window.decoy_telemetry_state();
     let mut notes = window.notes(&baseline, telemetry, success_telemetry);
     if findings.is_empty() {
         notes.push(
@@ -333,6 +363,7 @@ pub fn analyze(options: &Options) -> Result<Report, Error> {
         window: options.window,
         telemetry,
         success_telemetry,
+        decoy_telemetry,
         summary: window.summary(&baseline),
         findings,
         notes,
@@ -488,6 +519,21 @@ fn decode<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, Error> {
         .map_err(|error| Error::Message(format!("invalid stored console record: {error}")))
 }
 
+#[derive(Clone, Debug, Default)]
+struct DecoyBucketFields {
+    decoys_enabled: Option<bool>,
+    absorbed_requests: u64,
+    phantom_probes: u64,
+    phantom_adaptations: u64,
+    semantic_gates_passed: u64,
+    milestones_reached: u64,
+    gravity_throttled: u64,
+    admin_locks: u64,
+    adaptive_sources: Vec<(String, u64, u64)>,
+    pivot_sources: Vec<(String, u64, u64)>,
+    omitted: bool,
+}
+
 #[derive(Clone, Debug)]
 struct BucketRecord {
     start_ms: u64,
@@ -499,6 +545,7 @@ struct BucketRecord {
     auth_sketch: Option<DistinctSketch>,
     auth_successes: u64,
     auth_success_sources: Vec<(String, u64, u64)>,
+    decoy: DecoyBucketFields,
     status_401: u64,
     status_403: u64,
     observed_ms: u64,
@@ -521,6 +568,7 @@ impl BucketRecord {
             auth_sketch: fields.auth_sketch,
             auth_successes: fields.auth_successes,
             auth_success_sources: fields.auth_success_sources,
+            decoy: fields.decoy,
             status_401,
             status_403,
             observed_ms: u64::from(bucket.coverage.observed_ms),
@@ -547,6 +595,7 @@ impl BucketRecord {
             auth_sketch: fields.auth_sketch,
             auth_successes: fields.auth_successes,
             auth_success_sources: fields.auth_success_sources,
+            decoy: fields.decoy,
             status_401,
             status_403,
             observed_ms: bucket.coverage.observed_ms,
@@ -563,6 +612,7 @@ struct AdditionalFields {
     auth_sketch: Option<DistinctSketch>,
     auth_successes: u64,
     auth_success_sources: Vec<(String, u64, u64)>,
+    decoy: DecoyBucketFields,
     telemetry_version: Option<u32>,
     incomplete: bool,
 }
@@ -576,9 +626,30 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
             auth_sketch: None,
             auth_successes: 0,
             auth_success_sources: Vec::new(),
+            decoy: DecoyBucketFields::default(),
             telemetry_version: None,
             incomplete: true,
         };
+    };
+    let decoy = match &additional.decoy_activity {
+        Some(activity) => DecoyBucketFields {
+            decoys_enabled: additional.state.as_ref().and_then(|s| s.decoys_enabled),
+            absorbed_requests: activity.absorbed_requests,
+            phantom_probes: activity.phantom_probes,
+            phantom_adaptations: activity.phantom_adaptations,
+            semantic_gates_passed: activity.semantic_gates_passed,
+            milestones_reached: activity.milestones_reached,
+            gravity_throttled: activity.gravity_throttled,
+            admin_locks: activity.admin_locks,
+            adaptive_sources: ranking_entries(&activity.adaptive_sources),
+            pivot_sources: ranking_entries(&activity.pivot_sources),
+            omitted: activity.adaptive_sources.omitted_upper_bound != 0
+                || activity.pivot_sources.omitted_upper_bound != 0,
+        },
+        None => DecoyBucketFields {
+            decoys_enabled: additional.state.as_ref().and_then(|s| s.decoys_enabled),
+            ..DecoyBucketFields::default()
+        },
     };
     AdditionalFields {
         auth_failures: additional.auth_failures,
@@ -587,6 +658,7 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
         auth_sketch: Some(additional.unique_auth_sources.clone()),
         auth_successes: additional.auth_successes,
         auth_success_sources: ranking_entries(&additional.auth_success_sources),
+        decoy,
         telemetry_version: Some(additional.version),
         incomplete: additional.incomplete
             || additional.auth_sources.omitted_upper_bound != 0
@@ -641,16 +713,37 @@ struct SourceSeries {
     success_error: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct AdaptiveSourceSeries {
+    buckets: BTreeMap<u64, u64>,
+    adaptive_events: u64,
+    pivot_hits: u64,
+    first_seen_ms: Option<u64>,
+    last_seen_ms: Option<u64>,
+}
+
 struct WindowData {
     window: Window,
     buckets: BTreeMap<u64, BucketAggregate>,
     grain_by_start: BTreeMap<u64, u64>,
     sources: BTreeMap<String, SourceSeries>,
+    adaptive_sources: BTreeMap<String, AdaptiveSourceSeries>,
     incomplete: bool,
     coarse: bool,
     records: usize,
     telemetry_present: usize,
     success_telemetry_present: usize,
+    decoy_telemetry_present: usize,
+    decoy_enabled_seen: usize,
+    decoy_disabled_seen: usize,
+    decoy_omitted: bool,
+    decoy_absorbed: u64,
+    decoy_phantom_probes: u64,
+    decoy_phantom_adaptations: u64,
+    decoy_semantic_gates: u64,
+    decoy_milestones: u64,
+    decoy_gravity: u64,
+    decoy_admin_locks: u64,
     auth_successes: u64,
     success_omitted: u64,
     status_401: u64,
@@ -667,11 +760,23 @@ impl WindowData {
             buckets: BTreeMap::new(),
             grain_by_start: BTreeMap::new(),
             sources: BTreeMap::new(),
+            adaptive_sources: BTreeMap::new(),
             incomplete: false,
             coarse: false,
             records: 0,
             telemetry_present: 0,
             success_telemetry_present: 0,
+            decoy_telemetry_present: 0,
+            decoy_enabled_seen: 0,
+            decoy_disabled_seen: 0,
+            decoy_omitted: false,
+            decoy_absorbed: 0,
+            decoy_phantom_probes: 0,
+            decoy_phantom_adaptations: 0,
+            decoy_semantic_gates: 0,
+            decoy_milestones: 0,
+            decoy_gravity: 0,
+            decoy_admin_locks: 0,
             auth_successes: 0,
             success_omitted: 0,
             status_401: 0,
@@ -757,6 +862,138 @@ impl WindowData {
         if record.telemetry_version.is_some_and(|version| version >= 3) {
             self.success_telemetry_present += 1;
         }
+        if record.telemetry_version.is_some_and(|version| version >= 4) {
+            self.decoy_telemetry_present += 1;
+        }
+        match record.decoy.decoys_enabled {
+            Some(true) => self.decoy_enabled_seen += 1,
+            Some(false) => self.decoy_disabled_seen += 1,
+            None => {}
+        }
+        self.decoy_omitted |= record.decoy.omitted;
+        self.decoy_absorbed = self
+            .decoy_absorbed
+            .saturating_add(record.decoy.absorbed_requests);
+        self.decoy_phantom_probes = self
+            .decoy_phantom_probes
+            .saturating_add(record.decoy.phantom_probes);
+        self.decoy_phantom_adaptations = self
+            .decoy_phantom_adaptations
+            .saturating_add(record.decoy.phantom_adaptations);
+        self.decoy_semantic_gates = self
+            .decoy_semantic_gates
+            .saturating_add(record.decoy.semantic_gates_passed);
+        self.decoy_milestones = self
+            .decoy_milestones
+            .saturating_add(record.decoy.milestones_reached);
+        self.decoy_gravity = self
+            .decoy_gravity
+            .saturating_add(record.decoy.gravity_throttled);
+        self.decoy_admin_locks = self
+            .decoy_admin_locks
+            .saturating_add(record.decoy.admin_locks);
+        for (source, count, _error) in record.decoy.adaptive_sources {
+            let entry = self.adaptive_sources.entry(source).or_default();
+            entry
+                .buckets
+                .entry(record.start_ms)
+                .and_modify(|v| *v = v.saturating_add(count))
+                .or_insert(count);
+            entry.adaptive_events = entry.adaptive_events.saturating_add(count);
+            entry.first_seen_ms = Some(
+                entry
+                    .first_seen_ms
+                    .map_or(record.start_ms, |v| v.min(record.start_ms)),
+            );
+            let end_ms = record.start_ms.saturating_add(record.grain_ms);
+            entry.last_seen_ms = Some(entry.last_seen_ms.map_or(end_ms, |v| v.max(end_ms)));
+        }
+        for (source, count, _error) in record.decoy.pivot_sources {
+            let entry = self.adaptive_sources.entry(source).or_default();
+            entry.pivot_hits = entry.pivot_hits.saturating_add(count);
+            entry.first_seen_ms = Some(
+                entry
+                    .first_seen_ms
+                    .map_or(record.start_ms, |v| v.min(record.start_ms)),
+            );
+            let end_ms = record.start_ms.saturating_add(record.grain_ms);
+            entry.last_seen_ms = Some(entry.last_seen_ms.map_or(end_ms, |v| v.max(end_ms)));
+        }
+    }
+
+    fn decoy_telemetry_state(&self) -> TelemetryState {
+        if self.records == 0 || self.decoy_telemetry_present == 0 {
+            return TelemetryState::Missing;
+        }
+        // If decoys were explicitly reported disabled across the entire window
+        // and zero decoy signals arrived, report Missing so the UI never shows
+        // a false-gray "quiet" lamp.
+        if self.decoy_disabled_seen > 0 && self.decoy_enabled_seen == 0 && self.decoy_absorbed == 0
+        {
+            return TelemetryState::Missing;
+        }
+        if self.decoy_telemetry_present == self.records && !self.incomplete && !self.decoy_omitted {
+            TelemetryState::Present
+        } else {
+            TelemetryState::Partial
+        }
+    }
+
+    fn adaptive_recon_findings(&self, thresholds: &Thresholds) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for (source, series) in &self.adaptive_sources {
+            if series.adaptive_events == 0 {
+                continue;
+            }
+            let auth_failures = self.sources.get(source).map_or(0, |s| s.total);
+            let active_buckets = series.buckets.len() as u32;
+            let has_pivot = series.pivot_hits >= 1 || auth_failures >= 1;
+            let (severity, title, recommendation) = if has_pivot
+                && series.adaptive_events >= thresholds.adaptive_pivot_min_events
+            {
+                (
+                    Severity::High,
+                    "Adaptive deception session with origin pivot".to_owned(),
+                    "Observed multi-turn adaptation across decoy gates followed by origin authentication, admin, or rule activity (behavioral evidence; does not confirm human vs. automated identity). Verify whether `decoys.coupling.lock_admin_access` and `admin_access` protected sensitive routes, and review `kunato log` for this source."
+                        .to_owned(),
+                )
+            } else if !has_pivot
+                && (series.adaptive_events >= thresholds.adaptive_min_events
+                    || active_buckets >= thresholds.adaptive_min_active_buckets)
+            {
+                (
+                    Severity::Medium,
+                    "Sustained adaptive deception reconnaissance (absorbed)".to_owned(),
+                    "Observed sustained multi-turn adaptation inside decoy routes with no recorded origin auth/admin pivot (behavioral evidence; does not confirm human vs. automated identity). No immediate block required; inspect the Active Deception Timeline in the console."
+                        .to_owned(),
+                )
+            } else {
+                continue;
+            };
+            findings.push(Finding {
+                kind: FindingKind::AdaptiveReconSession,
+                severity,
+                source: source.parse::<IpAddr>().ok(),
+                title,
+                evidence: Evidence::AdaptiveReconSession(AdaptiveReconEvidence {
+                    adaptive_events: series.adaptive_events,
+                    absorbed_requests: self.decoy_absorbed,
+                    phantom_probes: self.decoy_phantom_probes,
+                    phantom_adaptations: self.decoy_phantom_adaptations,
+                    semantic_gates_passed: self.decoy_semantic_gates,
+                    milestones_reached: self.decoy_milestones,
+                    gravity_throttled: self.decoy_gravity,
+                    admin_locks: self.decoy_admin_locks,
+                    origin_pivots: series.pivot_hits,
+                    auth_failures,
+                    active_buckets,
+                    first_seen_ms: series.first_seen_ms.unwrap_or(self.window.from_ms),
+                    last_seen_ms: series.last_seen_ms.unwrap_or(self.window.until_ms),
+                }),
+                recommendation,
+            });
+        }
+        findings
     }
 
     fn telemetry_state(&self) -> TelemetryState {
@@ -1401,6 +1638,7 @@ impl FindingKind {
             Self::ReverseBruteForce => "reverse_brute_force",
             Self::AuthSuccessAfterFailures => "auth_success_after_failures",
             Self::CampaignSuccess => "campaign_success",
+            Self::AdaptiveReconSession => "adaptive_recon_session",
         }
     }
 }
@@ -1581,6 +1819,11 @@ pub fn render_table(report: &Report) -> String {
     );
     let _ = writeln!(
         output,
+        "decoy telemetry: {}",
+        report.decoy_telemetry.as_str()
+    );
+    let _ = writeln!(
+        output,
         "requests: {}  auth_failures: {}  auth_successes: {}  distinct_sources: {}  baseline_hours: {}",
         report.summary.requests,
         report.summary.auth_failures,
@@ -1692,6 +1935,25 @@ pub fn render_table(report: &Report) -> String {
                         format_utc(evidence.source_last_failure_ms)
                     );
                 }
+                Evidence::AdaptiveReconSession(evidence) => {
+                    let _ = writeln!(
+                        output,
+                        "  adaptive_events={} absorbed={} phantom={} (adapt={}) gates={} milestones={} gravity={} admin_locks={} origin_pivots={} auth_failures={} active={} first={} last={}",
+                        evidence.adaptive_events,
+                        evidence.absorbed_requests,
+                        evidence.phantom_probes,
+                        evidence.phantom_adaptations,
+                        evidence.semantic_gates_passed,
+                        evidence.milestones_reached,
+                        evidence.gravity_throttled,
+                        evidence.admin_locks,
+                        evidence.origin_pivots,
+                        evidence.auth_failures,
+                        evidence.active_buckets,
+                        format_utc(evidence.first_seen_ms),
+                        format_utc(evidence.last_seen_ms)
+                    );
+                }
             }
             let _ = writeln!(output, "  recommendation: {}", finding.recommendation);
         }
@@ -1782,6 +2044,7 @@ mod tests {
             observed_ms: MINUTE_MS,
             incomplete: false,
             telemetry_version: Some(3),
+            decoy: Default::default(),
         }
     }
 
@@ -1822,6 +2085,7 @@ mod tests {
             },
             telemetry: TelemetryState::Present,
             success_telemetry: TelemetryState::Present,
+            decoy_telemetry: TelemetryState::Present,
             summary: Summary {
                 buckets: 60,
                 minutes_covered: 60,

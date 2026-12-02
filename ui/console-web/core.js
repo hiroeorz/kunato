@@ -15,6 +15,8 @@
     rangeMs: 604800000,
     metrics: null,
     correlations: null,
+    deception: null,
+    deceptionTier: "all",
     connected: false,
     source: null,
     clockOffsetMs: 0,

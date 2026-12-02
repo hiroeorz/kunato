@@ -66,15 +66,22 @@ impl ConsoleRuntime {
         let (edr_tx, edr_rx) = watch::channel(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let server =
-            match ConsoleServer::bind(&console, live_rx, edr_rx, reader, shutdown_rx.clone()).await
-            {
-                Ok(server) => server,
-                Err(error) => {
-                    let _ = collector.shutdown(Duration::from_secs(2)).await;
-                    return Err(error);
-                }
-            };
+        let server = match ConsoleServer::bind(
+            &console,
+            live_rx,
+            edr_rx,
+            reader,
+            Arc::clone(&geoip),
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = collector.shutdown(Duration::from_secs(2)).await;
+                return Err(error);
+            }
+        };
         let address = server.local_addr()?;
         let server_task = tokio::spawn(server.run(shutdown_rx.clone()));
         let edr_task = if edr_config.enabled {
@@ -418,6 +425,25 @@ fn log_edr_finding(finding: &crate::edr::Finding) {
             source_failures = evidence.source_failures,
             success_at = %crate::edr::format_utc(evidence.success_ms),
             "EDR campaign success finding"
+        ),
+        Evidence::AdaptiveReconSession(evidence) => warn!(
+            event = "edr.finding",
+            kind = finding.kind.as_str(),
+            severity = finding.severity.as_str(),
+            source = %source,
+            client = %source,
+            adaptive_events = evidence.adaptive_events,
+            origin_pivots = evidence.origin_pivots,
+            auth_failures = evidence.auth_failures,
+            active_buckets = evidence.active_buckets,
+            phantom_probes = evidence.phantom_probes,
+            semantic_gates_passed = evidence.semantic_gates_passed,
+            milestones_reached = evidence.milestones_reached,
+            gravity_throttled = evidence.gravity_throttled,
+            admin_locks = evidence.admin_locks,
+            first_seen_at = %crate::edr::format_utc(evidence.first_seen_ms),
+            last_seen_at = %crate::edr::format_utc(evidence.last_seen_ms),
+            "EDR adaptive deception-engagement finding"
         ),
     }
 }

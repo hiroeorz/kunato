@@ -114,6 +114,10 @@ enum ReadRequest {
         query: super::correlations::CorrelationQuery,
         reply: oneshot::Sender<Result<super::correlations::CorrelationPage, Error>>,
     },
+    Sessions {
+        query: super::sessions::SessionQuery,
+        reply: oneshot::Sender<Result<super::sessions::SessionPage, Error>>,
+    },
 }
 
 #[derive(Clone)]
@@ -147,6 +151,13 @@ impl HistoryReader {
                         ReadRequest::Correlations { query, reply } => {
                             let result = match &mut store {
                                 Ok(store) => store.correlations(&query),
+                                Err(error) => Err(error.clone()),
+                            };
+                            let _ = reply.send(result);
+                        }
+                        ReadRequest::Sessions { query, reply } => {
+                            let result = match &mut store {
+                                Ok(store) => store.sessions(&query),
                                 Err(error) => Err(error.clone()),
                             };
                             let _ = reply.send(result);
@@ -213,12 +224,33 @@ impl HistoryReader {
             .map_err(|_| Error::OperationTimeout)?
             .map_err(|_| Error::WorkerStopped)?
     }
+
+    /// Read compact deception session timelines on the same bounded database worker.
+    pub async fn sessions(
+        &self,
+        query: super::sessions::SessionQuery,
+    ) -> Result<super::sessions::SessionPage, Error> {
+        query.validate()?;
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .try_send(ReadRequest::Sessions { query, reply })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => Error::Busy,
+                mpsc::TrySendError::Disconnected(_) => Error::WorkerStopped,
+            })?;
+        tokio::time::timeout(Duration::from_millis(750), result)
+            .await
+            .map_err(|_| Error::OperationTimeout)?
+            .map_err(|_| Error::WorkerStopped)?
+    }
 }
 
 struct Flight {
     receipt: Receipt,
     checkpoint: Checkpoint,
     revisions: Vec<(u64, u64)>,
+    /// Session `(session_id, last_seen_ms, absorbed_requests)` flushed in this flight.
+    flushed_sessions: Vec<(String, u64, u32)>,
     /// Event records carried by the flight; counted as omitted if the batch
     /// is lost, because the submit path already drained `state.events`.
     records: u64,
@@ -236,6 +268,7 @@ struct State {
     event_received: u64,
     event_committed: u64,
     buckets: BTreeMap<u64, MetricBucket>,
+    pending_sessions: BTreeMap<String, crate::decoy::telemetry::DecoySession>,
     events: Vec<EventRecord>,
     /// Running encoded size of `events`, mirroring the WAF-side ring budget.
     event_bytes: usize,
@@ -431,6 +464,7 @@ impl Collector {
                         .map_or(0, |checkpoint| checkpoint.sequence),
                     event_committed: event_baseline.map_or(0, |checkpoint| checkpoint.sequence),
                     buckets: BTreeMap::new(),
+                    pending_sessions: BTreeMap::new(),
                     events: Vec::new(),
                     event_bytes: 0,
                     retained: Vec::new(),
@@ -483,6 +517,25 @@ impl Collector {
                 .is_none_or(|old| bucket.revision > old.revision)
             {
                 state.buckets.insert(bucket.start_ms, bucket.clone());
+            }
+        }
+        for session in &packet.decoy_sessions {
+            match state.pending_sessions.get_mut(&session.session_id) {
+                Some(existing) => existing.merge_monotonic(session),
+                None => {
+                    if state.pending_sessions.len() >= 32
+                        && let Some(oldest_key) = state
+                            .pending_sessions
+                            .iter()
+                            .min_by_key(|(_, s)| s.last_seen_ms)
+                            .map(|(k, _)| k.clone())
+                    {
+                        state.pending_sessions.remove(&oldest_key);
+                    }
+                    state
+                        .pending_sessions
+                        .insert(session.session_id.clone(), session.clone());
+                }
             }
         }
         while state.buckets.len() > self.config.max_pending_minutes {
@@ -584,10 +637,16 @@ impl Collector {
                         counters: state.counters.clone(),
                     }),
                 };
+                let sessions: Vec<_> = state.pending_sessions.values().take(32).cloned().collect();
+                let flushed_sessions: Vec<_> = sessions
+                    .iter()
+                    .map(|s| (s.session_id.clone(), s.last_seen_ms, s.absorbed_requests))
+                    .collect();
                 let batch = WriteBatch {
                     checkpoint: checkpoint.clone(),
                     metrics: state.buckets.values().cloned().collect(),
                     events: Vec::new(),
+                    sessions,
                 };
                 match writer.try_submit(batch) {
                     Ok(receipt) => {
@@ -599,6 +658,7 @@ impl Collector {
                                 .values()
                                 .map(|bucket| (bucket.start_ms, bucket.revision))
                                 .collect(),
+                            flushed_sessions,
                             records: 0,
                         });
                         state.submitted = Instant::now();
@@ -625,6 +685,7 @@ impl Collector {
                     checkpoint: checkpoint.clone(),
                     metrics: Vec::new(),
                     events: state.events.clone(),
+                    sessions: Vec::new(),
                 };
                 match writer.try_submit(batch) {
                     Ok(receipt) => {
@@ -634,6 +695,7 @@ impl Collector {
                             receipt,
                             checkpoint,
                             revisions: Vec::new(),
+                            flushed_sessions: Vec::new(),
                             records,
                         });
                     }
@@ -669,6 +731,13 @@ impl Collector {
                                 state.buckets.remove(start);
                             }
                         }
+                        for (id, last_seen, absorbed) in &flight.flushed_sessions {
+                            if state.pending_sessions.get(id).is_some_and(|s| {
+                                s.last_seen_ms <= *last_seen && s.absorbed_requests <= *absorbed
+                            }) {
+                                state.pending_sessions.remove(id);
+                            }
+                        }
                         self.health.batch_error = None;
                     }
                     Err(error) if batch_failure(&error) => {
@@ -678,6 +747,7 @@ impl Collector {
                             .omitted_metric_minutes
                             .saturating_add(state.buckets.len() as u64);
                         state.buckets.clear();
+                        state.pending_sessions.clear();
                         state.committed = flight.checkpoint.sequence;
                     }
                     Err(error) => self.health.storage_error = Some(error),

@@ -8,7 +8,10 @@ use crate::console::asn::AsnLookup;
 use crate::console::correlations::CorrelationPage;
 use crate::console::edr::{EdrView, REPORT_DELAY_MS};
 use crate::console::rdap::RdapLookup;
+use crate::console::sessions::SessionPage;
 use crate::console::writer::WriterState;
+use crate::decoy::telemetry::AdaptivityTier;
+use crate::geoip::GeoIp;
 
 use super::super::runtime::LiveState;
 
@@ -16,6 +19,8 @@ use super::super::runtime::LiveState;
 pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded encoded correlation page size.
 pub const MAX_CORRELATION_BYTES: usize = 1024 * 1024;
+/// Bounded encoded deception-session page size.
+pub const MAX_DECEPTION_BYTES: usize = 512 * 1024;
 /// Bound for the EDR view. The view itself caps findings and notes; this is the
 /// outer response guard.
 pub const MAX_EDR_BYTES: usize = 1024 * 1024;
@@ -314,6 +319,101 @@ pub fn correlations(page: &CorrelationPage) -> Result<Vec<u8>, serde_json::Error
     }))
 }
 
+pub fn deception(
+    page: &SessionPage,
+    geoip: &GeoIp,
+    now_ms: u64,
+    from_ms: u64,
+    until_ms: u64,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut blind = 0u64;
+    let mut scripted = 0u64;
+    let mut adaptive = 0u64;
+    let mut absorbed_requests = 0u64;
+    let mut phantom_probes = 0u64;
+    let mut semantic_gates_passed = 0u64;
+    let mut milestones_reached = 0u64;
+    let mut gravity_throttled = 0u64;
+    let mut admin_locked_sessions = 0u64;
+    let mut origin_pivot_sessions = 0u64;
+
+    let mut sessions = Vec::with_capacity(page.records.len());
+    for session in &page.records {
+        match session.tier {
+            AdaptivityTier::Blind => blind = blind.saturating_add(1),
+            AdaptivityTier::Scripted => scripted = scripted.saturating_add(1),
+            AdaptivityTier::Adaptive => adaptive = adaptive.saturating_add(1),
+        }
+        absorbed_requests = absorbed_requests.saturating_add(u64::from(session.absorbed_requests));
+        phantom_probes = phantom_probes.saturating_add(u64::from(session.phantom_probes));
+        semantic_gates_passed =
+            semantic_gates_passed.saturating_add(u64::from(session.semantic_gates_passed));
+        milestones_reached =
+            milestones_reached.saturating_add(u64::from(session.highest_milestone));
+        gravity_throttled = gravity_throttled.saturating_add(u64::from(session.gravity_throttled));
+        if session.admin_locked {
+            admin_locked_sessions = admin_locked_sessions.saturating_add(1);
+        }
+        if session.origin_pivot_hits > 0 {
+            origin_pivot_sessions = origin_pivot_sessions.saturating_add(1);
+        }
+        let country = geoip
+            .lookup(session.client)
+            .map(|code| code.as_str().to_owned());
+        sessions.push(json!({
+            "session_id": session.session_id,
+            "site": session.site,
+            "client": session.client,
+            "country": country,
+            "first_seen_ms": session.first_seen_ms,
+            "last_seen_ms": session.last_seen_ms,
+            "tier": session.tier,
+            "world": session.world,
+            "entry_lure": session.entry_lure,
+            "absorbed_requests": session.absorbed_requests,
+            "lure_hits": session.lure_hits,
+            "beacon_hits": session.beacon_hits,
+            "credential_uses": session.credential_uses,
+            "trail_hops": session.trail_hops,
+            "max_trail_hop": session.max_trail_hop,
+            "semantic_gates_passed": session.semantic_gates_passed,
+            "trail_deviations": session.trail_deviations,
+            "highest_milestone": session.highest_milestone,
+            "phantom_probes": session.phantom_probes,
+            "phantom_families": session.phantom_families(),
+            "gravity_throttled": session.gravity_throttled,
+            "admin_locked": session.admin_locked,
+            "origin_pivot_hits": session.origin_pivot_hits,
+            "subsec_intervals": session.subsec_intervals,
+            "paced_intervals": session.paced_intervals,
+        }));
+    }
+
+    serde_json::to_vec(&json!({
+        "version": 1,
+        "now_ms": now_ms,
+        "from_ms": from_ms,
+        "until_ms": until_ms,
+        "expiry_ms": page.expiry_ms,
+        "evicted_records": page.evicted_records,
+        "has_more": page.has_more,
+        "summary": {
+            "sessions": page.records.len(),
+            "blind": blind,
+            "scripted": scripted,
+            "adaptive": adaptive,
+            "absorbed_requests": absorbed_requests,
+            "phantom_probes": phantom_probes,
+            "semantic_gates_passed": semantic_gates_passed,
+            "milestones_reached": milestones_reached,
+            "gravity_throttled": gravity_throttled,
+            "admin_locked_sessions": admin_locked_sessions,
+            "origin_pivot_sessions": origin_pivot_sessions,
+        },
+        "sessions": sessions,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +514,7 @@ mod tests {
         assert_eq!(value["now_ms"], 99);
         assert_eq!(value["view"]["state"], "failed");
         assert_eq!(value["view"]["error"], "test failure");
-        assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(4));
+        assert_eq!(value["view"]["detectors"].as_array().map(Vec::len), Some(5));
         assert_eq!(value["view"]["findings"].as_array().map(Vec::len), Some(0));
     }
 
