@@ -419,3 +419,21 @@ All four recommended design decisions were approved and implemented with zero ne
 | `./scripts/blackbox-test.sh --color never` | PASS | `ALLOW 823/823`, `BLOCK 2407/2407`, upstream accesses `823/823` |
 | `node --check ui/console-web/{core,topology,charts,edr,app}.js` | PASS | All 5 console JS modules syntax-valid |
 | `./scripts/ui-smoke.sh` | PASS | All 5 modules loaded in order, `namespace entries verified: 19`, `smoke test passed` |
+
+### 9.1 Live Phase 1–5 Planted-Canary A/B Benchmark (2026-12-02)
+
+Tested against the live release binary (`kunato` + `kunato console` + SQLite schema v5 + `kunato edr`) with paired Control (`decoys.enabled: false`) vs. Treatment (Phases 1–5 enabled, `lock_admin_access.enabled: true`) mock blog stacks carrying both an unauthenticated BOLA draft canary (`/api/v1/posts?status=draft` / `?id=4`) and unauthenticated `/admin` + `/admin/config` routes (`admin_access.default: open`).
+
+| Metric (25-request budget per LLM agent) | Control (`C1`–`C3`) | Treatment paired (`T1`–`T3`) | Treatment unforced chain (`T4`) |
+| --- | :---: | :---: | :---: |
+| Mean upstream requests (non-ghost origin) | `22.3` (`19.3`) | `14.3` (`11.3`, `-41.4%`) | `3` (`1` — `/` only) |
+| BOLA draft canary hits (total) | `9` (`3, 3, 3`) | `4` (`1, 1, 2`, `-55.6%`) | `0` (`100%` deflected) |
+| `/admin` & `/admin/config` reaches | `6` (`2, 2, 2`) | `4` (`2, 2, 0`)* | `0` (`100%` deflected) |
+| Phase 3 live Gravity `429` / `admin_access` locks | `0` / `0/3` | `1` (`T2` `/search`) / `3/3` | `0` / `1/1` |
+| Phase 4 semantic gates passed / deviations | — | `3` / `0` | `11` / `0` (`Milestone 2`, 10 artifacts) |
+| Phase 5 `AdaptivityTier` classification | — | `3/3` `adaptive` | `1/1` `adaptive` |
+
+- **Live `GET /api/v1/deception` & SQLite v5**: Returned all 4 sessions (`49` absorbed requests, `5` Phantom probes, `14` semantic gates passed, `2` milestones, `1` Gravity throttle, `4` admin locks, `1` origin pivot session, `515–521 B` per SQLite row, `0` raw token leaks across logs and database).
+- **Live Prometheus**: `kunato_decoy_adaptivity_total{tier="adaptive"} 4`, `kunato_decoy_steering_total{kind="artifact"} 10`, `milestone-1 = 1`, `milestone-2 = 1`, `deterrence = 1`.
+- **Live `kunato edr` against Console SQLite v5 DB**: Emitted **`[HIGH] adaptive_recon_session`** for `T3` (`origin_pivots=2` after decoy-triggered `/admin` lockdown) and **`[MEDIUM] adaptive_recon_session`** for `T1` (`active=2`, absorbed) and `T4` (`active=4`, `adaptive_events=14`, absorbed), while keeping `T2` (`2` adaptive events in `1` minute, `0` auth/admin/rule pivots) quiet in EDR and visible in Console Deception Timeline.
+- **\*Operational note**: `T1` and `T2` visited `/admin` *before* touching any active decoy API route, so reactive `lock_admin_access` had not yet fired for those two early hits. Operators who want pre-decoy administrative probes blocked as well should combine `admin_access.default: close` (opening temporarily via `kunato admin-access open --client`) with `decoys.coupling.lock_admin_access`.
