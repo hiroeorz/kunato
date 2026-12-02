@@ -19,7 +19,11 @@ use super::token::{self, Invalid};
 const DOMAIN: &[u8] = b"kunato/decoy/trail/v1\0";
 const PAD_DOMAIN: &[u8] = b"kunato/decoy/trail/pad/v1\0";
 const SEED_DOMAIN: &[u8] = b"kunato/decoy/trail/seed/v1\0";
+const DOMAIN_V3: &[u8] = b"kunato/decoy/trail/v3\0";
+const PAD_DOMAIN_V3: &[u8] = b"kunato/decoy/trail/pad/v3\0";
+const SEED_DOMAIN_V3: &[u8] = b"kunato/decoy/trail/seed/v3\0";
 const VERSION: u8 = 2;
+const VERSION_V3: u8 = 3;
 const PAYLOAD: usize = 28;
 const TAG: usize = 16;
 const CURSOR_BYTES: usize = PAYLOAD + TAG;
@@ -30,6 +34,11 @@ const SHARE_PERIOD: u16 = 6;
 const FLAG_VARIANT: u8 = 1;
 const FLAG_DEVIATED: u8 = 2;
 const FLAG_PARENT: u8 = 4;
+const V3_VARIANT_MASK: u8 = 0x03;
+const V3_PARENT_SHIFT: u8 = 2;
+const V3_PARENT_MASK: u8 = 0x0c;
+const V3_FLAG_DEVIATED: u8 = 0x10;
+const V3_RESERVED_MASK: u8 = 0xe0;
 
 /// Largest generated trail document. Trail pages are deliberately larger than
 /// the fixed lures so each hop carries enough plausible payload to be worth
@@ -97,6 +106,10 @@ impl Cursor {
         }
     }
 
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
+    }
+
     fn payload(&self) -> [u8; PAYLOAD] {
         let mut payload = [0; PAYLOAD];
         payload[0] = VERSION;
@@ -152,6 +165,72 @@ impl Cursor {
             variant: payload[7] & FLAG_VARIANT,
             parent_variant: (payload[7] & FLAG_PARENT) >> 2,
             deviated: payload[7] & FLAG_DEVIATED != 0,
+            path: u64::from_be_bytes(path),
+            seed: u64::from_be_bytes(seed),
+            iat: u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]),
+        })
+    }
+
+    fn payload_v3(&self) -> [u8; PAYLOAD] {
+        let mut payload = [0; PAYLOAD];
+        payload[0] = VERSION_V3;
+        payload[1] = self.kind as u8;
+        payload[2..4].copy_from_slice(&self.hop.to_be_bytes());
+        payload[4] = self.collected;
+        payload[5] = self.total;
+        payload[6] = self.event as u8;
+        payload[7] = (self.variant & V3_VARIANT_MASK)
+            | ((self.parent_variant & V3_VARIANT_MASK) << V3_PARENT_SHIFT)
+            | if self.deviated { V3_FLAG_DEVIATED } else { 0 };
+        payload[8..16].copy_from_slice(&self.seed.to_be_bytes());
+        payload[16..20].copy_from_slice(&self.iat.to_be_bytes());
+        payload[20..28].copy_from_slice(&self.path.to_be_bytes());
+        payload
+    }
+
+    fn decode_v3(payload: &[u8; PAYLOAD], branching: u8) -> Option<Self> {
+        if payload[0] != VERSION_V3 || !(2..=4).contains(&branching) {
+            return None;
+        }
+        let kind = match payload[1] {
+            0 => Kind::Page,
+            1 => Kind::Share,
+            _ => return None,
+        };
+        let event = match payload[6] {
+            0 => Event::None,
+            1 => Event::Discovered,
+            2 => Event::Invalidated,
+            3 => Event::NearMiss,
+            _ => return None,
+        };
+        if payload[7] & V3_RESERVED_MASK != 0 {
+            return None;
+        }
+        let variant = payload[7] & V3_VARIANT_MASK;
+        let parent_variant = (payload[7] & V3_PARENT_MASK) >> V3_PARENT_SHIFT;
+        if variant >= branching || parent_variant >= branching {
+            return None;
+        }
+        let hop = u16::from_be_bytes([payload[2], payload[3]]);
+        let total = payload[5];
+        let collected = payload[4];
+        if hop > MAX_HOP || !(4..=8).contains(&total) || collected > total {
+            return None;
+        }
+        let mut seed = [0; 8];
+        seed.copy_from_slice(&payload[8..16]);
+        let mut path = [0; 8];
+        path.copy_from_slice(&payload[20..28]);
+        Some(Self {
+            kind,
+            hop,
+            collected,
+            total,
+            event,
+            variant,
+            parent_variant,
+            deviated: payload[7] & V3_FLAG_DEVIATED != 0,
             path: u64::from_be_bytes(path),
             seed: u64::from_be_bytes(seed),
             iat: u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]),
@@ -274,6 +353,151 @@ pub(crate) fn verify(
     Ok(cursor)
 }
 
+/// Mint a Phase 4 v3 cursor whose HMAC tag and XOR pad bind `(site.id, world,
+/// branching, payload)` so hot-reloading world or branching fails closed cleanly
+/// while preserving the exact 88-hex wire length of classic v2 cursors.
+pub(crate) fn mint_v3(
+    runtime: &Runtime,
+    site: &Site,
+    cursor: &Cursor,
+    branching: u8,
+) -> Option<String> {
+    let key = runtime.key()?;
+    let payload = cursor.payload_v3();
+    let tag = tag_for_v3(key, site, branching, &payload);
+    let pad = pad_for_v3(key, site, branching, &tag);
+    let mut raw = [0; CURSOR_BYTES];
+    for (index, byte) in payload.iter().enumerate() {
+        raw[index] = byte ^ pad[index];
+    }
+    raw[PAYLOAD..].copy_from_slice(&tag[..TAG]);
+    Some(hex(&raw))
+}
+
+fn tag_for_v3(key: &token::Key, site: &Site, branching: u8, payload: &[u8; PAYLOAD]) -> [u8; 32] {
+    let mut message = Vec::with_capacity(DOMAIN_V3.len() + site.id.len() + 2 + PAYLOAD);
+    message.extend_from_slice(DOMAIN_V3);
+    message.extend_from_slice(&site.id);
+    message.push(site.world.id());
+    message.push(branching);
+    message.extend_from_slice(payload);
+    key.sign(&message)
+}
+
+fn pad_for_v3(key: &token::Key, site: &Site, branching: u8, tag: &[u8; 32]) -> [u8; 32] {
+    let mut message = Vec::with_capacity(PAD_DOMAIN_V3.len() + site.id.len() + 2 + TAG);
+    message.extend_from_slice(PAD_DOMAIN_V3);
+    message.extend_from_slice(&site.id);
+    message.push(site.world.id());
+    message.push(branching);
+    message.extend_from_slice(&tag[..TAG]);
+    key.sign(&message)
+}
+
+pub(crate) fn verify_v3(
+    runtime: &Runtime,
+    site: &Site,
+    raw: &str,
+    now: u32,
+    branching: u8,
+) -> Result<Cursor, Invalid> {
+    if !valid_shape(raw) {
+        return Err(Invalid::Syntax);
+    }
+    let bytes = unhex(raw).ok_or(Invalid::Syntax)?;
+    let key = runtime.key().ok_or(Invalid::Syntax)?;
+    let tag: [u8; TAG] = bytes[PAYLOAD..].try_into().map_err(|_| Invalid::Syntax)?;
+    let mut framed = [0u8; 32];
+    framed[..TAG].copy_from_slice(&tag);
+    let pad = pad_for_v3(key, site, branching, &framed);
+    let mut payload = [0; PAYLOAD];
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte = bytes[index] ^ pad[index];
+    }
+    let mut message = Vec::with_capacity(DOMAIN_V3.len() + site.id.len() + 2 + PAYLOAD);
+    message.extend_from_slice(DOMAIN_V3);
+    message.extend_from_slice(&site.id);
+    message.push(site.world.id());
+    message.push(branching);
+    message.extend_from_slice(&payload);
+    if !key.verify_tag(&message, &tag) {
+        return Err(Invalid::Mac);
+    }
+    let cursor = Cursor::decode_v3(&payload, branching).ok_or(Invalid::Syntax)?;
+    if cursor.iat > now || now - cursor.iat > TTL_SECONDS {
+        return Err(Invalid::Expired);
+    }
+    Ok(cursor)
+}
+
+pub(crate) fn entry_cursor_v3(runtime: &Runtime, site: &Site, now: u32, branching: u8) -> Cursor {
+    let bucket = now / 3600;
+    let started = bucket.saturating_mul(3600);
+    let seed = runtime.key().map_or_else(
+        || new_seed(now),
+        |key| {
+            let mut message = Vec::with_capacity(SEED_DOMAIN_V3.len() + site.id.len() + 6);
+            message.extend_from_slice(SEED_DOMAIN_V3);
+            message.extend_from_slice(&site.id);
+            message.push(site.world.id());
+            message.push(branching);
+            message.extend_from_slice(&bucket.to_be_bytes());
+            let tag = key.sign(&message);
+            let mut seed = [0; 8];
+            seed.copy_from_slice(&tag[..8]);
+            u64::from_be_bytes(seed)
+        },
+    );
+    Cursor::entry(seed, started)
+}
+
+pub(crate) fn expected_choice_v3(cursor: &Cursor, branching: u8) -> u8 {
+    expected_choice_v3_at(cursor.seed, cursor.hop, branching)
+}
+
+pub(super) fn expected_choice_v3_at(seed: u64, hop: u16, branching: u8) -> u8 {
+    let count = u64::from(branching.clamp(2, 4));
+    (splitmix(seed ^ (u64::from(hop) << 16) ^ 0x51ed_0003) % count) as u8
+}
+
+pub(crate) fn advance_v3(
+    cursor: &Cursor,
+    landing: u16,
+    branching: u8,
+    choice: Option<u8>,
+) -> Cursor {
+    let hop = cursor.hop.saturating_add(1);
+    let (collected, total, event) = ledger_step(cursor);
+    let kind = if hop < landing && hop.is_multiple_of(SHARE_PERIOD) {
+        Kind::Share
+    } else {
+        Kind::Page
+    };
+    let deviated = cursor.deviated
+        || choice.is_some_and(|value| value != expected_choice_v3(cursor, branching));
+    Cursor {
+        kind,
+        hop,
+        collected,
+        total,
+        event,
+        variant: choice.map_or(cursor.variant, |value| value & V3_VARIANT_MASK),
+        parent_variant: cursor.variant & V3_VARIANT_MASK,
+        deviated,
+        path: path_step_v3(cursor.seed, cursor.path, cursor.hop, choice),
+        seed: cursor.seed,
+        iat: cursor.iat,
+    }
+}
+
+fn path_step_v3(seed: u64, path: u64, hop: u16, choice: Option<u8>) -> u64 {
+    let step = match choice {
+        Some(index) => 0x5f5e_0100 ^ u64::from(index & V3_VARIANT_MASK),
+        None => 0x5f5e_0104,
+    };
+    splitmix(seed ^ path.rotate_left(21) ^ (u64::from(hop) << 24) ^ step)
+}
+
 /// Entry cursor for the current hour. Re-fetching the entry within the hour
 /// returns the same continuation, so a live index does not rotate its own link
 /// on every read while the chain stays deterministic and stateless.
@@ -379,7 +603,7 @@ fn ledger_step(cursor: &Cursor) -> (u8, u8, Event) {
     (collected, total, event)
 }
 
-fn splitmix(value: u64) -> u64 {
+pub(super) fn splitmix(value: u64) -> u64 {
     let mut state = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
     state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -980,7 +1204,7 @@ fn manifest_page(
     format!("{value}\n")
 }
 
-fn event_note(cursor: &Cursor) -> Option<String> {
+pub(super) fn event_note(cursor: &Cursor) -> Option<String> {
     let share = cursor.collected.saturating_add(1).min(cursor.total);
     match cursor.event {
         Event::Discovered => Some(format!(
@@ -1027,20 +1251,20 @@ pub(crate) fn http_date_seconds(seconds: i64) -> String {
     )
 }
 
-fn stamp(hop: u16) -> String {
+pub(super) fn stamp(hop: u16) -> String {
     stamp_i64(i64::from(hop))
 }
 
-fn stamp_i64(hop: i64) -> String {
+pub(super) fn stamp_i64(hop: i64) -> String {
     format_stamp(STAMP_BASE + hop * STAMP_STEP)
 }
 
-fn stamp_offset(hop: u16, offset_seconds: i64) -> String {
+pub(super) fn stamp_offset(hop: u16, offset_seconds: i64) -> String {
     let base = STAMP_BASE + i64::from(hop) * STAMP_STEP;
     format_stamp((base + offset_seconds).max(STAMP_BASE))
 }
 
-fn format_stamp(seconds: i64) -> String {
+pub(super) fn format_stamp(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let remainder = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -1131,6 +1355,7 @@ mod tests {
             traps: BTreeMap::new(),
             disabled_paths: BTreeSet::new(),
             trail: "/api/v1/storage/restore".to_owned(),
+            world: crate::decoy::config::World::RestoreDrill,
         }
     }
 

@@ -834,3 +834,85 @@ fn coupling_configuration_defaults_off_validates_bounds_and_emits_warnings() {
         );
     }
 }
+
+#[test]
+fn steering_configuration_defaults_off_validates_bounds_and_emits_warnings() {
+    let default_cfg = compiled();
+    assert!(!default_cfg.decoys.steering.enabled);
+    assert_eq!(default_cfg.decoys.steering.summary(), "off");
+    assert!(
+        default_cfg
+            .decoy_summary()
+            .unwrap()
+            .contains("steering=off")
+    );
+
+    let enabled = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  trail: {{enabled: true, landing: 20}}\n  steering:\n    enabled: true\n    world: ci-release\n    branching: 4\n    surface_deflection: true\n    high_cot_artifacts: true\n    milestones: true\n    deterrence: true\n"
+    ))
+    .unwrap();
+    assert!(enabled.decoys.steering.enabled);
+    assert_eq!(
+        enabled.decoys.steering.world,
+        config::SteeringWorld::CiRelease
+    );
+    assert_eq!(enabled.decoys.steering.branching, 4);
+    assert_eq!(enabled.decoys.sites[0].world, config::World::CiRelease);
+    assert!(enabled.decoy_warnings().is_empty());
+    assert!(
+        enabled
+            .decoy_summary()
+            .unwrap()
+            .contains("steering=ci-release(b=4,deflect,cot,milestones,deter)")
+    );
+
+    // Non-fatal warning when trail-dependent steering features are enabled while trail is off.
+    let trail_off =
+        crate::config::parse(&format!("{BASE}{DECOYS}  steering: {{enabled: true}}\n")).unwrap();
+    assert!(
+        trail_off
+            .decoy_warnings()
+            .iter()
+            .any(|w| w.contains("decoys.trail.enabled is false"))
+    );
+
+    // Surface deflection alone without trail emits zero warnings.
+    let deflect_only = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  steering: {{enabled: true, surface_deflection: true, high_cot_artifacts: false, milestones: false, deterrence: false}}\n"
+    ))
+    .unwrap();
+    assert!(deflect_only.decoy_warnings().is_empty());
+
+    for invalid in [
+        format!("{BASE}{DECOYS}  steering: {{enabled: true, branching: 1}}\n"),
+        format!("{BASE}{DECOYS}  steering: {{enabled: true, branching: 5}}\n"),
+        format!("{BASE}{DECOYS}  steering: {{enabled: false, branching: 9}}\n"),
+        format!("{BASE}{DECOYS}  steering: {{enabled: true, world: unknown-world}}\n"),
+        format!(
+            "{BASE}{DECOYS}  steering: {{enabled: true, surface_deflection: false, high_cot_artifacts: false, milestones: false, deterrence: false}}\n"
+        ),
+        format!("{BASE}{DECOYS}  steering: {{enabled: true, extra: true}}\n"),
+    ] {
+        assert!(
+            crate::config::parse(&invalid).is_err(),
+            "accepted: {invalid}"
+        );
+    }
+
+    // Metrics exposition renders all 5 steering labels cleanly.
+    let metrics = crate::metrics::Metrics::new();
+    let mut rendered = String::new();
+    metrics.decoys.render(&mut rendered);
+    for kind in [
+        "milestone-1",
+        "milestone-2",
+        "milestone-3",
+        "artifact",
+        "deterrence",
+    ] {
+        assert!(
+            rendered.contains(&format!("kunato_decoy_steering_total{{kind=\"{kind}\"}} 0")),
+            "missing steering metric label: {kind}"
+        );
+    }
+}

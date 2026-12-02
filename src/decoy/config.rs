@@ -398,6 +398,131 @@ impl Coupling {
     }
 }
 
+/// Scenario world selector for Phase 4 semantic steering. `auto` selects one
+/// of the four compiled-in operational worlds deterministically from `site.id[1]`
+/// (orthogonal to `token::default_prefix`, which uses `site.id[0]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SteeringWorld {
+    #[default]
+    Auto,
+    RestoreDrill,
+    CiRelease,
+    CmsSync,
+    BillingWebhook,
+}
+
+impl SteeringWorld {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::RestoreDrill => "restore-drill",
+            Self::CiRelease => "ci-release",
+            Self::CmsSync => "cms-sync",
+            Self::BillingWebhook => "billing-webhook",
+        }
+    }
+}
+
+/// Concrete compiled-in operational scenario world resolved per site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum World {
+    #[default]
+    RestoreDrill = 0,
+    CiRelease = 1,
+    CmsSync = 2,
+    BillingWebhook = 3,
+}
+
+impl World {
+    pub const ALL: [Self; 4] = [
+        Self::RestoreDrill,
+        Self::CiRelease,
+        Self::CmsSync,
+        Self::BillingWebhook,
+    ];
+
+    pub fn resolve(configured: SteeringWorld, site_id: [u8; 16]) -> Self {
+        match configured {
+            SteeringWorld::Auto => Self::ALL[usize::from(site_id[1]) % Self::ALL.len()],
+            SteeringWorld::RestoreDrill => Self::RestoreDrill,
+            SteeringWorld::CiRelease => Self::CiRelease,
+            SteeringWorld::CmsSync => Self::CmsSync,
+            SteeringWorld::BillingWebhook => Self::BillingWebhook,
+        }
+    }
+
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RestoreDrill => "restore-drill",
+            Self::CiRelease => "ci-release",
+            Self::CmsSync => "cms-sync",
+            Self::BillingWebhook => "billing-webhook",
+        }
+    }
+}
+
+/// Semantic Steering, polymorphic multi-axis trail (`Cursor` v3), high-CoT
+/// technical artifacts, Dopamine-Drip milestones, and credible operational
+/// deterrence. Omitting the block keeps steering disabled for backward
+/// compatibility with classic v2 trails and fixed lures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Steering {
+    pub enabled: bool,
+    pub world: SteeringWorld,
+    pub branching: u8,
+    pub surface_deflection: bool,
+    pub high_cot_artifacts: bool,
+    pub milestones: bool,
+    pub deterrence: bool,
+}
+
+impl Default for Steering {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            world: SteeringWorld::Auto,
+            branching: 3,
+            surface_deflection: true,
+            high_cot_artifacts: true,
+            milestones: true,
+            deterrence: true,
+        }
+    }
+}
+
+impl Steering {
+    pub fn summary(self) -> String {
+        if !self.enabled {
+            return "off".to_owned();
+        }
+        let mut features = Vec::with_capacity(4);
+        if self.surface_deflection {
+            features.push("deflect");
+        }
+        if self.high_cot_artifacts {
+            features.push("cot");
+        }
+        if self.milestones {
+            features.push("milestones");
+        }
+        if self.deterrence {
+            features.push("deter");
+        }
+        format!(
+            "{}(b={},{})",
+            self.world.as_str(),
+            self.branching,
+            features.join(",")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -448,6 +573,7 @@ pub struct Spec {
     pub trail: Trail,
     pub phantom: Phantom,
     pub coupling: Coupling,
+    pub steering: Steering,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -470,6 +596,7 @@ impl Default for Spec {
             trail: Trail::default(),
             phantom: Phantom::default(),
             coupling: Coupling::default(),
+            steering: Steering::default(),
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -493,6 +620,8 @@ pub struct Site {
     pub beacon: String,
     /// Restore-trail prefix, or empty when the trail is disabled.
     pub trail: String,
+    /// Concrete scenario world resolved for Phase 4 semantic steering.
+    pub world: World,
     pub backstory: Backstory,
     pub traps: BTreeMap<String, Template>,
     /// Preset paths removed explicitly. A family must not silently re-own one.
@@ -543,6 +672,7 @@ pub struct Policy {
     pub trail: Trail,
     pub phantom: Phantom,
     pub coupling: Coupling,
+    pub steering: Steering,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -625,6 +755,17 @@ impl Policy {
             || c.lock_admin_access.ttl.subsec_nanos() != 0
         {
             error("coupling.lock_admin_access.ttl must be whole seconds in 1m..4h");
+        }
+        let s = spec.steering;
+        if !(2..=4).contains(&s.branching) {
+            error("steering.branching must be in 2..=4");
+        }
+        if s.enabled
+            && !(s.surface_deflection || s.high_cot_artifacts || s.milestones || s.deterrence)
+        {
+            error(
+                "steering.enabled requires at least one feature (surface_deflection, high_cot_artifacts, milestones, or deterrence)",
+            );
         }
         let camouflage = compile_camouflage(&spec.camouflage, &mut error);
         let mut families = Vec::new();
@@ -757,6 +898,7 @@ impl Policy {
                 }
             }
             let backstory = Backstory::new(&site.name, id, &token_prefix);
+            let world = World::resolve(spec.steering.world, id);
             let compiled = Site {
                 name: site.name.clone(),
                 origin,
@@ -774,6 +916,7 @@ impl Policy {
                 } else {
                     String::new()
                 },
+                world,
                 backstory,
                 traps,
                 disabled_paths: removed,
@@ -800,6 +943,8 @@ impl Policy {
                 token: Some(&token),
                 jwt: Some(&jwt),
                 backstory: &compiled.backstory,
+                surface_deflection: spec.steering.enabled && spec.steering.surface_deflection,
+                world: compiled.world,
             };
             for template in compiled.traps.values() {
                 if lure::render(*template, &context).len() > 4096 {
@@ -849,6 +994,7 @@ impl Policy {
             trail: spec.trail,
             phantom: spec.phantom,
             coupling: spec.coupling,
+            steering: spec.steering,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,

@@ -49,7 +49,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 
 def configuration(upstream, enabled, action):
-    phantom = "  ladder: true\n  phantom: {enabled: true}\n" if action == "MIRAGE" else ""
+    phantom = (
+        "  ladder: true\n"
+        "  trail: {enabled: true, landing: 7}\n"
+        "  phantom: {enabled: true}\n"
+        "  steering: {enabled: true, world: cms-sync, branching: 3}\n"
+        if action == "MIRAGE"
+        else ""
+    )
     return f"""listen: 127.0.0.1:0
 upstream: http://127.0.0.1:{upstream}
 admin: {{listen: 127.0.0.1:0}}
@@ -197,6 +204,28 @@ def run_mode(binary, directory, action, cases):
                 assert st == 200
                 for label in ("jwt-probe", "jwt-adapt", "jwt-grant", "sqli-boolean", "ssti-eval", "idor-read"):
                     assert f'kunato_decoy_phantom_total{{kind="{label}"}} 1\n' in p_metrics
+                # Phase 4 semantic steering check: Surface Deflection on /.env,
+                # 3-way polymorphic entry, and High-CoT artifact on hop 1.
+                assert "EDGE_CACHE_MODE=readonly-mirror" in body
+                st, t_entry, _ = request(addresses["main"], "/_decoy/restore",
+                                         source="198.51.100.91",
+                                         headers={"X-Kunato-Lab-Case": "steering-entry"})
+                assert st == 200
+                entry_doc = json.loads(t_entry)
+                revs = entry_doc["revisions"]["items"]
+                assert len(revs) == 3, len(revs)
+                hop1_path = revs[0]["url"].removeprefix(f"https://{HOST}")
+                st, hop1_body, _ = request(addresses["main"], hop1_path,
+                                           source="198.51.100.91",
+                                           headers={"X-Kunato-Lab-Case": "steering-hop1"})
+                assert st == 200 and "upstream static_edge_mirror" in hop1_body
+                assert "steering-entry" not in origin.receipts and "steering-hop1" not in origin.receipts
+                results.append({"id": "steering-entry", "status": 200, "origin": False})
+                results.append({"id": "steering-hop1", "status": 200, "origin": False})
+                st, s_metrics, _ = request(addresses["admin"], "/metrics",
+                                           headers={"Host": "localhost"}, forwarded=False)
+                assert st == 200
+                assert 'kunato_decoy_steering_total{kind="artifact"} 1\n' in s_metrics
             fields = [event.get("fields", {}) for event in list(events)]
             issued = [field for field in fields if field.get("message") == "decoy credential issued"]
             reused = [field for field in fields if field.get("message") == "decoy credential returned"]

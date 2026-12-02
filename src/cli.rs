@@ -567,6 +567,14 @@ impl InitArgs {
                 "      enabled: false\n",
                 "      scope: source\n",
                 "      ttl: 30m\n",
+                "  steering:\n",
+                "    enabled: true\n",
+                "    world: auto\n",
+                "    branching: 3\n",
+                "    surface_deflection: true\n",
+                "    high_cot_artifacts: true\n",
+                "    milestones: true\n",
+                "    deterrence: true\n",
                 "  default_site: blog\n",
                 "  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]\n",
                 "  ghost:\n",
@@ -894,6 +902,16 @@ mod tests {
         assert!(compiled.decoys.coupling.gravity.enabled);
         assert!(compiled.decoys.coupling.sequence.enabled);
         assert!(!compiled.decoys.coupling.lock_admin_access.enabled);
+        assert!(compiled.decoys.steering.enabled);
+        assert_eq!(
+            compiled.decoys.steering.world,
+            crate::decoy::config::SteeringWorld::Auto
+        );
+        assert_eq!(compiled.decoys.steering.branching, 3);
+        assert!(compiled.decoys.steering.surface_deflection);
+        assert!(compiled.decoys.steering.high_cot_artifacts);
+        assert!(compiled.decoys.steering.milestones);
+        assert!(compiled.decoys.steering.deterrence);
         assert!(compiled.decoy_warnings().is_empty());
         assert_eq!(
             compiled

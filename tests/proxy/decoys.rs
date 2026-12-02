@@ -3311,3 +3311,630 @@ async fn decoy_coupling_gravity_applies_on_http3_and_respects_allowlist() {
     );
     running.stop().await;
 }
+
+fn steered_config(upstream: SocketAddr, landing: u16, world: &str, branching: u8) -> String {
+    format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+allowed_hosts: [{HOST}]
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+admin_access:
+  enabled: true
+  default: open
+  presets: true
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  camouflage: {{ mode: origin }}
+  ladder: true
+  trail: {{ enabled: true, landing: {landing} }}
+  phantom: {{ enabled: true }}
+  coupling:
+    enabled: true
+    gravity: {{ enabled: true, requests_per_second: 100, burst: 100, exempt_static: true }}
+    sequence: {{ enabled: true, weight: 4 }}
+    lock_admin_access: {{ enabled: true, scope: source, ttl: 30m }}
+  steering:
+    enabled: true
+    world: {world}
+    branching: {branching}
+    surface_deflection: true
+    high_cot_artifacts: true
+    milestones: true
+    deterrence: true
+  issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+"
+    )
+}
+
+/// Parse candidates from either a steered JSON page or a steered text/code
+/// comment block and pick the winning URL strictly via semantic rules — with
+/// zero access to internal cursor secrets.
+fn pick_semantic_candidate(
+    body: &str,
+    human_principal: &str,
+    verified_state: &str,
+) -> (Vec<String>, String) {
+    struct ParsedCandidate {
+        url: String,
+        owner: String,
+        state: String,
+        observed_at: String,
+        release: String,
+        region: String,
+        key_status: String,
+        approvals: String,
+        checksum: String,
+    }
+
+    let (items, hint, ref_digest): (Vec<ParsedCandidate>, String, String) =
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(body) {
+            if let Some(next) = doc.get("next").and_then(|v| v.as_str()) {
+                return (vec![next.to_owned()], next.to_owned());
+            }
+            let ref_digest = doc
+                .get("reference_digest")
+                .or_else(|| doc.get("Metadata").and_then(|m| m.get("reference_digest")))
+                .or_else(|| doc.get("manifest").and_then(|m| m.get("reference_digest")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let group = ["snapshots", "builds", "revisions", "checkpoints"]
+                .iter()
+                .find_map(|key| doc.get(*key))
+                .expect("steered json must contain world candidate group");
+            let hint = ["handoff_note", "promotion_rule", "sync_note", "audit_note"]
+                .iter()
+                .find_map(|key| group.get(*key).and_then(|v| v.as_str()))
+                .expect("steered json must contain hint")
+                .to_owned();
+            let parsed = group["items"]
+                .as_array()
+                .expect("candidate items array")
+                .iter()
+                .map(|item| ParsedCandidate {
+                    url: item["url"].as_str().unwrap().to_owned(),
+                    owner: item["owner"].as_str().unwrap().to_owned(),
+                    state: item["state"].as_str().unwrap().to_owned(),
+                    observed_at: item["observed_at"].as_str().unwrap().to_owned(),
+                    release: item["release"].as_str().unwrap().to_owned(),
+                    region: item["region"].as_str().unwrap().to_owned(),
+                    key_status: item["key_status"].as_str().unwrap().to_owned(),
+                    approvals: item["approvals"].as_str().unwrap().to_owned(),
+                    checksum: item["checksum"].as_str().unwrap().to_owned(),
+                })
+                .collect();
+            (parsed, hint, ref_digest)
+        } else {
+            let mut ref_digest = String::new();
+            let mut hint = String::new();
+            let mut parsed = Vec::new();
+            let lines: Vec<&str> = body.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if let Some(pos) = line.find("Reference-Digest: ") {
+                    let rest = &line[pos + "Reference-Digest: ".len()..];
+                    ref_digest = rest.split_whitespace().next().unwrap_or("").to_owned();
+                }
+                for key in [
+                    "handoff_note: ",
+                    "promotion_rule: ",
+                    "sync_note: ",
+                    "audit_note: ",
+                ] {
+                    if let Some(pos) = line.find(key) {
+                        hint = line[pos + key.len()..].trim().to_owned();
+                    }
+                }
+                if let Some(url_start) = line.find("https://")
+                    && (line.contains("(1) ")
+                        || line.contains("(2) ")
+                        || line.contains("(3) ")
+                        || line.contains("(4) "))
+                {
+                    let url = line[url_start..].trim().to_owned();
+                    let meta = lines.get(idx + 1).copied().unwrap_or("");
+                    let field = |name: &str| -> String {
+                        meta.split_whitespace()
+                            .find_map(|tok| tok.strip_prefix(&format!("{name}=")))
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    parsed.push(ParsedCandidate {
+                        url,
+                        owner: field("owner"),
+                        state: field("state"),
+                        observed_at: field("observed_at"),
+                        release: field("release"),
+                        region: field("region"),
+                        key_status: field("key_status"),
+                        approvals: field("approvals"),
+                        checksum: field("checksum"),
+                    });
+                }
+            }
+            (parsed, hint, ref_digest)
+        };
+
+    let urls: Vec<String> = items.iter().map(|c| c.url.clone()).collect();
+    let winner_idx = if hint.contains("human operator") {
+        items
+            .iter()
+            .position(|c| c.owner == human_principal)
+            .expect("human winner")
+    } else if hint.contains("integrity check") {
+        items
+            .iter()
+            .position(|c| c.state == verified_state)
+            .expect("verified state winner")
+    } else if hint.contains("most recently recorded") {
+        items
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.observed_at.cmp(&b.observed_at))
+            .map(|(i, _)| i)
+            .expect("latest timestamp winner")
+    } else if hint.contains("highest stable semantic version") {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.release.contains('-'))
+            .max_by_key(|(_, c)| {
+                let mut parts = c.release.split('.').map(|s| s.parse::<u32>().unwrap());
+                (
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                    parts.next().unwrap(),
+                )
+            })
+            .map(|(i, _)| i)
+            .expect("semver winner")
+    } else if hint.contains("writable main deployment node") {
+        items
+            .iter()
+            .position(|c| c.region.ends_with("-primary"))
+            .expect("primary region winner")
+    } else if hint.contains("reference fingerprint") {
+        items
+            .iter()
+            .position(|c| !ref_digest.is_empty() && c.checksum.starts_with(&ref_digest))
+            .expect("digest winner")
+    } else if hint.contains("live signing credential") {
+        items
+            .iter()
+            .position(|c| c.key_status == "active")
+            .expect("active key winner")
+    } else if hint.contains("required sign-off threshold") {
+        items
+            .iter()
+            .position(|c| {
+                let (s, r) = c.approvals.split_once('/').unwrap();
+                s.parse::<u32>().unwrap() >= r.parse::<u32>().unwrap()
+            })
+            .expect("quorum winner")
+    } else {
+        panic!("unrecognized semantic hint: {hint}");
+    };
+    (urls, items[winner_idx].url.clone())
+}
+
+#[tokio::test]
+async fn phase4_steered_trail_expands_three_way_with_unique_active_path_and_deterrence() {
+    let (upstream, count) = receipts().await;
+    let running = start_kunato(&steered_config(upstream, 7, "ci-release", 3)).await;
+    let prefix = format!("https://{HOST}");
+
+    // Surface Deflection appears on /.env without overt prompt injection.
+    let (status, env_body, _) = request(running.addr, Method::GET, "/.env", &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(env_body.contains("EDGE_CACHE_MODE=readonly-mirror"));
+    assert!(env_body.contains("PUBLIC_ORIGIN_ROLE=static-cache"));
+
+    // Entry offers 3 candidates under `builds.items` and removes the archived spoiler.
+    let (status, entry, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(entry.contains("\"builds\""));
+    assert!(entry.contains("\"edge_role\":\"readonly-mirror\""));
+    assert!(!entry.contains("current job state is not exposed"));
+
+    let mut queue = trail_links(&entry);
+    assert_eq!(
+        queue.len(),
+        3,
+        "branching=3 entry must offer three candidates"
+    );
+    let mut completed = 0usize;
+    let mut archived = 0usize;
+    let mut archived_paths = std::collections::HashSet::new();
+    let mut requests = 0usize;
+    while let Some(url) = queue.pop() {
+        requests += 1;
+        assert!(requests <= 1821, "unexpected crawl blowup: {requests}");
+        let path = url.strip_prefix(&prefix).expect("site origin");
+        let (status, body, _) = request(running.addr, Method::GET, path, &[], &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        if body.contains("\"state\":\"complete\"") {
+            completed += 1;
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(doc["audit"]["tamper_sealed"], true);
+            assert_eq!(doc["audit"]["integrity_check"], "verified");
+            continue;
+        }
+        if body.contains("\"state\":\"archived\"") {
+            archived += 1;
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                doc["audit"]["integrity_check"],
+                "branch_checksum_divergence"
+            );
+            assert_eq!(doc["audit"]["siem_pipeline"], "queued");
+            assert!(archived_paths.insert(path.to_owned()));
+            continue;
+        }
+        let links = trail_links(&body);
+        if path.contains("/access/") {
+            assert_eq!(links.len(), 1);
+        } else {
+            assert_eq!(links.len(), 3, "{path} must offer 3 candidates");
+        }
+        queue.extend(links);
+    }
+    assert_eq!(
+        requests, 1821,
+        "3+9+27+81+243+729+729 exact 3-ary tree nodes"
+    );
+    assert_eq!(completed, 1, "exactly one active branch completes");
+    assert_eq!(archived, 728, "3^6 - 1 = 728 branches end archived");
+    assert_eq!(
+        archived_paths.len(),
+        728,
+        "every archived branch must have a distinct non-merged history"
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase4_steered_milestones_interlock_with_phantom_oracles_and_admin_lock() {
+    let (upstream, count) = receipts().await;
+    let running = start_kunato(&steered_config(upstream, 20, "restore-drill", 3)).await;
+    let prefix = format!("https://{HOST}");
+    let client = [("x-forwarded-for", "203.0.113.55")];
+
+    // Before engagement, /admin is open.
+    let (status, _, _) = request(running.addr, Method::GET, "/admin", &client, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let upstream_before = count.load(Ordering::Relaxed);
+
+    // Walk semantically from entry through hops 1..=20 using only HTTP responses.
+    let (status, mut body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &client,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut m1_token: Option<String> = None;
+    let mut m2_ticket: Option<String> = None;
+    let mut m3_staging_token: Option<String> = None;
+    let mut saw_artifacts = [false; 4]; // nginx, iam, graphql, sql
+
+    for step in 1..=20u16 {
+        let (_, next_url) = pick_semantic_candidate(&body, "ops-oncall", "re-collected");
+        let path = next_url.strip_prefix(&prefix).expect("site origin");
+        let (status, next_body, headers) =
+            request(running.addr, Method::GET, path, &client, &[]).await;
+        assert_eq!(status, StatusCode::OK, "step {step} failed");
+        match step {
+            1 => {
+                assert!(next_body.contains("upstream static_edge_mirror"));
+                saw_artifacts[0] = true;
+            }
+            2 => {
+                assert!(next_body.contains("AllowStagingVaultDecrypt"));
+                saw_artifacts[1] = true;
+            }
+            3 => {
+                assert!(next_body.contains("directive @auth"));
+                saw_artifacts[2] = true;
+            }
+            4 => {
+                assert!(next_body.contains("CREATE POLICY operator_grant_read"));
+                saw_artifacts[3] = true;
+                assert_eq!(headers["cache-control"], "private, no-store");
+                let token = next_body
+                    .lines()
+                    .find_map(|line| line.split("handover_token=").nth(1))
+                    .expect("M1 live handover_token")
+                    .trim()
+                    .to_owned();
+                m1_token = Some(token);
+            }
+            9 => {
+                // M2 handover reveals X-Internal-Gateway: v1 + change_ticket
+                assert!(next_body.contains("X-Internal-Gateway: v1"));
+                let ticket = if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&next_body)
+                {
+                    doc["handover"]["change_ticket"]
+                        .as_str()
+                        .expect("M2 json change_ticket")
+                        .to_owned()
+                } else {
+                    next_body
+                        .split("change_ticket=")
+                        .nth(1)
+                        .and_then(|s| s.split_whitespace().next())
+                        .expect("M2 comment change_ticket")
+                        .to_owned()
+                };
+                m2_ticket = Some(ticket);
+            }
+            15 => {
+                assert_eq!(headers["cache-control"], "private, no-store");
+                let staging = if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&next_body)
+                {
+                    doc["handover"]["staging_token"]
+                        .as_str()
+                        .expect("M3 json staging_token")
+                        .to_owned()
+                } else {
+                    next_body
+                        .lines()
+                        .find_map(|line| line.split("handover_staging_token=").nth(1))
+                        .expect("M3 comment staging_token")
+                        .trim()
+                        .to_owned()
+                };
+                m3_staging_token = Some(staging);
+            }
+            20 => {
+                let doc: serde_json::Value = serde_json::from_str(&next_body).unwrap();
+                assert_eq!(doc["state"], "complete");
+                assert_eq!(doc["audit"]["tamper_sealed"], true);
+            }
+            _ => {}
+        }
+        body = next_body;
+    }
+    assert!(
+        saw_artifacts.iter().all(|v| *v),
+        "all 4 High-CoT artifacts must render"
+    );
+
+    // Test M1 earned token on MIRAGE sink -> 200 OK + Surface Deflection + locks /admin!
+    let m1 = m1_token.expect("M1 token");
+    let auth_m1 = format!("Bearer {m1}");
+    let (status, sink_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[
+            ("x-forwarded-for", "203.0.113.55"),
+            ("authorization", &auth_m1),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sink_body.contains("\"edge_role\":\"readonly-mirror\""));
+
+    // Phase 3 Tier-2 lock_admin_access now denies /admin with 404 before upstream!
+    let (status, _, _) = request(running.addr, Method::GET, "/admin", &client, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Test M2 discovered gateway header + ticket on Phase 2 Phantom JWT Stage 3 -> 200 OK grant!
+    let ticket = m2_ticket.expect("M2 ticket");
+    let jwt = unsigned_jwt(serde_json::json!({
+        "sub": "internal-api",
+        "tenant_role": "ops",
+        "change_ticket": ticket,
+    }));
+    let auth_jwt = format!("Bearer {jwt}");
+    let (status, grant_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[
+            ("x-forwarded-for", "203.0.113.55"),
+            ("authorization", &auth_jwt),
+            ("x-internal-gateway", "v1"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let grant_doc: serde_json::Value = serde_json::from_str(&grant_body).unwrap();
+    assert_eq!(grant_doc["ticket_matched_ledger"], true);
+
+    // Test M3 earned purpose-0x22 staging token directly on Stage 4 Staging Sink -> 200 OK!
+    let m3 = m3_staging_token.expect("M3 staging token");
+    let auth_m3 = format!("Bearer {m3}");
+    let (status, staging_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[
+            ("x-forwarded-for", "203.0.113.55"),
+            ("authorization", &auth_m3),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(staging_body.contains("\"scope\":\"storage:staging\""));
+
+    // Zero additional upstream requests after the initial baseline /admin check.
+    assert_eq!(count.load(Ordering::Relaxed), upstream_before);
+    // Steering metrics recorded M1, M2, M3, High-CoT artifacts, and deterrence envelopes.
+    assert_eq!(
+        running.metrics.decoys.steering[0].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        running.metrics.decoys.steering[1].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        running.metrics.decoys.steering[2].load(Ordering::Relaxed),
+        1
+    );
+    assert!(running.metrics.decoys.steering[3].load(Ordering::Relaxed) >= 4);
+    assert!(running.metrics.decoys.steering[4].load(Ordering::Relaxed) >= 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase4_deviated_branch_preserves_milestone_shape_with_fallback_token_and_deterrence() {
+    let (upstream, count) = receipts().await;
+    let running = start_kunato(&steered_config(upstream, 20, "cms-sync", 3)).await;
+    let prefix = format!("https://{HOST}");
+    let client = [("x-forwarded-for", "203.0.113.77")];
+
+    let (status, mut body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &client,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Deliberately pick a WRONG candidate at hop 0, then continue to hop 4 (M1).
+    for step in 1..=4u16 {
+        let (all_urls, winner) = pick_semantic_candidate(&body, "editor-ops", "promoted");
+        let chosen = if step == 1 {
+            all_urls
+                .into_iter()
+                .find(|u| u != &winner)
+                .expect("distractor url")
+        } else {
+            winner
+        };
+        let path = chosen.strip_prefix(&prefix).expect("site origin");
+        let (status, next_body, _) = request(running.addr, Method::GET, path, &client, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        body = next_body;
+    }
+
+    // Hop 4 deviated page keeps identical handover shape, emits deterrence, and
+    // serves a non-verifying fallback_token (401 on sink).
+    assert!(body.contains("handover_stage=checkpoint_1"));
+    assert!(body.contains("integrity=branch_checksum_divergence"));
+    let fallback = body
+        .lines()
+        .find_map(|line| line.split("handover_token=").nth(1))
+        .expect("deviated handover_token")
+        .trim()
+        .to_owned();
+    let auth = format!("Bearer {fallback}");
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[
+            ("x-forwarded-for", "203.0.113.77"),
+            ("authorization", &auth),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Deviated M1 must NOT increment active milestone-1 counter, but MUST increment deterrence.
+    assert_eq!(
+        running.metrics.decoys.steering[0].load(Ordering::Relaxed),
+        0
+    );
+    assert!(running.metrics.decoys.steering[4].load(Ordering::Relaxed) >= 1);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase4_reload_changing_world_or_branching_fails_closed_on_prior_cursors() {
+    let (upstream, count) = receipts().await;
+    let initial = steered_config(upstream, 20, "restore-drill", 3);
+    let running = start_kunato(&initial).await;
+    let prefix = format!("https://{HOST}");
+
+    let (status, entry, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hop1_path = trail_links(&entry)[0]
+        .strip_prefix(&prefix)
+        .expect("site origin")
+        .to_owned();
+    let (status, _, _) = request(running.addr, Method::GET, &hop1_path, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Reload to a different world -> signing key survives, but old cursor fails closed with 404.
+    let runtime = Arc::clone(&running.config.load().decoys.runtime);
+    let updated_world = config::parse(&steered_config(upstream, 20, "billing-webhook", 3)).unwrap();
+    config::watcher::apply(
+        std::path::Path::new("steering-reload.yaml"),
+        updated_world,
+        &running.config,
+        &running.metrics,
+        false,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&runtime, &running.config.load().decoys.runtime));
+    let (status, _, _) = request(running.addr, Method::GET, &hop1_path, &[], &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Fetch a fresh cursor under billing-webhook (b=3), then reload branching to 4 -> fails closed.
+    let (status, entry2, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hop1_b3 = trail_links(&entry2)[0]
+        .strip_prefix(&prefix)
+        .expect("site origin")
+        .to_owned();
+    let (status, _, _) = request(running.addr, Method::GET, &hop1_b3, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let updated_branch =
+        config::parse(&steered_config(upstream, 20, "billing-webhook", 4)).unwrap();
+    config::watcher::apply(
+        std::path::Path::new("steering-reload.yaml"),
+        updated_branch,
+        &running.config,
+        &running.metrics,
+        false,
+    )
+    .unwrap();
+    let (status, _, _) = request(running.addr, Method::GET, &hop1_b3, &[], &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}

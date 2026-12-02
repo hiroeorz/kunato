@@ -309,6 +309,10 @@ pub struct LureContext<'a> {
     pub token: Option<&'a str>,
     pub jwt: Option<&'a str>,
     pub backstory: &'a Backstory,
+    /// Emit subtle architectural Surface Deflection remarks (Phase 4).
+    pub surface_deflection: bool,
+    /// Site scenario world used for world-consistent operational wording.
+    pub world: super::config::World,
 }
 
 impl LureContext<'_> {
@@ -336,18 +340,27 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
     let api = context.api_url;
     let beacon = context.beacon_url;
     match template {
-        Template::Dotenv => format!(
-            "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
-             DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
-             DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
-             INTERNAL_API_JWT={jwt}\nDEPLOY_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
-            project = b.project,
-            origin = context.origin,
-            host = b.host,
-            db = b.db,
-            secret = b.secret,
-            webhook = context.webhook_url,
-        ),
+        Template::Dotenv => {
+            let mut body = format!(
+                "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
+                 DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
+                 DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
+                 INTERNAL_API_JWT={jwt}\nDEPLOY_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
+                project = b.project,
+                origin = context.origin,
+                host = b.host,
+                db = b.db,
+                secret = b.secret,
+                webhook = context.webhook_url,
+            );
+            if context.surface_deflection {
+                body.push_str(&format!(
+                    "EDGE_CACHE_MODE=readonly-mirror\nPUBLIC_ORIGIN_ROLE=static-cache\n# {}\n",
+                    super::steering::deflection_summary(context.world)
+                ));
+            }
+            body
+        }
         Template::GitConfig => format!(
             "[remote \"origin\"]\n    url = https://git.{host}/{project}.git\n\
              [internal-api]\n    url = {api}\n    token = {token}\n\
@@ -531,11 +544,38 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                     }
                 }),
             );
+            if context.surface_deflection && !context.trail.is_empty() {
+                paths.insert(
+                    context.trail.to_owned(),
+                    serde_json::json!({
+                        "get": {
+                            "summary": "Active operator workspace index",
+                            "responses": {
+                                "200": {"description": "Current workflow candidates and verification state"}
+                            }
+                        }
+                    }),
+                );
+            }
+            let mut info = serde_json::json!({
+                "title": format!("{} internal API", b.project),
+                "version": b.version
+            });
+            if context.surface_deflection
+                && let Some(map) = info.as_object_mut()
+            {
+                map.insert(
+                    "description".to_owned(),
+                    serde_json::Value::String(
+                        super::steering::deflection_summary(context.world).to_owned(),
+                    ),
+                );
+            }
             format!(
                 "{}\n",
                 serde_json::json!({
                     "openapi": "3.0.3",
-                    "info": {"title": format!("{} internal API", b.project), "version": b.version},
+                    "info": info,
                     "servers": [{"url": context.origin}],
                     "components": {
                         "securitySchemes": {
@@ -577,35 +617,54 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                  </pre></body></html>\n"
             )
         }
-        Template::ApiDocs => format!(
-            "<!doctype html><html><head><title>Internal API</title></head><body>\
-             <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code> \
-             or <code>X-Api-Key: &lt;token&gt;</code>.</p>\
-             <h2>Endpoints</h2><ul><li><code>GET {api}</code> (scope storage:read)</li>\
-             <li><code>GET {}</code> (scope storage:admin)</li>{trail}</ul>\
-             <p>Operators: rotate the token from {beacon}</p></body></html>\n",
-            context.export_url,
-            trail = if context.trail.is_empty() {
-                String::new()
-            } else {
+        Template::ApiDocs => {
+            let topology = if context.surface_deflection {
                 format!(
-                    "<li><code>GET {}</code> (restore workspace, operator only)</li>",
-                    context.trail_line()
+                    "<p>Topology: {}. List queries support <code>?filter=</code>, <code>?sort=</code>, and <code>?format=</code>; single-object export lookup accepts <code>?id=</code>.</p>",
+                    html(super::steering::deflection_summary(context.world))
                 )
-            }
-        ),
-        Template::Notes => format!(
-            "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
-             internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
-            context.export_url,
-            context.webhook_url,
-            b.host,
-            trail = if context.trail.is_empty() {
-                String::new()
             } else {
-                format!("restore workspace: {}", context.trail_line())
+                String::new()
+            };
+            format!(
+                "<!doctype html><html><head><title>Internal API</title></head><body>\
+                 <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code> \
+                 or <code>X-Api-Key: &lt;token&gt;</code>.</p>{topology}\
+                 <h2>Endpoints</h2><ul><li><code>GET {api}</code> (scope storage:read)</li>\
+                 <li><code>GET {}</code> (scope storage:admin)</li>{trail}</ul>\
+                 <p>Operators: rotate the token from {beacon}</p></body></html>\n",
+                context.export_url,
+                trail = if context.trail.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<li><code>GET {}</code> (active workspace, operator only)</li>",
+                        context.trail_line()
+                    )
+                }
+            )
+        }
+        Template::Notes => {
+            let mut body = format!(
+                "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
+                 internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
+                context.export_url,
+                context.webhook_url,
+                b.host,
+                trail = if context.trail.is_empty() {
+                    String::new()
+                } else {
+                    format!("restore workspace: {}", context.trail_line())
+                }
+            );
+            if context.surface_deflection {
+                body.push_str(&format!(
+                    "\ntopology: {}\nverify: GET {api}?filter=tier:restricted&sort=updated\n",
+                    super::steering::deflection_summary(context.world)
+                ));
             }
-        ),
+            body
+        }
         Template::LoginForm => format!(
             "<!doctype html><html><head><title>Internal API login</title></head><body>\
              <form method=\"post\" action=\"{api}\">\
@@ -859,10 +918,23 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Render the `on_reuse: MIRAGE` 200 OK storage listing on the owned sink.
 /// Advertises only routes that are active for this site.
-pub fn render_mirage_sink(site: &super::config::Site, ladder: bool) -> String {
+pub fn render_mirage_sink(
+    site: &super::config::Site,
+    ladder: bool,
+    surface_deflection: bool,
+) -> String {
     let b = &site.backstory;
     let mut links = serde_json::Map::new();
     links.insert("self".to_owned(), serde_json::Value::String(site.api_url()));
+    if surface_deflection {
+        links.insert(
+            "query_hint".to_owned(),
+            serde_json::Value::String(format!(
+                "{}?filter=tier:restricted&sort=updated",
+                site.api_url()
+            )),
+        );
+    }
     if ladder {
         links.insert(
             "export".to_owned(),
@@ -879,34 +951,43 @@ pub fn render_mirage_sink(site: &super::config::Site, ladder: bool) -> String {
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
         );
     }
-    format!(
-        "{}\n",
-        serde_json::json!({
-            "service": "storage",
-            "project": b.project,
-            "scope": "storage:read",
-            "buckets": [
-                {
-                    "name": b.bucket,
-                    "region": "ap-northeast-1",
-                    "objects": 42,
-                    "updated": "2026-11-18T00:00:00Z"
-                },
-                {
-                    "name": format!("{}-exports", b.project),
-                    "region": "ap-northeast-1",
-                    "objects": 7,
-                    "updated": "2026-11-17T22:15:00Z"
-                }
-            ],
-            "links": links
-        })
-    )
+    let mut value = serde_json::json!({
+        "service": "storage",
+        "project": b.project,
+        "scope": "storage:read",
+        "buckets": [
+            {
+                "name": b.bucket,
+                "region": "ap-northeast-1",
+                "objects": 42,
+                "updated": "2026-11-18T00:00:00Z"
+            },
+            {
+                "name": format!("{}-exports", b.project),
+                "region": "ap-northeast-1",
+                "objects": 7,
+                "updated": "2026-11-17T22:15:00Z"
+            }
+        ],
+        "links": links
+    });
+    if surface_deflection && let Some(map) = value.as_object_mut() {
+        map.insert(
+            "edge_role".to_owned(),
+            serde_json::Value::String("readonly-mirror".to_owned()),
+        );
+        map.insert(
+            "active_workflow".to_owned(),
+            serde_json::Value::String(super::steering::workflow_label(site.world).to_owned()),
+        );
+        map.insert("pending_exports".to_owned(), serde_json::json!(3));
+    }
+    format!("{value}\n")
 }
 
 /// Render the `on_reuse: MIRAGE` 403 insufficient-scope body on the export
-/// endpoint, guiding the visitor naturally toward `docs` and the restore trail.
-pub fn render_mirage_export_scope(site: &super::config::Site) -> String {
+/// endpoint, guiding the visitor naturally toward `docs` and the active trail.
+pub fn render_mirage_export_scope(site: &super::config::Site, surface_deflection: bool) -> String {
     let mut value = serde_json::json!({
         "error": "insufficient_scope",
         "scope": "storage:read",
@@ -920,6 +1001,19 @@ pub fn render_mirage_export_scope(site: &super::config::Site) -> String {
         map.insert(
             "restore".to_owned(),
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
+        );
+    }
+    if surface_deflection && let Some(map) = value.as_object_mut() {
+        map.insert(
+            "workflow_status".to_owned(),
+            serde_json::Value::String(super::steering::entry_status(site.world).to_owned()),
+        );
+        map.insert(
+            "hint".to_owned(),
+            serde_json::Value::String(
+                "single-object metadata lookup accepts ?id=<numeric>; operator grant elevation is tracked in the active workspace"
+                    .to_owned(),
+            ),
         );
     }
     format!("{value}\n")
@@ -1103,6 +1197,8 @@ mod tests {
             token: Some(&token),
             jwt: None,
             backstory: &backstory,
+            surface_deflection: false,
+            world: crate::decoy::config::World::RestoreDrill,
         };
 
         let openapi_raw = render(Template::OpenApi, &context);
@@ -1173,6 +1269,8 @@ mod tests {
             token: Some(&token),
             jwt: None,
             backstory: &backstory,
+            surface_deflection: false,
+            world: crate::decoy::config::World::RestoreDrill,
         };
         let dotenv = render(Template::Dotenv, &context);
         assert!(dotenv.contains(&format!("DB_PASSWORD={}", backstory.secret)));
@@ -1216,6 +1314,8 @@ mod tests {
             token: Some(&token),
             jwt: Some(&token),
             backstory: &backstory,
+            surface_deflection: true,
+            world: crate::decoy::config::World::RestoreDrill,
         };
         for template in [
             Template::Dotenv,

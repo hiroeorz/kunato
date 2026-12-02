@@ -104,6 +104,7 @@ docs/
   decoy-phase1-stealth.md # Detailed design for Phase 1 stealth upgrade (masked tokens, MIRAGE, camouflage)
   decoy-phase2-phantom.md # Detailed design for Phase 2 Phantom Vulnerabilities (Mirage Oracles)
   decoy-phase3-coupling.md # Detailed design for Phase 3 Asymmetric Defense Coupling (Gravity, Sequence, Admin Lock)
+  decoy-phase4-steering.md # Detailed design for Phase 4 Semantic Steering, polymorphic multi-axis trail, and high-CoT artifacts
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status
@@ -300,11 +301,15 @@ rule-set updates.
   are bounded; local fallback paths never reach the upstream. The shipped and
   generated configurations enable the dotenv, git-config, and wordpress-backup
   presets with `on_reuse: MIRAGE`, `token_ttl: 2h`, `camouflage.mode: origin`,
-  `phantom.enabled: true`, and `coupling.enabled: true` (`gravity` + `sequence`
-  active; `lock_admin_access` opt-in alongside `admin_access`). Omitting the
+  `phantom.enabled: true`, `coupling.enabled: true` (`gravity` + `sequence`
+  active; `lock_admin_access` opt-in alongside `admin_access`), and
+  `steering.enabled: true` (`world: auto`, `branching: 3`, Surface Deflection,
+  high-density technical artifacts, milestones, and deterrence). Omitting the
   block keeps decoys disabled; omitting `on_reuse` keeps `LOG`, omitting
   `camouflage.mode` keeps `strict`, omitting `phantom` keeps Phantom Oracles
-  disabled, and omitting `coupling` keeps Asymmetric Defense Coupling disabled.
+  disabled, omitting `coupling` keeps Asymmetric Defense Coupling disabled, and
+  omitting `steering` keeps Phase 4 Semantic Steering disabled (preserving
+  classic v2 trails and lures).
   `MIRAGE` records verified credential reuse while replying with a plausible
   read-only `200` on the sink and `403 insufficient_scope` on export; `phantom`
   adds stateless zero-eval, zero-body-read Mirage Oracles (JWT auth-bypass
@@ -326,8 +331,9 @@ rule-set updates.
   BLOCK` is opted in. Without `coupling`, decoys add no source bans or Sequence
   scores. Keys survive valid reloads and reset on restart. See
   `docs/development.md`, "Experimental decoys", `docs/decoy-design.md`,
-  `docs/decoy-phase1-stealth.md`, `docs/decoy-phase2-phantom.md`, and
-  `docs/decoy-phase3-coupling.md` for the token protocol and limits.
+  `docs/decoy-phase1-stealth.md`, `docs/decoy-phase2-phantom.md`,
+  `docs/decoy-phase3-coupling.md`, and `docs/decoy-phase4-steering.md` for the
+  token protocol and limits.
 - `protection.behavior` enables per-source behavioral detection over upstream
   responses: enumeration (`404` ratio and distinct paths) and authentication
   failures (`401`/`403` on login/token/session/MFA/SSO paths), plus a global

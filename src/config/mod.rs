@@ -2466,12 +2466,13 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} steering={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             self.decoys.on_reuse.as_str(),
             self.decoys.camouflage.mode.as_str(),
             self.decoys.phantom.summary(),
             self.decoys.coupling.summary(),
+            self.decoys.steering.summary(),
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,
@@ -2536,6 +2537,17 @@ impl CompiledConfig {
                         .to_owned(),
                 );
             }
+        }
+        if self.decoys.steering.enabled
+            && !self.decoys.trail.enabled
+            && (self.decoys.steering.high_cot_artifacts
+                || self.decoys.steering.milestones
+                || self.decoys.steering.deterrence)
+        {
+            warnings.push(
+                "decoys: steering trail features (high_cot_artifacts, milestones, deterrence) are inactive while decoys.trail.enabled is false"
+                    .to_owned(),
+            );
         }
         for site in &self.decoys.sites {
             for path in

@@ -9,6 +9,12 @@ pub(crate) const COUPLING_SEQUENCE_SCORED: usize = 3;
 pub(crate) const COUPLING_ADMIN_LOCKED: usize = 4;
 pub(crate) const COUPLING_ADMIN_DETECTED: usize = 5;
 
+pub(crate) const STEERING_MILESTONE_1: usize = 0;
+pub(crate) const STEERING_MILESTONE_2: usize = 1;
+pub(crate) const STEERING_MILESTONE_3: usize = 2;
+pub(crate) const STEERING_ARTIFACT: usize = 3;
+pub(crate) const STEERING_DETERRENCE: usize = 4;
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub responses: [AtomicU64; 3],
@@ -23,6 +29,8 @@ pub struct Metrics {
     pub phantom: [AtomicU64; 11],
     /// engaged, gravity-throttled, gravity-detected, sequence-scored, admin-locked, admin-detected
     pub coupling: [AtomicU64; 6],
+    /// milestone-1, milestone-2, milestone-3, artifact, deterrence
+    pub steering: [AtomicU64; 5],
     pub last_issued: AtomicU64,
     pub last_reuse: AtomicU64,
     pub issued: AtomicU64,
@@ -87,6 +95,18 @@ impl Metrics {
                     "admin-detected",
                 ][..],
                 &self.coupling[..],
+            ),
+            (
+                "steering",
+                "kind",
+                &[
+                    "milestone-1",
+                    "milestone-2",
+                    "milestone-3",
+                    "artifact",
+                    "deterrence",
+                ][..],
+                &self.steering[..],
             ),
             (
                 "responses",

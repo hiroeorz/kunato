@@ -7,6 +7,7 @@ mod phantom;
 mod response;
 mod runtime;
 mod scan;
+mod steering;
 #[cfg(test)]
 mod tests;
 mod token;
@@ -568,7 +569,14 @@ pub(crate) fn dispatch(
                 );
             }
             bump(&metrics.decoys.responses[0]);
-            let body = render(template, site, Some(&token), jwt.as_deref(), path);
+            let body = render(
+                template,
+                site,
+                policy.steering.enabled && policy.steering.surface_deflection,
+                Some(&token),
+                jwt.as_deref(),
+                path,
+            );
             (
                 lure_response(policy, site, template, body, head, false),
                 None,
@@ -610,7 +618,14 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
-            let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
+            let body = render(
+                template,
+                site,
+                policy.steering.enabled && policy.steering.surface_deflection,
+                token.as_deref(),
+                jwt.as_deref(),
+                path,
+            );
             (
                 lure_response(policy, site, template, body, head, false),
                 None,
@@ -713,7 +728,11 @@ pub(crate) fn dispatch(
                         (
                             response::response(
                                 StatusCode::OK,
-                                lure::render_mirage_sink(site, policy.ladder),
+                                lure::render_mirage_sink(
+                                    site,
+                                    policy.ladder,
+                                    policy.steering.enabled && policy.steering.surface_deflection,
+                                ),
                                 lure::JSON,
                                 head,
                                 None,
@@ -801,7 +820,14 @@ pub(crate) fn dispatch(
                     (
                         response::response(
                             StatusCode::OK,
-                            render(Template::StorageList, site, None, None, path),
+                            render(
+                                Template::StorageList,
+                                site,
+                                policy.steering.enabled && policy.steering.surface_deflection,
+                                None,
+                                None,
+                                path,
+                            ),
                             Template::StorageList.content_type(),
                             head,
                             None,
@@ -866,7 +892,10 @@ pub(crate) fn dispatch(
                         (
                             response::response(
                                 StatusCode::FORBIDDEN,
-                                lure::render_mirage_export_scope(site),
+                                lure::render_mirage_export_scope(
+                                    site,
+                                    policy.steering.enabled && policy.steering.surface_deflection,
+                                ),
                                 lure::JSON,
                                 head,
                                 Some(
@@ -882,7 +911,14 @@ pub(crate) fn dispatch(
                         (
                             response::response(
                                 StatusCode::OK,
-                                render(Template::StorageList, site, None, None, path),
+                                render(
+                                    Template::StorageList,
+                                    site,
+                                    policy.steering.enabled && policy.steering.surface_deflection,
+                                    None,
+                                    None,
+                                    path,
+                                ),
                                 Template::StorageList.content_type(),
                                 head,
                                 None,
@@ -914,7 +950,14 @@ pub(crate) fn dispatch(
             (
                 response::response(
                     StatusCode::OK,
-                    render(Template::ApiDocs, site, None, None, path),
+                    render(
+                        Template::ApiDocs,
+                        site,
+                        policy.steering.enabled && policy.steering.surface_deflection,
+                        None,
+                        None,
+                        path,
+                    ),
                     Template::ApiDocs.content_type(),
                     head,
                     None,
@@ -935,7 +978,14 @@ pub(crate) fn dispatch(
             (
                 response::response(
                     StatusCode::OK,
-                    render(Template::WebhookOk, site, None, None, path),
+                    render(
+                        Template::WebhookOk,
+                        site,
+                        policy.steering.enabled && policy.steering.surface_deflection,
+                        None,
+                        None,
+                        path,
+                    ),
                     Template::WebhookOk.content_type(),
                     head,
                     None,
@@ -953,7 +1003,14 @@ pub(crate) fn dispatch(
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
-            let body = render(Template::Notes, site, None, None, path);
+            let body = render(
+                Template::Notes,
+                site,
+                policy.steering.enabled && policy.steering.surface_deflection,
+                None,
+                None,
+                path,
+            );
             (
                 lure_response(policy, site, Template::Notes, body, head, false),
                 Some(EngagementSignal::Beacon),
@@ -1135,6 +1192,11 @@ fn trail_response(
     config: &Protection,
     head: bool,
 ) -> (Response<ProxyBody>, Option<EngagementSignal>) {
+    if policy.steering.enabled {
+        return trail_response_v3(
+            matched, site, policy, source, metrics, protection, config, head,
+        );
+    }
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
     let base = format!("{}{}/", site.origin, site.trail);
     let mode = policy.camouflage.mode;
@@ -1194,7 +1256,9 @@ fn trail_response(
             };
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
-            log_trail(metrics, "entry", site, source, &cursor, policy);
+            log_trail(
+                metrics, "entry", "classic", "entry", 0, site, source, &cursor, policy,
+            );
             let generated = trail::entry_generated_seconds();
             let rendered = trail::render_entry(site, &cursor, &choice, generated);
             let etag = trail::etag(&rendered.body);
@@ -1258,6 +1322,9 @@ fn trail_response(
                     } else {
                         "landing"
                     },
+                    "classic",
+                    "conclusion",
+                    0,
                     site,
                     source,
                     &cursor,
@@ -1287,7 +1354,24 @@ fn trail_response(
             };
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
-            log_trail(metrics, "page", site, source, &cursor, policy);
+            let classic_artifact = match cursor.hop % 5 {
+                0 => "env",
+                1 => "log",
+                2 => "ticket",
+                3 => "commit",
+                _ => "manifest",
+            };
+            log_trail(
+                metrics,
+                "page",
+                "classic",
+                classic_artifact,
+                0,
+                site,
+                source,
+                &cursor,
+                policy,
+            );
             let rendered = trail::render_page(site, &cursor, policy.trail.landing, &choice, None);
             let etag = trail::etag(&rendered.body);
             (
@@ -1329,7 +1413,9 @@ fn trail_response(
             };
             bump(&metrics.decoys.trail[1]);
             bump(&metrics.decoys.responses[0]);
-            log_trail(metrics, "access", site, source, &cursor, policy);
+            log_trail(
+                metrics, "access", "classic", "access", 0, site, source, &cursor, policy,
+            );
             let rendered = trail::render_access(site, &cursor, &url);
             let etag = trail::etag(&rendered.body);
             (
@@ -1349,9 +1435,381 @@ fn trail_response(
     }
 }
 
+/// Serve one Phase 4 polymorphic multi-axis trail hop (`Cursor` v3).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn trail_response_v3(
+    matched: trail::Matched<'_>,
+    site: &config::Site,
+    policy: &config::Policy,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+    config: &Protection,
+    head: bool,
+) -> (Response<ProxyBody>, Option<EngagementSignal>) {
+    let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
+    let base = format!("{}{}/", site.origin, site.trail);
+    let mode = policy.camouflage.mode;
+    let branching = policy.steering.branching;
+    let world_name = site.world.as_str();
+    let unavailable = || {
+        bump(&metrics.decoys.errors);
+        (
+            response::response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service unavailable\n".to_owned(),
+                lure::TEXT,
+                head,
+                None,
+                mode,
+                fallback_cache_control(mode, StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            None,
+        )
+    };
+    let not_found = || {
+        bump(&metrics.decoys.trail[3]);
+        (
+            response::response(
+                StatusCode::NOT_FOUND,
+                "{\"error\":\"restore_not_found\"}\n".to_owned(),
+                lure::JSON,
+                head,
+                None,
+                mode,
+                fallback_cache_control(mode, StatusCode::NOT_FOUND),
+            ),
+            None,
+        )
+    };
+    let url_for = |cursor: &trail::Cursor| -> Option<String> {
+        let encoded = trail::mint_v3(&policy.runtime, site, cursor, branching)?;
+        Some(if cursor.kind == trail::Kind::Share {
+            format!("{base}access/{encoded}")
+        } else {
+            format!("{base}{encoded}")
+        })
+    };
+    let reconcile = |cursor: &trail::Cursor| -> Option<steering::ChoiceV3> {
+        let mut urls = Vec::with_capacity(usize::from(branching));
+        let mut is_share = false;
+        for index in 0..branching {
+            let child = trail::advance_v3(cursor, policy.trail.landing, branching, Some(index));
+            if index == 0 {
+                is_share = child.kind == trail::Kind::Share;
+            }
+            urls.push(url_for(&child)?);
+        }
+        Some(steering::build_choice_v3(
+            site.world, cursor, branching, urls, is_share,
+        ))
+    };
+    let no_store_cache = Some(if mode == CamouflageMode::Origin {
+        "private, no-store"
+    } else {
+        "no-store"
+    });
+    match matched {
+        trail::Matched::Entry => {
+            let cursor = trail::entry_cursor_v3(&policy.runtime, site, now, branching);
+            let Some(choice) = reconcile(&cursor) else {
+                return unavailable();
+            };
+            bump(&metrics.decoys.trail[0]);
+            bump(&metrics.decoys.responses[0]);
+            log_trail(
+                metrics, "entry", world_name, "entry", 0, site, source, &cursor, policy,
+            );
+            let generated = trail::entry_generated_seconds();
+            let rendered = steering::render_entry(
+                site,
+                &cursor,
+                &choice,
+                generated,
+                policy.steering.surface_deflection,
+            );
+            let etag = trail::etag(&rendered.body);
+            (
+                response::response_validated(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    (etag, trail::http_date_seconds(generated)),
+                    mode,
+                    Some("no-cache"),
+                ),
+                None,
+            )
+        }
+        trail::Matched::Page(raw) => {
+            let cursor = match trail::verify_v3(&policy.runtime, site, raw, now, branching) {
+                Ok(cursor) if cursor.kind == trail::Kind::Page => cursor,
+                _ => return not_found(),
+            };
+            let signal = (cursor.hop >= 2).then_some(EngagementSignal::TrailProgression);
+            if cursor.hop >= policy.trail.landing {
+                let token = if cursor.deviated {
+                    None
+                } else {
+                    match issue_token(policy, site, source, protection, config, head) {
+                        Ok(token) => Some(token),
+                        Err(Issue::Limited(reason)) => {
+                            bump(&metrics.decoys.limited[reason]);
+                            None
+                        }
+                        Err(Issue::Entropy) => {
+                            bump(&metrics.decoys.errors);
+                            None
+                        }
+                    }
+                };
+                if let Some(token) = token.as_deref()
+                    && !head
+                {
+                    record_issue(
+                        policy,
+                        site,
+                        source,
+                        metrics,
+                        &IssueRecord {
+                            template: "restore-trail",
+                            path: &site.trail,
+                            token,
+                            jwt: None,
+                        },
+                    );
+                }
+                bump(&metrics.decoys.trail[2]);
+                bump(&metrics.decoys.responses[0]);
+                let (rendered, deterrence_emitted) = steering::render_conclusion(
+                    site,
+                    &cursor,
+                    policy.trail.landing,
+                    token.as_deref(),
+                    policy.steering.deterrence,
+                );
+                if deterrence_emitted {
+                    bump(&metrics.decoys.steering[metrics::STEERING_DETERRENCE]);
+                }
+                log_trail(
+                    metrics,
+                    if cursor.deviated {
+                        "archived"
+                    } else {
+                        "landing"
+                    },
+                    world_name,
+                    "conclusion",
+                    0,
+                    site,
+                    source,
+                    &cursor,
+                    policy,
+                );
+                return (
+                    response::response(
+                        StatusCode::OK,
+                        rendered.body,
+                        rendered.content_type,
+                        head,
+                        None,
+                        mode,
+                        no_store_cache,
+                    ),
+                    signal,
+                );
+            }
+            let Some(choice) = reconcile(&cursor) else {
+                return unavailable();
+            };
+            let milestone_stage = policy
+                .steering
+                .milestones
+                .then(|| steering::milestone_at(cursor.hop, policy.trail.landing))
+                .flatten();
+            let mut minted_live: Option<String> = None;
+            if let Some(stage) = milestone_stage
+                && !cursor.deviated
+            {
+                bump(&metrics.decoys.steering[stage.metric_index()]);
+                match stage {
+                    steering::Milestone::First => {
+                        match issue_token(policy, site, source, protection, config, head) {
+                            Ok(token) => {
+                                if !head {
+                                    record_issue(
+                                        policy,
+                                        site,
+                                        source,
+                                        metrics,
+                                        &IssueRecord {
+                                            template: "trail-milestone-1",
+                                            path: &site.trail,
+                                            token: &token,
+                                            jwt: None,
+                                        },
+                                    );
+                                }
+                                minted_live = Some(token);
+                            }
+                            Err(Issue::Limited(reason)) => bump(&metrics.decoys.limited[reason]),
+                            Err(Issue::Entropy) => bump(&metrics.decoys.errors),
+                        }
+                    }
+                    steering::Milestone::Second => {}
+                    steering::Milestone::Third => {
+                        let purpose = if policy.phantom.enabled {
+                            token::TokenPurpose::Phantom
+                        } else {
+                            token::TokenPurpose::Credential
+                        };
+                        match issue_token_purpose(
+                            policy, site, source, protection, config, head, purpose,
+                        ) {
+                            Ok(token) => {
+                                if !head {
+                                    record_issue(
+                                        policy,
+                                        site,
+                                        source,
+                                        metrics,
+                                        &IssueRecord {
+                                            template: "trail-milestone-3",
+                                            path: &site.trail,
+                                            token: &token,
+                                            jwt: None,
+                                        },
+                                    );
+                                }
+                                minted_live = Some(token);
+                            }
+                            Err(Issue::Limited(reason)) => bump(&metrics.decoys.limited[reason]),
+                            Err(Issue::Entropy) => bump(&metrics.decoys.errors),
+                        }
+                    }
+                }
+            }
+            let milestone_data = milestone_stage.map(|stage| steering::MilestoneData {
+                stage,
+                minted_token: minted_live.as_deref(),
+                phantom_enabled: policy.phantom.enabled,
+                phantom_jwt: policy.phantom.jwt,
+                phantom_ssti: policy.phantom.ssti,
+                ladder: policy.ladder,
+            });
+            let page = steering::render_page(
+                site,
+                &cursor,
+                policy.trail.landing,
+                policy.steering,
+                &choice,
+                milestone_data.as_ref(),
+            );
+            bump(&metrics.decoys.trail[0]);
+            bump(&metrics.decoys.responses[0]);
+            if page.high_cot {
+                bump(&metrics.decoys.steering[metrics::STEERING_ARTIFACT]);
+            }
+            if page.deterrence_emitted {
+                bump(&metrics.decoys.steering[metrics::STEERING_DETERRENCE]);
+            }
+            let milestone_num = milestone_stage.map_or(0, steering::Milestone::number);
+            log_trail(
+                metrics,
+                "page",
+                world_name,
+                page.artifact,
+                milestone_num,
+                site,
+                source,
+                &cursor,
+                policy,
+            );
+            if minted_live.is_some() {
+                (
+                    response::response(
+                        StatusCode::OK,
+                        page.rendered.body,
+                        page.rendered.content_type,
+                        head,
+                        None,
+                        mode,
+                        no_store_cache,
+                    ),
+                    signal,
+                )
+            } else {
+                let etag = trail::etag(&page.rendered.body);
+                (
+                    response::response_validated(
+                        StatusCode::OK,
+                        page.rendered.body,
+                        page.rendered.content_type,
+                        head,
+                        (etag, trail::http_date(cursor.hop)),
+                        mode,
+                        Some("no-cache"),
+                    ),
+                    signal,
+                )
+            }
+        }
+        trail::Matched::Share(raw) => {
+            let cursor = match trail::verify_v3(&policy.runtime, site, raw, now, branching) {
+                Ok(cursor) if cursor.kind == trail::Kind::Share => cursor,
+                _ => {
+                    bump(&metrics.decoys.trail[3]);
+                    return (
+                        response::response(
+                            StatusCode::FORBIDDEN,
+                            "{\"error\":\"share_invalid\"}\n".to_owned(),
+                            lure::JSON,
+                            head,
+                            None,
+                            mode,
+                            api_cache_control(mode, StatusCode::FORBIDDEN),
+                        ),
+                        None,
+                    );
+                }
+            };
+            let signal = (cursor.hop >= 2).then_some(EngagementSignal::TrailProgression);
+            let next = trail::advance_v3(&cursor, policy.trail.landing, branching, None);
+            let Some(url) = url_for(&next) else {
+                return unavailable();
+            };
+            bump(&metrics.decoys.trail[1]);
+            bump(&metrics.decoys.responses[0]);
+            log_trail(
+                metrics, "access", world_name, "access", 0, site, source, &cursor, policy,
+            );
+            let rendered = steering::render_access(site, &cursor, &url);
+            let etag = trail::etag(&rendered.body);
+            (
+                response::response_validated(
+                    StatusCode::OK,
+                    rendered.body,
+                    rendered.content_type,
+                    head,
+                    (etag, trail::http_date(cursor.hop)),
+                    mode,
+                    Some("no-cache"),
+                ),
+                signal,
+            )
+        }
+        trail::Matched::Invalid => not_found(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn log_trail(
     metrics: &Metrics,
     kind: &str,
+    world: &str,
+    artifact: &str,
+    milestone: u8,
     site: &config::Site,
     source: ClientSource,
     cursor: &trail::Cursor,
@@ -1361,6 +1819,10 @@ fn log_trail(
         tracing::info!(
             site=%site.name,
             kind,
+            world,
+            artifact,
+            milestone,
+            deviated=cursor.deviated,
             hop=cursor.hop,
             collected=cursor.collected,
             total=cursor.total,
@@ -1493,7 +1955,14 @@ pub(crate) fn ghost(
     }
     bump(&metrics.decoys.scatter[if discovery.is_some() { 2 } else { 1 }]);
     bump(&metrics.decoys.responses[0]);
-    let body = render(template, site, token.as_deref(), jwt.as_deref(), path);
+    let body = render(
+        template,
+        site,
+        config.decoys.steering.enabled && config.decoys.steering.surface_deflection,
+        token.as_deref(),
+        jwt.as_deref(),
+        path,
+    );
     let mut response = lure_response(
         &config.decoys,
         site,
@@ -1570,6 +2039,7 @@ pub(crate) fn log_path(path: &str) -> std::borrow::Cow<'_, str> {
 pub(crate) fn render(
     template: Template,
     site: &config::Site,
+    surface_deflection: bool,
     token: Option<&str>,
     jwt: Option<&str>,
     path: &str,
@@ -1593,6 +2063,8 @@ pub(crate) fn render(
             token,
             jwt,
             backstory: &site.backstory,
+            surface_deflection,
+            world: site.world,
         },
     )
 }

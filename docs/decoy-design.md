@@ -2,16 +2,20 @@
 
 Date: 2026-11-10
 
-Status: First release, scatter extension, restore trail, and Phase 1 stealth
-upgrade (masked Base62 credentials, `on_reuse: MIRAGE`, and header/404
-camouflage) are implemented in the working tree and enabled in starter
-configurations. The configuration requires a new binary release and is not
-distributed through managed rule updates. Source bans, a POST login trap, a
-static per-site canary, and adaptive-agent evaluations remain future work.
+Status: First release, scatter extension, restore trail, Phase 1/1.5 stealth
+upgrade, Phase 2 Phantom Vulnerabilities (Mirage Oracles), Phase 3 Asymmetric
+Defense Coupling, and Phase 4 Semantic Steering (polymorphic multi-axis trail,
+high-density technical artifacts, intermediate milestones, and deterrence) are
+implemented and enabled in starter configurations. The configuration requires a
+new binary release and is not distributed through managed rule updates. Phase 5
+AI adaptivity telemetry and Console/EDR integration remain future work.
 
 Related documents: [next-version concept](next-version-ai-defense.md#4-use-decoys-to-obtain-evidence-of-attack-progression),
 [next-generation decoy architecture](decoy-next-generation.md),
 [Phase 1 stealth design](decoy-phase1-stealth.md),
+[Phase 2 Phantom design](decoy-phase2-phantom.md),
+[Phase 3 coupling design](decoy-phase3-coupling.md),
+[Phase 4 steering design](decoy-phase4-steering.md),
 [behavioral detection](behavioral-detection.md), and
 [lab evidence model](security-lab-testing-model.md).
 

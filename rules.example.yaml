@@ -2536,6 +2536,18 @@ decoys:
       enabled: false
       scope: source # or global for single-owner servers with allowlist/SSH
       ttl: 30m
+  # Semantic Steering: subtle architectural framing on lures/API responses,
+  # polymorphic multi-axis trail (4 scenario worlds, 3-way branching, 8 axes),
+  # high-density technical artifacts, intermediate milestones, and audit
+  # envelopes on deep/deviated leaves.
+  steering:
+    enabled: true
+    world: auto
+    branching: 3
+    surface_deflection: true
+    high_cot_artifacts: true
+    milestones: true
+    deterrence: true
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost:
