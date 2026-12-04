@@ -3112,9 +3112,11 @@ Response `Set-Cookie` fields remain separate.
 
 Kunato can obtain and renew certificates automatically through the ACME
 protocol (RFC 8555) without any helper process. The client is implemented
-in-tree and supports TLS-ALPN-01 with P-256 ECDSA account and certificate
-keys; HTTP-01, DNS-01, external account binding, and ACME renewal information
-are not implemented, and the client connects directly without using
+in-tree and supports TLS-ALPN-01 with **ECDSA P-384 (`secp384r1`)** certificate
+keys by default (configurable via `tls.acme.key_type: p384 | p256`; ACME
+account keys stay P-256 ES256 for seamless account continuity); HTTP-01,
+DNS-01, external account binding, and ACME renewal information are not
+implemented, and the client connects directly without using
 `HTTP_PROXY`/`HTTPS_PROXY` environment variables or following redirects.
 Challenges are answered with TLS-ALPN-01 on the same port as regular TLS
 traffic, so no extra port is needed:
@@ -3125,6 +3127,7 @@ tls:
     enabled: true
     domains: [example.com, www.example.com]
     contact: admin@example.com   # optional
+    # key_type: p384             # optional: p384 (default) or p256
     # profile: tlsserver         # optional ACME certificate profile (e.g. classic, tlsserver, shortlived)
     # allowed_origins: [https://certificates.example.com]  # optional, for a CA
     # that serves resources from a different origin
@@ -3154,11 +3157,13 @@ exponential backoff while the ACME server is unreachable. Transient network,
 account key, and a small cache metadata file are written under `cache_dir`
 (default `/var/lib/kunato/acme`, created with mode 0700) so restarts keep
 serving the cached certificate without contacting the ACME server again.
-The cache is reused only when the certificate covers every configured domain
-and has not expired; `cert.meta.json` additionally records the directory,
-domain set, and configured `profile`, so changing `tls.acme.domains`, changing
-`tls.acme.profile`, or switching between staging and production triggers a
-fresh order instead of serving the old certificate.
+The cache is reused only when the certificate covers every configured domain,
+matches the configured `key_type`, and has not expired; `cert.meta.json`
+additionally records the directory, domain set, `profile`, and `key_type`, so
+changing `tls.acme.domains`, changing `tls.acme.profile` or `tls.acme.key_type`
+(including upgrading from an older P-256 cache to the P-384 default), or
+switching between staging and production triggers a fresh order instead of
+serving the old certificate.
 A cache written by an older release has no metadata file; it is accepted when
 its subject alternative names and validity match, but its original directory
 cannot be verified until the next issuance writes the metadata. Issued

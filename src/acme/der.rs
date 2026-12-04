@@ -8,9 +8,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair,
+    EcdsaSigningAlgorithm, KeyPair,
+};
 
 use super::AcmeError;
+use crate::config::AcmeKeyType;
 
 const TAG_BOOLEAN: u8 = 0x01;
 const TAG_INTEGER: u8 = 0x02;
@@ -31,11 +35,16 @@ const OID_SUBJECT_ALT_NAME: &[u64] = &[2, 5, 29, 17];
 const OID_EXTENSION_REQUEST: &[u64] = &[1, 2, 840, 113549, 1, 9, 14];
 const OID_EC_PUBLIC_KEY: &[u64] = &[1, 2, 840, 10045, 2, 1];
 const OID_PRIME256V1: &[u64] = &[1, 2, 840, 10045, 3, 1, 7];
+const OID_SECP384R1: &[u64] = &[1, 3, 132, 0, 34];
 const OID_ECDSA_WITH_SHA256: &[u64] = &[1, 2, 840, 10045, 4, 3, 2];
+const OID_ECDSA_WITH_SHA384: &[u64] = &[1, 2, 840, 10045, 4, 3, 3];
 const OID_ACME_IDENTIFIER: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
 
-// DER content of the subjectAltName OID (2.5.29.17).
+// DER content of OIDs used during leaf certificate inspection.
 const SAN_OID_CONTENT: &[u8] = &[0x55, 0x1d, 0x11];
+const EC_PUBLIC_KEY_OID_CONTENT: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const PRIME256V1_OID_CONTENT: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const SECP384R1_OID_CONTENT: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 
 pub(crate) struct CsrMaterial {
     pub der: Vec<u8>,
@@ -53,7 +62,17 @@ pub(crate) struct Validity {
     pub not_after: u64,
 }
 
-pub(crate) fn generate_csr(domains: &[String]) -> Result<CsrMaterial, AcmeError> {
+fn signing_algorithm(key_type: AcmeKeyType) -> &'static EcdsaSigningAlgorithm {
+    match key_type {
+        AcmeKeyType::P384 => &ECDSA_P384_SHA384_ASN1_SIGNING,
+        AcmeKeyType::P256 => &ECDSA_P256_SHA256_ASN1_SIGNING,
+    }
+}
+
+pub(crate) fn generate_csr(
+    domains: &[String],
+    key_type: AcmeKeyType,
+) -> Result<CsrMaterial, AcmeError> {
     if domains.is_empty() {
         return Err(AcmeError::Protocol(
             "a certificate order needs at least one domain".to_owned(),
@@ -61,20 +80,20 @@ pub(crate) fn generate_csr(domains: &[String]) -> Result<CsrMaterial, AcmeError>
     }
 
     let rng = SystemRandom::new();
-    let pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(crypto)?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
+    let algorithm = signing_algorithm(key_type);
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).map_err(crypto)?;
+    let key = EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref())
         .map_err(|err| AcmeError::Crypto(format!("{err:?}")))?;
 
     let public_key = key.public_key().as_ref();
-    let spki = subject_public_key_info(public_key);
+    let spki = subject_public_key_info(public_key, key_type);
     let san = subject_alt_name_extension(domains);
     let attributes = extension_request(&[san]);
     let request_info = seq(&[integer_u64(0), seq(&[]), spki, attributes]);
     let signature = key.sign(&rng, &request_info).map_err(crypto)?;
     let der = seq(&[
         request_info,
-        ecdsa_with_sha256(),
+        ecdsa_signature_algorithm(key_type),
         bit_string(signature.as_ref(), 0),
     ]);
 
@@ -87,11 +106,12 @@ pub(crate) fn generate_csr(domains: &[String]) -> Result<CsrMaterial, AcmeError>
 pub(crate) fn generate_challenge_cert(
     domain: &str,
     key_authorization_digest: &[u8; 32],
+    key_type: AcmeKeyType,
 ) -> Result<ChallengeCert, AcmeError> {
     let rng = SystemRandom::new();
-    let pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(crypto)?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
+    let algorithm = signing_algorithm(key_type);
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).map_err(crypto)?;
+    let key = EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref())
         .map_err(|err| AcmeError::Crypto(format!("{err:?}")))?;
 
     let now = unix_now();
@@ -107,19 +127,20 @@ pub(crate) fn generate_challenge_cert(
         octet_string(&octet_string(key_authorization_digest)),
     ]);
     let extensions = tlv(TAG_CONTEXT_3_CONSTRUCTED, &seq(&[san, acme_identifier]));
+    let sig_alg = ecdsa_signature_algorithm(key_type);
 
     let tbs = seq(&[
         tlv(TAG_CONTEXT_0_CONSTRUCTED, &integer_u64(2)),
         integer(&random_serial(&rng)?),
-        ecdsa_with_sha256(),
+        sig_alg.clone(),
         name.clone(),
         validity,
         name,
-        subject_public_key_info(key.public_key().as_ref()),
+        subject_public_key_info(key.public_key().as_ref(), key_type),
         extensions,
     ]);
     let signature = key.sign(&rng, &tbs).map_err(crypto)?;
-    let cert_der = seq(&[tbs, ecdsa_with_sha256(), bit_string(signature.as_ref(), 0)]);
+    let cert_der = seq(&[tbs, sig_alg, bit_string(signature.as_ref(), 0)]);
 
     Ok(ChallengeCert {
         cert_der,
@@ -163,6 +184,34 @@ pub(crate) fn certificate_spki(cert_der: &[u8]) -> Result<&[u8], AcmeError> {
     }
     let consumed = before.len() - tbs.len();
     Ok(&before[..consumed])
+}
+
+/// Return the ECDSA curve type of the leaf certificate when it is P-256 or P-384.
+pub(crate) fn certificate_key_type(cert_der: &[u8]) -> Option<AcmeKeyType> {
+    let mut spki = certificate_spki(cert_der).ok()?;
+    let (tag, mut content) = take(&mut spki).ok()?;
+    if tag != TAG_SEQUENCE {
+        return None;
+    }
+    let (alg_tag, mut alg) = take(&mut content).ok()?;
+    if alg_tag != TAG_SEQUENCE {
+        return None;
+    }
+    let (oid_tag, key_oid) = take(&mut alg).ok()?;
+    if oid_tag != TAG_OID || key_oid != EC_PUBLIC_KEY_OID_CONTENT {
+        return None;
+    }
+    let (param_tag, curve_oid) = take(&mut alg).ok()?;
+    if param_tag != TAG_OID {
+        return None;
+    }
+    if curve_oid == SECP384R1_OID_CONTENT {
+        Some(AcmeKeyType::P384)
+    } else if curve_oid == PRIME256V1_OID_CONTENT {
+        Some(AcmeKeyType::P256)
+    } else {
+        None
+    }
 }
 
 /// Return the DNS subject alternative names of the leaf certificate.
@@ -263,8 +312,12 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
-fn subject_public_key_info(public_key: &[u8]) -> Vec<u8> {
-    let algorithm = seq(&[oid(OID_EC_PUBLIC_KEY), oid(OID_PRIME256V1)]);
+fn subject_public_key_info(public_key: &[u8], key_type: AcmeKeyType) -> Vec<u8> {
+    let curve = match key_type {
+        AcmeKeyType::P384 => OID_SECP384R1,
+        AcmeKeyType::P256 => OID_PRIME256V1,
+    };
+    let algorithm = seq(&[oid(OID_EC_PUBLIC_KEY), oid(curve)]);
     seq(&[algorithm, bit_string(public_key, 0)])
 }
 
@@ -287,8 +340,12 @@ fn name(domain: &str) -> Vec<u8> {
     seq(&[set(&[attribute])])
 }
 
-fn ecdsa_with_sha256() -> Vec<u8> {
-    seq(&[oid(OID_ECDSA_WITH_SHA256)])
+fn ecdsa_signature_algorithm(key_type: AcmeKeyType) -> Vec<u8> {
+    let sig_oid = match key_type {
+        AcmeKeyType::P384 => OID_ECDSA_WITH_SHA384,
+        AcmeKeyType::P256 => OID_ECDSA_WITH_SHA256,
+    };
+    seq(&[oid(sig_oid)])
 }
 
 fn random_serial(rng: &SystemRandom) -> Result<Vec<u8>, AcmeError> {
@@ -587,6 +644,14 @@ mod tests {
             vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f]
         );
         assert_eq!(oid(&[2, 5, 29, 17]), vec![0x06, 0x03, 0x55, 0x1d, 0x11]);
+        assert_eq!(
+            oid(OID_SECP384R1),
+            vec![0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]
+        );
+        assert_eq!(
+            oid(OID_ECDSA_WITH_SHA384),
+            vec![0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+        );
     }
 
     #[test]
@@ -609,24 +674,38 @@ mod tests {
 
     #[test]
     fn csr_parses_with_rcgen() {
-        let csr = generate_csr(&["example.com".to_owned(), "www.example.com".to_owned()])
+        for key_type in [AcmeKeyType::P384, AcmeKeyType::P256] {
+            let csr = generate_csr(
+                &["example.com".to_owned(), "www.example.com".to_owned()],
+                key_type,
+            )
             .expect("generate CSR");
-        let der = rustls::pki_types::CertificateSigningRequestDer::from(csr.der.clone());
-        let parsed = rcgen::CertificateSigningRequestParams::from_der(&der).expect("parse CSR");
-        assert_eq!(parsed.params.subject_alt_names.len(), 2);
+            let der = rustls::pki_types::CertificateSigningRequestDer::from(csr.der.clone());
+            let parsed = rcgen::CertificateSigningRequestParams::from_der(&der).expect("parse CSR");
+            assert_eq!(parsed.params.subject_alt_names.len(), 2);
+            let expected_alg = match key_type {
+                AcmeKeyType::P384 => &rcgen::PKCS_ECDSA_P384_SHA384,
+                AcmeKeyType::P256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            };
+            assert_eq!(parsed.public_key.algorithm(), expected_alg);
+        }
     }
 
     #[test]
     fn acme_extension_uses_der_true_for_critical() {
-        let challenge = generate_challenge_cert("example.com", &[7u8; 32]).expect("challenge cert");
-        let acme_oid = oid(OID_ACME_IDENTIFIER);
-        let position = challenge
-            .cert_der
-            .windows(acme_oid.len())
-            .position(|window| window == acme_oid.as_slice())
-            .expect("acmeIdentifier OID");
-        let after = &challenge.cert_der[position + acme_oid.len()..];
-        assert_eq!(&after[..3], &[TAG_BOOLEAN, 0x01, 0xff]);
+        for key_type in [AcmeKeyType::P384, AcmeKeyType::P256] {
+            let challenge =
+                generate_challenge_cert("example.com", &[7u8; 32], key_type).expect("challenge");
+            let acme_oid = oid(OID_ACME_IDENTIFIER);
+            let position = challenge
+                .cert_der
+                .windows(acme_oid.len())
+                .position(|window| window == acme_oid.as_slice())
+                .expect("acmeIdentifier OID");
+            let after = &challenge.cert_der[position + acme_oid.len()..];
+            assert_eq!(&after[..3], &[TAG_BOOLEAN, 0x01, 0xff]);
+            assert_eq!(certificate_key_type(&challenge.cert_der), Some(key_type));
+        }
     }
 
     #[test]
@@ -642,7 +721,8 @@ mod tests {
 
     #[test]
     fn challenge_cert_parses_as_x509() {
-        let challenge = generate_challenge_cert("example.com", &[7u8; 32]).expect("challenge cert");
+        let challenge = generate_challenge_cert("example.com", &[7u8; 32], AcmeKeyType::P384)
+            .expect("challenge cert");
         let (tag, _) = take(&mut challenge.cert_der.as_slice()).expect("certificate");
         assert_eq!(tag, TAG_SEQUENCE);
     }
@@ -674,10 +754,15 @@ mod tests {
         let public_key = signing_key.public_key().expect("public key");
         assert_eq!(certificate_spki(der).expect("spki"), public_key.as_ref());
 
-        let challenge = generate_challenge_cert("example.com", &[7u8; 32]).expect("challenge");
+        let challenge = generate_challenge_cert("example.com", &[7u8; 32], AcmeKeyType::P384)
+            .expect("challenge");
         assert_eq!(
             certificate_sans(&challenge.cert_der).expect("challenge sans"),
             vec!["example.com".to_owned()]
+        );
+        assert_eq!(
+            certificate_key_type(&challenge.cert_der),
+            Some(AcmeKeyType::P384)
         );
     }
 

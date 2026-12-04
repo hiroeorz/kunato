@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::config::Acme;
+use crate::config::{Acme, AcmeKeyType};
 use crate::error::Error;
 use crate::metrics::Metrics;
 use crate::proxy::tls;
@@ -94,6 +94,11 @@ struct CachedCertificate {
     certified: CertifiedKey,
     validity: Validity,
     domains: Vec<String>,
+    key_type: Option<AcmeKeyType>,
+}
+
+fn default_legacy_key_type() -> AcmeKeyType {
+    AcmeKeyType::P256
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,6 +107,8 @@ struct CacheMetadata {
     domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(default = "default_legacy_key_type")]
+    key_type: AcmeKeyType,
 }
 
 impl AcmeError {
@@ -148,6 +155,7 @@ impl AcmeService {
             directory = %settings.directory,
             domains = ?settings.domains,
             profile = settings.profile.as_deref().unwrap_or("default"),
+            key_type = settings.key_type.as_str(),
             cache = %settings.cache_dir.display(),
             "ACME certificate management enabled"
         );
@@ -191,6 +199,15 @@ impl AcmeService {
                             );
                         } else if cached.validity.not_after <= now {
                             warn!("cached ACME certificate has expired");
+                        } else if cached.key_type != Some(settings.key_type) {
+                            warn!(
+                                cached = cached
+                                    .key_type
+                                    .map(AcmeKeyType::as_str)
+                                    .unwrap_or("unknown"),
+                                configured = settings.key_type.as_str(),
+                                "cached ACME certificate key type does not match the configuration"
+                            );
                         } else {
                             metrics.observations.certificate(cached.validity.not_after);
                             resolver.set_current(Arc::new(cached.certified));
@@ -284,6 +301,7 @@ fn metadata_matches(metadata: &CacheMetadata, settings: &Acme) -> bool {
     metadata.directory == settings.directory
         && domains_equal(&metadata.domains, &settings.domains)
         && metadata.profile == settings.profile
+        && metadata.key_type == settings.key_type
 }
 
 fn domains_equal(left: &[String], right: &[String]) -> bool {
@@ -434,6 +452,7 @@ async fn run_driver(
                                         directory: settings.directory.clone(),
                                         domains: settings.domains.clone(),
                                         profile: settings.profile.clone(),
+                                        key_type: settings.key_type,
                                     };
                                     match serde_json::to_vec(&metadata) {
                                         Ok(bytes) => {
@@ -523,7 +542,8 @@ async fn process_order(
             let mut pending = Vec::new();
             for url in &state.order.authorizations {
                 if let Some(authorization) =
-                    start_authorization(client, resolver, &settings.domains, url).await?
+                    start_authorization(client, resolver, &settings.domains, settings.key_type, url)
+                        .await?
                 {
                     pending.push(authorization);
                 }
@@ -545,7 +565,7 @@ async fn process_order(
         OrderStatus::Ready => {
             if !state.finalized {
                 if state.csr.is_none() {
-                    state.csr = Some(der::generate_csr(&settings.domains)?);
+                    state.csr = Some(der::generate_csr(&settings.domains, settings.key_type)?);
                 }
                 let material = state.csr.as_ref().ok_or_else(|| {
                     AcmeError::Protocol("certificate signing request vanished".to_owned())
@@ -650,6 +670,7 @@ async fn start_authorization(
     client: &mut AcmeClient,
     resolver: &AcmeResolver,
     domains: &[String],
+    key_type: AcmeKeyType,
     url: &str,
 ) -> Result<Option<PendingAuthorization>, AcmeError> {
     let auth = client.authorization(url).await?;
@@ -694,7 +715,7 @@ async fn start_authorization(
     let digest = client
         .account_key()
         .key_authorization_digest(&challenge.token)?;
-    let challenge_cert = der::generate_challenge_cert(&domain, &digest)?;
+    let challenge_cert = der::generate_challenge_cert(&domain, &digest, key_type)?;
     let certified = certified_key(&challenge_cert.cert_der, &challenge_cert.key_pkcs8)?;
     resolver.insert_challenge(&domain, Arc::new(certified), CHALLENGE_LIFETIME);
 
@@ -852,10 +873,12 @@ fn parse_certificate_cache(blob: &[u8]) -> Result<CachedCertificate, AcmeError> 
     };
     let validity = der::certificate_validity(certified.cert[0].as_ref())?;
     let domains = der::certificate_sans(certified.cert[0].as_ref())?;
+    let key_type = der::certificate_key_type(certified.cert[0].as_ref());
     Ok(CachedCertificate {
         certified,
         validity,
         domains,
+        key_type,
     })
 }
 
@@ -892,7 +915,8 @@ mod tests {
 
     #[test]
     fn cache_blob_round_trips_through_pem() {
-        let challenge = der::generate_challenge_cert("localhost", &[3u8; 32]).expect("cert");
+        let challenge =
+            der::generate_challenge_cert("localhost", &[3u8; 32], AcmeKeyType::P384).expect("cert");
         let blob = combine_key_and_chain(
             &challenge.key_pkcs8,
             "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
@@ -905,17 +929,21 @@ mod tests {
 
     #[test]
     fn parses_a_certificate_cache_blob() {
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
-        let blob = format!(
-            "{}{}",
-            certified.signing_key.serialize_pem(),
-            certified.cert.pem()
-        );
-        let cached = parse_certificate_cache(blob.as_bytes()).expect("parse");
-        assert_eq!(cached.certified.cert.len(), 1);
-        assert_eq!(cached.domains, vec!["localhost"]);
-        assert!(cached.validity.not_after > cached.validity.not_before);
+        for (alg, expected) in [
+            (&rcgen::PKCS_ECDSA_P384_SHA384, AcmeKeyType::P384),
+            (&rcgen::PKCS_ECDSA_P256_SHA256, AcmeKeyType::P256),
+        ] {
+            let params =
+                rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+            let signing_key = rcgen::KeyPair::generate_for(alg).expect("key");
+            let cert = params.self_signed(&signing_key).expect("cert");
+            let blob = format!("{}{}", signing_key.serialize_pem(), cert.pem());
+            let cached = parse_certificate_cache(blob.as_bytes()).expect("parse");
+            assert_eq!(cached.certified.cert.len(), 1);
+            assert_eq!(cached.domains, vec!["localhost"]);
+            assert_eq!(cached.key_type, Some(expected));
+            assert!(cached.validity.not_after > cached.validity.not_before);
+        }
     }
 
     #[test]
@@ -946,23 +974,41 @@ mod tests {
             cache_dir: std::path::PathBuf::from("/tmp/kunato-acme-test"),
             allowed_origins: Vec::new(),
             profile: None,
+            key_type: AcmeKeyType::P384,
         };
+        // Legacy metadata written before P-384 migration defaults to P-256 so an
+        // upgrade to the P-384 default triggers automatic re-issuance.
         let legacy_json = br#"{"directory":"https://ca.example/directory","domains":["example.com","WWW.example.com"]}"#;
-        let metadata: CacheMetadata = serde_json::from_slice(legacy_json).expect("legacy metadata");
-        assert!(metadata_matches(&metadata, &settings));
+        let legacy_meta: CacheMetadata =
+            serde_json::from_slice(legacy_json).expect("legacy metadata");
+        assert_eq!(legacy_meta.key_type, AcmeKeyType::P256);
+        assert!(!metadata_matches(&legacy_meta, &settings));
+
+        let mut p256_settings = settings.clone();
+        p256_settings.key_type = AcmeKeyType::P256;
+        assert!(metadata_matches(&legacy_meta, &p256_settings));
+
+        let p384_meta = CacheMetadata {
+            directory: settings.directory.clone(),
+            domains: vec!["example.com".to_owned(), "WWW.example.com".to_owned()],
+            profile: None,
+            key_type: AcmeKeyType::P384,
+        };
+        assert!(metadata_matches(&p384_meta, &settings));
 
         let mut with_profile = settings.clone();
         with_profile.profile = Some("tlsserver".to_owned());
-        assert!(!metadata_matches(&metadata, &with_profile));
+        assert!(!metadata_matches(&p384_meta, &with_profile));
 
         let matching_profile = CacheMetadata {
             directory: settings.directory.clone(),
             domains: vec!["example.com".to_owned(), "WWW.example.com".to_owned()],
             profile: Some("tlsserver".to_owned()),
+            key_type: AcmeKeyType::P384,
         };
         assert!(metadata_matches(&matching_profile, &with_profile));
 
-        let mut changed = metadata;
+        let mut changed = p384_meta;
         changed.directory = "https://staging.example/directory".to_owned();
         assert!(!metadata_matches(&changed, &settings));
     }
@@ -1042,9 +1088,12 @@ mod tests {
 
     #[test]
     fn builds_a_challenge_certified_key() {
-        let challenge = der::generate_challenge_cert("localhost", &[3u8; 32]).expect("cert");
-        let certified = certified_key(&challenge.cert_der, &challenge.key_pkcs8).expect("key");
-        assert_eq!(certified.cert.len(), 1);
-        assert!(certified.key.public_key().is_some());
+        for key_type in [AcmeKeyType::P384, AcmeKeyType::P256] {
+            let challenge =
+                der::generate_challenge_cert("localhost", &[3u8; 32], key_type).expect("cert");
+            let certified = certified_key(&challenge.cert_der, &challenge.key_pkcs8).expect("key");
+            assert_eq!(certified.cert.len(), 1);
+            assert!(certified.key.public_key().is_some());
+        }
     }
 }

@@ -998,6 +998,25 @@ pub struct TlsSpec {
     pub acme: Option<AcmeSpec>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcmeKeyType {
+    /// ECDSA P-384 (`secp384r1`, default).
+    #[default]
+    P384,
+    /// ECDSA P-256 (`prime256v1`).
+    P256,
+}
+
+impl AcmeKeyType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P384 => "p384",
+            Self::P256 => "p256",
+        }
+    }
+}
+
 /// Automatic certificate management through the ACME protocol (RFC 8555).
 /// Challenges use TLS-ALPN-01 on the TLS listener, so the configured domains
 /// must resolve to this server and TCP port 443 must be reachable.
@@ -1020,6 +1039,8 @@ pub struct AcmeSpec {
     pub allowed_origins: Vec<String>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub key_type: AcmeKeyType,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1944,6 +1965,7 @@ pub struct Acme {
     pub cache_dir: PathBuf,
     pub allowed_origins: Vec<String>,
     pub profile: Option<String>,
+    pub key_type: AcmeKeyType,
 }
 
 impl From<&TlsSpec> for Tls {
@@ -1979,6 +2001,7 @@ impl From<&AcmeSpec> for Acme {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR)),
             allowed_origins: spec.allowed_origins.clone(),
             profile: spec.profile.clone(),
+            key_type: spec.key_type,
         }
     }
 }
@@ -7227,6 +7250,48 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
         );
         assert_eq!(acme.cache_dir, PathBuf::from(DEFAULT_ACME_CACHE_DIR));
         assert!(acme.profile.is_none());
+        assert_eq!(acme.key_type, AcmeKeyType::P384);
+    }
+
+    #[test]
+    fn parses_and_validates_acme_key_type() {
+        let config = parse_with(
+            BASE,
+            "tls:
+  acme:
+    enabled: true
+    domains: [example.com]
+    key_type: p256
+",
+        )
+        .expect("p256 key_type");
+        let acme = config.tls.expect("tls block").acme.expect("acme settings");
+        assert_eq!(acme.key_type, AcmeKeyType::P256);
+
+        let config = parse_with(
+            BASE,
+            "tls:
+  acme:
+    enabled: true
+    domains: [example.com]
+    key_type: p384
+",
+        )
+        .expect("p384 key_type");
+        let acme = config.tls.expect("tls block").acme.expect("acme settings");
+        assert_eq!(acme.key_type, AcmeKeyType::P384);
+
+        let err = parse_with(
+            BASE,
+            "tls:
+  acme:
+    enabled: true
+    domains: [example.com]
+    key_type: rsa2048
+",
+        )
+        .expect_err("unsupported key_type must fail");
+        assert!(err.to_string().contains("p384") || err.to_string().contains("key_type"));
     }
 
     #[test]

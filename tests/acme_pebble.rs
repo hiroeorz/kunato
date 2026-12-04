@@ -296,6 +296,7 @@ async fn pebble_service_reuses_cache() {
         cache_dir: cache_dir.clone(),
         allowed_origins: Vec::new(),
         profile: None,
+        key_type: kunato::config::AcmeKeyType::P384,
     };
 
     // First run: bind a real server so Pebble can validate the challenge.

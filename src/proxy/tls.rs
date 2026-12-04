@@ -497,4 +497,49 @@ mod tests {
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
+
+    #[test]
+    fn server_config_supports_ecdsa_p384_certificate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+        let key_pair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("P-384 keypair");
+        let cert = params.self_signed(&key_pair).expect("P-384 cert");
+        let cert_file = dir.path().join("p384-cert.pem");
+        let key_file = dir.path().join("p384-key.pem");
+        std::fs::write(&cert_file, cert.pem()).expect("write cert");
+        std::fs::write(&key_file, key_pair.serialize_pem()).expect("write key");
+
+        let expiry = certificate_expiry(&cert_file).expect("P-384 certificate expiry parsed");
+        assert!(expiry > 0);
+
+        let server_config = load_server_config(&cert_file, &key_file).expect("P-384 server config");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("add P-384 root");
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        run_handshake(&mut client, &mut server).expect("P-384 + X25519MLKEM768 handshake");
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 }
