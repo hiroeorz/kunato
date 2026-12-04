@@ -33,8 +33,8 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 ### Reverse Proxy, TLS & Protocols
 - **Reverse proxy** — Sits between browsers/apps and your HTTP server, forwarding traffic while inspecting every request.
 - **Host allowlist** — Rejects requests whose Host or `:authority` is missing, malformed, or not in `allowed_hosts` with `400`/`421` before rules run. The installer seeds the list from `--acme-domain`; add other names or IPs with `--allowed-host`.
-- **HTTP/2, HTTP/3, and HTTP/1.1** — Accepts HTTP/2 over TLS 1.3 (ALPN) and cleartext h2c (prior knowledge), plus optional HTTP/3 over QUIC, falling back to HTTP/1.1 automatically. TLS termination uses TLS 1.3 only and prefers hybrid post-quantum key exchange (`X25519MLKEM768`) via `aws-lc-rs`. Upstream requests are sent over HTTP/1.1.
-- **Automatic TLS certificates** — Obtains and renews Let's Encrypt certificates directly over the ACME protocol (TLS-ALPN-01 on the HTTPS port). No external tools such as certbot, no cron job, and no deploy hooks: list your domains under `tls.acme` and Kunato handles issuance, renewal, and in-place rotation, caching the certificate locally between restarts.
+- **TLS 1.3 termination & HTTP/1.1, HTTP/2, HTTP/3** — Terminates **TLS 1.3 only** (TLS 1.2 and older are disabled) and is **post-quantum ready for everything except public Web PKI certificates**: `aws-lc-rs` prefers hybrid post-quantum key exchange (`X25519MLKEM768`, with transparent `X25519` fallback) alongside TLS 1.3 AEAD encryption across HTTP/2 (ALPN), optional HTTP/3 over QUIC, HTTP/1.1, the monitoring console, and outbound HTTPS, and also accepts static FIPS 204 `ML-DSA-44/65/87` certificates for private CAs. Cleartext h2c (prior knowledge) is supported when TLS is disabled; upstream requests are sent over HTTP/1.1.
+- **Automatic TLS certificates** — Obtains and renews Let's Encrypt certificates directly over the ACME protocol (TLS-ALPN-01 on the HTTPS port) using **ECDSA P-384 (`secp384r1`)** leaf keys by default (`tls.acme.key_type: p384 | p256`) and optional ACME certificate profiles (`tls.acme.profile`). No external tools such as certbot, no cron job, and no deploy hooks: list your domains under `tls.acme` and Kunato handles issuance, renewal, and in-place rotation, caching the certificate locally between restarts.
 - **WebSocket proxying** — Forwards HTTP/1.1 upgrade handshakes to the upstream and tunnels the connection both ways. The handshake passes through the rule engine and protection budgets; idle tunnels are closed automatically.
 - **Trusted proxy support** — Explicit proxy IP/CIDR trust resolves client identities behind CDNs and load balancers for rules, request limits, and behavioral bans. See the [deployment checklist](docs/behavioral-readiness.md).
 
@@ -431,6 +431,19 @@ sidecar (last success timestamp, HTTP validators). Never touched by the updater:
 everything under `/etc/kunato/`. The services run as the `kunato` user (created
 by the installer, no home directory) and only need write access to
 `/var/lib/kunato/`.
+
+## Post-Quantum TLS Status
+
+Kunato's TLS stack (`rustls` + `aws-lc-rs`) already covers every layer of HTTPS post-quantum protection that a server can deploy independently today — everything except public browser-trusted post-quantum certificates, which await Let's Encrypt and browser Merkle Tree Certificate (MTC) rollout:
+
+| Layer | Scope | Status | Details |
+| --- | --- | --- | --- |
+| **Protocol** | All TLS listeners & outbound HTTPS clients | **Done** | **TLS 1.3 only**; TLS 1.2 and older are compiled out and rejected to prevent downgrade paths. |
+| **Key exchange** | HTTPS (HTTP/1.1, HTTP/2), HTTP/3 (QUIC), Console TLS, outbound HTTPS | **Done** | Prefers **`X25519MLKEM768`** (FIPS 203 hybrid) by default against harvest-now, decrypt-later threats; falls back transparently to `X25519` for non-PQC TLS 1.3 peers. |
+| **Record encryption** | TLS 1.3 symmetric cipher suites | **Done** | AEAD only (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`). |
+| **Static certificates** | Private / internal CAs (`tls.cert_file` / `tls.key_file`) | **Done** | Supports **FIPS 204 `ML-DSA-44/65/87`** certificates end-to-end alongside `X25519MLKEM768` over both HTTPS and HTTP/3 (plus ECDSA, Ed25519, and RSA). |
+| **Public Web certificates** | Let's Encrypt (`tls.acme`) | **Waiting on Web PKI** | Issues **ECDSA P-384 (`secp384r1`)** by default (`tls.acme.key_type: p384 \| p256`) and supports `tls.acme.profile` in preparation for Let's Encrypt's Merkle Tree Certificates (targeted for late 2026 staging / 2027 production). |
+| **Observability** | Prometheus / `kunato metrics` | **Done** | Fixed-label counters `kunato_tls_handshakes_total{kx_group=...}` and `kunato_tls_handshake_errors_total{reason=...}` track PQC adoption and handshake failures. |
 
 ## Attack Coverage
 

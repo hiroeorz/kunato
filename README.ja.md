@@ -32,8 +32,8 @@ Kunato は Web アプリケーションの前段でリバースプロキシと�
 ### リバースプロキシ・TLS・プロトコル
 - **リバースプロキシ** — ブラウザやアプリと HTTP サーバーの間に立ち、すべてのリクエストを検査しながらトラフィックを転送します。
 - **Host 許可リスト (`allowed_hosts`)** — Host ヘッダまたは `:authority` が欠落・不正な場合や `allowed_hosts` に含まれていない場合、ルール評価の前に `400`/`421` で拒否します。インストーラは `--acme-domain` からリストを自動生成します。他のホスト名や IP は `--allowed-host` で追加できます。
-- **HTTP/2、HTTP/3、HTTP/1.1 対応** — TLS 1.3 上の HTTP/2 (ALPN) および平文の h2c (prior knowledge)、さらにオプションで QUIC 上の HTTP/3 を受け付け、自動的に HTTP/1.1 へフォールバックします。TLS 終端は TLS 1.3 専用で、`aws-lc-rs` によりハイブリッドポスト量子鍵交換 (`X25519MLKEM768`) を優先します。アップストリームへのリクエストは HTTP/1.1 で送信されます。
-- **自動 TLS 証明書 (Let's Encrypt)** — ACME プロトコル（HTTPS ポート上の TLS-ALPN-01）を介して Let's Encrypt 証明書を直接取得・更新します。`certbot` などの外部ツール、cron ジョブ、デプロイフックは不要です。`tls.acme` にドメインを列挙するだけで、発行・更新・無停止ローテーション・再起動間のローカルキャッシュまで Kunato がすべて処理します。
+- **TLS 1.3 終端・HTTP/1.1 / HTTP/2 / HTTP/3 対応** — **TLS 1.3 専用**（TLS 1.2 以下は廃止）で終端し、**公開 Web 証明書を除くすべての層でポスト量子暗号に対応済み**です。`aws-lc-rs` によりハイブリッドポスト量子鍵交換（`X25519MLKEM768`、非対応クライアントは `X25519` へ透過フォールバック）と TLS 1.3 AEAD 暗号化を HTTP/2 (ALPN)、オプションの HTTP/3 (QUIC)、HTTP/1.1、監視コンソール TLS、アウトバウンド HTTPS のすべてで優先使用し、プライベート CA 向けの静的 FIPS 204 `ML-DSA-44/65/87` 証明書による終端にも対応しています。TLS 無効時は平文 h2c (prior knowledge) を受け付け、アップストリームへのリクエストは HTTP/1.1 で送信されます。
+- **自動 TLS 証明書 (Let's Encrypt)** — ACME プロトコル（HTTPS ポート上の TLS-ALPN-01）を介して Let's Encrypt 証明書を直接取得・更新します。デフォルトで **ECDSA P-384 (`secp384r1`)** 鍵を発行し（`tls.acme.key_type: p384 | p256`）、任意の証明書プロファイル指定（`tls.acme.profile`）にも対応しています。`certbot` などの外部ツール、cron ジョブ、デプロイフックは不要です。`tls.acme` にドメインを列挙するだけで、発行・更新・無停止ローテーション・再起動間のローカルキャッシュまで Kunato がすべて処理します。
 - **WebSocket プロキシ** — HTTP/1.1 の Upgrade ハンドシェイクをアップストリームへ転送し、双方向のトンネルを確立します。ハンドシェイクはルールエンジンと保護バジェットを通過し、アイドル状態のトンネルは自動的に閉じられます。
 - **信頼されたプロキシ (Trusted Proxy) 対応** — 明示的に信頼したプロキシ IP/CIDR (`client_ip`) からクライアント IP を解決し、CDN やロードバランサ配下でもルール評価・リクエスト制限・振る舞い検知による BAN を正確に行います。[デプロイメントチェックリスト](docs/behavioral-readiness.md)を参照してください。
 
@@ -313,6 +313,19 @@ sudo kunato update-rules
 `http://127.0.0.1:9091/`（または設定した `console.listen`）を開きます。どちらか一方だけでは動作しません。設定がない場合はプロセスが即座に終了し、ユニットを有効化していなければ起動時に何も開始されません。以降の `console` 設定変更は `sudo systemctl restart kunato-console` で反映します（`enable` の再実行では再起動されません）。リモートアクセス・認証・TLS については[モニタリングコンソール](docs/monitoring-console.md)と[設定リファレンス](docs/development.md#monitoring-console)を参照してください。
 
 自動更新されるもの：`/var/lib/kunato/rules.yaml` とそのサイドカーファイル `rules.yaml.update-state`（最終成功タイムスタンプ、HTTP バリデータ）。アップデータが一切触れないもの：`/etc/kunato/` 配下のすべて。サービスはインストーラが作成する `kunato` ユーザー（ホームディレクトリなし）として実行され、`/var/lib/kunato/` への書き込み権限のみを必要とします。
+
+## ポスト量子暗号（TLS / HTTPS）の対応状況
+
+Kunato の TLS スタック（`rustls` + `aws-lc-rs`）は、サーバー側単独で導入可能な HTTPS の耐量子化を **公開 Web 証明書を除きすべて対応済み** です。残る公開 Web 証明書の耐量子化は、Let's Encrypt および主要ブラウザによる Merkle Tree Certificates (MTC) の展開待ちとなっています。
+
+| 層 | 対象範囲 | 対応状況 | 詳細 |
+| --- | --- | --- | --- |
+| **プロトコル** | 全 TLS リスナー・アウトバウンド HTTPS | **対応済** | **TLS 1.3 専用**。TLS 1.2 以下はビルド構成から除外・拒否し、ダウングレード経路を遮断。 |
+| **鍵交換（機密性）** | HTTPS (HTTP/1.1・HTTP/2)、HTTP/3 (QUIC)、監視コンソール TLS、アウトバウンド HTTPS | **対応済** | **`X25519MLKEM768`**（FIPS 203 ハイブリッド）を第 1 優先とし「今盗聴・将来解読（HNDL）」を防御。非対応の TLS 1.3 クライアントは `X25519` に透過フォールバック。 |
+| **通信データの暗号化** | TLS 1.3 対称暗号スイート | **対応済** | AEAD のみ（`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256`、`TLS_AES_128_GCM_SHA256`）。 |
+| **静的証明書** | プライベート CA / 検証用途（`tls.cert_file` / `tls.key_file`） | **対応済** | **FIPS 204 `ML-DSA-44/65/87`** 証明書のロード・終端に対応（HTTPS / HTTP/3 の双方で `X25519MLKEM768` + `ML-DSA-65` の完全耐量子ハンドシェイクを検証済。ECDSA / Ed25519 / RSA にも対応）。 |
+| **公開 Web 証明書** | Let's Encrypt (`tls.acme`) | **Web PKI 待ち** | デフォルトで **ECDSA P-384 (`secp384r1`)** を発行（`tls.acme.key_type: p384 \| p256`）。将来の Let's Encrypt Merkle Tree Certificates（2026 年後半 Staging / 2027 年本番目標）に向けた `tls.acme.profile` 下地も実装済。 |
+| **観測性** | Prometheus / `kunato metrics` | **対応済** | 固定ラベルカウンタ `kunato_tls_handshakes_total{kx_group=...}` および `kunato_tls_handshake_errors_total{reason=...}` で PQC 適用率とハンドシェイク失敗を計測可能。 |
 
 ## 攻撃カバレッジ (Attack Coverage)
 
