@@ -100,6 +100,8 @@ struct CachedCertificate {
 struct CacheMetadata {
     directory: String,
     domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
 }
 
 impl AcmeError {
@@ -145,6 +147,7 @@ impl AcmeService {
         info!(
             directory = %settings.directory,
             domains = ?settings.domains,
+            profile = settings.profile.as_deref().unwrap_or("default"),
             cache = %settings.cache_dir.display(),
             "ACME certificate management enabled"
         );
@@ -278,7 +281,9 @@ async fn load_cache_metadata(cache_dir: &Path) -> Result<Option<CacheMetadata>, 
 }
 
 fn metadata_matches(metadata: &CacheMetadata, settings: &Acme) -> bool {
-    metadata.directory == settings.directory && domains_equal(&metadata.domains, &settings.domains)
+    metadata.directory == settings.directory
+        && domains_equal(&metadata.domains, &settings.domains)
+        && metadata.profile == settings.profile
 }
 
 fn domains_equal(left: &[String], right: &[String]) -> bool {
@@ -428,6 +433,7 @@ async fn run_driver(
                                     let metadata = CacheMetadata {
                                         directory: settings.directory.clone(),
                                         domains: settings.domains.clone(),
+                                        profile: settings.profile.clone(),
                                     };
                                     match serde_json::to_vec(&metadata) {
                                         Ok(bytes) => {
@@ -595,7 +601,9 @@ async fn order_certificate_inner(
     )?;
     client.register_account(settings.contact.as_deref()).await?;
 
-    let (order_url, order) = client.new_order(&settings.domains).await?;
+    let (order_url, order) = client
+        .new_order(&settings.domains, settings.profile.as_deref())
+        .await?;
     let mut state = OrderState {
         url: order_url,
         order,
@@ -937,12 +945,22 @@ mod tests {
             contact: None,
             cache_dir: std::path::PathBuf::from("/tmp/kunato-acme-test"),
             allowed_origins: Vec::new(),
+            profile: None,
         };
-        let metadata = CacheMetadata {
+        let legacy_json = br#"{"directory":"https://ca.example/directory","domains":["example.com","WWW.example.com"]}"#;
+        let metadata: CacheMetadata = serde_json::from_slice(legacy_json).expect("legacy metadata");
+        assert!(metadata_matches(&metadata, &settings));
+
+        let mut with_profile = settings.clone();
+        with_profile.profile = Some("tlsserver".to_owned());
+        assert!(!metadata_matches(&metadata, &with_profile));
+
+        let matching_profile = CacheMetadata {
             directory: settings.directory.clone(),
             domains: vec!["example.com".to_owned(), "WWW.example.com".to_owned()],
+            profile: Some("tlsserver".to_owned()),
         };
-        assert!(metadata_matches(&metadata, &settings));
+        assert!(metadata_matches(&matching_profile, &with_profile));
 
         let mut changed = metadata;
         changed.directory = "https://staging.example/directory".to_owned();

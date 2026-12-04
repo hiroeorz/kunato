@@ -161,16 +161,19 @@ async fn serve_connection(
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
         Err(err) => {
+            context.record_tls_handshake_error();
             debug!(client = %peer, error = %err, "HTTP/3 handshake rejected");
             return;
         }
     };
     let connection = match tokio::time::timeout(handshake_timeout, connecting).await {
         Err(_) => {
+            context.record_tls_handshake_timeout();
             debug!(client = %peer, "HTTP/3 handshake timed out");
             return;
         }
         Ok(Err(err)) => {
+            context.record_tls_handshake_error();
             debug!(client = %peer, error = %err, "HTTP/3 handshake failed");
             return;
         }

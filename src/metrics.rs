@@ -2,6 +2,15 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub const TLS_KX_LABELS: [&str; 5] = [
+    "x25519mlkem768",
+    "x25519",
+    "secp256r1",
+    "secp384r1",
+    "other",
+];
+pub const TLS_HANDSHAKE_ERROR_LABELS: [&str; 2] = ["error", "timeout"];
+
 #[derive(Debug)]
 pub struct Metrics {
     pub observations: std::sync::Arc<crate::observations::Observations>,
@@ -59,6 +68,10 @@ pub struct Metrics {
     pub acme_cached: AtomicU64,
     pub acme_errors: AtomicU64,
     pub acme_last_success: AtomicU64,
+    /// x25519mlkem768, x25519, secp256r1, secp384r1, other
+    pub tls_handshakes: [AtomicU64; 5],
+    /// error, timeout
+    pub tls_handshake_errors: [AtomicU64; 2],
 }
 
 impl Metrics {
@@ -150,7 +163,29 @@ impl Metrics {
             acme_cached: AtomicU64::new(0),
             acme_errors: AtomicU64::new(0),
             acme_last_success: AtomicU64::new(0),
+            tls_handshakes: std::array::from_fn(|_| AtomicU64::new(0)),
+            tls_handshake_errors: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    pub fn record_tls_handshake(&self, group: Option<rustls::NamedGroup>) -> &'static str {
+        let index = match group {
+            Some(rustls::NamedGroup::X25519MLKEM768) => 0,
+            Some(rustls::NamedGroup::X25519) => 1,
+            Some(rustls::NamedGroup::secp256r1) => 2,
+            Some(rustls::NamedGroup::secp384r1) => 3,
+            _ => 4,
+        };
+        self.tls_handshakes[index].fetch_add(1, Ordering::Relaxed);
+        TLS_KX_LABELS[index]
+    }
+
+    pub fn record_tls_handshake_error(&self) {
+        self.tls_handshake_errors[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tls_handshake_timeout(&self) {
+        self.tls_handshake_errors[1].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn render(&self, active_connections: u64) -> String {
@@ -464,6 +499,31 @@ impl Metrics {
             "Unix time of the last deployed ACME certificate.",
             self.acme_last_success.load(Ordering::Relaxed),
         );
+        let _ = writeln!(
+            out,
+            "# HELP kunato_tls_handshakes_total Completed TCP TLS 1.3 handshakes by negotiated key exchange group.\n# TYPE kunato_tls_handshakes_total counter"
+        );
+        for (label, count) in TLS_KX_LABELS.iter().zip(&self.tls_handshakes) {
+            let _ = writeln!(
+                out,
+                "kunato_tls_handshakes_total{{kx_group=\"{label}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP kunato_tls_handshake_errors_total Failed or timed-out TLS and QUIC handshakes.\n# TYPE kunato_tls_handshake_errors_total counter"
+        );
+        for (label, count) in TLS_HANDSHAKE_ERROR_LABELS
+            .iter()
+            .zip(&self.tls_handshake_errors)
+        {
+            let _ = writeln!(
+                out,
+                "kunato_tls_handshake_errors_total{{reason=\"{label}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
         gauge(
             &mut out,
             "kunato_upload_inspection_active",
@@ -563,6 +623,16 @@ mod tests {
         metrics
             .rules_update_incompatible
             .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            metrics.record_tls_handshake(Some(rustls::NamedGroup::X25519MLKEM768)),
+            "x25519mlkem768"
+        );
+        assert_eq!(
+            metrics.record_tls_handshake(Some(rustls::NamedGroup::X25519)),
+            "x25519"
+        );
+        metrics.record_tls_handshake_error();
+        metrics.record_tls_handshake_timeout();
 
         let text = metrics.render(3);
 
@@ -574,6 +644,13 @@ mod tests {
         assert!(text.contains("kunato_upload_inspection_active 1"));
         assert!(text.contains("kunato_acme_issued_total 1"));
         assert!(text.contains("kunato_acme_last_success_timestamp_seconds 0"));
+        assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"x25519mlkem768\"} 1"));
+        assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"x25519\"} 1"));
+        assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"secp256r1\"} 0"));
+        assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"secp384r1\"} 0"));
+        assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"other\"} 0"));
+        assert!(text.contains("kunato_tls_handshake_errors_total{reason=\"error\"} 1"));
+        assert!(text.contains("kunato_tls_handshake_errors_total{reason=\"timeout\"} 1"));
         assert!(text.contains("kunato_rules_update_incompatible_total 1"));
         assert!(text.contains("kunato_graphql_rejected_total 0"));
         assert!(text.contains("kunato_request_body_rejected_total 0"));

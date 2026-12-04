@@ -220,7 +220,19 @@ async fn serve_connection(
         let config = tls.config().await;
         let acceptor = TlsAcceptor::from(config);
         match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-            Ok(Ok(stream)) => serve_http1(TokioIo::new(stream), connection).await,
+            Ok(Ok(stream)) => {
+                let kx_group = stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|group| format!("{:?}", group.name()));
+                debug!(
+                    client = %connection.peer,
+                    kx_group = kx_group.as_deref().unwrap_or("none"),
+                    "console TLS handshake completed"
+                );
+                serve_http1(TokioIo::new(stream), connection).await
+            }
             Ok(Err(error)) => {
                 debug!(client = %connection.peer, error = %error, "console TLS handshake failed");
             }

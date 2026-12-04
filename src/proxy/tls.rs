@@ -238,14 +238,20 @@ mod tests {
     ) -> Result<(), rustls::Error> {
         let mut buf = Vec::new();
         while client.is_handshaking() || server.is_handshaking() {
+            let mut progressed = false;
+
             buf.clear();
             while client.wants_write() {
                 client.write_tls(&mut buf).expect("client write");
             }
             if !buf.is_empty() {
+                progressed = true;
                 let mut slice = buf.as_slice();
-                server.read_tls(&mut slice).expect("server read");
-                server.process_new_packets()?;
+                while !slice.is_empty() {
+                    let read = server.read_tls(&mut slice).expect("server read");
+                    assert!(read > 0, "server read_tls stalled");
+                    server.process_new_packets()?;
+                }
             }
 
             buf.clear();
@@ -253,10 +259,16 @@ mod tests {
                 server.write_tls(&mut buf).expect("server write");
             }
             if !buf.is_empty() {
+                progressed = true;
                 let mut slice = buf.as_slice();
-                client.read_tls(&mut slice).expect("client read");
-                client.process_new_packets()?;
+                while !slice.is_empty() {
+                    let read = client.read_tls(&mut slice).expect("client read");
+                    assert!(read > 0, "client read_tls stalled");
+                    client.process_new_packets()?;
+                }
             }
+
+            assert!(progressed, "TLS handshake stalled without progress");
         }
         Ok(())
     }
@@ -428,6 +440,52 @@ mod tests {
         let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
 
         run_handshake(&mut client, &mut server).expect("console handshake succeeds");
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    #[test]
+    fn server_config_supports_static_ml_dsa_65_certificate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+        let key_pair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ML-DSA-65 keypair");
+        let cert = params.self_signed(&key_pair).expect("ML-DSA-65 cert");
+        let cert_file = dir.path().join("mldsa-cert.pem");
+        let key_file = dir.path().join("mldsa-key.pem");
+        std::fs::write(&cert_file, cert.pem()).expect("write cert");
+        std::fs::write(&key_file, key_pair.serialize_pem()).expect("write key");
+
+        let expiry = certificate_expiry(&cert_file).expect("ML-DSA certificate expiry parsed");
+        assert!(expiry > 0);
+
+        let server_config =
+            load_server_config(&cert_file, &key_file).expect("ML-DSA server config");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("add ML-DSA root");
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        run_handshake(&mut client, &mut server).expect("end-to-end PQ TLS 1.3 handshake");
         assert_eq!(
             server.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_3)

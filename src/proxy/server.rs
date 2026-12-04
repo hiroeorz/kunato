@@ -595,6 +595,14 @@ impl Context {
         self.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_tls_handshake_error(&self) {
+        self.metrics.record_tls_handshake_error();
+    }
+
+    pub(crate) fn record_tls_handshake_timeout(&self) {
+        self.metrics.record_tls_handshake_timeout();
+    }
+
     pub(crate) fn inspection_budget(&self) -> Arc<InspectionBudget> {
         Arc::clone(&self.inspection)
     }
@@ -839,14 +847,23 @@ async fn serve_connection(
             {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(err)) => {
+                    context.metrics.record_tls_handshake_error();
                     debug!(client = %peer, error = %err, "TLS handshake failed");
                     return;
                 }
                 Err(_) => {
+                    context.metrics.record_tls_handshake_timeout();
                     debug!(client = %peer, "TLS handshake timed out");
                     return;
                 }
             };
+            let kx_group = context.metrics.record_tls_handshake(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+            );
+            debug!(client = %peer, kx_group, "TLS handshake completed");
             serve_tls_connection(tls, peer, context, header_read_timeout, shutdown, guard).await;
         }
         TlsMode::Plain => {

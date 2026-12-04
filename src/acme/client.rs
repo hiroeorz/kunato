@@ -186,13 +186,22 @@ impl AcmeClient {
     pub(crate) async fn new_order(
         &mut self,
         domains: &[String],
+        profile: Option<&str>,
     ) -> Result<(String, Order), AcmeError> {
         let directory = self.directory().await?;
-        let identifiers: Vec<Value> = domains
-            .iter()
-            .map(|domain| json!({ "type": "dns", "value": domain }))
-            .collect();
-        let payload = json!({ "identifiers": identifiers });
+        if let Some(profile) = profile
+            && let Some(meta) = &directory.meta
+            && !meta.profiles.is_empty()
+            && !meta.profiles.contains_key(profile)
+        {
+            let advertised: Vec<&str> = meta.profiles.keys().map(String::as_str).collect();
+            warn!(
+                profile,
+                advertised = ?advertised,
+                "configured ACME profile is not listed in the CA directory metadata"
+            );
+        }
+        let payload = new_order_payload(domains, profile);
         let response = self
             .post_signed(&directory.new_order, Some(&payload), false, false)
             .await?;
@@ -482,6 +491,26 @@ pub(crate) struct Directory {
     pub new_nonce: String,
     pub new_account: String,
     pub new_order: String,
+    #[serde(default)]
+    pub meta: Option<DirectoryMeta>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryMeta {
+    #[serde(default)]
+    pub profiles: std::collections::BTreeMap<String, String>,
+}
+
+fn new_order_payload(domains: &[String], profile: Option<&str>) -> Value {
+    let identifiers: Vec<Value> = domains
+        .iter()
+        .map(|domain| json!({ "type": "dns", "value": domain }))
+        .collect();
+    match profile {
+        Some(profile) => json!({ "identifiers": identifiers, "profile": profile }),
+        None => json!({ "identifiers": identifiers }),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -659,5 +688,34 @@ mod tests {
         assert!(!text.contains('\n'));
         assert!(text.chars().count() < 1_100);
         assert_eq!(bounded_text("a\u{1b}[31m\tb"), "a[31m\tb");
+    }
+
+    #[test]
+    fn new_order_payload_includes_profile_only_when_configured() {
+        let domains = vec!["example.com".to_owned()];
+        let without = new_order_payload(&domains, None);
+        assert!(without.get("profile").is_none());
+        assert_eq!(without["identifiers"][0]["value"], "example.com");
+
+        let with = new_order_payload(&domains, Some("tlsserver"));
+        assert_eq!(with["profile"], "tlsserver");
+        assert_eq!(with["identifiers"][0]["value"], "example.com");
+    }
+
+    #[test]
+    fn directory_parses_optional_meta_profiles() {
+        let minimal: Directory = serde_json::from_str(
+            r#"{"newNonce":"https://ca.example/n","newAccount":"https://ca.example/a","newOrder":"https://ca.example/o"}"#,
+        )
+        .expect("minimal directory");
+        assert!(minimal.meta.is_none());
+
+        let with_profiles: Directory = serde_json::from_str(
+            r#"{"newNonce":"https://ca.example/n","newAccount":"https://ca.example/a","newOrder":"https://ca.example/o","meta":{"profiles":{"classic":"https://ca.example/p/classic","tlsserver":"https://ca.example/p/tlsserver"},"caaIdentities":["ca.example"]}}"#,
+        )
+        .expect("directory with profiles");
+        let profiles = &with_profiles.meta.expect("meta").profiles;
+        assert!(profiles.contains_key("classic"));
+        assert!(profiles.contains_key("tlsserver"));
     }
 }

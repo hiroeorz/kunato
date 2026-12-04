@@ -1018,6 +1018,8 @@ pub struct AcmeSpec {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1941,6 +1943,7 @@ pub struct Acme {
     pub directory: String,
     pub cache_dir: PathBuf,
     pub allowed_origins: Vec<String>,
+    pub profile: Option<String>,
 }
 
 impl From<&TlsSpec> for Tls {
@@ -1975,6 +1978,7 @@ impl From<&AcmeSpec> for Acme {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR)),
             allowed_origins: spec.allowed_origins.clone(),
+            profile: spec.profile.clone(),
         }
     }
 }
@@ -3961,6 +3965,27 @@ fn validate_acme(acme: &AcmeSpec, issues: &mut Vec<String>) {
             issues.push(format!("tls.acme.allowed_origins: `{origin}` {reason}"));
         }
     }
+    if let Some(profile) = &acme.profile
+        && let Err(reason) = validate_acme_profile(profile)
+    {
+        issues.push(format!("tls.acme.profile {reason}"));
+    }
+}
+
+fn validate_acme_profile(profile: &str) -> Result<(), &'static str> {
+    if profile.is_empty() {
+        return Err("must not be empty");
+    }
+    if profile.len() > 64 {
+        return Err("must be at most 64 bytes");
+    }
+    if !profile
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err("must contain only ASCII letters, digits, '.', '_', and '-'");
+    }
+    Ok(())
 }
 
 fn validate_acme_url(url: &str) -> Result<(), &'static str> {
@@ -7201,6 +7226,39 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
             crate::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
         );
         assert_eq!(acme.cache_dir, PathBuf::from(DEFAULT_ACME_CACHE_DIR));
+        assert!(acme.profile.is_none());
+    }
+
+    #[test]
+    fn parses_and_validates_acme_profile() {
+        let config = parse_with(
+            BASE,
+            "tls:
+  acme:
+    enabled: true
+    domains: [example.com]
+    profile: tlsserver
+",
+        )
+        .expect("valid profile");
+        let acme = config.tls.expect("tls block").acme.expect("acme settings");
+        assert_eq!(acme.profile.as_deref(), Some("tlsserver"));
+
+        for invalid in [
+            "\"\"",
+            "\"has space\"",
+            "\"bad/slash\"",
+            &format!("\"{}\"", "a".repeat(65)),
+        ] {
+            let yaml = format!(
+                "tls:\n  acme:\n    enabled: true\n    domains: [example.com]\n    profile: {invalid}\n"
+            );
+            let error = parse_with(BASE, &yaml).expect_err("invalid profile must be rejected");
+            assert!(
+                error.to_string().contains("tls.acme.profile"),
+                "unexpected error for {invalid}: {error}"
+            );
+        }
     }
 
     #[test]

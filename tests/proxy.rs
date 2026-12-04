@@ -10149,5 +10149,90 @@ async fn tls_and_http3_negotiate_x25519mlkem768_and_reject_tls12() {
     drop(endpoint);
     h3_driver.abort();
 
+    // 5. Verify TLS observability metrics recorded both key-exchange groups and
+    // the rejected TLS 1.2 handshake.
+    let rendered = running.metrics.render(0);
+    assert!(
+        rendered.contains("kunato_tls_handshakes_total{kx_group=\"x25519mlkem768\"} 1"),
+        "missing PQC handshake count in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("kunato_tls_handshakes_total{kx_group=\"x25519\"} 1"),
+        "missing classical fallback handshake count in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("kunato_tls_handshake_errors_total{reason=\"error\"} 1"),
+        "missing TLS 1.2 rejection error count in:\n{rendered}"
+    );
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn static_ml_dsa_65_certificate_serves_https_and_http3_end_to_end() {
+    let upstream = spawn_upstream(StatusCode::OK, "mldsa-ok").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ML-DSA-65 keypair");
+    let cert = params.self_signed(&key_pair).expect("ML-DSA-65 cert");
+    let cert_path = dir.path().join("mldsa-cert.pem");
+    let key_path = dir.path().join("mldsa-key.pem");
+    std::fs::write(&cert_path, cert.pem()).expect("write cert");
+    std::fs::write(&key_path, key_pair.serialize_pem()).expect("write key");
+
+    let running = start_http3_kunato(upstream, &cert_path, &key_path, "categories: []").await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert.der().clone())
+        .expect("trust ML-DSA-65 certificate");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let stream = TcpStream::connect(running.addr).await.expect("connect");
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = connector
+        .connect(server_name, stream)
+        .await
+        .expect("end-to-end PQ TLS handshake (X25519MLKEM768 + ML-DSA-65)");
+    {
+        let (_, conn) = tls.get_ref();
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .expect("HTTP/1.1 handshake");
+    let connection_task = tokio::spawn(connection);
+    let request = Request::builder()
+        .uri(format!("https://localhost:{}/", running.addr.port()))
+        .body(Full::new(Bytes::new()))
+        .expect("build request");
+    let response = sender.send_request(request).await.expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    assert_eq!(&body[..], b"mldsa-ok");
+    drop(sender);
+    let _ = connection_task.await;
+
+    // Also verify HTTP/3 over QUIC with the same ML-DSA-65 certificate.
+    let (h3_status, h3_body, _) =
+        send_h3(running.addr, cert.der().clone(), Method::GET, "/", "").await;
+    assert_eq!(h3_status, StatusCode::OK);
+    assert_eq!(h3_body, "mldsa-ok");
+
     running.stop().await;
 }

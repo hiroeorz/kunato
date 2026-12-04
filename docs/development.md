@@ -1803,8 +1803,12 @@ body truncation and decoding decisions (over-limit bodies rejected by strict
 inspection: `kunato_request_body_rejected_total`; request encodings that could
 not be inspected: `kunato_request_decode_skipped_total`; and response bodies
 that could not be decoded: `kunato_response_decode_skipped_total`), GraphQL
-rejections (`kunato_graphql_rejected_total`), and ACME
-certificate issuance, cache loads, and errors; gauges cover active connections,
+rejections (`kunato_graphql_rejected_total`), ACME certificate issuance, cache
+loads, and errors, and TLS observability (`kunato_tls_handshakes_total` by
+fixed `kx_group` label `x25519mlkem768`, `x25519`, `secp256r1`, `secp384r1`,
+`other` for TCP TLS 1.3 handshakes, and `kunato_tls_handshake_errors_total` by
+`reason` `error`/`timeout` for TLS and QUIC handshake failures); gauges cover
+active connections,
 upload inspections running on the blocking pool, uptime, the time of the last
 successful rules update, and the time of the last deployed ACME certificate. The
 administrative access gate adds
@@ -3091,8 +3095,12 @@ falling back transparently to classical `X25519` for TLS 1.3 clients that do
 not offer ML-KEM. Kunato negotiates the application protocol through ALPN and
 prefers `h2`; cleartext clients may use h2c prior knowledge. HTTP/1.1 clients
 are always accepted, and requests are forwarded to the upstream over HTTP/1.1.
-Static certificates are read once at startup; rotate them by replacing the
-files and restarting, or use `tls.acme` below.
+Static certificates are read once at startup (including ECDSA, RSA, and
+FIPS 204 ML-DSA-44/65/87 chains for private or test CAs); rotate them by
+replacing the files and restarting, or use `tls.acme` below. Completed TCP
+handshakes are counted in `kunato_tls_handshakes_total{kx_group=...}` and
+failed or timed-out TLS/QUIC handshakes in
+`kunato_tls_handshake_errors_total{reason=...}`.
 
 Before forwarding over HTTP/1.1, Kunato joins multiple request `Cookie` fields
 with `; `, preserving their order and bytes. This includes split HTTP/2 and
@@ -3117,6 +3125,7 @@ tls:
     enabled: true
     domains: [example.com, www.example.com]
     contact: admin@example.com   # optional
+    # profile: tlsserver         # optional ACME certificate profile (e.g. classic, tlsserver, shortlived)
     # allowed_origins: [https://certificates.example.com]  # optional, for a CA
     # that serves resources from a different origin
 ```
@@ -3146,9 +3155,10 @@ account key, and a small cache metadata file are written under `cache_dir`
 (default `/var/lib/kunato/acme`, created with mode 0700) so restarts keep
 serving the cached certificate without contacting the ACME server again.
 The cache is reused only when the certificate covers every configured domain
-and has not expired; `cert.meta.json` additionally records the directory and
-domain set, so changing `tls.acme.domains` or switching between staging and
-production triggers a fresh order instead of serving the old certificate.
+and has not expired; `cert.meta.json` additionally records the directory,
+domain set, and configured `profile`, so changing `tls.acme.domains`, changing
+`tls.acme.profile`, or switching between staging and production triggers a
+fresh order instead of serving the old certificate.
 A cache written by an older release has no metadata file; it is accepted when
 its subject alternative names and validity match, but its original directory
 cannot be verified until the next issuance writes the metadata. Issued
@@ -3166,7 +3176,10 @@ Set `staging: true` to use the Let's Encrypt staging directory (untrusted
 test certificates), or `directory: https://…` for a custom ACME directory such
 as an internal CA; the two cannot be combined and `directory` must be an
 `https://` URL. `contact` is optional and may be given with or without the
-`mailto:` prefix.
+`mailto:` prefix. Set `profile` (1..64 ASCII letters, digits, `.`, `_`, or `-`)
+to request a specific ACME certificate profile in `newOrder` (for example Let's
+Encrypt's `tlsserver` or `shortlived` profiles, or future Merkle Tree
+Certificate profiles); when omitted, the `profile` field is not sent.
 
 On the first start the certificate is ordered asynchronously and TLS
 handshakes fail until it has been issued (a few seconds). On later starts the
