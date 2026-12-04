@@ -7,8 +7,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 
 use super::AcmeError;
 
@@ -63,7 +63,7 @@ pub(crate) fn generate_csr(domains: &[String]) -> Result<CsrMaterial, AcmeError>
     let rng = SystemRandom::new();
     let pkcs8 =
         EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(crypto)?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
         .map_err(|err| AcmeError::Crypto(format!("{err:?}")))?;
 
     let public_key = key.public_key().as_ref();
@@ -91,7 +91,7 @@ pub(crate) fn generate_challenge_cert(
     let rng = SystemRandom::new();
     let pkcs8 =
         EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(crypto)?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
         .map_err(|err| AcmeError::Crypto(format!("{err:?}")))?;
 
     let now = unix_now();
@@ -301,7 +301,7 @@ fn random_serial(rng: &SystemRandom) -> Result<Vec<u8>, AcmeError> {
     Ok(serial.to_vec())
 }
 
-fn crypto(err: ring::error::Unspecified) -> AcmeError {
+fn crypto(err: aws_lc_rs::error::Unspecified) -> AcmeError {
     AcmeError::Crypto(format!("{err:?}"))
 }
 
@@ -669,7 +669,8 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
         );
-        let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&key).expect("signing key");
+        let signing_key =
+            rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key).expect("signing key");
         let public_key = signing_key.public_key().expect("public key");
         assert_eq!(certificate_spki(der).expect("spki"), public_key.as_ref());
 

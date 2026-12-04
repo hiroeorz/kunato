@@ -1,7 +1,7 @@
 //! Bounded supplementary measurements and mergeable estimation contracts.
 
 use super::{Error, model::RejectionReason};
-use ring::digest::{SHA256, digest};
+use aws_lc_rs::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

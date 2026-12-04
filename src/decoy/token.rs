@@ -1,6 +1,6 @@
 #[cfg(test)]
-use ring::rand::SecureRandom;
-use ring::{digest, hmac, rand::SystemRandom};
+use aws_lc_rs::rand::SecureRandom;
+use aws_lc_rs::{digest, hmac, rand::SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MASKED_BODY_LEN: usize = 43;

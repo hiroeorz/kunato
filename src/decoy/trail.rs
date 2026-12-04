@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use super::Runtime;
 use super::config::Site;

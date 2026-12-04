@@ -3,8 +3,8 @@
 //! Both variants minisign produces are accepted: plain Ed25519 over the file
 //! (`Ed`) and the prehashed form (`ED`) that hashes the artifact with
 //! BLAKE2b-512 first. `minisign -S` uses the prehashed form by default; the
-//! digest is implemented in [`crate::blake2b`] because `ring` does not expose
-//! it. The parser understands the textual `minisign` formats:
+//! digest is implemented in [`crate::blake2b`] because `aws-lc-rs` does not
+//! expose it. The parser understands the textual `minisign` formats:
 
 //! ```text
 //! untrusted comment: minisign public key <id>
@@ -22,7 +22,7 @@
 //! signature carries them. The comment is also where the signed timestamp
 //! lives; callers that need rollback protection read [`Signature::timestamp`].
 
-use ring::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 
 use crate::error::Error;
 
@@ -312,8 +312,8 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     const BASE64_ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

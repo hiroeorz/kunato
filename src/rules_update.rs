@@ -720,7 +720,7 @@ pub async fn fetch_release_asset(url: &str, max_bytes: usize) -> Result<Vec<u8>,
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
     let mut out = String::with_capacity(64);
     for byte in digest.as_ref() {
         let _ = write!(out, "{byte:02x}");
@@ -843,7 +843,7 @@ fn set_owner(file: &std::fs::File, uid: u32, gid: u32) -> std::io::Result<()> {
 /// An unpredictable suffix so a temporary file cannot be pre-created or
 /// guessed by another local user.
 fn random_suffix() -> String {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
     let mut bytes = [0u8; 4];
     if SystemRandom::new().fill(&mut bytes).is_err() {

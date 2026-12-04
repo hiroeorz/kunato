@@ -4,8 +4,8 @@
 //! inside `decoy::dispatch` with zero body reads, zero dynamic evaluation,
 //! zero per-client state, zero sleeps, and zero raw attacker input reflection.
 
+use aws_lc_rs::{digest, hmac};
 use http::{StatusCode, header::AUTHORIZATION, request::Parts};
-use ring::{digest, hmac};
 
 use super::{
     config::{Policy, Site},

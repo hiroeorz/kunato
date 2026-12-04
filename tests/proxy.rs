@@ -161,7 +161,7 @@ async fn spawn_upstream(status: StatusCode, body: &'static str) -> SocketAddr {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
         .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -9992,5 +9992,162 @@ categories: []
     let (status, _) = send(addr, Method::GET, "/updated", "").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(running.metrics.reload_success.load(Ordering::Relaxed) >= 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tls_and_http3_negotiate_x25519mlkem768_and_reject_tls12() {
+    let upstream = spawn_upstream(StatusCode::OK, "pqc-ok").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let running = start_http3_kunato(upstream, &cert_path, &key_path, "categories: []").await;
+
+    // 1. Default TLS 1.3 TCP client negotiates X25519MLKEM768.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(certificate.clone())
+        .expect("trust test certificate");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let stream = TcpStream::connect(running.addr).await.expect("connect");
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tls = connector
+        .connect(server_name.clone(), stream)
+        .await
+        .expect("TLS 1.3 PQ handshake");
+    {
+        let (_, conn) = tls.get_ref();
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .expect("HTTP/1.1 handshake");
+    let connection_task = tokio::spawn(connection);
+    let request = Request::builder()
+        .uri(format!("https://localhost:{}/", running.addr.port()))
+        .body(Full::new(Bytes::new()))
+        .expect("build request");
+    let response = sender.send_request(request).await.expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    assert_eq!(&body[..], b"pqc-ok");
+    drop(sender);
+    let _ = connection_task.await;
+
+    // 2. Classical-only TLS 1.3 client transparently falls back to X25519.
+    let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let classical_config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+    let classical_connector = tokio_rustls::TlsConnector::from(Arc::new(classical_config));
+    let stream = TcpStream::connect(running.addr).await.expect("connect");
+    let tls = classical_connector
+        .connect(server_name, stream)
+        .await
+        .expect("TLS 1.3 classical fallback handshake");
+    {
+        let (_, conn) = tls.get_ref();
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+    drop(tls);
+
+    // 3. Raw TLS 1.2-only ClientHello receives a fatal protocol_version alert.
+    let mut raw = TcpStream::connect(running.addr).await.expect("connect raw");
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    extensions.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04]);
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x55; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+    let mut handshake = vec![0x01];
+    handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    raw.write_all(&record).await.expect("write tls12 hello");
+    let mut reply = [0u8; 32];
+    let n = raw.read(&mut reply).await.expect("read tls alert");
+    assert!(
+        n >= 7 && reply[0] == 0x15 && reply[5] == 0x02 && reply[6] == 70,
+        "expected fatal protocol_version alert, got {:02x?}",
+        &reply[..n]
+    );
+    drop(raw);
+
+    // 4. HTTP/3 (QUIC with address-validation Retry) succeeds when the client
+    // restricts key exchange strictly to X25519MLKEM768.
+    let mut pq_only_provider = rustls::crypto::aws_lc_rs::default_provider();
+    pq_only_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let mut h3_tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(pq_only_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    h3_tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_client = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(h3_tls_config)
+            .expect("QUIC PQ client config"),
+    ));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().expect("client addr"))
+        .expect("client endpoint");
+    endpoint.set_default_client_config(quic_client);
+    let quic_conn = endpoint
+        .connect(running.addr, "localhost")
+        .expect("start QUIC PQ connect")
+        .await
+        .expect("QUIC PQ handshake with Retry must succeed");
+    let (mut h3_conn, mut send_req) = h3::client::new(h3_quinn::Connection::new(quic_conn.clone()))
+        .await
+        .expect("H3 handshake");
+    let h3_driver = tokio::spawn(async move {
+        let _ = h3_conn.wait_idle().await;
+    });
+    let h3_request = Request::builder()
+        .method(Method::GET)
+        .uri("https://localhost/")
+        .body(())
+        .expect("H3 request");
+    let mut stream = send_req.send_request(h3_request).await.expect("send H3");
+    stream.finish().await.expect("finish H3");
+    let h3_response = stream.recv_response().await.expect("H3 response");
+    assert_eq!(h3_response.status(), StatusCode::OK);
+    drop(send_req);
+    drop(quic_conn);
+    drop(endpoint);
+    h3_driver.abort();
+
     running.stop().await;
 }

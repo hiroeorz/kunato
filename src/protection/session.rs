@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use http::HeaderMap;
 use http::header::SET_COOKIE;
-use ring::digest::{Context, SHA256};
 
 use crate::config::SessionConfig;
 use crate::geoip::CountryCode;

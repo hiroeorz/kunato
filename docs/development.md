@@ -2123,8 +2123,9 @@ console:
   same file, as in the WAF ACME cache `cert.pem` (a key-and-chain bundle). The
   console never reads the ACME account key. It reloads changed certificate
   material for new connections; a failed reload keeps the previous material.
-- The console serves HTTP/1.1 over TLS 1.2/1.3 with ALPN `http/1.1`. There is no
-  plaintext fallback for a remote listener.
+- The console serves HTTP/1.1 over TLS 1.3 with ALPN `http/1.1` and prefers
+  hybrid post-quantum key exchange (`X25519MLKEM768`). There is no plaintext
+  fallback for a remote listener.
 
 The console must be able to read the certificate bundle. If it runs as a
 different account than the WAF, grant read access through ownership or install a
@@ -3083,11 +3084,15 @@ Without this block Kunato serves plain HTTP. When TLS is enabled, forwarded
 requests carry `X-Forwarded-Proto: https`. TLS settings are applied at startup;
 changing them requires a restart. Invalid or unreadable files fail startup.
 
-With TLS, Kunato negotiates the protocol through ALPN and prefers `h2`;
-cleartext clients may use h2c prior knowledge. HTTP/1.1 clients are always
-accepted, and requests are forwarded to the upstream over HTTP/1.1. Static
-certificates are read once at startup; rotate them by replacing the files and
-restarting, or use `tls.acme` below.
+With TLS, Kunato terminates **TLS 1.3 only** (TLS 1.2 is disabled across both
+the TLS listeners and outbound HTTPS clients) using the `aws-lc-rs` provider
+with hybrid post-quantum key exchange (`X25519MLKEM768`) preferred by default,
+falling back transparently to classical `X25519` for TLS 1.3 clients that do
+not offer ML-KEM. Kunato negotiates the application protocol through ALPN and
+prefers `h2`; cleartext clients may use h2c prior knowledge. HTTP/1.1 clients
+are always accepted, and requests are forwarded to the upstream over HTTP/1.1.
+Static certificates are read once at startup; rotate them by replacing the
+files and restarting, or use `tls.acme` below.
 
 Before forwarding over HTTP/1.1, Kunato joins multiple request `Cookie` fields
 with `; `, preserving their order and bytes. This includes split HTTP/2 and

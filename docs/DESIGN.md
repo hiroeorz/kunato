@@ -856,8 +856,8 @@ Every dependency must be justified in its commit message, per AGENTS.md.
 | `flate2` (rust backend)   | gzip / deflate decoding        | Pure-Rust backend; no C toolchain for musl builds.         |
 | `brotli-decompressor`     | Brotli decoding                | Pure-Rust decompressor; the encoder is not needed.         |
 | `ruzstd`                  | Zstandard decoding             | Pure-Rust decoder; frames with a window over 8 MiB fall back to raw inspection. |
-| `ring`                    | Crypto and checksums           | TLS crypto provider, SHA-256 checksums, and P-256 ECDSA keys and signatures for ACME. |
-| `rustls`, `tokio-rustls`  | TLS termination                | Pure-Rust TLS 1.2/1.3 with the ring provider.              |
+| `aws-lc-rs`               | Crypto and checksums           | TLS crypto provider (including `X25519MLKEM768`), SHA-256 checksums, HMAC, Ed25519 verification, and P-256 ECDSA keys and signatures for ACME. |
+| `rustls`, `tokio-rustls`  | TLS termination                | TLS 1.3 only with the `aws-lc-rs` provider (`prefer-post-quantum`). |
 | `rustls-native-certs`     | ACME API trust store           | Uses the system CA store for ACME directory requests.      |
 | `quinn`, `h3`, `h3-quinn` | HTTP/3 over QUIC               | Mature Rust QUIC stack and the hyperium HTTP/3 implementation. |
 | `thiserror`               | Error types                    | Explicit, low-boilerplate error enums.                     |
@@ -872,7 +872,7 @@ These replaced `arc-swap`, `ipnet`, and `http-body-util` in the post-v0.10.0
 cleanup.
 
 The ACME client (RFC 8555) is implemented in `src/acme/` on top of `rustls`,
-`ring`, `hyper`, and `hyper-rustls`. It registers an account, orders
+`aws-lc-rs`, `hyper`, and `hyper-rustls`. It registers an account, orders
 certificates, answers TLS-ALPN-01 challenges with a short-lived self-signed
 P-256 certificate, renews at roughly two thirds of validity, and caches the
 account key and certificate chain. Only TLS-ALPN-01 is implemented; HTTP-01,

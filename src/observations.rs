@@ -10,7 +10,7 @@ use std::sync::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::console::Error;
@@ -1416,7 +1416,8 @@ pub fn request_head(config: &crate::config::CompiledConfig, parts: &http::reques
             value.configuration = config.observation_id.clone();
             value.method = event_method(parts.method.as_str());
             value.path = Some(additional::path(parts.uri.path()));
-            let hash = ring::digest::digest(&ring::digest::SHA256, parts.uri.path().as_bytes());
+            let hash =
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, parts.uri.path().as_bytes());
             let mut bytes = [0; 32];
             bytes.copy_from_slice(hash.as_ref());
             value.path_hash = Some(bytes);

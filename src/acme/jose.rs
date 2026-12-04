@@ -1,14 +1,14 @@
 //! Minimal JOSE support for ACME: ES256 JWS, JWK thumbprints, and account keys.
 
-use ring::digest::{SHA256, digest};
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde::Serialize;
 
 use super::AcmeError;
 use super::base64;
 
-const ALGORITHM: &ring::signature::EcdsaSigningAlgorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+const ALGORITHM: &aws_lc_rs::signature::EcdsaSigningAlgorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
 
 /// An ACME account key. ACME account keys are P-256 ECDSA keys and every
 /// request is signed with ES256.
@@ -25,7 +25,7 @@ impl AccountKey {
     }
 
     pub(crate) fn from_pkcs8(der: &[u8]) -> Result<Self, AcmeError> {
-        let pair = EcdsaKeyPair::from_pkcs8(ALGORITHM, der, &SystemRandom::new())
+        let pair = EcdsaKeyPair::from_pkcs8(ALGORITHM, der)
             .map_err(|err| AcmeError::Crypto(format!("{err:?}")))?;
         Ok(Self { pair })
     }
@@ -107,7 +107,7 @@ fn public_coordinates(public_key: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(coordinates.split_at(32))
 }
 
-fn crypto(err: ring::error::Unspecified) -> AcmeError {
+fn crypto(err: aws_lc_rs::error::Unspecified) -> AcmeError {
     AcmeError::Crypto(format!("{err:?}"))
 }
 

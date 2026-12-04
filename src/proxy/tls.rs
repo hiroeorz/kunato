@@ -110,9 +110,9 @@ fn build_server_config(
     private_key: PrivateKeyDer<'static>,
     alpn: &[&[u8]],
 ) -> Result<Arc<ServerConfig>, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| Error::Tls(format!("failed to initialize TLS: {err}")))?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)
@@ -128,9 +128,9 @@ pub(crate) fn server_config_with_resolver(
     resolver: Arc<dyn ResolvesServerCert>,
     alpn: &[&[u8]],
 ) -> Result<Arc<ServerConfig>, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| Error::Tls(format!("failed to initialize TLS: {err}")))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -214,5 +214,229 @@ mod tests {
         assert!(!private_key_is_world_accessible(0o640));
         assert!(private_key_is_world_accessible(0o604));
         assert!(private_key_is_world_accessible(0o644));
+    }
+
+    fn write_test_cert(
+        dir: &tempfile::TempDir,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        CertificateDer<'static>,
+    ) {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert_file = dir.path().join("cert.pem");
+        let key_file = dir.path().join("key.pem");
+        std::fs::write(&cert_file, certified.cert.pem()).expect("write cert");
+        std::fs::write(&key_file, certified.signing_key.serialize_pem()).expect("write key");
+        (cert_file, key_file, certified.cert.der().clone())
+    }
+
+    fn run_handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            buf.clear();
+            while client.wants_write() {
+                client.write_tls(&mut buf).expect("client write");
+            }
+            if !buf.is_empty() {
+                let mut slice = buf.as_slice();
+                server.read_tls(&mut slice).expect("server read");
+                server.process_new_packets()?;
+            }
+
+            buf.clear();
+            while server.wants_write() {
+                server.write_tls(&mut buf).expect("server write");
+            }
+            if !buf.is_empty() {
+                let mut slice = buf.as_slice();
+                client.read_tls(&mut slice).expect("client read");
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tls12_only_client_hello() -> Vec<u8> {
+        let mut extensions = Vec::new();
+        // supported_groups (0x000a): X25519 (0x001d), secp256r1 (0x0017)
+        extensions.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+        // signature_algorithms (0x000d): ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256 (0x0804)
+        extensions.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0x42; 32]); // client random
+        body.push(0x00); // empty session_id
+        // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]);
+        body.extend_from_slice(&[0x01, 0x00]); // null compression
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01); // ClientHello
+        let body_len = body.len() as u32;
+        handshake.extend_from_slice(&body_len.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn server_config_negotiates_tls13_and_x25519mlkem768_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_file, key_file, cert_der) = write_test_cert(&dir);
+        let server_config = load_server_config(&cert_file, &key_file).expect("server config");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("add root");
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        run_handshake(&mut client, &mut server).expect("handshake succeeds");
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    #[test]
+    fn server_config_falls_back_to_classical_x25519_for_non_pq_tls13_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_file, key_file, cert_der) = write_test_cert(&dir);
+        let server_config = load_server_config(&cert_file, &key_file).expect("server config");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("add root");
+        let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+        classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        run_handshake(&mut client, &mut server).expect("classical fallback succeeds");
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+
+    #[test]
+    fn server_config_rejects_tls12_only_client_hello() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_file, key_file, _) = write_test_cert(&dir);
+        let server_config = load_server_config(&cert_file, &key_file).expect("server config");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        let client_hello = tls12_only_client_hello();
+        let mut slice = client_hello.as_slice();
+        server.read_tls(&mut slice).expect("read tls12 record");
+        let err = server
+            .process_new_packets()
+            .expect_err("TLS 1.2 ClientHello must be rejected");
+        assert!(
+            matches!(
+                err,
+                rustls::Error::PeerIncompatible(
+                    rustls::PeerIncompatible::SupportedVersionsExtensionRequired
+                        | rustls::PeerIncompatible::Tls12NotOfferedOrEnabled
+                )
+            ),
+            "unexpected TLS 1.2 rejection error: {err:?}"
+        );
+
+        let mut alert = Vec::new();
+        server.write_tls(&mut alert).expect("write alert");
+        // TLS alert record (0x15), fatal level (0x02), protocol_version (0x46 = 70)
+        assert!(
+            alert.len() >= 7 && alert[0] == 0x15 && alert[5] == 0x02 && alert[6] == 70,
+            "expected fatal protocol_version alert, got {alert:02x?}"
+        );
+    }
+
+    #[test]
+    fn console_config_negotiates_tls13_and_x25519mlkem768() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_file, key_file, cert_der) = write_test_cert(&dir);
+        let server_config =
+            load_console_server_config(&cert_file, Some(&key_file)).expect("console config");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("add root");
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_config).expect("server conn");
+
+        run_handshake(&mut client, &mut server).expect("console handshake succeeds");
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

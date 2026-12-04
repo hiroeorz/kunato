@@ -149,7 +149,7 @@ impl Drop for TempFileGuard<'_> {
 }
 
 fn write_verified_checksums(bytes: &[u8]) -> Result<std::path::PathBuf, Error> {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut random = [0u8; 8];

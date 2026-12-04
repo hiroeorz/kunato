@@ -1,6 +1,6 @@
 //! Fixed lure documents, deterministic backstory, and path-shape families.
 
-use ring::digest;
+use aws_lc_rs::digest;
 use serde::Deserialize;
 
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

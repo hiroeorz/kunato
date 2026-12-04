@@ -19,7 +19,7 @@ permission procedure remains future work.
 | Source allowlist | IPv4/IPv6 CIDRs checked against the transport peer for every route |
 | Host validation | DNS-rebinding protection using `console.allowed_hosts` |
 | Authentication | Single operator token, login, server-side session, logout |
-| Transport | TLS 1.2/1.3 with HTTP/1.1 only on the console listener |
+| Transport | TLS 1.3 only (preferring `X25519MLKEM768`) with HTTP/1.1 only on the console listener |
 | Certificate material | PEM chain plus key, or the combined ACME cache bundle |
 | Failure posture | Remote configuration without any control fails loading |
 
@@ -157,7 +157,8 @@ most 4 KiB:
   This supports pointing `cert_file` at the WAF's ACME cache `cert.pem`, which
   contains both the key and the chain.
 - ALPN offers `http/1.1` only. The console does not serve HTTP/2 or HTTP/3.
-- TLS 1.2 and 1.3 are accepted with the ring provider and safe defaults.
+- TLS 1.3 only is accepted with the `aws-lc-rs` provider, preferring hybrid
+  post-quantum key exchange (`X25519MLKEM768`).
 - Material is loaded at startup. Before each accepted connection the file
   metadata is checked; a changed size or modification time triggers a rebuild.
   A rebuild failure keeps the previous configuration and logs the error. Checks

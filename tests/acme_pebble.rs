@@ -47,9 +47,9 @@ fn trust_store(path: &Path) -> RootCertStore {
 }
 
 fn client_config(roots: RootCertStore, alpn: &[&[u8]]) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();

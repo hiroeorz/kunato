@@ -771,7 +771,7 @@ fn certified_key(cert_der: &[u8], key_pkcs8: &[u8]) -> Result<CertifiedKey, Acme
     // OID arc collides with id-ce-cRLDistributionPoints in webpki's extension
     // dispatcher. The challenge certificate is only presented to the CA's
     // validator, so parse the key and keep the certificate opaque.
-    let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key)
         .map_err(|err| AcmeError::Protocol(format!("invalid ACME key: {err}")))?;
     Ok(CertifiedKey::new(
         vec![CertificateDer::from(cert_der.to_vec())],
@@ -820,7 +820,7 @@ fn parse_certificate_cache(blob: &[u8]) -> Result<CachedCertificate, AcmeError> 
         ));
     }
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let certified = match CertifiedKey::from_der(certificates.clone(), key.clone_key(), &provider) {
         Ok(certified) => certified,
         Err(err) => {
@@ -828,7 +828,7 @@ fn parse_certificate_cache(blob: &[u8]) -> Result<CachedCertificate, AcmeError> 
                 error = %err,
                 "webpki rejected the ACME certificate; verifying the key against its SPKI"
             );
-            let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&key)
+            let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key)
                 .map_err(|err| AcmeError::Protocol(format!("invalid ACME key: {err}")))?;
             let certificate_spki = der::certificate_spki(certificates[0].as_ref())?;
             let key_spki = signing_key.public_key().ok_or_else(|| {

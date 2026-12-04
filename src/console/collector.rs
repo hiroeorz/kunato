@@ -5,12 +5,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-use ring::digest::{SHA256, digest};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 

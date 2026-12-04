@@ -24,14 +24,14 @@ signing machine. Record a key id here when a key is added or retired.
 
 Minisign produces a small Ed25519 signature file next to the artifact, has an
 offline-friendly CLI, and allows the verifier to be a few hundred lines with
-`ring` (already a dependency). Ed25519 keeps the implementation simple; the
+`aws-lc-rs` (already a dependency). Ed25519 keeps the implementation simple; the
 trade-off is that a key file exists on the signing machine while a signature is
 being produced (see "Limits" below).
 
 Both variants minisign produces are accepted: plain Ed25519 over the file
 (`Ed`) and the prehashed form (`ED`). `minisign -S` uses the prehashed form by
 default, hashing the artifact with BLAKE2b-512 first; the digest is implemented
-in-tree because `ring` does not expose it. When a signature carries a trusted
+in-tree because `aws-lc-rs` does not expose it. When a signature carries a trusted
 comment, its global signature is verified too and the signed timestamp is used
 to reject a replay of an older rule set. A release installer must consume the
 `KUNATO_VERIFIED_SHA256SUMS` handoff; `kunato upgrade` refuses a historical

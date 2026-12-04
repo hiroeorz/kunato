@@ -35,6 +35,9 @@ wildcards = "deny"
 # script is a supply-chain change, not a routine update.
 [bans.build]
 allow-build-scripts = [
+    # Reviewed: emit rustc feature/cfg flags and compile the packaged AWS-LC C/assembly source with pre-generated bindings; no downloaded build inputs.
+    "aws-lc-rs",
+    "aws-lc-sys",
     "crc32fast",
     "getrandom",
     "httparse",
@@ -47,7 +50,6 @@ allow-build-scripts = [
     "quinn",
     "quinn-udp",
     "quote",
-    "ring",
     "rustix",
     "rustls",
     "serde",
