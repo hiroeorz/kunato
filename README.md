@@ -32,7 +32,7 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 
 ### Reverse Proxy, TLS & Protocols
 - **Reverse proxy** — Sits between browsers/apps and your HTTP server, forwarding traffic while inspecting every request.
-- **Host allowlist** — Rejects requests whose Host or `:authority` is missing, malformed, or not in `allowed_hosts` with `400`/`421` before rules run. The installer seeds the list from `--acme-domain`; add other names or IPs with `--allowed-host`.
+- **Host allowlist** — Rejects requests whose Host or `:authority` is missing, malformed, or not allowed with `400`/`421` before rules run. The primary `host` is declared once; `allowed_hosts` adds other names or IPs.
 - **TLS 1.3 termination & HTTP/1.1, HTTP/2, HTTP/3** — Terminates **TLS 1.3 only** (TLS 1.2 and older are disabled) and is **post-quantum ready for everything except public Web PKI certificates**: `aws-lc-rs` prefers hybrid post-quantum key exchange (`X25519MLKEM768`, with transparent `X25519` fallback) alongside TLS 1.3 AEAD encryption across HTTP/2 (ALPN), optional HTTP/3 over QUIC, HTTP/1.1, the monitoring console, and outbound HTTPS, and also accepts static FIPS 204 `ML-DSA-44/65/87` certificates for private CAs. Cleartext h2c (prior knowledge) is supported when TLS is disabled; upstream requests are sent over HTTP/1.1.
 - **Automatic TLS certificates** — Obtains and renews Let's Encrypt certificates directly over the ACME protocol (TLS-ALPN-01 on the HTTPS port) using **ECDSA P-384 (`secp384r1`)** leaf keys by default (`tls.acme.key_type: p384 | p256`) and optional ACME certificate profiles (`tls.acme.profile`). No external tools such as certbot, no cron job, and no deploy hooks: list your domains under `tls.acme` and Kunato handles issuance, renewal, and in-place rotation, caching the certificate locally between restarts.
 - **WebSocket proxying** — Forwards HTTP/1.1 upgrade handshakes to the upstream and tunnels the connection both ways. The handshake passes through the rule engine and protection budgets; idle tunnels are closed automatically.
@@ -41,7 +41,7 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 ### Threat Detection & Deep Inspection
 - **Categorized rule sets** — Rules are grouped into named categories (for example `sql-injection` or `xss`). Each category defines a default action, and individual rules can override it.
 - **Detection-only rollout** — New installations start with `mode: detection`, which keeps each rule's BLOCK/LOG designation but records BLOCK matches (and behavioral/decoy would-be blocks) in the audit log while forwarding the traffic. Review `sudo kunato log --action BLOCK`, add minimal exclusions (a scoped `ALLOW` rule or `overrides_file`), then set `mode: blocking`. Availability controls such as rate limits and body limits stay enforced throughout. See [Detection-only rollout](docs/development.md#detection-only-rollout).
-- **Daily CVE-driven rule updates** — An optional updater automatically refreshes the managed rule set once a day with signatures for the latest exploited CVEs, using conditional requests, SHA256 verification, and full validation before an atomic swap.
+- **Daily CVE-driven rule updates** — The updater automatically refreshes the managed rule set once a day with signatures for the latest exploited CVEs, using conditional requests, SHA256 verification, and full validation before an atomic swap.
 - **Encoded body inspection** — Bodies compressed with gzip, deflate, brotli, or zstd are decompressed for matching, and request bodies are additionally decoded by content type (`application/x-www-form-urlencoded` and JSON escapes). Forwarded traffic is never modified.
 - **Upload content inspection** — Multipart file parts are checked against their declared type, filename extension, and leading bytes: a part that claims an image, PDF, office, media, or font type must start with that format's signature, so source code renamed to `.jpg` or `.pdf` is rejected together with executable, script, or markup content behind a safe claim, PHP short tags, and raw write bodies sent to an executable or script path. `strict` mode also covers generic binary claims.
 - **Response inspection** — Response-phase categories match upstream responses on status, headers, and body (up to a size limit) and can block, log, or pass them through. The remainder of oversized responses is streamed uninspected.
@@ -50,14 +50,14 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 - **Country lookup** — Official binaries embed the DB-IP Lite country database and expose ISO country codes to `country` match conditions and the monitoring console. `geoip.policy` can admit or reject at the country gate before inspection; admitted traffic still passes through every rule and detection. An external MMDB or `.mmdb.gz` can replace the embedded copy; invalid data falls back safely unless `geoip.strict` is set.
 
 ### DoS / DDoS & Behavioral Protection
-- **Experimental decoys** — Local configuration lures carry fictional HTTP API credentials whose return can be correlated across source addresses. The shipped and generated configurations enable BLOCK on the owned fake API, without source bans or behavioral scoring. Set the public origin for your site; `allowed_hosts` is optional. Existing configurations without `decoys` keep it disabled. See the [configuration reference](docs/development.md#experimental-decoys).
+- **Experimental decoys** — Local configuration lures carry fictional HTTP API credentials whose return can be correlated across source addresses. Decoys are enabled by default when `host` is set, using the full shipped policy (`MIRAGE` reuse, Phantom Oracles, coupling, steering, ghost 404s, and discovery documents). Set `decoys: { enabled: false }` to turn them off. See the [configuration reference](docs/kunato-yaml-config.md#decoys).
 - **DoS / DDoS detection and mitigation** — Detects abnormal request patterns and automatically throttles or blocks abusive sources.
-- **Behavioral abuse detection** — Per-source windows over upstream responses flag iterative `404` probing, authentication-failure bursts, and `200`-only crawling, a global window records distributed authentication failures, and a continuity score follows an attacker's progress across requests — including the ones Kunato blocked — before it acts on a return visit with a second evidence kind. An opt-in session signal hashes configured cookies, records a country baseline from `Set-Cookie` or repeated same-country requests, and adds a low-weight evidence to the IP that presents a moved session, never to the original session. The shipped configuration blocks every signal, including at release; the engine default remains observation only and each signal's `action` is configurable.
+- **Behavioral abuse detection** — Per-source windows over upstream responses flag iterative `404` probing, authentication-failure bursts, and `200`-only crawling, a global window records distributed authentication failures, and a continuity score follows an attacker's progress across requests — including the ones Kunato blocked — before it acts on a return visit with a second evidence kind. An opt-in session signal hashes configured cookies, records a country baseline from `Set-Cookie` or repeated same-country requests, and adds a low-weight evidence to the IP that presents a moved session, never to the original session. Enumeration, authentication-failure, global-authentication, and sequence defaults block; scraping is enabled with logging so crawlers are not banned, and each signal's `action` is configurable.
 
 ### Operations & Reliability
 - **YAML rules with hot reload** — Rules are written in YAML. Changes to the rule file are detected at runtime and reloaded on the fly without restarting the process or dropping connections.
 - **High fault tolerance** — Keeps serving with the last known good configuration, isolates failures, and avoids disrupting traffic during reloads.
-- **Optional monitoring console** — `kunato console` runs as a separate read-only service with a browser UI, live SSE updates, and 30-day UTC history in embedded SQLite. It is disabled by default and cannot change rules, maintenance, or access state. Source details include the recorded BGP operator from an embedded DB-IP ASN Lite database; an optional, off-by-default RDAP lookup adds the authoritative registry range, registrant, and abuse contact. Both are leads, not attribution.
+- **Monitoring console** — `kunato console` runs as a separate read-only service with a browser UI, live SSE updates, and 30-day UTC history in embedded SQLite. It is enabled by default on loopback with EDR and RDAP enrichment and cannot change rules, maintenance, or access state. Source details include the recorded BGP operator from an embedded DB-IP ASN Lite database; RDAP adds the authoritative registry range, registrant, and abuse contact. Both are leads, not attribution.
 - **Guided install** — One `curl | sudo sh` command installs the static binary, the systemd units, the configuration, and the initial rule set on a Linux server.
 - **Simple deployment** — One binary and one YAML configuration file. No database, no external services, no complex setup.
 - **Rust implementation** — Memory safety and predictable performance in a single static binary with no runtime dependencies.
@@ -73,7 +73,7 @@ Client ──────►  ┌───────────────�
 ```
 
 1. A request arrives at Kunato.
-2. If `allowed_hosts` is configured, the Host / `:authority` is checked first; a missing, malformed, or unlisted name is rejected with `400`/`421`.
+2. If `host` or `allowed_hosts` is configured, the Host / `:authority` is checked first; a missing, malformed, or unlisted name is rejected with `400`/`421`.
 3. Categories are evaluated in the order they appear in the configuration, and rules within each category in their order.
 4. The first rule whose conditions all match is handled according to its effective action:
    - `ALLOW` — forwards the request and stops evaluation.
@@ -115,26 +115,25 @@ pass `--allow-unverified` explicitly to accept checksum-only verification over
 HTTPS (not recommended). `kunato upgrade` verifies the installer in-process and
 does not need the CLI.
 
-The `--acme-domain` names are also written to `allowed_hosts`, so requests with
-any other Host header are rejected with `421`. If clients reach Kunato through
-another name or an IP address (for example a health check), add it with
-`--allowed-host` or edit `/etc/kunato/kunato.yaml` (see
+The first `--acme-domain` (or the first concrete `--allowed-host`) becomes the
+single `host`; that name and any extra `--allowed-host` values are allowed, so
+requests with any other Host header are rejected with `421`. If clients reach
+Kunato through another name or an IP address (for example a health check), add
+it with `--allowed-host` or `allowed_hosts` in `/etc/kunato/kunato.yaml` (see
 [Host allowlist](docs/development.md#host-allowlist)).
 
-Local decoys are enabled by default in the generated configuration. The
-installer uses the first `--acme-domain`, or the first concrete
-`--allowed-host`, as the site's public HTTPS origin. `default_site` also
-answers a request that reaches Kunato by IP or through an unknown Host with
-that site's lures. Kunato serves fictional configuration files for sensitive
-path shapes (for example `/.env.production`, `/.git/HEAD`, and
-`/.aws/credentials`), synthesizes `robots.txt`, `sitemap.xml`, and
-`/.well-known/security.txt` only when the upstream has no such document, and
+Local decoys are enabled by default when `host` is set. The generated site uses
+`https://<host>` and `default_site` also answers a request that reaches Kunato
+by IP or through an unknown Host with that site's lures. Kunato serves fictional
+configuration files for sensitive path shapes (for example `/.env.production`,
+`/.git/HEAD`, and `/.aws/credentials`), synthesizes `robots.txt`, `sitemap.xml`,
+and `/.well-known/security.txt` only when the upstream has no such document, and
 replaces a 404 for a sensitive-looking path with a lure. Owned requests never
-reach the upstream and ordinary pages are not modified. If no public origin
-can be inferred, `kunato init` stops instead of writing a placeholder; pass
+reach the upstream and ordinary pages are not modified. If no public origin can
+be inferred, `kunato init` stops instead of writing a placeholder; pass
 `--decoy-origin https://host[:port]`, add `--allowed-host`, or use
-`--no-decoys`. An existing configuration that omits `decoys` stays disabled
-(see [Experimental decoys](docs/development.md#experimental-decoys)).
+`--no-decoys`. Without `host`, an omitted `decoys` block stays disabled (see
+[Experimental decoys](docs/kunato-yaml-config.md#decoys)).
 
 The service starts automatically; the first start orders the certificate in
 the background, so allow a few seconds before TLS works. `kunato init` writes
@@ -228,45 +227,35 @@ configuration, path matching, and recovery notes.
 
 ### 3. Configure and Customize Rules
 
-Edit `/etc/kunato/kunato.yaml` to adjust proxy settings or add your own rules;
-changes are detected and hot-reloaded without a restart:
+Edit `/etc/kunato/kunato.yaml`; changes are detected and hot-reloaded without a
+restart. The minimum single-site configuration is one line:
 
 ```yaml
-listen: 0.0.0.0:443
-upstream: http://127.0.0.1:8080
-
-allowed_hosts:
-  - example.com
-
-tls:
-  acme:
-    enabled: true
-    domains:
-      - example.com
-    contact: admin@example.com
-
-# Local rules evaluated after overrides_file and before the managed rules_file:
-categories:
-  - name: local-allowlist
-    action: ALLOW
-    rules:
-      - name: office-network
-        match: { source_ip: 203.0.113.10/32 }
-
-  - name: local-policy
-    action: BLOCK
-    rules:
-      - name: block-legacy-admin
-        match: { path: '^/old-admin(/|$)' }
-      - name: log-suspicious-param
-        action: LOG
-        match: { regex: '(?i)(?:^|&)debug=1(?:&|$)', in: [query] }
-
-# Managed rule set refreshed daily by rules_update:
-rules_file: /var/lib/kunato/rules.yaml
+host: example.com
 ```
 
-Rules are evaluated in order: **`overrides_file`** (if configured) → **inline `categories`** → **`rules_file`** (the managed set). See the [development guide](docs/development.md) for the full configuration schema and rule syntax.
+Everything else has production defaults: `listen: 0.0.0.0:443`, upstream
+`http://127.0.0.1:8080`, ACME for `host`, the default decoy site, behavioral
+protection, a loopback monitoring console, and the managed rule updater.
+
+Add a field only to override a default, for example:
+
+```yaml
+host: example.com
+
+# Optional: extra names/IPs, ACME contact, or a non-default listener.
+# allowed_hosts: [www.example.com]
+# tls:
+#   acme:
+#     contact: admin@example.com
+# listen: "[::]:443"
+```
+
+See the [YAML configuration reference](docs/kunato-yaml-config.md) for every
+setting, its default, and a complete example. Rules are evaluated in order:
+**`overrides_file`** (if configured) → **inline `categories`** → **`rules_file`**
+(the managed set); see the [development guide](docs/development.md) for rule
+syntax.
 
 ### 4. Upgrade or Uninstall
 
@@ -283,10 +272,11 @@ A pinned release older than the running binary is refused unless
 `--allow-downgrade` is also given, so a replayed release asset cannot silently
 roll the server back.
 
-Existing configurations are kept as-is, including an absent `allowed_hosts`;
-add the field to the existing file to enable host checking. Rerunning the
-installer also upgrades the binary and unit, keeps the configuration, and
-restarts the service; `--uninstall` removes them. See
+Existing configurations are kept as-is. Add `host` (or an explicit
+`allowed_hosts` list) to enable host checking, or leave both out to keep the
+check disabled. Rerunning the installer also upgrades the binary and unit,
+keeps the configuration, and restarts the service; `--uninstall` removes them.
+See
 [Managed Rules and Automatic Updates](#managed-rules-and-automatic-updates) for
 what is refreshed after installation, and
 [Deployment](docs/development.md#deployment) for installer details and building
@@ -332,7 +322,7 @@ and the remaining trust limits.
 | `kunato metrics` | Display Prometheus metrics from the loopback admin listener (`127.0.0.1:9090`). |
 | `kunato maintenance on\|off` | Serve the maintenance page without forwarding, or restore normal proxying. |
 | `kunato admin-access status\|open\|close` | List or toggle time-limited access to declared administrative functions. |
-| `kunato console --config <PATH>` | Run the optional read-only monitoring console (disabled unless `console.enabled: true`). |
+| `kunato console --config <PATH>` | Run the read-only monitoring console (enabled by default on loopback; set `console.enabled: false` to disable). |
 | `kunato update-rules` | Check for, verify, validate, and apply the latest managed rule set once. |
 | `kunato upgrade` | Upgrade the installed binary and systemd unit while preserving configuration. |
 | `kunato banner` | Print the colored logo banner to the terminal. |
@@ -355,7 +345,9 @@ current rules active; failures are logged and counted in the
 `kunato_rules_update_*` metrics, and a rule set that needs a newer build is
 counted separately in `kunato_rules_update_incompatible_total` (see
 [Rule set format compatibility](docs/development.md#rule-set-format-compatibility)).
-The full field reference lives in
+The updater fields and defaults are listed in the
+[YAML configuration reference](docs/kunato-yaml-config.md#rule-updates), and the
+mechanism is described in
 [Rule sources and updates](docs/development.md#rule-sources-and-updates).
 
 Updates run automatically, so a manual check is normally unnecessary. To apply
@@ -402,28 +394,19 @@ managed rules file — and nothing else.
             └── rules.yaml.update-state        # updater bookkeeping (auto-updated)
 ```
 
-The monitoring console is optional and disabled on fresh installs and upgrades
-alike. Enabling it takes both steps:
+The monitoring console configuration is enabled by default on loopback. Enable
+and start the packaged unit:
 
-1. Uncomment the `console` block in `/etc/kunato/kunato.yaml`, or add:
+```sh
+sudo systemctl enable --now kunato-console
+```
 
-   ```yaml
-   console:
-     enabled: true
-   ```
-
-2. Enable and start the unit:
-
-   ```sh
-   sudo systemctl enable --now kunato-console
-   ```
-
-Then open `http://127.0.0.1:9091/` (or the configured `console.listen`). Both
-steps are required: without the configuration setting the process exits
-immediately, and without the unit enablement nothing starts it at boot. After
-later `console` changes, apply them with `sudo systemctl restart kunato-console`
-rather than another `enable`. See the [monitoring console](docs/monitoring-console.md)
-and the [configuration reference](docs/development.md#monitoring-console) for
+Then open `http://127.0.0.1:9091/` (or the configured `console.listen`). The
+unit is still installed disabled, so this step is required; `console: { enabled:
+false }` disables the process if the unit is enabled. After later `console`
+changes, apply them with `sudo systemctl restart kunato-console` rather than
+another `enable`. See the [monitoring console](docs/monitoring-console.md)
+and the [configuration reference](docs/kunato-yaml-config.md#console) for
 remote access, authentication, and TLS.
 
 Auto-updated: `/var/lib/kunato/rules.yaml` and its `rules.yaml.update-state`
@@ -488,16 +471,18 @@ scripts/security-lab.sh run --sandbox-suite load
 
 ## Documentation & Development
 
-Running from source, the black-box test suite, deployment and building from
-source, the full configuration reference, DoS / DDoS protection, and
-contributing notes live in the
+Every YAML setting, its default, and complete examples live in the
+[YAML configuration reference](docs/kunato-yaml-config.md). Running from source,
+the black-box test suite, deployment and building from source, DoS / DDoS
+protection, and contributing notes live in the
 [development guide](docs/development.md).
 
 | Document | Contents |
 | --- | --- |
-| [Development Guide](docs/development.md) | Full YAML configuration reference, deployment options, DoS / DDoS protection, black-box testing, and building from source. |
+| [YAML Configuration Reference](docs/kunato-yaml-config.md) | Minimum configuration, a complete example, and every setting with its meaning and default. |
+| [Development Guide](docs/development.md) | Deployment options, DoS / DDoS protection, black-box testing, and building from source. |
 | [Design & Architecture](docs/DESIGN.md) | Concurrency model, request/response lifecycle, body/form/upload inspection policies, and design invariants. |
-| [Monitoring Console](docs/monitoring-console.md) | Optional read-only console: enabling it, access control, storage and retention, and implementation status. |
+| [Monitoring Console](docs/monitoring-console.md) | Read-only console: access control, storage and retention, and implementation status. |
 | [Attack Coverage](docs/attack-coverage.md) | Living tracker of covered, partial, and gap attack classes across the bundled rules and engine mechanisms. |
 | [Rule Updates & Compatibility](docs/rule-updates.md) | How daily rule updates and binary/schema version compatibility work. |
 | [Signing Key Backup](docs/signing-key-backup.md) | Encrypted backup, storage, restore test, and rotation rules for the signing keys. |
@@ -513,9 +498,9 @@ and is attributed as "IP data by [DB-IP](https://db-ip.com/)". The embedded
 databases are separate works from Kunato's source code.
 
 The console also embeds the IANA RDAP bootstrap registries to select the
-authoritative registry for an optional, off-by-default RDAP lookup. Registry
-responses remain subject to IANA and registry terms and are cached in memory
-only.
+authoritative registry for the default-enabled RDAP lookup
+(`console.ip_info.rdap.enabled: false` disables it). Registry responses remain
+subject to IANA and registry terms and are cached in memory only.
 
 The monitoring console's world map uses Natural Earth 1:50m country geometry.
 Natural Earth is in the public domain and is attributed as "Map geometry:

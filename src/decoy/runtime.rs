@@ -299,7 +299,13 @@ mod tests {
 
     #[test]
     fn runtime_keeps_key_and_spent_global_capacity_on_policy_changes() {
-        let runtime = Runtime::new(Issuance::default(), Verification::default());
+        let runtime = Runtime::new(
+            Issuance {
+                burst: 10,
+                ..Issuance::default()
+            },
+            Verification::default(),
+        );
         runtime.ensure_key().unwrap();
         let key = runtime.key().unwrap() as *const Key;
         for _ in 0..10 {

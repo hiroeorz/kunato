@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn edr_disabled_response_includes_the_schedule_without_a_view() {
         let config = crate::config::parse(
-            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nconsole: { enabled: true, listen: 127.0.0.1:0, source: 127.0.0.1:9090 }\n",
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nconsole: { enabled: true, listen: 127.0.0.1:0, source: 127.0.0.1:9090, edr: { enabled: false } }\n",
         )
         .expect("config");
         let bytes = edr(&config.console, None, 1234).expect("encode");

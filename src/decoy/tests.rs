@@ -23,15 +23,15 @@ fn parts(path: &str) -> http::request::Parts {
 #[test]
 fn config_defaults_presets_overrides_and_diagnostics_are_bounded() {
     let config = compiled();
-    assert_eq!(config.decoys.token_ttl.as_secs(), 1800);
-    assert_eq!(config.decoys.on_reuse, ReuseAction::Log);
-    assert_eq!(config.decoys.camouflage.mode, CamouflageMode::Strict);
+    assert_eq!(config.decoys.token_ttl.as_secs(), 7200);
+    assert_eq!(config.decoys.on_reuse, ReuseAction::Mirage);
+    assert_eq!(config.decoys.camouflage.mode, CamouflageMode::Origin);
     assert_eq!(
         config.decoys.camouflage.not_found.content_type,
-        "text/plain; charset=utf-8"
+        "text/html; charset=utf-8"
     );
     assert!(config.decoys.observation.body);
-    assert_eq!(config.decoy_routes().len(), 2);
+    assert_eq!(config.decoy_routes().len(), 18);
     let text = format!(
         "{BASE}{DECOYS}      paths:\n        - {{path: /.env, template: spring-env}}\n        - {{path: /.env.local, template: dotenv}}\n"
     );
@@ -55,7 +55,7 @@ fn config_rejects_unsupported_ambiguous_and_unbounded_inputs() {
         text.replace("enabled: true","enabled: true\n  token_ttl: 25h"),
         text.replace("enabled: true","enabled: true\n  token_ttl: 1500ms"),
         text.replace("enabled: true","enabled: true\n  issuance: {burst: 0}"),
-        text.replace("enabled: true","enabled: true\n  issuance: {per_source_per_minute: 61}"),
+        text.replace("enabled: true","enabled: true\n  issuance: {per_source_per_minute: 121}"),
         text.replace("enabled: true","enabled: true\n  verification: {burst: 4097}"),
         text.replace("origin: https://example.test","origin: http://example.test"),
         text.replace("origin: https://example.test","origin: https://example.test/#fragment"),
@@ -521,9 +521,18 @@ fn metrics_expose_scatter_mirage_and_last_used_gauges() {
 #[test]
 fn phantom_configuration_validates_oracles_summary_and_block_warning() {
     let omitted = compiled();
-    assert!(!omitted.decoys.phantom.enabled);
+    assert!(omitted.decoys.phantom.enabled);
     assert!(
         omitted
+            .decoy_summary()
+            .is_some_and(|summary| summary.contains("phantom=jwt,sqli,ssti,idor"))
+    );
+
+    let disabled =
+        crate::config::parse(&format!("{BASE}{DECOYS}  phantom: {{ enabled: false }}\n")).unwrap();
+    assert!(!disabled.decoys.phantom.enabled);
+    assert!(
+        disabled
             .decoy_summary()
             .is_some_and(|summary| summary.contains("phantom=off"))
     );
@@ -703,10 +712,15 @@ fn disabled_preset_paths_are_not_reowned_by_a_family() {
 }
 
 #[test]
-fn trail_configuration_is_default_off_bounded_and_collision_checked() {
+fn trail_configuration_is_default_on_bounded_and_collision_checked() {
     let config = compiled();
-    assert!(!config.decoys.trail.enabled);
-    assert!(config.decoys.sites[0].trail.is_empty());
+    assert!(config.decoys.trail.enabled);
+    assert_eq!(config.decoys.sites[0].trail, "/_decoy/restore");
+
+    let disabled =
+        crate::config::parse(&format!("{BASE}{DECOYS}  trail: {{enabled: false}}\n")).unwrap();
+    assert!(!disabled.decoys.trail.enabled);
+    assert!(disabled.decoys.sites[0].trail.is_empty());
 
     let enabled = crate::config::parse(&format!(
         "{BASE}{DECOYS}  trail:\n    enabled: true\n    landing: 12\n"
@@ -732,16 +746,21 @@ fn trail_configuration_is_default_off_bounded_and_collision_checked() {
 }
 
 #[test]
-fn coupling_configuration_defaults_off_validates_bounds_and_emits_warnings() {
+fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
     let default_cfg = compiled();
-    assert!(!default_cfg.decoys.coupling.enabled);
-    assert_eq!(default_cfg.decoys.coupling.summary(), "off");
+    assert!(default_cfg.decoys.coupling.enabled);
     assert!(
         default_cfg
             .decoy_summary()
             .unwrap()
-            .contains("coupling=off")
+            .contains("coupling=gravity(2rps/4),sequence(w=4)")
     );
+
+    let disabled =
+        crate::config::parse(&format!("{BASE}{DECOYS}  coupling: {{enabled: false}}\n")).unwrap();
+    assert!(!disabled.decoys.coupling.enabled);
+    assert_eq!(disabled.decoys.coupling.summary(), "off");
+    assert!(disabled.decoy_summary().unwrap().contains("coupling=off"));
 
     let enabled = crate::config::parse(&format!(
         "{BASE}{DECOYS}  coupling:\n    enabled: true\n    engagement_ttl: 10m\n    gravity: {{enabled: true, requests_per_second: 1.5, burst: 3, exempt_static: true}}\n    sequence: {{enabled: true, weight: 5}}\n    lock_admin_access: {{enabled: true, scope: global, ttl: 20m}}\n"
@@ -836,16 +855,21 @@ fn coupling_configuration_defaults_off_validates_bounds_and_emits_warnings() {
 }
 
 #[test]
-fn steering_configuration_defaults_off_validates_bounds_and_emits_warnings() {
+fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
     let default_cfg = compiled();
-    assert!(!default_cfg.decoys.steering.enabled);
-    assert_eq!(default_cfg.decoys.steering.summary(), "off");
+    assert!(default_cfg.decoys.steering.enabled);
     assert!(
         default_cfg
             .decoy_summary()
             .unwrap()
-            .contains("steering=off")
+            .contains("steering=auto(b=3,deflect,cot,milestones,deter)")
     );
+
+    let disabled =
+        crate::config::parse(&format!("{BASE}{DECOYS}  steering: {{enabled: false}}\n")).unwrap();
+    assert!(!disabled.decoys.steering.enabled);
+    assert_eq!(disabled.decoys.steering.summary(), "off");
+    assert!(disabled.decoy_summary().unwrap().contains("steering=off"));
 
     let enabled = crate::config::parse(&format!(
         "{BASE}{DECOYS}  trail: {{enabled: true, landing: 20}}\n  steering:\n    enabled: true\n    world: ci-release\n    branching: 4\n    surface_deflection: true\n    high_cot_artifacts: true\n    milestones: true\n    deterrence: true\n"
@@ -867,8 +891,10 @@ fn steering_configuration_defaults_off_validates_bounds_and_emits_warnings() {
     );
 
     // Non-fatal warning when trail-dependent steering features are enabled while trail is off.
-    let trail_off =
-        crate::config::parse(&format!("{BASE}{DECOYS}  steering: {{enabled: true}}\n")).unwrap();
+    let trail_off = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  trail: {{enabled: false}}\n  steering: {{enabled: true}}\n"
+    ))
+    .unwrap();
     assert!(
         trail_off
             .decoy_warnings()

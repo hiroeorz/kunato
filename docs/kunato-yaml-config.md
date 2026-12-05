@@ -1,0 +1,749 @@
+# Kunato YAML configuration reference
+
+Kunato uses one YAML file. Defaults are applied before validation, so a normal
+single-site deployment only needs the public host name. The full example below
+is a working configuration; every field is listed in the tables that follow.
+
+## Minimum configuration
+
+```yaml
+host: example.com
+```
+
+This starts a blocking WAF on `0.0.0.0:443`, forwards to
+`http://127.0.0.1:8080`, obtains certificates through ACME for `example.com`,
+enables the default decoy policy and generated `https://example.com` site,
+enables behavioral protection, runs the console on `127.0.0.1:9091`, and keeps
+`/var/lib/kunato/rules.yaml` current.
+
+Add a field only to override a default. Common overrides:
+
+```yaml
+host: example.com
+
+# Use the current dual-stack listener instead of 0.0.0.0:443.
+listen: "[::]:443"
+
+# Receive ACME expiry notices; domains default to [host].
+tls:
+  acme:
+    contact: admin@example.com
+
+# Additional names or IPs. host is always allowed.
+allowed_hosts:
+  - www.example.com
+  - 172.238.31.29
+
+# Optional upstream override.
+upstream: http://127.0.0.1:3000
+```
+
+When `host` is absent, defaults that need a public origin stay off: ACME, the
+generated decoy site, the default `allowed_hosts`, the default managed rule file,
+and the rule updater. Fully explicit and test configurations can omit `host`.
+
+## Complete example
+
+Create the referenced `overrides_file` before enabling it. The default
+`/var/lib/kunato/rules.yaml` may be created later by the updater; a missing
+default rules file is treated as empty at startup. This example validates with
+`kunato --config FILE --validate`.
+
+```yaml
+host: example.com
+listen: 0.0.0.0:443
+upstream: http://127.0.0.1:8080
+mode: blocking
+
+allowed_hosts:
+  - www.example.com
+  - 127.0.0.1
+
+client_ip:
+  trusted_proxies: [10.0.0.10/32]
+  header: x-forwarded-for
+
+geoip:
+  database: /var/lib/kunato/dbip-country-lite.mmdb
+  strict: false
+  policy:
+    only: [JP]
+    unknown: block
+    action: log
+    exempt: [127.0.0.1/32, '::1/128']
+    # block: [KP]   # use exactly one of only/block
+
+content_routes:
+  - path: ^/admin/posts(?:/|$)
+    methods: [POST, PUT, PATCH]
+
+categories:
+  - name: local-policy
+    description: Local request rules
+    enabled: true
+    phase: request
+    action: BLOCK
+    response: { status: 403, body: "blocked\n" }
+    rules:
+      - name: block-legacy-admin
+        description: Block the old administrative UI
+        enabled: true
+        action: BLOCK
+        response: { status: 404 }
+        limit: { requests: 30, window: 1m }
+        match:
+          path: ['^/old-admin(/|$)']
+          method: [GET, POST]
+  - name: response-policy
+    description: Response-side logging
+    enabled: true
+    phase: response
+    action: LOG
+    rules:
+      - name: log-server-errors
+        match: { status: [500, 502, 503, 504] }
+
+rules_file: /var/lib/kunato/rules.yaml
+# overrides_file: /etc/kunato/overrides.yaml   # create it before enabling
+
+rules_update:
+  enabled: true
+  url: https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml
+  checksum_url: https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml.sha256
+  allow_unsigned: false
+  interval: 24h
+  jitter_percent: 10
+  max_bytes: 1048576
+
+timeouts:
+  header_read: 10s
+  body_read: 30s
+  upstream_connect: 5s
+  upstream_response: 30s
+  response_body: 5m
+  shutdown_grace: 10s
+  connection_idle: 60s
+  websocket_idle: 10m
+
+limits:
+  max_path_bytes: 8192
+  max_header_bytes: 32768
+  max_headers: 100
+  max_body_bytes: 8388608
+  websocket_message_bytes: 1048576
+  max_response_body_bytes: 1048576
+  body_inspection: strict
+  upload_inspection: strict
+  upload_expansion:
+    enabled: true
+    max_bytes: 67108864
+    max_total_bytes: 67108864
+    max_entries: 4096
+  max_concurrent_streams: 100
+  graphql:
+    enabled: true
+    paths: [/graphql]
+    max_depth: 20
+    max_fields: 1000
+    block_introspection: false
+  jwt:
+    enabled: true
+    allowed_algorithms: [RS256, ES256]
+    require_exp: true
+    allowed_issuers: [https://issuer.example.com]
+    allowed_audiences: [kunato]
+    leeway: 60s
+  hardening:
+    ssrf:
+      enabled: true
+      internal_hosts: [localhost, 127.0.0.1]
+      internal_suffixes: [.internal, .local]
+    duplicate_parameters:
+      enabled: true
+      json_keys: true
+      allow_parameters: [tag]
+    cache_deception:
+      enabled: true
+      static_suffixes: [.css, .js, .png]
+      auth_cookies: [session, auth]
+    redirects:
+      enabled: true
+      allowed_hosts: [example.com]
+      parameters: [next, return_to]
+  form:
+    enabled: true
+    max_parts: 64
+    max_headers_per_part: 16
+    max_part_header_bytes: 8192
+    max_field_name_bytes: 1024
+    max_nesting_depth: 16
+    max_fields: 1000
+    max_empty_files: 16
+    max_complexity: 4096
+  saml:
+    mode: strict
+    max_decoded_bytes: 1048576
+    multi_assertion: log
+    unsigned: log
+
+protection:
+  enabled: true
+  allowlist: [127.0.0.1/32]
+  max_connections_per_ip: 32
+  max_connections: 1024
+  requests_per_second: 20
+  burst: 60
+  global_requests_per_second: 2000
+  max_tracked_ips: 100000
+  aggregate_ipv6_prefix: 64
+  ban:
+    violations: 5
+    window: 10s
+    duration: 60s
+    max_duration: 1h
+  behavior:
+    enabled: true
+    window: 60s
+    min_requests: 30
+    enumeration:
+      enabled: true
+      action: BLOCK
+      not_found_ratio: 0.5
+      distinct_paths: 40
+    auth:
+      enabled: true
+      action: BLOCK
+      min_failures: 20
+      paths: ['(?i)^/admin/login$']
+      success:
+        - path: '(?i)^/admin/login$'
+          methods: [POST]
+          statuses: [302]
+    global_auth:
+      enabled: true
+      window: 60s
+      min_failures: 100
+      action: BLOCK
+      ban: 60s
+    scraping:
+      enabled: true
+      action: LOG
+      min_requests: 40
+      distinct_paths: 40
+    session:
+      enabled: false
+      cookies: [session, _session_id, JSESSIONID, PHPSESSID, connect.sid]
+      baseline_min_observations: 2
+      baseline_ttl: 720h
+      max_tracked: 10000
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 10m
+      long_window: 24h
+      half_life: 6h
+      threshold: 12
+      min_windows: 2
+      min_dimensions: 2
+      ban: 5m
+
+admin:
+  enabled: true
+  listen: 127.0.0.1:9090
+
+console:
+  enabled: true
+  listen: 127.0.0.1:9091
+  source: 127.0.0.1:9090
+  instance: local-waf
+  storage_dir: /var/lib/kunato/console
+  max_bytes: 1073741824
+  event_retention: 168h
+  allowed_clients: []
+  allowed_hosts: []
+  auth:
+    enabled: false
+    token_file: /var/lib/kunato/console/console-token
+  # tls:
+  #   cert_file: /var/lib/kunato/acme/cert.pem
+  #   key_file: /var/lib/kunato/acme/key.pem   # omit for a combined bundle
+  edr:
+    enabled: true
+    window: 1h
+    baseline: 168h
+  ip_info:
+    asn_database: /var/lib/kunato/dbip-asn-lite.mmdb.gz
+    rdap:
+      enabled: true
+      timeout: 4s
+      cache_ttl: 24h
+      cache_entries: 256
+
+admin_access:
+  enabled: true
+  default: open
+  presets: true
+  default_ttl: 10m
+  max_ttl: 1h
+  max_overrides: 64
+  functions:
+    - name: custom-admin
+      paths: ['^/admin(/|$)']
+      exclude: ['^/admin/health$']
+
+tls:
+  # Static certificates are an alternative to ACME:
+  # cert_file: /etc/kunato/tls/cert.pem
+  # key_file: /etc/kunato/tls/key.pem
+  acme:
+    enabled: true
+    domains: [example.com, www.example.com]
+    contact: admin@example.com
+    staging: false
+    directory: https://acme-v02.api.letsencrypt.org/directory
+    cache_dir: /var/lib/kunato/acme
+    allowed_origins: [https://example.com]
+    profile: shortlived
+    key_type: p384
+
+http3:
+  enabled: true
+  listen: 0.0.0.0:443
+
+response_headers:
+  remove: [server, x-powered-by]
+  set:
+    server: kunato
+    x-content-type-options: nosniff
+
+php:
+  enabled: true
+  hosts: [example.com]
+  paths: [/app]
+  block_multipart: false
+  block_upload_progress: true
+  upload_progress_names: [PHP_SESSION_UPLOAD_PROGRESS]
+  session_cookies: [PHPSESSID]
+  max_session_id_bytes: 256
+  session_id_pattern: '^[A-Za-z0-9,-]+$'
+
+decoys:
+  enabled: true
+  token_ttl: 2h
+  on_reuse: MIRAGE
+  on_occurrence: LOG
+  camouflage:
+    mode: origin
+    not_found:
+      style: html
+      # content_type: text/html; charset=utf-8   # only with style: custom
+      # body: "<h1>Not Found</h1>"               # only with style: custom
+  default_site: default
+  families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
+  ghost: { upstream_404: true, rule_404: true }
+  discovery: { robots: true, sitemap: true, security_txt: true }
+  ladder: true
+  trail: { enabled: true, landing: 40 }
+  phantom:
+    enabled: true
+    jwt: true
+    sqli: true
+    ssti: true
+    idor: true
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: { enabled: true, requests_per_second: 2, burst: 4, exempt_static: true }
+    sequence: { enabled: true, weight: 4 }
+    lock_admin_access: { enabled: false, scope: source, ttl: 30m }
+  steering:
+    enabled: true
+    world: auto
+    branching: 3
+    surface_deflection: true
+    high_cot_artifacts: true
+    milestones: true
+    deterrence: true
+  issuance: { per_minute: 120, burst: 24, per_source_per_minute: 20, per_source_burst: 8 }
+  verification: { per_second: 256, burst: 256 }
+  observation: { body: true }
+  sites:
+    - name: default
+      origin: https://example.com
+      sink: /_decoy/api/v1/storage/list
+      token_prefix: sk_live_
+      presets: [dotenv, git-config, wordpress-backup]
+      disabled_paths: []
+      aliases: [www.example.com]
+      paths:
+        - { path: /internal/notes.txt, template: notes }
+```
+
+## Top-level settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `host` | none | Primary public host name. It seeds `allowed_hosts`, ACME domains, the generated decoy site, the remote console host list, the default `rules_file`, and the rule updater. |
+| `listen` | `0.0.0.0:443` | TCP address and port for the main listener. IPv6 literals must be quoted. |
+| `upstream` | `http://127.0.0.1:8080` | Base URL of the upstream HTTP server. |
+| `mode` | `blocking` | `blocking` enforces `BLOCK` actions and behavioral bans; `detection` records them and forwards traffic. Availability controls stay enforced in both modes. |
+| `allowed_hosts` | `host` only | Additional Host names and IP literals. The primary `host` is always accepted. An explicit empty list or null is invalid. |
+| `client_ip` | absent | Trusted-proxy client identity resolution. See the client-IP table below. |
+| `geoip` | embedded DB-IP Lite | Country database and admission policy. See the GeoIP table below. |
+| `content_routes` | `[]` | Routes whose request body is authored content, not parameters. Body-targeting rules are skipped; every other check remains. |
+| `categories` | `[]` | Inline rule categories. External sources are evaluated around this list; see rule precedence. |
+| `rules_file` | `/var/lib/kunato/rules.yaml` when `host` is set; otherwise none | Managed categories-only rule file. A missing default file starts empty until the updater creates it. |
+| `overrides_file` | none | Categories-only local exceptions and `disabled_rules`, evaluated before every other source. The file must exist when configured. |
+| `rules_update` | enabled with project URLs when `host` is set; disabled when omitted without `host` | Daily managed-rule refresh. See the rule update table below. |
+| `timeouts` | see below | Listener, upstream, and tunnel timeouts. |
+| `limits` | see below | Protocol, body, form, upload, GraphQL, JWT, hardening, and SAML limits. |
+| `protection` | enabled | Rate limits, connection caps, bans, and behavioral detection. |
+| `admin` | enabled, `127.0.0.1:9090` | Loopback listener for metrics, maintenance, and admin-access commands. |
+| `console` | enabled, `127.0.0.1:9091` | Read-only monitoring console process. |
+| `admin_access` | disabled | Named administrative functions and time-limited open/close overrides. |
+| `tls` | ACME for `host` | Listener TLS. Omitted with `host` means ACME; static certificates are an alternative. |
+| `http3` | disabled | HTTP/3 over QUIC. Requires TLS. |
+| `response_headers` | empty | Remove or replace response headers on upstream and WAF responses. |
+| `php` | disabled | Opt-in PHP lifecycle and session-cookie checks. |
+| `decoys` | enabled when `host` is set | Local deception, generated site, Phantom Oracles, coupling, and steering. |
+
+## Timeouts
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `timeouts.header_read` | `10s` | Time allowed to read a request head. |
+| `timeouts.body_read` | `30s` | Time allowed to read a request body. |
+| `timeouts.upstream_connect` | `5s` | TCP/TLS connection timeout to the upstream. |
+| `timeouts.upstream_response` | `30s` | Time allowed for the upstream response head. |
+| `timeouts.response_body` | `5m` | Total time allowed for the response body. |
+| `timeouts.shutdown_grace` | `10s` | Grace period for in-flight work during shutdown. |
+| `timeouts.connection_idle` | `60s` | Idle keep-alive connection lifetime. |
+| `timeouts.websocket_idle` | `10m` | Idle WebSocket tunnel lifetime. |
+
+## Limits
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `limits.max_path_bytes` | `8192` | Maximum request target/path length. |
+| `limits.max_header_bytes` | `32768` | Maximum combined request header bytes. |
+| `limits.max_headers` | `100` | Maximum request header fields. |
+| `limits.max_body_bytes` | `8388608` (8 MiB) | Request body inspection limit. |
+| `limits.websocket_message_bytes` | `1048576` (1 MiB) | Maximum inspected WebSocket message. |
+| `limits.max_response_body_bytes` | `1048576` (1 MiB) | Response body prefix available to response rules. |
+| `limits.body_inspection` | `strict` | `strict` rejects over-limit bodies that must be inspected; `stream` inspects the prefix and forwards the rest. |
+| `limits.upload_inspection` | `strict` | `off`, `mismatch`, or `strict` multipart/script upload content checks. |
+| `limits.upload_expansion.enabled` | `true` | Decompress gzip/ZIP uploads for inspection. |
+| `limits.upload_expansion.max_bytes` | `67108864` (64 MiB) | Expanded bytes allowed per archive. |
+| `limits.upload_expansion.max_total_bytes` | `67108864` (64 MiB) | Expanded bytes allowed across one request. |
+| `limits.upload_expansion.max_entries` | `4096` | ZIP entries inspected per archive. |
+| `limits.max_concurrent_streams` | `100` | Maximum concurrent HTTP/2 / HTTP/3 streams per connection. |
+| `limits.graphql.enabled` | `true` | Enable GraphQL document analysis. |
+| `limits.graphql.paths` | `[]` | Extra exact GraphQL endpoint paths; `/graphql`, `/api/graphql`, and `/gql` are recognized automatically. |
+| `limits.graphql.max_depth` | `20` | Maximum selection depth. |
+| `limits.graphql.max_fields` | `1000` | Maximum expanded field selections. |
+| `limits.graphql.block_introspection` | `false` | Reject `__schema` and `__type` queries. |
+| `limits.jwt.enabled` | `false` | Enable JWT algorithm/claim policy. |
+| `limits.jwt.allowed_algorithms` | `[]` | Accepted JWT `alg` values; required when enabled. |
+| `limits.jwt.require_exp` | `false` | Require an `exp` claim. |
+| `limits.jwt.allowed_issuers` | `[]` | Accepted `iss` values. |
+| `limits.jwt.allowed_audiences` | `[]` | Accepted `aud` values. |
+| `limits.jwt.leeway` | `60s` | Clock skew allowance for time claims. |
+| `limits.hardening.ssrf.enabled` | `false` | Reject SSRF-shaped internal destinations. |
+| `limits.hardening.ssrf.internal_hosts` | `[]` | Exact internal host names to protect. |
+| `limits.hardening.ssrf.internal_suffixes` | `[]` | Internal suffixes; a leading dot is optional. |
+| `limits.hardening.duplicate_parameters.enabled` | `false` | Reject duplicate query/form parameters. |
+| `limits.hardening.duplicate_parameters.json_keys` | `true` | Also inspect duplicate JSON keys. |
+| `limits.hardening.duplicate_parameters.allow_parameters` | `[]` | Parameter names allowed to repeat. |
+| `limits.hardening.cache_deception.enabled` | `false` | Reject cache-deception path/cookie shapes. |
+| `limits.hardening.cache_deception.static_suffixes` | `[]` | Static suffixes; empty uses the built-in list. |
+| `limits.hardening.cache_deception.auth_cookies` | `[]` | Authentication cookies; empty uses the built-in list. |
+| `limits.hardening.redirects.enabled` | `false` | Validate redirect targets. |
+| `limits.hardening.redirects.allowed_hosts` | `[]` | Hosts accepted as redirect targets. |
+| `limits.hardening.redirects.parameters` | `[]` | Redirect parameter names; empty uses the built-in list. |
+| `limits.form.enabled` | `true` | Validate decoded multipart and URL-encoded forms. |
+| `limits.form.max_parts` | `64` | Maximum multipart parts. |
+| `limits.form.max_headers_per_part` | `16` | Maximum headers per part. |
+| `limits.form.max_part_header_bytes` | `8192` | Maximum header bytes per part. |
+| `limits.form.max_field_name_bytes` | `1024` | Maximum field-name bytes. |
+| `limits.form.max_nesting_depth` | `16` | Maximum decoded nesting depth. |
+| `limits.form.max_fields` | `1000` | Maximum decoded fields. |
+| `limits.form.max_empty_files` | `16` | Maximum empty file parts. |
+| `limits.form.max_complexity` | `4096` | Maximum aggregate form complexity. |
+| `limits.saml.mode` | `strict` | `off`, `log`, or `strict` SAML structural inspection. |
+| `limits.saml.max_decoded_bytes` | `1048576` (1 MiB) | Request-wide decoded SAML budget. |
+| `limits.saml.multi_assertion` | `log` | `log` or `block` for multiple assertions with different subjects. |
+| `limits.saml.unsigned` | `log` | `log` or `block` for an unsigned SAML response. |
+
+## Protection
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `protection.enabled` | `true` | Enable rate limits, connection caps, bans, and behavioral detection. |
+| `protection.allowlist` | `[]` | Source CIDRs exempt from protection. This is not a rule `ALLOW`. |
+| `protection.max_connections_per_ip` | `32` | Concurrent connections per source. |
+| `protection.max_connections` | `1024` | Concurrent connections overall. |
+| `protection.requests_per_second` | `20` | Per-source token refill rate. |
+| `protection.burst` | `60` | Per-source token bucket capacity. |
+| `protection.global_requests_per_second` | `2000` | Global request-rate budget. |
+| `protection.max_tracked_ips` | `100000` | Bounded source-state table size. |
+| `protection.aggregate_ipv6_prefix` | `64` | IPv6 prefix used for source aggregation. |
+| `protection.ban.violations` | `5` | Violations before a ban. |
+| `protection.ban.window` | `10s` | Violation counting window. |
+| `protection.ban.duration` | `60s` | Initial ban duration. |
+| `protection.ban.max_duration` | `1h` | Maximum escalated ban duration. |
+| `protection.behavior.enabled` | `true` | Per-source and global behavioral observation. |
+| `protection.behavior.window` | `60s` | Behavior window. |
+| `protection.behavior.min_requests` | `30` | Minimum requests before enumeration scoring. |
+| `protection.behavior.enumeration.enabled` | `true` | Enable 404 enumeration detection. |
+| `protection.behavior.enumeration.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.enumeration.not_found_ratio` | `0.5` | 404 ratio threshold. |
+| `protection.behavior.enumeration.distinct_paths` | `40` | Distinct 404 path threshold. |
+| `protection.behavior.auth.enabled` | `true` | Enable authentication-failure detection. |
+| `protection.behavior.auth.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.auth.min_failures` | `20` | Failure threshold. |
+| `protection.behavior.auth.paths` | built-in patterns | Custom authentication path regexes; omitted uses login/token/session/MFA/SSO patterns. |
+| `protection.behavior.auth.success` | `[]` | Optional success observations: `path`, `methods` (default `[POST]`), and terminal `statuses`. Used by EDR success detectors. |
+| `protection.behavior.global_auth.enabled` | `true` | Distributed authentication-failure tracking. |
+| `protection.behavior.global_auth.window` | `60s` | Global failure window. |
+| `protection.behavior.global_auth.min_failures` | `100` | Distributed failure threshold. |
+| `protection.behavior.global_auth.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.global_auth.ban` | `60s` | Global authentication block duration. |
+| `protection.behavior.scraping.enabled` | `true` | Enable 200-only path-walk detection. |
+| `protection.behavior.scraping.action` | `LOG` | `LOG` by default so legitimate crawlers are not banned. |
+| `protection.behavior.scraping.min_requests` | `40` | Minimum 200 responses. |
+| `protection.behavior.scraping.distinct_paths` | `40` | Distinct 200 paths. |
+| `protection.behavior.session.enabled` | `false` | Opt-in session country tracking. |
+| `protection.behavior.session.cookies` | `[session, _session_id, JSESSIONID, PHPSESSID, connect.sid]` | Cookies hashed for the session baseline. |
+| `protection.behavior.session.baseline_min_observations` | `2` | Request-side baseline observations. |
+| `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
+| `protection.behavior.session.max_tracked` | `10000` | Bounded session table. |
+| `protection.behavior.sequence.enabled` | `true` | Cross-window continuity scoring. |
+| `protection.behavior.sequence.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.sequence.short_window` | `10m` | Short evidence window. |
+| `protection.behavior.sequence.long_window` | `24h` | Long score lifetime. |
+| `protection.behavior.sequence.half_life` | `6h` | Score decay half-life. |
+| `protection.behavior.sequence.threshold` | `12` | Score required for action. |
+| `protection.behavior.sequence.min_windows` | `2` | Minimum active short windows. |
+| `protection.behavior.sequence.min_dimensions` | `2` | Minimum distinct evidence kinds. |
+| `protection.behavior.sequence.ban` | `5m` | Ban duration after a sequence block. |
+
+## Console
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `console.enabled` | `true` | Run the console when `kunato console` starts. Disabling it also disables EDR and RDAP. |
+| `console.listen` | `127.0.0.1:9091` | Console listener. Port `0` is for tests. |
+| `console.source` | `admin.listen` (`127.0.0.1:9090`) | Loopback admin snapshot source; must be loopback with a nonzero port. |
+| `console.instance` | `local-waf` | History scope name; changing it starts a new scope. |
+| `console.storage_dir` | `/var/lib/kunato/console` | Private SQLite directory. |
+| `console.max_bytes` | `1073741824` (1 GiB) | Database plus rollback journal budget. |
+| `console.event_retention` | `168h` (7 days) | Selected event detail retention; statistics use 30 days. |
+| `console.allowed_clients` | `[]` | Client CIDRs; empty allows loopback peers only. Required for a non-loopback listener. |
+| `console.allowed_hosts` | `[]`; `host` is added for a remote listener | Console Host allowlist. |
+| `console.auth.enabled` | `false` on loopback; auto `true` for a remote listener | Operator token authentication. |
+| `console.auth.token_file` | `<storage_dir>/console-token` | Token file; created with mode 0600. |
+| `console.tls` | absent on loopback; derived for a remote listener | Console HTTPS. |
+| `console.tls.cert_file` | required when `console.tls` is present | PEM chain or combined key-and-chain bundle. |
+| `console.tls.key_file` | none | Separate PEM key; omit when the key is in `cert_file`. |
+| `console.edr.enabled` | `true` | Hourly in-memory authentication-abuse analysis. |
+| `console.edr.window` | `1h` | EDR detection window, 1 minute..24 hours. |
+| `console.edr.baseline` | `168h` | Baseline retained before the window, at most 30 days. |
+| `console.ip_info.asn_database` | embedded | External DB-IP ASN Lite MMDB or `.mmdb.gz`; invalid data falls back. |
+| `console.ip_info.rdap.enabled` | `true` | Query the authoritative RIR for a selected source. |
+| `console.ip_info.rdap.timeout` | `4s` | RDAP request timeout, 1..15 seconds. |
+| `console.ip_info.rdap.cache_ttl` | `24h` | Positive record cache lifetime. |
+| `console.ip_info.rdap.cache_entries` | `256` | Bounded in-memory RDAP cache. |
+
+## Admin and admin access
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `admin.enabled` | `true` | Run the loopback admin listener. |
+| `admin.listen` | `127.0.0.1:9090` | Admin listener address; must be loopback. |
+| `admin_access.enabled` | `false` | Enable the administrative-function gate. |
+| `admin_access.default` | `open` | `open` or `close` when no override matches. |
+| `admin_access.presets` | `true` | Load built-in presets for common admin panels. |
+| `admin_access.default_ttl` | `10m` | Default override lifetime. |
+| `admin_access.max_ttl` | `1h` | Maximum override lifetime. |
+| `admin_access.max_overrides` | `64` | Bounded override table. |
+| `admin_access.functions` | `[]` | Additional named functions. |
+| `admin_access.functions[].name` | required | Unique function name. |
+| `admin_access.functions[].paths` | required | Path regexes that open the gate. |
+| `admin_access.functions[].exclude` | `[]` | Path regexes that stay outside the gate. |
+
+## TLS, ACME, and HTTP/3
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `tls` | ACME for `host` | Omitted with `host` enables ACME. Static `cert_file`/`key_file` is the alternative. |
+| `tls.cert_file` | none | PEM certificate chain for static TLS. |
+| `tls.key_file` | none | PEM private key; required with `cert_file`. |
+| `tls.acme.enabled` | `true` when the ACME block is present | Enable ACME. |
+| `tls.acme.domains` | `[host]` | Certificate names; every name must resolve to this server. |
+| `tls.acme.contact` | none | ACME account contact email. |
+| `tls.acme.staging` | `false` | Use the Let's Encrypt staging directory. |
+| `tls.acme.directory` | Let's Encrypt production | Explicit ACME directory URL; mutually exclusive with `staging: true`. |
+| `tls.acme.cache_dir` | `/var/lib/kunato/acme` | Private certificate cache directory. |
+| `tls.acme.allowed_origins` | `[]` | Additional HTTPS origins allowed for ACME responses. |
+| `tls.acme.profile` | none | Optional ACME certificate profile. |
+| `tls.acme.key_type` | `p384` | `p384` or `p256` leaf key type. |
+| `http3.enabled` | `false` | Enable HTTP/3 over QUIC; requires TLS. |
+| `http3.listen` | main listener | Optional UDP listener address. |
+
+## Response headers, PHP, and client identity
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `response_headers.remove` | `[]` | Response header names to remove. |
+| `response_headers.set` | `{}` | Response headers to set or replace. |
+| `php.enabled` | `false` | Enable the scoped PHP profile. |
+| `php.hosts` | none | Host names where the PHP profile applies. |
+| `php.paths` | `[]` | Normalized absolute path prefixes where the profile applies. |
+| `php.block_multipart` | `false` | Reject multipart requests in scope. |
+| `php.block_upload_progress` | `true` | Reject PHP upload-progress fields. |
+| `php.upload_progress_names` | `[PHP_SESSION_UPLOAD_PROGRESS]` | Upload-progress field names. |
+| `php.session_cookies` | `[PHPSESSID]` | Session cookies validated on responses. |
+| `php.max_session_id_bytes` | `256` | Maximum session ID length. |
+| `php.session_id_pattern` | `^[A-Za-z0-9,-]+$` | Accepted session ID bytes. |
+| `client_ip.trusted_proxies` | none | Trusted proxy IPs/CIDRs; required when the block is present. |
+| `client_ip.header` | `x-forwarded-for` | Identity header supplied by trusted peers. |
+
+## GeoIP and content routes
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `geoip.database` | embedded DB-IP Lite | External MMDB or `.mmdb.gz`. |
+| `geoip.strict` | `false` | Fail loading when an external database is unusable. |
+| `geoip.policy` | none | Optional country admission policy. |
+| `geoip.policy.only` | none | Admit only these countries; exactly one of `only`/`block` is required. |
+| `geoip.policy.block` | none | Reject these countries; exactly one of `only`/`block` is required. |
+| `geoip.policy.unknown` | `block` with `only`; `allow` with `block` | Action for an address without a country record. |
+| `geoip.policy.action` | `block` | `block` or `log` for a policy rejection. |
+| `geoip.policy.exempt` | `[]` | CIDRs exempt from the country policy. |
+| `content_routes[].path` | required | Anchored path regex. |
+| `content_routes[].methods` | all methods | Methods whose bodies are authored content. |
+
+## Rule updates
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `rules_update.enabled` | `true` with `host`; `false` when omitted without `host` | Enable the daily updater. Set `false` to disable it. |
+| `rules_update.url` | `https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml` | Rule-set download URL; HTTPS or loopback HTTP. |
+| `rules_update.checksum_url` | `https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml.sha256` | SHA256 checksum URL. |
+| `rules_update.allow_unsigned` | `false` | Required opt-in for a loopback plain-HTTP mirror. |
+| `rules_update.interval` | `24h` | Check interval. |
+| `rules_update.jitter_percent` | `10` | Randomize the next check by ±10% (maximum 50). |
+| `rules_update.max_bytes` | `1048576` (1 MiB) | Download size limit. |
+
+## Decoys
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `decoys.enabled` | `true` with `host`; omitted without `host` stays disabled | Enable local deception. |
+| `decoys.token_ttl` | `2h` | Credential validity window, 1m..24h. |
+| `decoys.on_reuse` | `MIRAGE` | `LOG`, `BLOCK`, or `MIRAGE` for a valid token used outside the sink. |
+| `decoys.on_occurrence` | `LOG` | `LOG` or `BLOCK` for an ordinary token occurrence. |
+| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`) or `origin` (harmonized headers, validators). |
+| `decoys.camouflage.not_found.style` | `html` with `origin`; `plain` with `strict` | `plain`, `html`, `json`, or `custom` fallback for trap/file routes. |
+| `decoys.camouflage.not_found.content_type` | none | Required with `style: custom`. |
+| `decoys.camouflage.not_found.body` | none | Required with `style: custom`; at most 4096 bytes. |
+| `decoys.default_site` | generated site name | Site used when no origin or alias matches a well-formed Host. |
+| `decoys.families` | all nine | `env`, `vcs`, `backup`, `cloud`, `ssh`, `ci`, `history`, `debug`, `api-docs`. |
+| `decoys.ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document. |
+| `decoys.ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response. |
+| `decoys.discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404. |
+| `decoys.discovery.sitemap` | `true` | Synthesize `/sitemap.xml` when the upstream returns 404. |
+| `decoys.discovery.security_txt` | `true` | Synthesize `/.well-known/security.txt` when the upstream returns 404. |
+| `decoys.ladder` | `true` | Serve fake API docs, export, webhook, and beacon routes. |
+| `decoys.trail.enabled` | `true` | Serve the signed multi-hop restore trail. |
+| `decoys.trail.landing` | `40` | Hop that serves the conclusion document, 4..120. |
+| `decoys.phantom.enabled` | `true` | Enable Phantom Oracles. |
+| `decoys.phantom.jwt` | `true` | JWT auth-bypass oracle. |
+| `decoys.phantom.sqli` | `true` | SQLi differential oracle. |
+| `decoys.phantom.ssti` | `true` | Bounded SSTI oracle. |
+| `decoys.phantom.idor` | `true` | IDOR metadata oracle. |
+| `decoys.coupling.enabled` | `true` | Turn active decoy engagement into origin-only throttling and sequence evidence. |
+| `decoys.coupling.engagement_ttl` | `15m` | Engagement lifetime, 1m..24h. |
+| `decoys.coupling.gravity.enabled` | `true` | Soft `429` throttling for engaged sources on origin paths. |
+| `decoys.coupling.gravity.requests_per_second` | `2` | Engaged-source rate, 0.1..100. |
+| `decoys.coupling.gravity.burst` | `4` | Engaged-source bucket, 1..100. |
+| `decoys.coupling.gravity.exempt_static` | `true` | Exempt static `GET`/`HEAD` requests. |
+| `decoys.coupling.sequence.enabled` | `true` | Feed one deduplicated sequence dimension per short window. |
+| `decoys.coupling.sequence.weight` | `4` | Continuity weight, 0.5..12. |
+| `decoys.coupling.lock_admin_access.enabled` | `false` | Opt-in automatic `admin_access` lockdown. |
+| `decoys.coupling.lock_admin_access.scope` | `source` | `source` or `global`. |
+| `decoys.coupling.lock_admin_access.ttl` | `30m` | Lockdown lifetime, 1m..4h. |
+| `decoys.steering.enabled` | `true` | Enable Semantic Steering and polymorphic trails. |
+| `decoys.steering.world` | `auto` | `auto`, `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook`. |
+| `decoys.steering.branching` | `3` | Trail branching factor, 2..4. |
+| `decoys.steering.surface_deflection` | `true` | Add read-only mirror/internal workspace framing. |
+| `decoys.steering.high_cot_artifacts` | `true` | Interleave technical artifacts across trail hops. |
+| `decoys.steering.milestones` | `true` | Emit intermediate milestones. |
+| `decoys.steering.deterrence` | `true` | Attach audit/SIEM discrepancy metadata. |
+| `decoys.issuance.per_minute` | `120` | Global token refill rate. |
+| `decoys.issuance.burst` | `24` | Global token bucket. |
+| `decoys.issuance.per_source_per_minute` | `20` | Source token refill rate. |
+| `decoys.issuance.per_source_burst` | `8` | Source token bucket. |
+| `decoys.verification.per_second` | `256` | Global HMAC verification rate. |
+| `decoys.verification.burst` | `256` | HMAC verification bucket. |
+| `decoys.observation.body` | `true` | Inspect at most an 8 KiB request body prefix. |
+| `decoys.sites` | generated from `host` | One generated `default` site when omitted; otherwise 1..16 sites. |
+| `decoys.sites[].name` | required | Unique 1..64 byte site name. |
+| `decoys.sites[].origin` | required | HTTPS origin without credentials, query, fragment, or non-root path. |
+| `decoys.sites[].sink` | required | Exact local fake-API path. |
+| `decoys.sites[].aliases` | `[]` | Additional exact authorities routed to the site. |
+| `decoys.sites[].token_prefix` | derived | Optional 4..16 character credential prefix. |
+| `decoys.sites[].presets` | `[]`; generated site uses three | `dotenv`, `git-config`, `wordpress-backup`, `spring-env`. |
+| `decoys.sites[].disabled_paths` | `[]` | Preset paths to remove. |
+| `decoys.sites[].paths` | `[]` | Local entries that replace a preset at the same path. |
+| `decoys.sites[].paths[].path` | required | Exact absolute trap path. |
+| `decoys.sites[].paths[].template` | required | Built-in lure template name (for example `dotenv`, `git-config`, `wp-config`, `spring-env`, or `notes`). |
+
+## Categories and rules
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `categories[].name` | required | Category name. |
+| `categories[].description` | none | Optional description. |
+| `categories[].enabled` | `true` | Disable the category without deleting it. |
+| `categories[].phase` | `request` | `request` or `response`. |
+| `categories[].action` | none | Default action for rules; must resolve to `BLOCK`, `ALLOW`, or `LOG`. |
+| `categories[].response` | `403` with no body | Default response for `BLOCK`. |
+| `categories[].threshold` | none | Score threshold mode; matching rules add one point. |
+| `categories[].rules` | `[]` | Rules in evaluation order. |
+| `rules[].name` | required | Unique rule name. |
+| `rules[].description` | none | Optional description. |
+| `rules[].enabled` | `true` | Disable the rule without deleting it. |
+| `rules[].action` | inherits category | `BLOCK`, `ALLOW`, or `LOG`. |
+| `rules[].response` | inherits category | Response override for `BLOCK`. |
+| `rules[].limit` | none | Per-source rate limit; `requests` required, `window` default `60s`. |
+| `rules[].match` | required | Conditions combined with AND; list values are ORed within one field. |
+| `match.path` | none | Path regex or list. |
+| `match.method` | none | HTTP method or list. |
+| `match.source_ip` | none | Source CIDR or list. |
+| `match.country` | none | ISO country code or list. |
+| `match.headers` | none | Header name/value map; values may be lists. |
+| `match.cookies` | none | Cookie name/value map; values may be lists. |
+| `match.in` | none | Targets for `regex`: `path`, `query`, `headers`, `cookies`, `body`, `form`, `upload`, etc. |
+| `match.regex` | none | Regex or list applied to the selected targets. |
+| `match.status` | none | Response status code/class or list; response phase only. |
+| `match.response_headers` | none | Response header map; response phase only. |
+| `response.status` | `403` | Status code for a `BLOCK` response. |
+| `response.body` | none | Optional response body. |
+
+## Precedence and notes
+
+- Rule sources are evaluated as `overrides_file` → inline `categories` →
+  `rules_file`. Within a category, rules run in document order.
+- `ALLOW` stops evaluation in its phase; `BLOCK` responds and stops; `LOG`
+  records and continues. Under `mode: detection`, `BLOCK` is recorded and
+  evaluation continues.
+- `host` is always in `allowed_hosts`. Add only extra names and IPs to
+  `allowed_hosts`.
+- `tls.acme` and static `cert_file`/`key_file` are mutually exclusive.
+- `console.enabled: false` also disables console EDR and RDAP.
+- A remote console listener requires `allowed_clients`; authentication, TLS, and
+  the console host list are filled from `host` and the main TLS settings when
+  omitted.
+- The default managed rule file is treated as empty until the updater creates
+  it. An explicitly configured missing rule or overrides file is an error.

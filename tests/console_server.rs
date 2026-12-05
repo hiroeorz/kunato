@@ -1129,7 +1129,12 @@ async fn rdap_api_is_disabled_by_default_and_rejects_invalid_addresses() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (reader, _packet, _health, _) = seeded_collector(temp.path()).await;
     let (_live_tx, live_rx) = watch::channel(None);
-    let running = start(&console_yaml(temp.path(), ""), live_rx, reader).await;
+    let running = start(
+        &console_yaml(temp.path(), "  ip_info: { rdap: { enabled: false } }\n"),
+        live_rx,
+        reader,
+    )
+    .await;
     let client = client();
 
     let (status, body, _) = request(

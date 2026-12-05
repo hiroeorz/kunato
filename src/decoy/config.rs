@@ -16,11 +16,11 @@ pub use super::lure::Template;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum ReuseAction {
-    #[default]
     #[serde(rename = "LOG")]
     Log,
     #[serde(rename = "BLOCK")]
     Block,
+    #[default]
     #[serde(rename = "MIRAGE")]
     Mirage,
 }
@@ -47,8 +47,8 @@ pub enum OccurrenceAction {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CamouflageMode {
-    #[default]
     Strict,
+    #[default]
     Origin,
 }
 
@@ -136,10 +136,10 @@ pub struct Issuance {
 impl Default for Issuance {
     fn default() -> Self {
         Self {
-            per_minute: 60,
-            burst: 10,
-            per_source_per_minute: 6,
-            per_source_burst: 2,
+            per_minute: 120,
+            burst: 24,
+            per_source_per_minute: 20,
+            per_source_burst: 8,
         }
     }
 }
@@ -175,21 +175,40 @@ impl Default for Observation {
 /// Replace a response that would already be a local or upstream 404 with a
 /// lure. Both switches default off so an existing `decoys` block keeps its
 /// previous routing behavior until the owner opts in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ghost {
     pub upstream_404: bool,
     pub rule_404: bool,
 }
 
+impl Default for Ghost {
+    fn default() -> Self {
+        Self {
+            upstream_404: true,
+            rule_404: true,
+        }
+    }
+}
+
 /// Synthesize well-known discovery documents only when the upstream has no
 /// real document at that path.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Discovery {
     pub robots: bool,
     pub sitemap: bool,
     pub security_txt: bool,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            robots: true,
+            sitemap: true,
+            security_txt: true,
+        }
+    }
 }
 
 /// A multi-hop restore trail. Every hop is a signed cursor, so the server keeps
@@ -204,7 +223,7 @@ pub struct Trail {
 impl Default for Trail {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             landing: 40,
         }
     }
@@ -227,7 +246,7 @@ pub struct Phantom {
 impl Default for Phantom {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             jwt: true,
             sqli: true,
             ssti: true,
@@ -363,7 +382,7 @@ pub struct Coupling {
 impl Default for Coupling {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             engagement_ttl: Duration::from_secs(15 * 60),
             gravity: Gravity::default(),
             sequence: CouplingSequence::default(),
@@ -485,7 +504,7 @@ pub struct Steering {
 impl Default for Steering {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             world: SteeringWorld::Auto,
             branching: 3,
             surface_deflection: true,
@@ -583,16 +602,26 @@ pub struct Spec {
 impl Default for Spec {
     fn default() -> Self {
         Self {
-            enabled: false,
-            token_ttl: Duration::from_secs(1800),
-            on_reuse: ReuseAction::Log,
+            enabled: true,
+            token_ttl: Duration::from_secs(2 * 60 * 60),
+            on_reuse: ReuseAction::Mirage,
             on_occurrence: OccurrenceAction::Log,
             camouflage: CamouflageSpec::default(),
             default_site: None,
-            families: Vec::new(),
+            families: vec![
+                Family::Env,
+                Family::Vcs,
+                Family::Backup,
+                Family::Cloud,
+                Family::Ssh,
+                Family::Ci,
+                Family::History,
+                Family::Debug,
+                Family::ApiDocs,
+            ],
             ghost: Ghost::default(),
             discovery: Discovery::default(),
-            ladder: false,
+            ladder: true,
             trail: Trail::default(),
             phantom: Phantom::default(),
             coupling: Coupling::default(),

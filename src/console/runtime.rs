@@ -571,6 +571,7 @@ mod tests {
             dir.path(),
             "listen: 127.0.0.1:8080
 upstream: http://127.0.0.1:3000
+console: { enabled: false }
 ",
         );
         run(&path)

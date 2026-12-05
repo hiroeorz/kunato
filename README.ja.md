@@ -31,7 +31,7 @@ Kunato は Web アプリケーションの前段でリバースプロキシと�
 
 ### リバースプロキシ・TLS・プロトコル
 - **リバースプロキシ** — ブラウザやアプリと HTTP サーバーの間に立ち、すべてのリクエストを検査しながらトラフィックを転送します。
-- **Host 許可リスト (`allowed_hosts`)** — Host ヘッダまたは `:authority` が欠落・不正な場合や `allowed_hosts` に含まれていない場合、ルール評価の前に `400`/`421` で拒否します。インストーラは `--acme-domain` からリストを自動生成します。他のホスト名や IP は `--allowed-host` で追加できます。
+- **Host 許可リスト** — 主要な `host` を1回宣言し、`allowed_hosts` で追加のホスト名や IP を指定します。Host ヘッダまたは `:authority` が欠落・不正・未許可の場合、ルール評価の前に `400`/`421` で拒否します。
 - **TLS 1.3 終端・HTTP/1.1 / HTTP/2 / HTTP/3 対応** — **TLS 1.3 専用**（TLS 1.2 以下は廃止）で終端し、**公開 Web 証明書を除くすべての層でポスト量子暗号に対応済み**です。`aws-lc-rs` によりハイブリッドポスト量子鍵交換（`X25519MLKEM768`、非対応クライアントは `X25519` へ透過フォールバック）と TLS 1.3 AEAD 暗号化を HTTP/2 (ALPN)、オプションの HTTP/3 (QUIC)、HTTP/1.1、監視コンソール TLS、アウトバウンド HTTPS のすべてで優先使用し、プライベート CA 向けの静的 FIPS 204 `ML-DSA-44/65/87` 証明書による終端にも対応しています。TLS 無効時は平文 h2c (prior knowledge) を受け付け、アップストリームへのリクエストは HTTP/1.1 で送信されます。
 - **自動 TLS 証明書 (Let's Encrypt)** — ACME プロトコル（HTTPS ポート上の TLS-ALPN-01）を介して Let's Encrypt 証明書を直接取得・更新します。デフォルトで **ECDSA P-384 (`secp384r1`)** 鍵を発行し（`tls.acme.key_type: p384 | p256`）、任意の証明書プロファイル指定（`tls.acme.profile`）にも対応しています。`certbot` などの外部ツール、cron ジョブ、デプロイフックは不要です。`tls.acme` にドメインを列挙するだけで、発行・更新・無停止ローテーション・再起動間のローカルキャッシュまで Kunato がすべて処理します。
 - **WebSocket プロキシ** — HTTP/1.1 の Upgrade ハンドシェイクをアップストリームへ転送し、双方向のトンネルを確立します。ハンドシェイクはルールエンジンと保護バジェットを通過し、アイドル状態のトンネルは自動的に閉じられます。
@@ -40,7 +40,7 @@ Kunato は Web アプリケーションの前段でリバースプロキシと�
 ### 脅威検知・ディープインスペクション
 - **カテゴリ別ルールセット** — ルールは名前付きカテゴリ（例：`sql-injection`、`xss`）にグループ化されます。各カテゴリでデフォルトのアクションを定義し、個別のルールで上書きできます。
 - **検知のみモードでの導入** — 新規インストールは `mode: detection` で生成され、各ルールの BLOCK/LOG を保ったまま、BLOCK に一致したリクエスト（および振る舞い検知・デコイの遮断対象）を監査ログに記録して通信は通過させます。`sudo kunato log --action BLOCK` で誤検知を確認し、範囲を絞った `ALLOW` ルールまたは `overrides_file` に最小限の除外を追加してから `mode: blocking` に変更してください。レート制限やボディ上限などの可用性制御は両モードで有効です。詳細は[検知のみでの導入](docs/development.md#detection-only-rollout)を参照してください。
-- **日次 CVE ルール自動更新** — オプションのアップデータが、最新の悪用 CVE シグネチャを含むマネージドルールセットを1日1回自動更新します。条件付きリクエスト、SHA256 検証、完全なバリデーションを経てアトミックに切り替えられます。
+- **日次 CVE ルール自動更新** — アップデータが、最新の悪用 CVE シグネチャを含むマネージドルールセットを1日1回自動更新します。条件付きリクエスト、SHA256 検証、完全なバリデーションを経てアトミックに切り替えられます。
 - **エンコード済みボディの検査** — gzip、deflate、brotli、zstd で圧縮されたボディを展開してマッチングを行い、さらにリクエストボディは Content-Type に応じて（`application/x-www-form-urlencoded` や JSON エスケープを）デコードして検査します。転送される元のトラフィック自体は一切改変されません。
 - **アップロードコンテンツ検査** — `multipart/form-data` のファイルパートについて、申告された MIME タイプ・ファイル拡張子・先頭バイト（マジックバイト）を照合します。画像、PDF、Office 文書、メディア、フォントを装ったパートはそのフォーマットのシグネチャで始まっていなければならず、`.jpg` や `.pdf` にリネームされたソースコード、安全なファイル形式を装った実行ファイル・スクリプト・マークアップ、PHP ショートタグ、実行可能パスへの生データの書き込みを拒否します。`strict` モードでは汎用バイナリ申告も検査対象になります。
 - **レスポンス検査** — レスポンスフェーズ (`phase: response`) のカテゴリにより、アップストリームのレスポンスのステータス・ヘッダ・ボディ（サイズ上限まで）を検査し、ブロック・ログ記録・通過を制御できます。上限を超える巨大なレスポンスの残りの部分はそのままストリーミングされます。
@@ -49,14 +49,14 @@ Kunato は Web アプリケーションの前段でリバースプロキシと�
 - **国判定 (Country lookup)** — 公式バイナリには DB-IP Lite の国データベースを埋め込み、ISO 国コードを `country` マッチ条件と監視コンソールで利用できます。`geoip.policy` は検査前のCountryゲートとして許可・拒否を決定し、許可されたリクエストもすべてのルールと検知を通ります。外部の MMDB または `.mmdb.gz` で置き換え可能で、不正なデータは `geoip.strict` が無効なら安全に埋め込み DB へフォールバックします。
 
 ### DoS / DDoS 防御・振る舞い検知
-- **実験的なデコイ (Experimental decoys)** — ローカルに配置した設定ファイルの囮が架空の HTTP API 資格情報を載せており、それが返ってきたことを送信元アドレスをまたいで相関できます。同梱・生成される設定では、所有する偽 API 上で `BLOCK` を有効にし、送信元 BAN や振る舞いスコアリングは行いません。サイトの公開オリジンを設定してください。`allowed_hosts` は任意です。`decoys` を持たない既存設定では無効のままです。詳細は[設定リファレンス](docs/development.md#experimental-decoys)を参照してください。
+- **実験的なデコイ (Experimental decoys)** — ローカルに配置した設定ファイルの囮が架空の HTTP API 資格情報を載せており、それが返ってきたことを送信元アドレスをまたいで相関できます。`host` を設定すると、`MIRAGE`、Phantom Oracles、coupling、steering、ghost 404、discovery 文書を含む完全なポリシーがデフォルトで有効になります。無効化するには `decoys: { enabled: false }` を指定します。詳細は[設定リファレンス](docs/kunato-yaml-config.md)を参照してください。
 - **DoS / DDoS 検知と自動緩和** — 異常なリクエストパターンを検知し、悪質な送信元を自動的にスロットリングまたはブロック（BAN）します。
-- **振る舞いによる不正利用検知 (Behavioral Abuse Detection)** — アップストリームのレスポンスを送信元ごとの時間窓で集計し、反復的な `404` パス探索（列挙攻撃）、認証失敗のバースト、`200` のみを返すクローリングを検知します。またグローバルな時間窓で分散型の認証失敗を記録し、継続性スコアが、Kunato がブロックしたリクエストも含めた攻撃者の進行状況を追跡して、再訪時に 2 つ目の証拠種別で対処します。オプトインのセッションシグナルは、設定したCookieをハッシュ化し、`Set-Cookie` または同一国の複数リクエストから国のbaselineを記録し、移動したセッションを提示したIPにだけ低い重みの証拠を追加します。同梱設定はリリース時点でもすべてのシグナルをブロックしますが、エンジンのデフォルトは観察のみで、シグナルごとに `action` を設定できます。
+- **振る舞いによる不正利用検知 (Behavioral Abuse Detection)** — アップストリームのレスポンスを送信元ごとの時間窓で集計し、反復的な `404` パス探索（列挙攻撃）、認証失敗のバースト、`200` のみを返すクローリングを検知します。またグローバルな時間窓で分散型の認証失敗を記録し、継続性スコアが、Kunato がブロックしたリクエストも含めた攻撃者の進行状況を追跡して、再訪時に 2 つ目の証拠種別で対処します。オプトインのセッションシグナルは、設定したCookieをハッシュ化し、`Set-Cookie` または同一国の複数リクエストから国のbaselineを記録し、移動したセッションを提示したIPにだけ低い重みの証拠を追加します。列挙・認証失敗・グローバル認証・継続性スコアはデフォルトで `BLOCK`、スクレイピングはクローラ誤検知を避けるため `LOG` で有効です。シグナルごとに `action` を設定できます。
 
 ### 運用性・高信頼性
 - **YAML ルールとホットリロード** — ルールは YAML で記述します。ルールファイルの変更は実行中に検知され、プロセスの再起動やコネクションの切断なしに即座にリロードされます。
 - **高い耐障害性 (Fault Tolerance)** — 設定ミスがあっても直前の正常な設定（Last Known Good）で稼働を続け、障害を分離し、リロード中もトラフィックを止めません。
-- **任意のモニタリングコンソール** — `kunato console` は、ブラウザ UI・SSE によるライブ更新・組み込み SQLite への 30 日分の UTC 履歴を持つ、独立した読み取り専用サービスです。デフォルトでは無効で、ルール・メンテナンス・アクセス状態を変更することはできません。
+- **モニタリングコンソール** — `kunato console` は、ブラウザ UI・SSE によるライブ更新・組み込み SQLite への 30 日分の UTC 履歴を持つ、独立した読み取り専用サービスです。loopback でデフォルト有効（EDR・RDAP も有効）で、ルール・メンテナンス・アクセス状態を変更することはできません。
 - **ガイド付きインストーラ** — Linux サーバー上で `curl | sudo sh` の1コマンドを実行するだけで、静的バイナリ、systemd ユニット、設定ファイル、初期ルールセットのインストールが完了します。
 - **シンプルなデプロイ** — 1つのバイナリと1つの YAML 設定ファイルだけで動作します。データベースも外部サービスも複雑なセットアップも不要です。
 - **Rust 実装** — ランタイム依存のない単一の静的バイナリにより、メモリ安全性と予測可能なパフォーマンスを提供します。
@@ -72,7 +72,7 @@ Client ──────►  ┌───────────────�
 ```
 
 1. リクエストが Kunato に到着します。
-2. `allowed_hosts` が設定されている場合、最初に Host / `:authority` が検査されます。欠落・形式不正・未登録のホスト名は `400`/`421` で拒否されます。
+2. `host` または `allowed_hosts` が設定されている場合、最初に Host / `:authority` が検査されます。欠落・形式不正・未登録のホスト名は `400`/`421` で拒否されます。
 3. 設定ファイルに記述された順序でカテゴリが評価され、各カテゴリ内のルールも記述順に評価されます。
 4. すべての条件に一致した最初のルールについて、その有効アクションが適用されます：
    - `ALLOW` — リクエストをアップストリームへ転送し、それ以降のルール評価を終了します。
@@ -102,7 +102,7 @@ curl -fsSL https://raw.githubusercontent.com/hiroeorz/kunato/main/scripts/instal
 
 インストーラは埋め込みの minisign 公開鍵でリリースの `SHA256SUMS` を検証します。`curl | sudo sh` でインストールするサーバーには `minisign` を導入してください。導入しない場合は `--allow-unverified` を明示的に指定し、HTTPS 経由のチェックサム検証のみで続行できます（推奨しません）。`kunato upgrade` はインストーラをプロセス内で検証するため、CLI の `minisign` は不要です。
 
-`--acme-domain` で指定した名前は `allowed_hosts` にも書き込まれるため、それ以外の Host ヘッダを持つリクエストは `421` で拒否されます。ヘルスチェックなどで別のホスト名や IP アドレスから Kunato にアクセスする場合は、`--allowed-host` で追加するか `/etc/kunato/kunato.yaml` を編集してください（[Host allowlist](docs/development.md#host-allowlist) を参照）。
+最初の `--acme-domain`（または最初の具体的な `--allowed-host`）が単一の `host` になり、その名前と追加の `--allowed-host` が許可されます。それ以外の Host ヘッダを持つリクエストは `421` で拒否されます。ヘルスチェックなどで別のホスト名や IP アドレスから Kunato にアクセスする場合は、`--allowed-host` で追加するか `/etc/kunato/kunato.yaml` の `allowed_hosts` を編集してください（[Host allowlist](docs/development.md#host-allowlist) を参照）。
 
 サービスは自動的に起動します。初回起動時はバックグラウンドで証明書を発注するため、TLS が有効になるまで数秒待ってください。`kunato init` は新規インストール向けに `mode: detection` を書き込みます。BLOCK ルール、振る舞い検知、デコイの再利用は監査ログに記録されますが遮断されないため、誤検知を確認してから遮断を有効にできます。`/etc/kunato/kunato.yaml` の `mode` を `blocking` に変更すると、再起動なしで反映されます。インストールまたは `kunato upgrade` が成功するとカラーのロゴバナーが表示されます。インストーラの `--no-banner`（または `KUNATO_NO_BANNER`）で非表示にでき、`NO_COLOR` で色なし表示になります。
 
@@ -152,44 +152,28 @@ kunato admin-access status
 
 ### 3. 設定とルールのカスタマイズ
 
-プロキシ設定の調整や独自ルールの追加は `/etc/kunato/kunato.yaml` を編集します。変更は自動検知され、再起動なしでホットリロードされます：
+`/etc/kunato/kunato.yaml` を編集します。変更は自動検知され、再起動なしでホットリロードされます。単一サイトの最低限の設定は1行です：
 
 ```yaml
-listen: 0.0.0.0:443
-upstream: http://127.0.0.1:8080
-
-allowed_hosts:
-  - example.com
-
-tls:
-  acme:
-    enabled: true
-    domains:
-      - example.com
-    contact: admin@example.com
-
-# Local rules evaluated after overrides_file and before the managed rules_file:
-categories:
-  - name: local-allowlist
-    action: ALLOW
-    rules:
-      - name: office-network
-        match: { source_ip: 203.0.113.10/32 }
-
-  - name: local-policy
-    action: BLOCK
-    rules:
-      - name: block-legacy-admin
-        match: { path: '^/old-admin(/|$)' }
-      - name: log-suspicious-param
-        action: LOG
-        match: { regex: '(?i)(?:^|&)debug=1(?:&|$)', in: [query] }
-
-# Managed rule set refreshed daily by rules_update:
-rules_file: /var/lib/kunato/rules.yaml
+host: example.com
 ```
 
-ルールは **`overrides_file`**（設定時） → **インラインの `categories`** → **`rules_file`**（マネージドルールセット）の順に評価されます。設定スキーマとルール構文の詳細は[開発ガイド](docs/development.md)を参照してください。
+その他は本番向けのデフォルトで動作します：`listen: 0.0.0.0:443`、上流 `http://127.0.0.1:8080`、`host` の ACME、デフォルトのデコイサイト、振る舞い保護、loopback の監視コンソール、マネージドルールの自動更新。
+
+デフォルトを変更したい項目だけを追加します。例：
+
+```yaml
+host: example.com
+
+# 任意：追加のホスト名/IP、ACME の連絡先、別の待受アドレス。
+# allowed_hosts: [www.example.com]
+# tls:
+#   acme:
+#     contact: admin@example.com
+# listen: "[::]:443"
+```
+
+全設定項目・デフォルト値・完全な設定例は[YAML 設定リファレンス](docs/kunato-yaml-config.md)を参照してください。ルールは **`overrides_file`**（設定時） → **インラインの `categories`** → **`rules_file`**（マネージドルールセット）の順に評価されます。ルール構文の詳細は[開発ガイド](docs/development.md)を参照してください。
 
 ### 4. アップグレードとアンインストール
 
@@ -203,7 +187,7 @@ sudo kunato upgrade --dry-run          # 実行内容の確認のみ
 
 実行中のバイナリより古いリリースを指定した場合、`--allow-downgrade` も併せて指定しない限り拒否されます。リプレイされたリリース資産によってサーバーが黙ってロールバックされることを防ぐためです。
 
-既存の設定ファイル（`allowed_hosts` が未設定の場合も含む）はそのまま保持されます。ホスト検証を有効にするには既存ファイルにフィールドを追加してください。インストーラを直接再実行した場合も同様に、設定を保持したままバイナリとユニットを更新してサービスを再起動します。`--uninstall` を渡すとそれらを削除します。インストール後に自動更新される内容については[マネージドルールと自動更新](#managed-rules-and-automatic-updates)を、インストーラの詳細やソースからのビルドについては [Deployment](docs/development.md#deployment) を参照してください。
+既存の設定ファイルはそのまま保持されます。ホスト検証を有効にするには `host`（または明示的な `allowed_hosts`）を追加してください。インストーラを直接再実行した場合も同様に、設定を保持したままバイナリとユニットを更新してサービスを再起動します。`--uninstall` を渡すとそれらを削除します。インストール後に自動更新される内容については[マネージドルールと自動更新](#managed-rules-and-automatic-updates)を、インストーラの詳細やソースからのビルドについては [Deployment](docs/development.md#deployment) を参照してください。
 
 ### 5. ローカルで試す（ソースから実行）
 
@@ -239,7 +223,7 @@ sudo apt-get install -y minisign
 | `kunato metrics` | ループバック管理リスナー (`127.0.0.1:9090`) から Prometheus メトリクスを表形式で表示します。 |
 | `kunato maintenance on\|off` | 転送を行わずメンテナンス画面を返すか、通常のプロキシ動作に戻します。 |
 | `kunato admin-access status\|open\|close` | 宣言した管理機能へのアクセスを一覧・期間限定で開閉します。 |
-| `kunato console --config <PATH>` | 任意の読み取り専用モニタリングコンソールを起動します（`console.enabled: true` でない限り無効）。 |
+| `kunato console --config <PATH>` | 読み取り専用モニタリングコンソールを起動します（loopback でデフォルト有効。`console.enabled: false` で無効）。 |
 | `kunato update-rules` | 最新のマネージドルールセットのチェック・検証・適用を1回実行します。 |
 | `kunato upgrade` | 設定を保持したまま、インストール済みバイナリと systemd ユニットをアップグレードします。 |
 | `kunato banner` | カラーのロゴバナーをターミナルに表示します。 |
@@ -254,7 +238,7 @@ sudo apt-get install -y minisign
 3. ファイルをパースし、正規表現のコンパイル・ReDoS ガード・アクション解決・サイズ上限などを含めて完全にバリデーションします。
 4. ファイルをアトミックに入れ替え、設定ウォッチャーがホットリロードします。
 
-ネットワークエラー、チェックサム不一致、不正なルール、サイズ上限超過など、いかなる失敗が発生しても現在のルールがそのまま維持されます。失敗はログに記録されて `kunato_rules_update_*` メトリクスにカウントされ、より新しいビルドのバイナリを必要とするルールセットは `kunato_rules_update_incompatible_total` に別途カウントされます（[Rule set format compatibility](docs/development.md#rule-set-format-compatibility) を参照）。全フィールドのリファレンスは [Rule sources and updates](docs/development.md#rule-sources-and-updates) にあります。
+ネットワークエラー、チェックサム不一致、不正なルール、サイズ上限超過など、いかなる失敗が発生しても現在のルールがそのまま維持されます。失敗はログに記録されて `kunato_rules_update_*` メトリクスにカウントされ、より新しいビルドのバイナリを必要とするルールセットは `kunato_rules_update_incompatible_total` に別途カウントされます（[Rule set format compatibility](docs/development.md#rule-set-format-compatibility) を参照）。全フィールドのリファレンスは [YAML 設定リファレンス](docs/kunato-yaml-config.md#rule-updates) にあります。
 
 更新は自動で行われるため、通常は手動確認の必要はありません。次の更新間隔を待たずに最新のルールセットを即座に適用したい場合は、以下を実行します：
 
@@ -290,27 +274,18 @@ sudo kunato update-rules
 └── var/
     └── lib/
         └── kunato/                            # StateDirectory (0750 kunato:kunato)
-            ├── console/                       # コンソール履歴 (0700 kunato、有効化後)
+            ├── console/                       # コンソール履歴 (0700 kunato)
             ├── rules.yaml                     # マネージドルールセット（自動更新）
             └── rules.yaml.update-state        # アップデータ状態管理ファイル（自動更新）
 ```
 
-モニタリングコンソールは任意機能で、新規インストール・アップグレードのどちらでも無効です。有効化には次の2つが必要です：
+モニタリングコンソールの設定は loopback でデフォルト有効です。同梱ユニットを有効化して起動します：
 
-1. `/etc/kunato/kunato.yaml` の `console` ブロックのコメントを外す、または次を追記します：
+```sh
+sudo systemctl enable --now kunato-console
+```
 
-   ```yaml
-   console:
-     enabled: true
-   ```
-
-2. ユニットを有効化して起動します：
-
-   ```sh
-   sudo systemctl enable --now kunato-console
-   ```
-
-`http://127.0.0.1:9091/`（または設定した `console.listen`）を開きます。どちらか一方だけでは動作しません。設定がない場合はプロセスが即座に終了し、ユニットを有効化していなければ起動時に何も開始されません。以降の `console` 設定変更は `sudo systemctl restart kunato-console` で反映します（`enable` の再実行では再起動されません）。リモートアクセス・認証・TLS については[モニタリングコンソール](docs/monitoring-console.md)と[設定リファレンス](docs/development.md#monitoring-console)を参照してください。
+`http://127.0.0.1:9091/`（または設定した `console.listen`）を開きます。同梱ユニットは無効状態でインストールされるため、この手順は必要です。無効化する場合は `console: { enabled: false }` を指定します。以降の `console` 設定変更は `sudo systemctl restart kunato-console` で反映します（`enable` の再実行では再起動されません）。リモートアクセス・認証・TLS については[モニタリングコンソール](docs/monitoring-console.md)と[設定リファレンス](docs/kunato-yaml-config.md)を参照してください。
 
 自動更新されるもの：`/var/lib/kunato/rules.yaml` とそのサイドカーファイル `rules.yaml.update-state`（最終成功タイムスタンプ、HTTP バリデータ）。アップデータが一切触れないもの：`/etc/kunato/` 配下のすべて。サービスはインストーラが作成する `kunato` ユーザー（ホームディレクトリなし）として実行され、`/var/lib/kunato/` への書き込み権限のみを必要とします。
 
@@ -362,9 +337,10 @@ scripts/security-lab.sh run --sandbox-suite load
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [Development Guide](docs/development.md) | YAML 設定の全フィールドリファレンス、デプロイオプション、DoS / DDoS 防御、ブラックボックステスト、ソースからのビルド手順。 |
+| [YAML 設定リファレンス](docs/kunato-yaml-config.md) | 最小構成、全設定例、各設定の意味・デフォルト値・補足。 |
+| [Development Guide](docs/development.md) | デプロイオプション、DoS / DDoS 防御、ブラックボックステスト、ソースからのビルド手順。 |
 | [Design & Architecture](docs/DESIGN.md) | 並行処理モデル、リクエスト／レスポンスのライフサイクル、ボディ・フォーム・アップロード検査ポリシー、設計上の不変条件。 |
-| [Monitoring Console](docs/monitoring-console.md) | 任意の読み取り専用コンソール：有効化手順、アクセス制御、保存と保持、実装状況。 |
+| [Monitoring Console](docs/monitoring-console.md) | 読み取り専用コンソール：アクセス制御、保存と保持、実装状況。 |
 | [Attack Coverage](docs/attack-coverage.md) | 同梱ルールとエンジン機構における攻撃クラスごとの対応状況（Covered / Partial / Gap）トラッカー。 |
 | [Rule Updates & Compatibility](docs/rule-updates.md) | 日次ルール更新の仕組みと、バイナリ／スキーマ間のバージョン互換性ポリシー。 |
 | [Signing Key Backup](docs/signing-key-backup.md) | 署名鍵の暗号化バックアップ、保管場所、復元テスト、ローテーションの手順。 |

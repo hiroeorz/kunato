@@ -431,14 +431,21 @@ pub struct ContentRouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigSpec {
+    /// Primary public host name. It seeds `allowed_hosts`, ACME, decoys, the
+    /// console host list, and the default managed rule set, so the common
+    /// single-site deployment only needs to name it once.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    #[serde(default = "default_upstream")]
     pub upstream: String,
     /// Enforce or only record `BLOCK` decisions. Omitted means `blocking`.
     #[serde(default)]
     pub mode: EnforcementMode,
-    /// Host names and IP literals clients may use to reach this server. When
-    /// absent, host checking is disabled; an empty list or null value is
-    /// rejected.
+    /// Additional Host names and IP literals clients may use to reach this
+    /// server. The primary `host` is always included. When both are absent,
+    /// host checking is disabled; an empty list or null value is rejected.
     #[serde(default, deserialize_with = "de_allowed_hosts")]
     pub allowed_hosts: Option<Vec<String>>,
     #[serde(default)]
@@ -447,16 +454,20 @@ pub struct ConfigSpec {
     pub geoip: GeoIpSpec,
     #[serde(default)]
     pub content_routes: Vec<ContentRouteSpec>,
+    /// Deception policy. Omitted enables the default policy when `host` is set.
     #[serde(default)]
-    pub decoys: crate::decoy::config::Spec,
+    pub decoys: Option<crate::decoy::config::Spec>,
     #[serde(default)]
     pub categories: Vec<CategorySpec>,
+    /// Managed rule set. Defaults to `DEFAULT_RULES_FILE` when `host` is set.
     #[serde(default)]
     pub rules_file: Option<PathBuf>,
     #[serde(default)]
     pub overrides_file: Option<PathBuf>,
+    /// Daily rule update. Omitted uses `DEFAULT_RULES_URL` and is enabled when
+    /// `host` is set.
     #[serde(default)]
-    pub rules_update: RulesUpdateSpec,
+    pub rules_update: Option<RulesUpdateSpec>,
     #[serde(default)]
     pub timeouts: TimeoutsSpec,
     #[serde(default)]
@@ -469,6 +480,7 @@ pub struct ConfigSpec {
     pub console: ConsoleSpec,
     #[serde(default)]
     pub admin_access: AdminAccessSpec,
+    /// TLS policy. Omitted uses ACME for `host`.
     #[serde(default)]
     pub tls: Option<TlsSpec>,
     #[serde(default)]
@@ -477,6 +489,131 @@ pub struct ConfigSpec {
     pub response_headers: ResponseHeadersSpec,
     #[serde(default)]
     pub php: PhpSpec,
+}
+
+pub const DEFAULT_RULES_URL: &str =
+    "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml";
+pub const DEFAULT_RULES_CHECKSUM_URL: &str =
+    "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml.sha256";
+pub const DEFAULT_RULES_FILE: &str = "/var/lib/kunato/rules.yaml";
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 443))
+}
+
+fn default_upstream() -> String {
+    "http://127.0.0.1:8080".to_owned()
+}
+
+fn default_decoy_site(host: &str) -> crate::decoy::config::SiteSpec {
+    use crate::decoy::config::{Preset, SiteSpec};
+    SiteSpec {
+        name: "default".to_owned(),
+        origin: format!("https://{host}"),
+        sink: "/_decoy/api/v1/storage/list".to_owned(),
+        token_prefix: None,
+        presets: vec![Preset::Dotenv, Preset::GitConfig, Preset::WordpressBackup],
+        disabled_paths: Vec::new(),
+        paths: Vec::new(),
+        aliases: Vec::new(),
+    }
+}
+
+/// Fill settings that are derived from the primary `host`, plus defaults that
+/// depend on whether a public host was configured. This runs before rule files
+/// are read so a defaulted `rules_file` is loaded as well.
+fn apply_global_defaults(spec: &mut ConfigSpec) {
+    let host = spec.host.clone();
+
+    if let Some(host) = &host {
+        let mut hosts = Vec::new();
+        hosts.push(host.clone());
+        if let Some(extra) = &spec.allowed_hosts {
+            hosts.extend(extra.iter().cloned());
+        }
+        spec.allowed_hosts = Some(hosts);
+
+        let tls = spec.tls.get_or_insert_with(TlsSpec::default);
+        if tls.acme.is_none() && tls.cert_file.is_none() && tls.key_file.is_none() {
+            tls.acme = Some(AcmeSpec::default());
+        }
+        if let Some(acme) = &mut tls.acme
+            && acme.domains.is_empty()
+        {
+            acme.domains.push(host.clone());
+        }
+    }
+
+    if spec.rules_update.is_none() {
+        spec.rules_update = Some(RulesUpdateSpec {
+            enabled: host.is_some(),
+            ..RulesUpdateSpec::default()
+        });
+    }
+    let update_enabled = spec
+        .rules_update
+        .as_ref()
+        .is_some_and(|update| update.enabled);
+    if spec.rules_file.is_none() && (host.is_some() || update_enabled) {
+        spec.rules_file = Some(PathBuf::from(DEFAULT_RULES_FILE));
+    }
+
+    let mut generated_site = false;
+    let mut decoys = match spec.decoys.take() {
+        Some(decoys) => decoys,
+        None => crate::decoy::config::Spec {
+            enabled: host.is_some(),
+            ..crate::decoy::config::Spec::default()
+        },
+    };
+    if decoys.enabled
+        && decoys.sites.is_empty()
+        && let Some(host) = &host
+    {
+        decoys.sites.push(default_decoy_site(host));
+        generated_site = true;
+    }
+    if generated_site && decoys.default_site.is_none() {
+        decoys.default_site = decoys.sites.first().map(|site| site.name.clone());
+    }
+    spec.decoys = Some(decoys);
+
+    if !spec.console.enabled {
+        spec.console.edr.enabled = false;
+        spec.console.ip_info.rdap.enabled = false;
+    }
+    if !spec.console.listen.ip().is_loopback() {
+        if let Some(host) = &host {
+            let mut hosts = Vec::with_capacity(spec.console.allowed_hosts.len() + 1);
+            hosts.push(host.clone());
+            hosts.append(&mut spec.console.allowed_hosts);
+            spec.console.allowed_hosts = hosts;
+        }
+        if !spec.console.auth.enabled {
+            spec.console.auth.enabled = true;
+        }
+        if spec.console.tls.is_none()
+            && let Some(tls) = &spec.tls
+        {
+            if let Some(cert) = &tls.cert_file {
+                spec.console.tls = Some(ConsoleTlsSpec {
+                    cert_file: cert.clone(),
+                    key_file: tls.key_file.clone(),
+                });
+            } else if let Some(acme) = tls.acme.as_ref()
+                && acme.enabled
+            {
+                let cache_dir = acme
+                    .cache_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR));
+                spec.console.tls = Some(ConsoleTlsSpec {
+                    cert_file: cache_dir.join("cert.pem"),
+                    key_file: None,
+                });
+            }
+        }
+    }
 }
 
 /// A categories-only YAML document, used for `rules_file` and `overrides_file`.
@@ -492,11 +629,11 @@ pub struct RulesFileSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesUpdateSpec {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_rules_url")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_rules_checksum_url")]
     pub checksum_url: Option<String>,
     #[serde(default)]
     pub allow_unsigned: bool,
@@ -511,15 +648,23 @@ pub struct RulesUpdateSpec {
 impl Default for RulesUpdateSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
-            url: None,
-            checksum_url: None,
+            enabled: true,
+            url: default_rules_url(),
+            checksum_url: default_rules_checksum_url(),
             allow_unsigned: false,
             interval: hours24(),
             jitter_percent: default_jitter_percent(),
             max_bytes: default_max_rules_bytes(),
         }
     }
+}
+
+fn default_rules_url() -> Option<String> {
+    Some(DEFAULT_RULES_URL.to_owned())
+}
+
+fn default_rules_checksum_url() -> Option<String> {
+    Some(DEFAULT_RULES_CHECKSUM_URL.to_owned())
 }
 
 fn hours24() -> Duration {
@@ -836,7 +981,7 @@ pub struct ConsoleSpec {
 impl Default for ConsoleSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             listen: SocketAddr::from(([127, 0, 0, 1], 9091)),
             source: None,
             instance: "local-waf".to_owned(),
@@ -879,7 +1024,7 @@ pub struct ConsoleRdapSpec {
 impl Default for ConsoleRdapSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             timeout: Duration::from_secs(4),
             cache_ttl: Duration::from_secs(24 * 60 * 60),
             cache_entries: 256,
@@ -901,7 +1046,7 @@ pub struct ConsoleEdrSpec {
 impl Default for ConsoleEdrSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             window: Duration::from_secs(60 * 60),
             baseline: Duration::from_secs(168 * 60 * 60),
         }
@@ -987,7 +1132,7 @@ pub struct AdminAccessFunctionSpec {
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSpec {
     #[serde(default)]
@@ -1023,7 +1168,7 @@ impl AcmeKeyType {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcmeSpec {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub domains: Vec<String>,
@@ -1041,6 +1186,22 @@ pub struct AcmeSpec {
     pub profile: Option<String>,
     #[serde(default)]
     pub key_type: AcmeKeyType,
+}
+
+impl Default for AcmeSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            domains: Vec::new(),
+            contact: None,
+            staging: false,
+            directory: None,
+            cache_dir: None,
+            allowed_origins: Vec::new(),
+            profile: None,
+            key_type: AcmeKeyType::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1216,7 +1377,7 @@ impl Default for SequenceSpec {
     fn default() -> Self {
         Self {
             enabled: true,
-            action: BehaviorAction::Log,
+            action: BehaviorAction::Block,
             short_window: minutes10(),
             long_window: hours24(),
             half_life: hours6(),
@@ -1245,7 +1406,7 @@ impl Default for EnumerationSpec {
     fn default() -> Self {
         Self {
             enabled: true,
-            action: BehaviorAction::Log,
+            action: BehaviorAction::Block,
             not_found_ratio: default_not_found_ratio(),
             distinct_paths: default_distinct_paths(),
         }
@@ -1271,7 +1432,7 @@ impl Default for AuthSpec {
     fn default() -> Self {
         Self {
             enabled: true,
-            action: BehaviorAction::Log,
+            action: BehaviorAction::Block,
             min_failures: default_auth_min_failures(),
             paths: None,
             success: Vec::new(),
@@ -1317,7 +1478,7 @@ impl Default for GlobalAuthSpec {
             enabled: true,
             window: secs60(),
             min_failures: default_global_auth_min_failures(),
-            action: BehaviorAction::Log,
+            action: BehaviorAction::Block,
             ban: secs60(),
         }
     }
@@ -1339,7 +1500,7 @@ pub struct ScrapingSpec {
 impl Default for ScrapingSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             action: BehaviorAction::Log,
             min_requests: default_scraping_min_requests(),
             distinct_paths: default_scraping_distinct_paths(),
@@ -2773,6 +2934,7 @@ pub fn load_with_rules_candidate(path: &Path, rules: &str) -> Result<CompiledCon
 
 fn load_candidate(path: &Path, candidate: Option<&str>) -> Result<CompiledConfig, Error> {
     let mut spec = read_spec(path)?;
+    apply_global_defaults(&mut spec);
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     if let Some(database) = spec.geoip.database.as_mut() {
         *database = resolve_path(base, database);
@@ -2807,6 +2969,7 @@ fn load_candidate(path: &Path, candidate: Option<&str>) -> Result<CompiledConfig
 /// managed rules file exists for the first time.
 pub fn load_settings(path: &Path) -> Result<CompiledConfig, Error> {
     let mut spec = read_spec(path)?;
+    apply_global_defaults(&mut spec);
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     if let Some(database) = spec.geoip.database.as_mut() {
         *database = resolve_path(base, database);
@@ -2876,7 +3039,19 @@ fn load_rules_spec(path: &Option<PathBuf>) -> Result<RulesFileSpec, Error> {
     let Some(path) = path else {
         return Ok(RulesFileSpec::default());
     };
-    let text = read_config_text(path)?;
+    let text = match read_config_text(path) {
+        Ok(text) => text,
+        // A fresh installation may start before the first managed download.
+        // Treat the default destination as empty instead of failing startup;
+        // an explicitly configured path still fails when it is missing.
+        Err(Error::ConfigRead { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+                && path.as_path() == Path::new(DEFAULT_RULES_FILE) =>
+        {
+            return Ok(RulesFileSpec::default());
+        }
+        Err(error) => return Err(error),
+    };
     if text.trim().is_empty() {
         return Ok(RulesFileSpec::default());
     }
@@ -2887,7 +3062,8 @@ fn load_rules_spec(path: &Option<PathBuf>) -> Result<RulesFileSpec, Error> {
 }
 
 pub fn parse(text: &str) -> Result<CompiledConfig, Error> {
-    let spec: ConfigSpec = yaml::from_str(text)?;
+    let mut spec: ConfigSpec = yaml::from_str(text)?;
+    apply_global_defaults(&mut spec);
     let sources = RulesSources {
         rules_file: spec.rules_file.clone(),
         overrides_file: spec.overrides_file.clone(),
@@ -2951,10 +3127,17 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
     validate_admin(&spec.admin, &mut issues);
     let console = compile_console(&spec.console, &spec.admin, &mut issues);
     validate_tls(&spec.tls, &mut issues);
+    if spec.listen.port() == 443 && spec.tls.is_none() {
+        issues.push(
+            "tls is required when listening on port 443; set `host` for ACME or configure `tls`"
+                .to_owned(),
+        );
+    }
     validate_http3(&spec.http3, &spec.tls, &mut issues);
     let allowed_hosts = compile_allowed_hosts(&spec.allowed_hosts, &mut issues);
+    let decoys_spec = spec.decoys.clone().unwrap_or_default();
     let decoys = crate::decoy::config::Policy::compile(
-        &spec.decoys,
+        &decoys_spec,
         allowed_hosts.as_ref(),
         protection.enabled,
         spec.mode.is_blocking(),
@@ -2968,7 +3151,8 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
     let response_headers = compile_response_headers(&spec.response_headers, &mut issues);
     let php = compile_php(&spec.php, &mut issues);
     let upstream = compile_upstream(&spec.upstream, &mut issues);
-    let rules_update = compile_rules_update(&spec.rules_update, &sources.rules_file, &mut issues);
+    let rules_update_spec = spec.rules_update.clone().unwrap_or_default();
+    let rules_update = compile_rules_update(&rules_update_spec, &sources.rules_file, &mut issues);
 
     let mut disabled = normalize_disabled_rules(&sources.overrides.disabled_rules);
     if !sources.rules.disabled_rules.is_empty() {
@@ -5548,6 +5732,119 @@ mod tests {
     }
 
     #[test]
+    fn host_seeds_single_site_defaults() {
+        let config = parse("host: example.com\n").expect("valid minimal config");
+        assert_eq!(config.listen, "0.0.0.0:443".parse().unwrap());
+        assert_eq!(config.upstream.authority(), "127.0.0.1:8080");
+        let allowed = config.allowed_hosts.as_ref().expect("host allowlist");
+        assert!(allowed.matches("example.com"));
+        assert!(!allowed.matches("www.example.com"));
+        assert!(config.protection.enabled);
+        assert_eq!(
+            config.protection.behavior.enumeration.action,
+            BehaviorAction::Block
+        );
+        assert_eq!(
+            config.protection.behavior.scraping.action,
+            BehaviorAction::Log
+        );
+        assert!(config.console.enabled);
+        assert_eq!(config.console.listen, "127.0.0.1:9091".parse().unwrap());
+        assert!(config.console.edr.enabled);
+        assert!(config.console.ip_info.rdap.enabled);
+        assert!(config.rules_update.enabled);
+        assert_eq!(
+            config.rules_update.url.as_ref().map(ToString::to_string),
+            Some(DEFAULT_RULES_URL.to_owned())
+        );
+        assert_eq!(
+            config.rules_file.as_deref(),
+            Some(Path::new(DEFAULT_RULES_FILE))
+        );
+
+        let acme = config
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.acme.as_ref())
+            .expect("default ACME");
+        assert_eq!(acme.domains, ["example.com"]);
+        assert_eq!(acme.cache_dir, Path::new(DEFAULT_ACME_CACHE_DIR));
+
+        assert!(config.decoys.enabled);
+        assert_eq!(config.decoys.sites.len(), 1);
+        let site = &config.decoys.sites[0];
+        assert_eq!(site.name, "default");
+        assert_eq!(site.origin, "https://example.com");
+        assert_eq!(site.sink, "/_decoy/api/v1/storage/list");
+        assert_eq!(
+            config
+                .decoys
+                .default_site
+                .map(|index| config.decoys.sites[index].name.as_str()),
+            Some("default")
+        );
+        assert_eq!(
+            config.decoys.on_reuse,
+            crate::decoy::config::ReuseAction::Mirage
+        );
+        assert_eq!(config.decoys.token_ttl, Duration::from_secs(2 * 3600));
+        assert_eq!(config.decoys.families.len(), 9);
+        assert!(config.decoys.ladder);
+        assert!(config.decoys.trail.enabled);
+        assert!(config.decoys.phantom.enabled);
+        assert!(config.decoys.coupling.enabled);
+        assert!(config.decoys.steering.enabled);
+    }
+
+    #[test]
+    fn port_443_requires_tls() {
+        let error = parse("listen: 0.0.0.0:443\nupstream: http://127.0.0.1:8080\n")
+            .expect_err("plaintext 443");
+        assert!(error.to_string().contains("tls is required"), "{error}");
+    }
+
+    #[test]
+    fn host_merges_extra_hosts_and_fills_remote_console_defaults() {
+        let config = parse(
+            "host: example.com
+allowed_hosts: [www.example.com, 172.238.31.29]
+console: { listen: 0.0.0.0:9091, allowed_clients: [127.0.0.1/32] }
+",
+        )
+        .expect("valid config");
+        let allowed = config.allowed_hosts.as_ref().expect("allowlist");
+        assert!(allowed.matches("example.com"));
+        assert!(allowed.matches("www.example.com"));
+        assert!(allowed.matches("172.238.31.29"));
+        assert!(config.console.auth.is_some());
+        assert_eq!(
+            config
+                .console
+                .tls
+                .as_ref()
+                .map(|tls| tls.cert_file.as_path()),
+            Some(Path::new("/var/lib/kunato/acme/cert.pem"))
+        );
+        assert!(
+            config
+                .console
+                .allowed_hosts
+                .as_ref()
+                .expect("console hosts")
+                .matches("example.com")
+        );
+    }
+
+    #[test]
+    fn disabling_the_console_disables_its_subfeatures() {
+        let config =
+            parse("listen: 127.0.0.1:8080\nconsole: { enabled: false }\n").expect("valid config");
+        assert!(!config.console.enabled);
+        assert!(!config.console.edr.enabled);
+        assert!(!config.console.ip_info.rdap.enabled);
+    }
+
+    #[test]
     fn content_routes_exempt_only_matching_methods_and_path_forms() {
         let config = parse_with(
             BASE,
@@ -6818,18 +7115,18 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     }
 
     #[test]
-    fn behavior_defaults_are_observational() {
+    fn behavior_defaults_are_protective_and_log_scraping() {
         let config = parse_with(BASE, "").expect("valid config");
         let behavior = &config.protection.behavior;
         assert!(behavior.enabled);
         assert_eq!(behavior.window, Duration::from_secs(60));
         assert_eq!(behavior.min_requests, 30);
         assert!(behavior.enumeration.enabled);
-        assert_eq!(behavior.enumeration.action, BehaviorAction::Log);
+        assert_eq!(behavior.enumeration.action, BehaviorAction::Block);
         assert_eq!(behavior.enumeration.not_found_ratio, 0.5);
         assert_eq!(behavior.enumeration.distinct_paths, 40);
         assert!(behavior.auth.enabled);
-        assert_eq!(behavior.auth.action, BehaviorAction::Log);
+        assert_eq!(behavior.auth.action, BehaviorAction::Block);
         assert_eq!(behavior.auth.min_failures, 20);
         assert!(behavior.auth.paths.is_match("/login"));
         assert!(behavior.auth.paths.is_match("/api/v1/token"));
@@ -6837,13 +7134,14 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
         assert!(behavior.global_auth.enabled);
         assert_eq!(behavior.global_auth.window, Duration::from_secs(60));
         assert_eq!(behavior.global_auth.min_failures, 100);
-        assert_eq!(behavior.global_auth.action, BehaviorAction::Log);
+        assert_eq!(behavior.global_auth.action, BehaviorAction::Block);
         assert_eq!(behavior.global_auth.ban, Duration::from_secs(60));
-        assert!(!behavior.scraping.enabled);
+        assert!(behavior.scraping.enabled);
+        assert_eq!(behavior.scraping.action, BehaviorAction::Log);
         assert_eq!(behavior.scraping.min_requests, 40);
         assert_eq!(behavior.scraping.distinct_paths, 40);
         assert!(behavior.sequence.enabled);
-        assert_eq!(behavior.sequence.action, BehaviorAction::Log);
+        assert_eq!(behavior.sequence.action, BehaviorAction::Block);
         assert_eq!(behavior.sequence.short_window, Duration::from_secs(600));
         assert_eq!(
             behavior.sequence.long_window,
@@ -6868,6 +7166,7 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     enumeration: { enabled: false, action: BLOCK, not_found_ratio: 0.25, distinct_paths: 10 }
     auth: { enabled: true, action: BLOCK, min_failures: 3, paths: ['^/custom$'] }
     global_auth: { enabled: false, window: 10s, min_failures: 50, action: BLOCK, ban: 5s }
+    scraping: { enabled: false }
 ",
         )
         .expect("valid config");
@@ -8108,12 +8407,32 @@ rules_update:
     }
 
     #[test]
-    fn requires_rules_update_targets_when_enabled() {
-        let error = parse_with(BASE, "rules_update: { enabled: true }\n").expect_err("must fail");
-        let message = error.to_string();
-        assert!(message.contains("requires `rules_update.url`"));
-        assert!(message.contains("requires `rules_update.checksum_url`"));
-        assert!(message.contains("requires `rules_file`"));
+    fn rules_update_defaults_targets_and_rejects_invalid_urls() {
+        let config = parse_with(BASE, "rules_update: { enabled: true }\n").expect("valid config");
+        assert!(config.rules_update.enabled);
+        assert_eq!(
+            config.rules_update.url.as_ref().map(ToString::to_string),
+            Some(DEFAULT_RULES_URL.to_owned())
+        );
+        assert_eq!(
+            config
+                .rules_update
+                .checksum_url
+                .as_ref()
+                .map(ToString::to_string),
+            Some(DEFAULT_RULES_CHECKSUM_URL.to_owned())
+        );
+        assert_eq!(
+            config.rules_file.as_deref(),
+            Some(Path::new(DEFAULT_RULES_FILE))
+        );
+
+        let error = parse_with(
+            BASE,
+            "rules_update: { enabled: true, url: 'ftp://example.com/rules.yaml' }\n",
+        )
+        .expect_err("unsupported scheme");
+        assert!(error.to_string().contains("rules_update.url"));
     }
 
     #[test]
@@ -8878,9 +9197,9 @@ categories:
     }
 
     #[test]
-    fn console_defaults_are_disabled_and_loopback() {
+    fn console_defaults_are_enabled_and_loopback() {
         let config = parse_with(BASE, "").expect("valid config");
-        assert!(!config.console.enabled);
+        assert!(config.console.enabled);
         assert_eq!(config.console.listen, "127.0.0.1:9091".parse().unwrap());
         assert_eq!(config.console.source, "127.0.0.1:9090".parse().unwrap());
         assert_eq!(config.console.instance, "local-waf");
@@ -8894,11 +9213,11 @@ categories:
         assert!(config.console.allowed_hosts.is_none());
         assert!(config.console.auth.is_none());
         assert!(config.console.tls.is_none());
-        assert!(!config.console.edr.enabled);
+        assert!(config.console.edr.enabled);
         assert_eq!(config.console.edr.window, Duration::from_secs(3600));
         assert_eq!(config.console.edr.baseline, Duration::from_secs(168 * 3600));
         assert!(config.console.ip_info.asn_database.is_none());
-        assert!(!config.console.ip_info.rdap.enabled);
+        assert!(config.console.ip_info.rdap.enabled);
         assert_eq!(config.console.ip_info.rdap.timeout, Duration::from_secs(4));
         assert_eq!(
             config.console.ip_info.rdap.cache_ttl,
@@ -8923,16 +9242,14 @@ categories:
         );
         assert_eq!(config.console.ip_info.rdap.cache_entries, 512);
 
-        let error = parse_with(
+        let disabled = parse_with(
             BASE,
-            "console: { ip_info: { rdap: { enabled: true } } }
+            "console: { enabled: false, ip_info: { rdap: { enabled: true } } }
 ",
         )
-        .expect_err("RDAP requires the console");
-        assert!(
-            error.to_string().contains("console.ip_info.rdap.enabled"),
-            "{error}"
-        );
+        .expect("disabled console");
+        assert!(!disabled.console.enabled);
+        assert!(!disabled.console.ip_info.rdap.enabled);
 
         for (body, expected) in [
             ("enabled: true, timeout: 0s", "rdap.timeout"),
@@ -9018,13 +9335,14 @@ console:
         .expect_err("oversized window");
         assert!(error.to_string().contains("console.edr.window"), "{error}");
 
-        let error = parse_with(
+        let disabled = parse_with(
             BASE,
-            "console: { edr: { enabled: true } }
+            "console: { enabled: false, edr: { enabled: true } }
 ",
         )
-        .expect_err("disabled console");
-        assert!(error.to_string().contains("console.edr.enabled"), "{error}");
+        .expect("disabled console");
+        assert!(!disabled.console.enabled);
+        assert!(!disabled.console.edr.enabled);
     }
 
     #[test]
@@ -9057,7 +9375,11 @@ console: { enabled: true }
 
     #[test]
     fn a_disabled_console_has_no_warning_without_an_admin_listener() {
-        let config = parse_with(BASE, "admin: { enabled: false }\n").expect("valid config");
+        let config = parse_with(
+            BASE,
+            "admin: { enabled: false }\nconsole: { enabled: false }\n",
+        )
+        .expect("valid config");
         assert!(!config.console.enabled);
         assert!(config.console_warning().is_none());
     }
@@ -9113,13 +9435,16 @@ console: { enabled: true }
         let error = parse_with(BASE, base).expect_err("remote without controls");
         let text = error.to_string();
         for expected in [
-            "console.auth.enabled is required",
             "console.tls is required",
             "console.allowed_clients must not be empty",
             "console.allowed_hosts is required",
         ] {
             assert!(text.contains(expected), "{expected}: {error}");
         }
+        assert!(
+            !text.contains("console.auth.enabled is required"),
+            "{error}"
+        );
 
         let error = parse_with(
             BASE,

@@ -13,6 +13,10 @@
 listen: 127.0.0.1:8080
 upstream: http://127.0.0.1:3000
 
+# The console is enabled by default on loopback. This example disables it so an
+# unprivileged source run does not try to create /var/lib/kunato/console.
+console: { enabled: false }
+
 # Global enforcement mode. `blocking` (the default when omitted) enforces BLOCK
 # rules, behavioral bans, and decoy reuse rejection. `detection` records those
 # decisions in the audit log and forwards the traffic, which lets a new

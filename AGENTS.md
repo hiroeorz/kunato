@@ -120,7 +120,8 @@ docs/
   monitoring-console-edr.md # Read-only EDR view, view API, lamp states, finding ring
   monitoring-console-remaining.md # Remaining console and measurement work
   monitoring-console-cadence.md # Measured update costs and proposed one-second live publication
-  development.md      # Development, deployment, and the full configuration reference
+  development.md      # Development, deployment, and operational behavior
+  kunato-yaml-config.md # Minimum/full YAML examples and every field with defaults
   rule-updates.md     # Daily rule updates and binary version compatibility
   release-signing.md  # Detached minisign signing: keys, signing, rotation, limits
   signing-key-backup.md # Encrypted backup, storage, restore test, rotation rules
@@ -180,10 +181,20 @@ rule-set updates.
   records are `request.detected`/`response.detected` with `action=BLOCK` and
   `enforced=false`; behavioral flags log `blocked=false`; decoy reuse returns
   `401`. This is a configuration field only, never a managed rule-set field.
-- Rules can also come from `rules_file` (managed, refreshed by `rules_update`)
-  and `overrides_file` (local exceptions plus `disabled_rules`). Evaluation order
+- `host` is the primary public host name and the only required setting for a
+  normal single-site deployment. It seeds `allowed_hosts`, ACME domains, the
+  generated decoy site, the remote console host list, the default
+  `/var/lib/kunato/rules.yaml`, and the rule updater. A configuration with only
+  `host` uses the defaults for everything else; without `host`, defaults that
+  need a public origin stay off.
+- Rules can also come from `rules_file` (managed, refreshed by `rules_update`,
+  default `/var/lib/kunato/rules.yaml` when `host` is set) and
+  `overrides_file` (local exceptions plus `disabled_rules`). Evaluation order
   is overrides → inline categories → rules file; the external files are
   categories-only. Relative paths resolve against the config file's directory.
+  When `host` is set, `rules_update` defaults to the project rules URL and
+  checksum and is enabled; a missing default rules file starts empty until the
+  first download.
 - Categories carry a `phase` (`request` by default, or `response`). Response-phase
   rules match upstream status, response headers, and the response body prefix
   (`limits.max_response_body_bytes`); `status`, `response_headers`, and the
@@ -233,17 +244,18 @@ rule-set updates.
   parse fails closed in `strict` mode. `multi_assertion` and `unsigned` choose
   `log` (default) or `block`. XML signature verification remains with the
   service provider.
-- `allowed_hosts` is an optional Host/authority allowlist. When set, a missing,
-  malformed, duplicate, or unlisted Host (HTTP/1.1) or `:authority`
-  (HTTP/2 / HTTP/3) is rejected with `400`/`421` before rule evaluation, and
-  `ALLOW` rules cannot bypass it. Even when the allowlist is omitted, an
-  HTTP/1.x request with neither a Host field nor an absolute-form authority is
-  rejected with `400`, so rule evaluation and the forwarded request cannot
-  disagree about the origin virtual host. A leading `*.` matches subdomains but
-  not the apex; an entry without a port matches any port; IPv4 and bracketed IPv6
-  literals are accepted. An empty list or null value is invalid; omit the field
-  to disable the check. `kunato init` seeds `--acme-domain` values and accepts
-  `--allowed-host`; the installer passes it through.
+- `host` is always allowed. `allowed_hosts` adds other Host/authority names;
+  when either is set, a missing, malformed, duplicate, or unlisted Host
+  (HTTP/1.1) or `:authority` (HTTP/2 / HTTP/3) is rejected with `400`/`421`
+  before rule evaluation, and `ALLOW` rules cannot bypass it. Even when both are
+  omitted, an HTTP/1.x request with neither a Host field nor an absolute-form
+  authority is rejected with `400`, so rule evaluation and the forwarded request
+  cannot disagree about the origin virtual host. A leading `*.` matches
+  subdomains but not the apex; an entry without a port matches any port; IPv4 and
+  bracketed IPv6 literals are accepted. An empty `allowed_hosts` list or null
+  value is invalid; omit both fields to disable the check. `kunato init` selects
+  the first concrete `--acme-domain`/`--allowed-host` as `host` and writes only
+  the remaining names under `allowed_hosts`.
 - `geoip` replaces the embedded DB-IP Lite country database with an external
   MMDB or `.mmdb.gz` (`database`) and optionally makes load failure fatal
   (`strict`). `geoip.policy` is a global admission filter (`only` or `block`,
@@ -295,8 +307,9 @@ rule-set updates.
   at startup and on reload (recover by changing `default` or disabling
   `admin_access` and reloading).
 - `decoys` owns explicit per-site paths and serves embedded fictional
-  configuration files plus a local fake API. `allowed_hosts` is optional; when
-  configured, it must accept each enabled site's origin. Decoys run after
+  configuration files plus a local fake API. The primary `host` is always
+  allowed; additional site origins and aliases must be accepted by `host` or
+  `allowed_hosts`. Decoys run after
   maintenance and `admin_access`, and are inactive when
   protection is disabled. Issuance, verification, inspection scratch, and logs
   are bounded; local fallback paths never reach the upstream. The shipped and
@@ -305,12 +318,12 @@ rule-set updates.
   `phantom.enabled: true`, `coupling.enabled: true` (`gravity` + `sequence`
   active; `lock_admin_access` opt-in alongside `admin_access`), and
   `steering.enabled: true` (`world: auto`, `branching: 3`, Surface Deflection,
-  high-density technical artifacts, milestones, and deterrence). Omitting the
-  block keeps decoys disabled; omitting `on_reuse` keeps `LOG`, omitting
-  `camouflage.mode` keeps `strict`, omitting `phantom` keeps Phantom Oracles
-  disabled, omitting `coupling` keeps Asymmetric Defense Coupling disabled, and
-  omitting `steering` keeps Phase 4 Semantic Steering disabled (preserving
-  classic v2 trails and lures).
+  high-density technical artifacts, milestones, and deterrence). When `host` is
+  set, omitting the block enables this full policy and generates one `default`
+  site at `https://<host>` with sink `/_decoy/api/v1/storage/list`; without
+  `host`, an omitted block stays disabled. Omitting `on_reuse` uses `MIRAGE`,
+  omitting `camouflage.mode` uses `origin`, and omitting `phantom`, `coupling`,
+  or `steering` enables them.
   `MIRAGE` records verified credential reuse while replying with a plausible
   read-only `200` on the sink and `403 insufficient_scope` on export; `phantom`
   adds stateless zero-eval, zero-body-read Mirage Oracles (JWT auth-bypass
@@ -343,12 +356,13 @@ rule-set updates.
   retention), read-only `GET /api/v1/deception`, Console Active Deception
   Timeline UI, and the 5th LOG-only EDR detector (`adaptive_recon_session`).
 - `protection.behavior` enables per-source behavioral detection over upstream
-  responses: enumeration (`404` ratio and distinct paths) and authentication
-  failures (`401`/`403` on login/token/session/MFA/SSO paths), plus a global
-  authentication-failure log for distributed attempts. Per-source signals
-  default to `LOG` and accept `action: BLOCK`; the global signal is `LOG` only.
-  Under `mode: detection`, `BLOCK` records the flag without banning or
-  blocking authentication paths.
+  responses: enumeration (`404` ratio and distinct paths), authentication
+  failures (`401`/`403` on login/token/session/MFA/SSO paths), scraping, and
+  sequence continuity, plus a global authentication-failure log for distributed
+  attempts. Enumeration, authentication, global authentication, and sequence
+  default to `action: BLOCK`; scraping is enabled with `action: LOG` so
+  legitimate crawlers are not banned. Under `mode: detection`, `BLOCK` records
+  the flag without banning or blocking authentication paths.
   `behavior.auth.success` (opt-in) names per-endpoint success methods and
   terminal statuses (200–399) for the EDR success-after-failures and
   campaign-success findings; it never scores, flags, or bans, and requires
@@ -363,7 +377,9 @@ rule-set updates.
   `protection.enabled: false` and `--disable-protection`, and
   `protection.allowlist` (not an `ALLOW` rule) exempts a source. See
   `docs/behavioral-detection.md`.
-- `console.edr` (opt-in) runs the hourly EDR analysis in the console process
+- `console` is enabled by default on `127.0.0.1:9091` with EDR and RDAP
+  enrichment enabled; `console.enabled: false` disables the console and its
+  subfeatures. `console.edr` runs the hourly EDR analysis in the console process
   and feeds the read-only EDR view at `GET /api/v1/edr`. Detector lamps are
   `detected`, `quiet`, or `unknown`; missing failure or success telemetry
   (including an unconfigured `protection.behavior.auth.success`) is `unknown`,
@@ -390,8 +406,11 @@ rule-set updates.
   builds the newest tag and validates the published file with it); see
   `docs/rule-updates.md` for the mechanism and `docs/development.md`, "Rule set
   format compatibility", for the policy.
-- `docs/development.md` is the source of truth for the full field reference. Keep
-  it in sync with any schema change.
+- `docs/kunato-yaml-config.md` is the source of truth for the YAML field
+  reference. When adding, removing, renaming, or changing the default of a
+  configuration field, update its minimum example, complete example, and table
+  in the same change. Keep `README.md`, `README.ja.md`, and `rules.example.yaml`
+  consistent with the new defaults.
 
 ## Commands
 

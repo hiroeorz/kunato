@@ -1,9 +1,10 @@
 # Kunato development guide
 
 Everything beyond the quick start in the [README](../README.md): running Kunato
-from source, the black-box test suite, deployment and building from source, the
-full configuration reference, DoS / DDoS protection, fault tolerance, the
-roadmap, and contributing notes.
+from source, the black-box test suite, deployment and building from source,
+DoS / DDoS protection, fault tolerance, the roadmap, and contributing notes.
+The complete YAML field reference and default values live in the
+[YAML configuration reference](kunato-yaml-config.md).
 
 ## Trying It Locally
 
@@ -180,11 +181,11 @@ changing the syscall filter needs a run on a systemd host in addition to the
 protocol, agentic, load, rules-update, and ACME staging suites.
 
 New starter configurations also enable experimental decoys with `on_reuse:
-MIRAGE`, `token_ttl: 2h`, and `camouflage.mode: origin`. The site origin uses
-`--decoy-origin`, the first ACME domain, or the first concrete allowed host; a
-wildcard host uses its `blog` subdomain. Without one of those, `kunato init`
-stops and asks for `--decoy-origin`, `--allowed-host`, or `--no-decoys` instead
-of writing a placeholder. Decoys do not require `allowed_hosts`. See
+MIRAGE`, `token_ttl: 2h`, and `camouflage.mode: origin`. The generated site uses
+`--decoy-origin` or the primary `host`; a wildcard host uses its `blog`
+subdomain. Without one of those, `kunato init` asks for `--decoy-origin`,
+`--allowed-host`, or `--no-decoys` instead of writing a placeholder. Decoys do
+not require `allowed_hosts`. See
 [Experimental decoys](#experimental-decoys).
 
 A successful install or `kunato upgrade` prints the banner produced by
@@ -216,9 +217,11 @@ Install the binary to `/usr/local/bin/kunato`, generate a configuration with
 `kunato init --upstream <url> --acme-domain example.com --output
 /etc/kunato/kunato.yaml` (or `--tls-cert <pem> --tls-key <pem>` for a manually
 managed certificate), download the first rules file with `kunato
-update-rules`, and enable `packaging/kunato.service`. The optional
-`packaging/kunato-console.service` is installed but stays disabled until the
-console is enabled in the configuration. `rules.example.yaml` is a
+update-rules`, and enable `packaging/kunato.service`. The generated file uses a
+single `host` plus only the settings that differ from the defaults. The optional
+`packaging/kunato-console.service` is installed but stays disabled until that
+unit is enabled; the console configuration itself is enabled by default on
+loopback. `rules.example.yaml` is a
 practical starting point with rules for SQL/NoSQL injection, XSS, path traversal,
 command injection, SSRF, XXE, malicious uploads, scanners, sensitive files, and
 more. `scripts/release.sh X.Y.Z` cuts a release: it bumps the `version` in
@@ -234,24 +237,51 @@ listens, which upstream server it forwards to, and a list of rule **categories**
 All commands read `/etc/kunato/kunato.yaml` by default; pass `--config PATH` to
 use a different file (for example `rules.example.yaml` when running from source):
 
-- `listen` — address and port to bind.
-- `upstream` — base URL of the upstream HTTP server.
+- `host` — primary public host name. This is the only required setting for a
+  normal single-site deployment: it seeds `allowed_hosts`, ACME, the default
+  decoy site, the remote console host list, and the managed rule-set paths.
+- `listen` — address and port to bind; default `0.0.0.0:443`.
+- `upstream` — base URL of the upstream HTTP server; default
+  `http://127.0.0.1:8080`.
 - `mode` — global enforcement policy: `blocking` (the default when omitted)
   enforces `BLOCK` decisions, while `detection` records them in the audit log
   and forwards the traffic (see [Detection-only rollout](#detection-only-rollout)).
-- `allowed_hosts` — optional Host/authority allowlist; omit to disable, and list
-  every name and IP address clients use (see [Host allowlist](#host-allowlist)).
+- `allowed_hosts` — additional Host/authority names. The primary `host` is
+  always included; when both are absent, host checking is disabled (see
+  [Host allowlist](#host-allowlist)).
 - `content_routes` — optional authoring routes whose request body is content
   rather than parameters; body-targeting rules are skipped there (see
   [Content routes](#content-routes)).
 - `categories` — ordered list of rule categories.
-- `rules_file` — optional categories-only file refreshed by the daily rules updater.
+- `rules_file` — categories-only managed file; defaults to
+  `/var/lib/kunato/rules.yaml` when `host` is set.
 - `overrides_file` — optional categories-only file with local exceptions,
   evaluated before every other rule source.
-- `rules_update` — daily refresh of `rules_file` (see
+- `rules_update` — daily refresh of `rules_file`; defaults to the project rule
+  URL and checksum and is enabled when `host` is set (see
   [Managed Rules and Automatic Updates](../README.md#managed-rules-and-automatic-updates)).
-- `console` — optional read-only monitoring console process (see
-  [Monitoring console](#monitoring-console)).
+- `decoys` — local deception; enabled by default when `host` is set (see
+  [Experimental decoys](#experimental-decoys)).
+- `protection` — automatic rate limiting and behavioral detection; enabled by
+  default with protective actions (see [DoS / DDoS Protection](#dos--ddos-protection)).
+- `console` — read-only monitoring console; enabled by default on loopback with
+  EDR and RDAP enrichment (see [Monitoring console](#monitoring-console)).
+
+A manually written single-site production configuration can therefore be only:
+
+```yaml
+host: example.com
+```
+
+That starts a blocking WAF on `0.0.0.0:443`, forwards to
+`http://127.0.0.1:8080`, obtains certificates with ACME for `host`, enables the
+default decoy policy and its generated `https://example.com` site, enables
+behavioral protection, runs the console on `127.0.0.1:9091`, and keeps the
+managed rule set current. Add a field only to override one of those defaults.
+
+When `host` is absent, defaults that need a public origin (ACME, the generated
+decoy site, the default `allowed_hosts`, the managed rule file, and the rule
+updater) stay off; this keeps fully explicit and test configurations working.
 
 `listen` accepts IPv4 and IPv6 socket addresses; quote IPv6 literals in YAML
 (`listen: "[::]:443"`). On Linux, `[::]` is dual-stack and also serves IPv4
@@ -505,12 +535,17 @@ categories:
 The external files are categories-only: `categories`, plus `disabled_rules` in
 the overrides file (listing it in `rules_file` is rejected, so a downloaded file
 can never weaken local overrides). Relative paths are resolved against the
-directory of the configuration file. Missing files fail validation; a running
-instance keeps its last known good rules if a reload fails.
+directory of the configuration file. Missing files fail validation, except the
+default managed rule file (`/var/lib/kunato/rules.yaml`), which starts empty
+until the updater creates it; a running instance keeps its last known good rules
+if a reload fails.
 
-`rules_update` keeps `rules_file` fresh without manual downloads:
+`rules_update` keeps `rules_file` fresh without manual downloads. When `host`
+is set, the updater and the default rule file are already enabled; these are the
+defaults, so the block can be omitted:
 
 ```yaml
+rules_file: /var/lib/kunato/rules.yaml
 rules_update:
   enabled: true
   url: https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml
@@ -520,6 +555,11 @@ rules_update:
   max_bytes: 1048576   # download size limit (default 1 MiB)
   # allow_unsigned: false  # required opt-in for a loopback plain-HTTP mirror
 ```
+
+Set `rules_update: { enabled: false }` to disable the updater. A fresh
+installation may start before the first download exists; the default rules path
+is treated as empty until the updater creates it, while an explicitly configured
+missing path still fails validation.
 
 The URL must use https; plain http is accepted only for loopback hosts, which is
 handy for tests and local mirrors, and only when
@@ -1206,14 +1246,15 @@ body was available, so a truncated response body cannot satisfy one.
 
 ### Host allowlist
 
-`allowed_hosts` restricts the Host names and IP literals Kunato accepts. The
-policy is disabled when the field is absent; an explicit empty list or null
-value is invalid, so a typo cannot silently disable the check or take the site
-down:
+`host` is always allowed and seeds the policy. `allowed_hosts` adds every other
+Host name and IP literal Kunato accepts; the list is not required for the
+primary name. The policy is disabled only when both fields are absent; an
+explicit empty `allowed_hosts` list or null value is invalid, so a typo cannot
+silently disable the check or take the site down:
 
 ```yaml
+host: example.com
 allowed_hosts:
-  - example.com
   - www.example.com
   - "*.example.com"     # any subdomain, never the apex
   - 127.0.0.1
@@ -1242,16 +1283,17 @@ atomically. Rejections are counted in `kunato_host_rejected_total`.
 `kunato init` writes the configuration through a `create_new` temporary file
 that is fsynced and renamed into place, and refuses a symlink or other
 non-regular file at the output path even with `--force`, so a link planted in a
-writable directory cannot redirect a privileged write. It writes every
-`--acme-domain` value into `allowed_hosts` so a new
-ACME install cannot lock itself out, and accepts `--allowed-host NAME` for
-additional names (the installer passes the flag through). When Kunato runs
-behind a TLS-terminating proxy, list the Host value that the proxy forwards, not
+writable directory cannot redirect a privileged write. It selects the first
+concrete DNS name from `--acme-domain`/`--allowed-host` as `host`, so the
+primary name is declared once, and writes only the remaining names under
+`allowed_hosts` (the installer passes the flags through). When Kunato runs
+behind a TLS-terminating proxy, use the Host value that the proxy forwards, not
 necessarily the public name. Requests addressed to an IP need that literal in
-the list. Adding an ACME domain by hand does not update `allowed_hosts`; Kunato
-logs a warning at startup or reload when a configured ACME domain is missing
-from the list. Leaving `allowed_hosts` out (or using `--cert-file` without
-`--allowed-host`) keeps the previous behavior: any Host is accepted.
+`allowed_hosts`. Adding an extra ACME domain by hand does not update
+`allowed_hosts`; Kunato logs a warning at startup or reload when a configured
+ACME domain is missing from the list. Leaving both `host` and `allowed_hosts`
+out keeps host checking disabled; a generated configuration normally has
+`host`.
 
 ### Ambiguous request header names
 
@@ -1861,20 +1903,21 @@ The command does not read the configuration file, so pass `--listen` when the
 
 ### Monitoring console
 
-`kunato console --config <PATH>` runs the optional monitoring console as a
-separate, read-only process. It polls `GET /console/snapshot` on the loopback
+`kunato console --config <PATH>` runs the monitoring console as a separate,
+read-only process. It polls `GET /console/snapshot` on the loopback
 admin listener, persists UTC history in its own SQLite database, and serves a
 browser UI, a bounded JSON API, and a live SSE stream. Stopping the console does
 not stop WAF forwarding, and restarting it does not restart the WAF. It never
 edits rules, toggles maintenance, changes administrative access, or changes a
 protective verdict.
 
-The console is disabled by default for both new installations and upgrades.
-`kunato init` and `rules.example.yaml` ship the block commented out, and the
-release archive ships a separate `kunato-console.service` unit that the
-installer does not enable. Enable both layers to run it:
+The console is enabled by default on loopback, including the in-memory EDR task
+and RDAP enrichment. The release archive still ships a separate
+`kunato-console.service` unit; enable that unit to run the console process. A
+minimal block is therefore unnecessary:
 
 ```yaml
+# defaults shown for reference only
 console:
   enabled: true
   listen: 127.0.0.1:9091
@@ -1885,7 +1928,7 @@ console:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` | Start nothing unless `kunato console` is run with this set |
+| `enabled` | `true` | Start the console when `kunato console` runs |
 | `listen` | `127.0.0.1:9091` | Console listener; port 0 is for development and tests |
 | `source` | `admin.listen` | Loopback admin listener serving `/console/snapshot`; must be loopback with a nonzero port |
 | `instance` | `local-waf` | History scope name, 1..120 bytes of `[A-Za-z0-9._:/-]`; changing it starts a new history scope |
@@ -1893,14 +1936,14 @@ console:
 | `max_bytes` | `1073741824` | Database plus rollback journal budget, 512 KiB..1 TiB |
 | `event_retention` | `168h` | Selected detail retention, 1 ms..30 days; statistics use the fixed 30-day policy |
 | `allowed_clients` | empty | IPv4/IPv6 CIDRs; empty permits loopback peers only |
-| `allowed_hosts` | empty | Console `Host` allowlist; required for a non-loopback listener |
-| `auth` | disabled | Operator token authentication; required for a non-loopback listener |
-| `tls` | absent | Console HTTPS; required for a non-loopback listener |
-| `edr.enabled` | `false` | Run the in-memory hourly EDR analysis in the console process |
+| `allowed_hosts` | `host` when remote | Console `Host` allowlist; the primary `host` is added for a non-loopback listener |
+| `auth` | disabled on loopback | Operator token authentication; auto-enabled for a non-loopback listener |
+| `tls` | absent on loopback | Console HTTPS; derived from the WAF certificate or ACME cache for a non-loopback listener |
+| `edr.enabled` | `true` | Run the in-memory hourly EDR analysis in the console process |
 | `edr.window` | `1h` | EDR detection window, 1 minute..24 hours |
 | `edr.baseline` | `168h` | Hourly baseline retained before the window, at most 30 days; `0s` disables it |
 | `ip_info.asn_database` | embedded | Optional raw or gzip DB-IP ASN Lite MMDB; an invalid or missing external file falls back to the embedded copy |
-| `ip_info.rdap.enabled` | `false` | Query the authoritative RIR for a selected source; opt-in external HTTPS |
+| `ip_info.rdap.enabled` | `true` | Query the authoritative RIR for a selected source; external HTTPS |
 | `ip_info.rdap.timeout` | `4s` | RDAP request timeout, 1..15 seconds |
 | `ip_info.rdap.cache_ttl` | `24h` | RDAP network-record cache lifetime, 1 minute..30 days |
 | `ip_info.rdap.cache_entries` | `256` | Bounded in-memory RDAP cache, 16..1024 records |
@@ -1909,7 +1952,9 @@ The console reads its statistics from the admin listener. Enabling it while
 `admin.enabled` is false is accepted with a startup warning: `kunato console`
 logs the reason and exits successfully, so the packaged service stays inactive
 instead of failed. The console's `allowed_clients` and `allowed_hosts` are
-separate from the WAF request policies.
+separate from the WAF request policies. A non-loopback listener still requires
+an explicit `allowed_clients` list; authentication and TLS are filled from
+defaults when omitted.
 
 #### Source address lookup
 
@@ -1929,14 +1974,15 @@ have no record and the organization name can lag the current BGP holder.
 Private, loopback, CGNAT, documentation, and other non-global addresses are not
 looked up.
 
-`console.ip_info.rdap` adds the registry record. It is disabled by default and
-sends the selected address to the authoritative regional internet registry:
+`console.ip_info.rdap` adds the registry record. It is enabled by default and
+sends the selected address to the authoritative regional internet registry;
+set `enabled: false` to keep all lookups local:
 
 ```yaml
 console:
   ip_info:
     rdap:
-      enabled: true
+      enabled: true   # default
       timeout: 4s
       cache_ttl: 24h
       cache_entries: 256
@@ -2198,9 +2244,9 @@ cargo run -- --config rules.example.yaml
 cargo run -- console --config rules.example.yaml
 ```
 
-`rules.example.yaml` leaves the console disabled. Uncomment its `console` block
-(and set a temporary `storage_dir`, because an unprivileged source run usually
-cannot create `/var/lib/kunato/console`) before running the command above.
+`rules.example.yaml` disables the console so an unprivileged source run does not
+try to create `/var/lib/kunato/console`. Remove that override and set a
+temporary `storage_dir` before running the console command above.
 
 ### Offline authentication-abuse analysis
 
@@ -2544,61 +2590,58 @@ decoys:
         - {path: /internal/notes.txt, template: notes}
 ```
 
-`rules.example.yaml` and `kunato init` enable the shape families, ghost
-replacement, discovery documents, the ladder, the restore trail, `MIRAGE` reuse,
-`token_ttl: 2h`, `camouflage.mode: origin`, `phantom.enabled: true`,
-`coupling.enabled: true` (with origin-only `gravity` and deduplicated `sequence`
-scoring active, and `lock_admin_access.enabled: false` ready to enable alongside
-`admin_access`), and `steering.enabled: true` (`world: auto`, `branching: 3`,
-with Surface Deflection, high-density technical artifacts, intermediate
-milestones, and audit deterrence enabled). The generated
-configuration also sets `default_site: blog`, so a request that reaches Kunato
-by IP or through an unknown Host receives that site's lures. `kunato init`
-derives the origin from `--decoy-origin`, then the first ACME domain, then the
-first concrete allowed host (a wildcard selects `blog.`). If none is available
-it stops with an error instead of writing a placeholder; pass
-`--decoy-origin https://host[:port]`, add `--allowed-host`, or use
-`--no-decoys`. An omitted `decoys` block stays disabled for existing
-configurations.
+The defaults are the full shipped policy: shape families, ghost replacement,
+discovery documents, the ladder, the restore trail, `MIRAGE` reuse,
+`token_ttl: 2h`, `camouflage.mode: origin`, Phantom Oracles, coupling (with
+origin-only `gravity` and deduplicated `sequence` scoring active), and Semantic
+Steering (`world: auto`, `branching: 3`, Surface Deflection, high-density
+technical artifacts, intermediate milestones, and audit deterrence). When
+`host` is set and `decoys.sites` is omitted, Kunato generates one site named
+`default` with origin `https://<host>`, sink `/_decoy/api/v1/storage/list`, and
+the dotenv, git-config, and wordpress-backup presets; `default_site` then points
+at it. `kunato init` uses `--decoy-origin` when given, otherwise the primary
+host, and writes an explicit site only when the origin differs. Use
+`--no-decoys` (or `decoys: { enabled: false }`) to turn the policy off. Without
+`host`, an omitted block cannot infer an origin and stays disabled.
 
-`allowed_hosts` remains optional and authoritative. When configured, every
-enabled origin and alias must be accepted by it, and the actual request
-authority is checked before decoys run. `default_site` does not bypass that
-check: add the IP or alternate name to `allowed_hosts` to let it reach the
-fallback site. Site matching is an exact authority comparison (host plus a
-nondefault port); a wildcard in `allowed_hosts` never makes the site match a
-subdomain. `aliases` adds exact authorities to one site and does not change its
-identity, origin, or rendered URLs.
+The Host allowlist remains authoritative. The primary `host` is always
+accepted; additional site origins and aliases must be accepted by `host` or
+`allowed_hosts`, and the actual request authority is checked before decoys run.
+`default_site` does not bypass that check: add the IP or alternate name to
+`allowed_hosts` to let it reach the fallback site. Site matching is an exact
+authority comparison (host plus a nondefault port); a wildcard in
+`allowed_hosts` never makes the site match a subdomain. `aliases` adds exact
+authorities to one site and does not change its identity, origin, or rendered
+URLs.
 
-Omitting `on_reuse` keeps `LOG`; the shipped policy chooses `MIRAGE`. The table
-below describes schema defaults rather than the starter policy.
+The table below describes the defaults.
 
 | Field | Default | Validation / effect |
 | --- | --- | --- |
-| `enabled` | `false` | Effective only while `protection.enabled` is also true |
-| `token_ttl` | `30m` | Whole seconds in 1m..24h; existing credentials keep their signed expiry on reload |
-| `on_reuse` | `LOG` | `LOG`, `BLOCK`, or `MIRAGE`; affects the sink/export response and enforcement counters |
+| `enabled` | `true` | Effective only while `protection.enabled` is also true |
+| `token_ttl` | `2h` | Whole seconds in 1m..24h; existing credentials keep their signed expiry on reload |
+| `on_reuse` | `MIRAGE` | `LOG`, `BLOCK`, or `MIRAGE`; affects the sink/export response and enforcement counters |
 | `on_occurrence` | `LOG` | `LOG` or `BLOCK`; BLOCK rejects ordinary traffic that presents a valid token outside the sink |
-| `camouflage.mode` | `strict` | `strict` (forced proxy headers + `no-store`) or `origin` (harmonized headers + static validators) |
+| `camouflage.mode` | `origin` | `strict` (forced proxy headers + `no-store`) or `origin` (harmonized headers + static validators) |
 | `camouflage.not_found.style` | `plain` (`strict`) / `html` (`origin`) | `plain`, `html`, `json`, or `custom` fallback 404 for trap/file routes |
 | `camouflage.not_found.content_type` | none | Required with `style: custom`; `<= 128` bytes, `text/plain`, `text/html`, `application/json`, or `application/xml` |
 | `camouflage.not_found.body` | none | Required with `style: custom`; non-empty and `<= 4096` bytes |
-| `default_site` | none | Name of an enabled site used when no origin or alias matches a well-formed Host |
-| `families` | `[]` | At most 16 shape families; duplicates are ignored |
-| `ghost.upstream_404` | `false` | Replace an upstream 404 for a family path or discovery document |
-| `ghost.rule_404` | `false` | Replace a 404 produced by the WAF's own rule response |
-| `discovery.robots` | `false` | Synthesize `/robots.txt` when the upstream returns 404 |
-| `discovery.sitemap` | `false` | Synthesize `/sitemap.xml` when the upstream returns 404 |
-| `discovery.security_txt` | `false` | Synthesize `/.well-known/security.txt` when the upstream returns 404 |
-| `ladder` | `false` | Serve the fake API docs, export, webhook, and beacon routes |
-| `trail.enabled` | `false` | Serve the signed multi-hop restore trail under `<sink-parent>/restore` |
+| `default_site` | generated site | Name of an enabled site used when no origin or alias matches a well-formed Host; the generated single site is selected automatically |
+| `families` | all nine | Shape families; at most 16, duplicates are ignored |
+| `ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document |
+| `ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response |
+| `discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404 |
+| `discovery.sitemap` | `true` | Synthesize `/sitemap.xml` when the upstream returns 404 |
+| `discovery.security_txt` | `true` | Synthesize `/.well-known/security.txt` when the upstream returns 404 |
+| `ladder` | `true` | Serve the fake API docs, export, webhook, and beacon routes |
+| `trail.enabled` | `true` | Serve the signed multi-hop restore trail under `<sink-parent>/restore` |
 | `trail.landing` | `40` | Hop that serves the conclusion document; 4..120 |
-| `phantom.enabled` | `false` | Enable stateless Phantom Vulnerability Mirage Oracles on owned API routes (`jwt`, `sqli`, `ssti`, `idor`); requires at least one oracle enabled |
+| `phantom.enabled` | `true` | Enable stateless Phantom Vulnerability Mirage Oracles on owned API routes (`jwt`, `sqli`, `ssti`, `idor`); requires at least one oracle enabled |
 | `phantom.jwt` | `true` | 4-stage stateless JWT auth-bypass ladder (`alg: none`, `kid`, backstory-signed HS256, `X-Internal-Gateway: v1`, purpose-`0x22` staging grant) |
 | `phantom.sqli` | `true` | Authenticated query-parameter SQLi differential oracle (`ER_PARSE_ERROR`, boolean true/false, `ORDER BY`, 6-column `UNION`, zero-sleep guard) |
 | `phantom.ssti` | `true` | Authenticated bounded SSTI arithmetic/discriminator (`7*7`, `7*'7'`) and 2-tier sandbox rejection ladder (zero eval, zero raw reflection) |
 | `phantom.idor` | `true` | Authenticated single-object `?id=` metadata lookup on export with realistic numeric bounds (`1..=250`) and sparse `404` gaps |
-| `coupling.enabled` | `false` | Enable Asymmetric Defense Coupling from active decoy engagement; requires at least one mechanism (`gravity`, `sequence`, or `lock_admin_access`) |
+| `coupling.enabled` | `true` | Enable Asymmetric Defense Coupling from active decoy engagement; requires at least one mechanism (`gravity`, `sequence`, or `lock_admin_access`) |
 | `coupling.engagement_ttl` | `15m` | Whole seconds in 1m..24h; how long active decoy engagement remains armed per source |
 | `coupling.gravity.enabled` | `true` | Apply origin-only soft throttling (`429`) to actively engaged sources while keeping decoy-owned routes unthrottled |
 | `coupling.gravity.requests_per_second` | `2.0` | Finite rate in 0.1..=100.0 requests/second for engaged sources on real-origin paths |
@@ -2609,21 +2652,21 @@ below describes schema defaults rather than the starter policy.
 | `coupling.lock_admin_access.enabled` | `false` | Opt-in tripwire locking `admin_access` functions on CORS-immune active decoy signals (`CredentialReuse`, `PhantomOracle`) |
 | `coupling.lock_admin_access.scope` | `source` | `source` (engaged source IP / IPv6 `/64` only) or `global` (all non-allowlisted clients without a manual `--client` open) |
 | `coupling.lock_admin_access.ttl` | `30m` | Whole seconds in 1m..4h; automatic expiry of decoy-triggered `admin_access` lockdowns |
-| `steering.enabled` | `false` | Enable Phase 4 Semantic Steering, polymorphic multi-axis trail (`Cursor` v3), high-density artifacts, milestones, and deterrence; requires at least one feature enabled |
+| `steering.enabled` | `true` | Enable Phase 4 Semantic Steering, polymorphic multi-axis trail (`Cursor` v3), high-density artifacts, milestones, and deterrence; requires at least one feature enabled |
 | `steering.world` | `auto` | `auto` (site-derived from `site.id[1] % 4`), `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook` |
 | `steering.branching` | `3` | Trail branching factor in `2..=4` (bound into v3 cursor HMACs; reload fails closed on prior cursors) |
 | `steering.surface_deflection` | `true` | Add subtle operational read-only-mirror vs. internal-workspace framing to lures and `MIRAGE` API responses (zero overt prompt injection) |
 | `steering.high_cot_artifacts` | `true` | Interleave four deterministic infrastructure artifacts (Nginx, IAM policy, GraphQL SDL, PostgreSQL RLS migration) across trail hops |
 | `steering.milestones` | `true` | Emit verifiable intermediate milestones on non-deviated hops (4, 9, 15 for `landing >= 20`) interlocking with Phase 2 Phantom Oracles and Phase 3 `lock_admin_access` |
 | `steering.deterrence` | `true` | Attach realistic SIEM/audit discrepancy metadata on deviated leaves (`hop >= 4`) and late-stage active hops (`hop >= 12` / conclusion) |
-| `issuance.per_minute` | `60` | Global refill rate, 1..6000 tokens/minute, shared across sites |
-| `issuance.burst` | `10` | Global bucket capacity, 1..100 |
-| `issuance.per_source_per_minute` | `6` | Source refill rate, 1..600/minute, no greater than global |
-| `issuance.per_source_burst` | `2` | Source capacity, 1..100, no greater than global |
+| `issuance.per_minute` | `120` | Global refill rate, 1..6000 tokens/minute, shared across sites |
+| `issuance.burst` | `24` | Global bucket capacity, 1..100 |
+| `issuance.per_source_per_minute` | `20` | Source refill rate, 1..600/minute, no greater than global |
+| `issuance.per_source_burst` | `8` | Source capacity, 1..100, no greater than global |
 | `verification.per_second` | `256` | Global HMAC-attempt refill rate, 1..4096/second |
 | `verification.burst` | `256` | HMAC-attempt bucket capacity, 1..4096 |
 | `observation.body` | `true` | Passive inspection of at most an 8 KiB body prefix |
-| `sites` | `[]` | Required when enabled; 1..16 sites with unique names and canonical origins |
+| `sites` | generated from `host` | 1..16 sites with unique names and canonical origins; omitted with `host` generates one `default` site |
 | `sites[].name` | Required | 1..64 ASCII letters, digits, periods, underscores, or hyphens |
 | `sites[].origin` | Required | Explicit HTTPS origin without credentials/query/fragment or a non-root path; accepted by `allowed_hosts` when configured |
 | `sites[].aliases` | `[]` | Up to 16 exact `host` or `host:port` authorities; unique across sites |
@@ -3317,7 +3360,7 @@ protection:
       distinct_paths: 40
     auth:
       enabled: true
-      action: LOG
+      action: BLOCK
       min_failures: 20
     global_auth:
       enabled: true
@@ -3327,7 +3370,7 @@ protection:
       ban: 60s
     scraping:
       enabled: true
-      action: BLOCK
+      action: LOG
       min_requests: 40
       distinct_paths: 40
     sequence:
@@ -3360,7 +3403,8 @@ the per-source and global rate limiter still apply. See
 
 `scraping` counts distinct `200` responses on non-static paths per source and
 flags a source that crosses both `min_requests` and `distinct_paths`. It is
-opt-in because API clients and legitimate crawlers can look similar.
+enabled by default with `action: LOG` because API clients and legitimate
+crawlers can look similar; raise it to `BLOCK` after reviewing telemetry.
 
 `sequence` accumulates weighted evidence for one source across a short and a
 long window. The short window resets on activity-driven rollover and only feeds
@@ -3374,8 +3418,8 @@ a different encoding and 3 when a second attack category appears. A
 `sequence` `BLOCK` bans for `ban`, escalated up to `ban.max_duration`, then
 resets the evidence.
 
-`global_auth` aggregates authentication failures across sources. With the
-default `action: LOG` it only records the threshold; with `action: BLOCK` it
+`global_auth` aggregates authentication failures across sources. With
+`action: LOG` it only records the threshold; with the default `action: BLOCK` it
 blocks subsequent requests on the configured `auth.paths` for `ban` from the
 sources that contributed a recent failure themselves. A clean source is not
 locked out, so one attacker cannot deny authentication to every user. The block
@@ -3410,12 +3454,10 @@ bans interfering.
 Kunato also keeps a per-source, tumbling behavior window over upstream response
 statuses. It runs after the upstream response and before response-phase rules,
 so it uses the status the application actually returned and never observes
-Kunato's own block or error responses. The engine defaults to observation only:
-flags are logged and counted, and no traffic is blocked until a signal's
-`action` is raised to `BLOCK`. The shipped policy (`rules.example.yaml` and the
-`kunato init` template) raises every signal to `BLOCK`, and that stays the
-release default; lower a signal to `LOG` where its false-positive rate is not
-yet understood.
+Kunato's own block or error responses. Enumeration, authentication-failure,
+global-authentication, and sequence defaults use `action: BLOCK`; scraping is
+enabled with `action: LOG` so legitimate crawlers are not banned. Lower any
+signal to `LOG` where its false-positive rate is not yet understood.
 
 - **Enumeration** counts `404` responses on non-static paths and estimates the
   number of distinct paths in the window. A source is flagged when it meets all

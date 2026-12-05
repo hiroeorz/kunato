@@ -15,10 +15,23 @@ protection:
   burst: 1000
   global_requests_per_second: 10000
   behavior:
+    enumeration: {{ action: LOG }}
+    auth: {{ action: LOG }}
+    global_auth: {{ action: LOG }}
+    scraping: {{ enabled: false }}
     sequence: {{ action: BLOCK, threshold: 1, min_dimensions: 1, min_windows: 1 }}
 decoys:
   enabled: true
   on_reuse: BLOCK
+  camouflage: {{ mode: strict }}
+  families: []
+  ghost: {{ upstream_404: false, rule_404: false }}
+  discovery: {{ robots: false, sitemap: false, security_txt: false }}
+  ladder: false
+  trail: {{ enabled: false }}
+  phantom: {{ enabled: false }}
+  coupling: {{ enabled: false }}
+  steering: {{ enabled: false }}
   issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
   sites:
     - name: blog
@@ -1404,7 +1417,11 @@ async fn decoy_families_own_sensitive_shapes_without_a_preset() {
 #[tokio::test]
 async fn decoy_ghost_replaces_an_upstream_404_and_keeps_normal_404s() {
     let (upstream, count) = scatter_receipts().await;
-    let running = start_kunato(&scatter_config(upstream)).await;
+    let config = scatter_config(upstream).replace(
+        "  on_reuse: LOG\n",
+        "  on_reuse: LOG\n  camouflage: { mode: strict }\n",
+    );
+    let running = start_kunato(&config).await;
     let (status, body, headers) = request(running.addr, Method::GET, "/backup.sql", &[], &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("CREATE TABLE api_tokens"));
@@ -1775,7 +1792,15 @@ protection:
 decoys:
   enabled: true
   on_reuse: BLOCK
+  camouflage: {{ mode: strict }}
+  families: []
+  ghost: {{ upstream_404: false, rule_404: false }}
+  discovery: {{ robots: false, sitemap: false, security_txt: false }}
+  ladder: false
   trail: {{ enabled: true, landing: 7 }}
+  phantom: {{ enabled: false }}
+  coupling: {{ enabled: false }}
+  steering: {{ enabled: false }}
   issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
   sites:
     - name: blog
