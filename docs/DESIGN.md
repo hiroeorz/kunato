@@ -944,6 +944,10 @@ configuration.
   rules. Multipart flattening and decode passes are bounded, and no decoding
   ever changes the forwarded bytes.
 - **Logging** — no secrets or full request bodies are logged.
+- **In-process sandboxing** — a Landlock filesystem allowlist and seccomp
+  deny-list run before the Tokio runtime starts. `sandbox.mode` defaults to
+  `auto`; `require` fails closed when either mechanism is unavailable. chroot is
+  intentionally out of scope. See [sandbox-design.md](sandbox-design.md).
 - **Supply chain** — minimal dependency set; `cargo audit` in CI is planned.
 
 ## 15. Implementation Milestones

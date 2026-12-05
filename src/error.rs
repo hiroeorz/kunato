@@ -38,6 +38,9 @@ pub enum Error {
     #[error("TLS configuration error: {0}")]
     Tls(String),
 
+    #[error("sandbox setup failed: {0}")]
+    Sandbox(String),
+
     #[error("logging setup failed: {0}")]
     Telemetry(String),
 

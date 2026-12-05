@@ -129,6 +129,36 @@ impl EnforcementMode {
     }
 }
 
+/// In-process sandbox policy for a long-running Kunato process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxMode {
+    /// Apply each supported mechanism and warn when one is unavailable.
+    #[default]
+    Auto,
+    /// Refuse to start unless both Landlock and seccomp are active.
+    Require,
+    /// Disable the in-process sandbox and log a warning.
+    Off,
+}
+
+impl SandboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Require => "require",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// `sandbox` configuration block. The whole block is optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxSpec {
+    pub mode: SandboxMode,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
@@ -489,6 +519,9 @@ pub struct ConfigSpec {
     pub response_headers: ResponseHeadersSpec,
     #[serde(default)]
     pub php: PhpSpec,
+    /// In-process Landlock/seccomp policy. Omitted means `mode: auto`.
+    #[serde(default)]
+    pub sandbox: SandboxSpec,
 }
 
 pub const DEFAULT_RULES_URL: &str =
@@ -2586,6 +2619,7 @@ pub struct CompiledConfig {
     pub rules_file: Option<PathBuf>,
     pub overrides_file: Option<PathBuf>,
     pub rules_update: RulesUpdate,
+    pub sandbox: SandboxSpec,
 }
 
 impl CompiledConfig {
@@ -3038,6 +3072,159 @@ pub fn load_settings(path: &Path) -> Result<CompiledConfig, Error> {
     compile(spec, sources).map_err(Error::ConfigInvalid)
 }
 
+/// Certificate and private-key paths used by the listener or console.
+#[derive(Debug, Clone)]
+pub struct TlsPaths {
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+}
+
+/// ACME cache settings relevant to the filesystem policy.
+#[derive(Debug, Clone)]
+pub struct AcmePaths {
+    pub enabled: bool,
+    pub cache_dir: PathBuf,
+}
+
+/// Console paths relevant to the console's sandbox profile.
+#[derive(Debug, Clone)]
+pub struct ConsolePaths {
+    pub enabled: bool,
+    pub storage_dir: PathBuf,
+    pub auth_token_file: Option<PathBuf>,
+    pub tls: Option<TlsPaths>,
+    pub asn_database: Option<PathBuf>,
+}
+
+/// Filesystem paths and the sandbox mode derived from the main configuration.
+///
+/// This is the path-only part of the configuration: it deliberately does not
+/// read `rules_file`, `overrides_file`, or an external GeoIP database. The
+/// proxy and console build their Landlock policy from it before opening those
+/// files.
+#[derive(Debug, Clone)]
+pub struct ConfigPaths {
+    pub config_file: PathBuf,
+    pub rules_file: Option<PathBuf>,
+    pub overrides_file: Option<PathBuf>,
+    pub rules_update_enabled: bool,
+    pub tls: Option<TlsPaths>,
+    pub acme: Option<AcmePaths>,
+    pub geoip_database: Option<PathBuf>,
+    pub console: ConsolePaths,
+    pub sandbox: SandboxSpec,
+}
+
+/// Parse the main configuration and resolve every sandbox-relevant path
+/// without opening rules, overrides, or an external GeoIP database.
+pub fn load_paths(path: &Path) -> Result<ConfigPaths, Error> {
+    let mut spec = read_spec(path)?;
+    apply_global_defaults(&mut spec);
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let config_file = absolute_path(path)?;
+    let rules_file = spec
+        .rules_file
+        .as_deref()
+        .map(|rules| absolute_path(&resolve_path(base, rules)))
+        .transpose()?;
+    let overrides_file = spec
+        .overrides_file
+        .as_deref()
+        .map(|overrides| absolute_path(&resolve_path(base, overrides)))
+        .transpose()?;
+    let rules_update_enabled = spec
+        .rules_update
+        .as_ref()
+        .is_some_and(|update| update.enabled);
+
+    let tls = spec
+        .tls
+        .as_ref()
+        .map(|tls| {
+            Ok::<_, Error>(TlsPaths {
+                cert_file: tls.cert_file.as_deref().map(absolute_path).transpose()?,
+                key_file: tls.key_file.as_deref().map(absolute_path).transpose()?,
+            })
+        })
+        .transpose()?;
+    let acme = spec
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.acme.as_ref())
+        .map(|acme| {
+            let cache_dir = acme
+                .cache_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR));
+            Ok::<_, Error>(AcmePaths {
+                enabled: acme.enabled,
+                cache_dir: absolute_path(&cache_dir)?,
+            })
+        })
+        .transpose()?;
+    let geoip_database = spec
+        .geoip
+        .database
+        .as_deref()
+        .map(|database| absolute_path(&resolve_path(base, database)))
+        .transpose()?;
+
+    let console_storage = absolute_path(&spec.console.storage_dir)?;
+    let auth_token_file = if spec.console.auth.enabled {
+        let token = spec
+            .console
+            .auth
+            .token_file
+            .clone()
+            .unwrap_or_else(|| spec.console.storage_dir.join("console-token"));
+        Some(absolute_path(&token)?)
+    } else {
+        None
+    };
+    let console_tls = spec
+        .console
+        .tls
+        .as_ref()
+        .map(|tls| {
+            Ok::<_, Error>(TlsPaths {
+                cert_file: Some(absolute_path(&tls.cert_file)?),
+                key_file: tls.key_file.as_deref().map(absolute_path).transpose()?,
+            })
+        })
+        .transpose()?;
+    let console_asn = spec
+        .console
+        .ip_info
+        .asn_database
+        .as_deref()
+        .map(|database| absolute_path(&resolve_path(base, database)))
+        .transpose()?;
+
+    Ok(ConfigPaths {
+        config_file,
+        rules_file,
+        overrides_file,
+        rules_update_enabled,
+        tls,
+        acme,
+        geoip_database,
+        console: ConsolePaths {
+            enabled: spec.console.enabled,
+            storage_dir: console_storage,
+            auth_token_file,
+            tls: console_tls,
+            asn_database: console_asn,
+        },
+        sandbox: spec.sandbox,
+    })
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, Error> {
+    let absolute = std::path::absolute(path).map_err(Error::Io)?;
+    Ok(std::fs::canonicalize(&absolute).unwrap_or(absolute))
+}
+
 fn read_spec(path: &Path) -> Result<ConfigSpec, Error> {
     let text = read_config_text(path)?;
     Ok(yaml::from_str(&text)?)
@@ -3259,6 +3446,7 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         rules_file: sources.rules_file,
         overrides_file: sources.overrides_file,
         rules_update,
+        sandbox: spec.sandbox,
     })
 }
 
@@ -8506,6 +8694,48 @@ categories:
         )
         .expect_err("must fail");
         assert!(error.to_string().contains("response body exceeds"));
+    }
+
+    #[test]
+    fn sandbox_defaults_to_auto_when_omitted() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        assert_eq!(config.sandbox.mode, SandboxMode::Auto);
+    }
+
+    #[test]
+    fn sandbox_mode_parses_and_rejects_unknown_values() {
+        let config = parse_with(BASE, "sandbox: { mode: require }\ncategories: []\n")
+            .expect("valid sandbox");
+        assert_eq!(config.sandbox.mode, SandboxMode::Require);
+
+        let error = parse_with(BASE, "sandbox: { mode: strict }\ncategories: []\n")
+            .expect_err("unknown mode");
+        assert!(error.to_string().contains("unknown variant"), "{error}");
+    }
+
+    #[test]
+    fn load_paths_does_not_read_external_sources() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kunato.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "{BASE}rules_file: missing-rules.yaml\n\
+                 geoip: {{ database: missing.mmdb }}\n\
+                 categories: []\n"
+            ),
+        )
+        .expect("write config");
+
+        let paths = load_paths(&path).expect("path discovery must not open external files");
+        assert_eq!(paths.sandbox.mode, SandboxMode::Auto);
+        let missing_rules = dir.path().join("missing-rules.yaml");
+        assert_eq!(paths.rules_file.as_deref(), Some(missing_rules.as_path()));
+        let missing_geoip = dir.path().join("missing.mmdb");
+        assert_eq!(
+            paths.geoip_database.as_deref(),
+            Some(missing_geoip.as_path())
+        );
     }
 
     #[test]

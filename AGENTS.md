@@ -70,6 +70,7 @@ src/
   query.rs         # Strict bounded query-string parsing shared by the listeners
   proxy/           # Listener, upstream client, forwarding, TLS termination, HTTP/3, WebSocket
   protection/      # DoS / DDoS detection, rate limiting, bans, behavioral signals
+  sandbox/         # Landlock filesystem allowlist and seccomp syscall filter
 blackbox/          # External black-box test driver (separate crate)
   requests/        # Request lists (blocked.txt / allowed.txt)
 lab/               # Isolated WAF lab with fixtures, pinned tools, and sandbox protocol/agentic/HTTP2/HTTP3/WebSocket/availability/backpressure/load/restart suites
@@ -127,6 +128,7 @@ docs/
   signing-key-backup.md # Encrypted backup, storage, restore test, rotation rules
   security-lab-testing-model.md # Lab control/evidence model, verdicts, and diagrams
   security-testing.md # Local attack-tool lab design and verification process
+  sandbox-design.md   # Landlock and seccomp design for the proxy and console
 packaging/
   kunato.service   # systemd unit
   kunato-console.service # systemd unit for `kunato console`
@@ -182,6 +184,12 @@ rule-set updates.
   records are `request.detected`/`response.detected` with `action=BLOCK` and
   `enforced=false`; behavioral flags log `blocked=false`; decoy reuse returns
   `401`. This is a configuration field only, never a managed rule-set field.
+- `sandbox.mode` defaults to `auto`. The proxy and console apply a Landlock
+  filesystem allowlist and a seccomp deny-list before creating the Tokio runtime.
+  `auto` warns and continues when a mechanism is unavailable; `require` refuses
+  to start unless both are active; `off` disables the in-process sandbox. The
+  block may be omitted. Changes require a restart, and a reload that would widen
+  the active path set is rejected. See `docs/sandbox-design.md`.
 - `host` is the primary public host name and the only required setting for a
   normal single-site deployment. It seeds `allowed_hosts`, ACME domains, the
   generated decoy site, the remote console host list, the default

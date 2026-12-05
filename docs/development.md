@@ -165,6 +165,15 @@ writable executable mappings, restricts sockets to `AF_INET`, `AF_INET6`, and
 `AF_UNIX`, applies the `@system-service` syscall allowlist, and sets
 `UMask=0077` (the rule updater still writes its file with an explicit mode).
 
+The unit also allows the `@sandbox` syscall group. The proxy and console apply
+an in-process Landlock filesystem allowlist and a seccomp deny-list before the
+Tokio runtime is created. `sandbox.mode` defaults to `auto`, which warns and
+continues when a mechanism is unavailable; `require` fails startup unless both
+mechanisms are active, and `off` is an explicit restart-only escape hatch. A
+reload that would widen the active path set is rejected. See
+[sandbox-design.md](sandbox-design.md) for the path policy, syscall list, and
+residual risks.
+
 The full set needs systemd 247 or later (`ProtectProc=` and `ProcSubset=`);
 older releases log a warning and ignore the unknown settings while keeping the
 rest. The rule updater calls `fchown`, which `@system-service` permits; adding

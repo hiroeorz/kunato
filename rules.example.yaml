@@ -17,6 +17,10 @@ upstream: http://127.0.0.1:3000
 # unprivileged source run does not try to create /var/lib/kunato/console.
 console: { enabled: false }
 
+# In-process Landlock/seccomp sandbox. Omitted means `mode: auto`; `require`
+# fails startup unless both mechanisms are active, and `off` disables them.
+# sandbox: { mode: auto }
+
 # Global enforcement mode. `blocking` (the default when omitted) enforces BLOCK
 # rules, behavioral bans, and decoy reuse rejection. `detection` records those
 # decisions in the audit log and forwards the traffic, which lets a new

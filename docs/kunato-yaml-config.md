@@ -56,6 +56,9 @@ listen: "[::]:443"
 upstream: http://127.0.0.1:8080
 mode: blocking
 
+sandbox:
+  mode: auto
+
 allowed_hosts:
   - www.example.com
   - 127.0.0.1
@@ -387,6 +390,7 @@ decoys:
 | `listen` | `"[::]:443"` | TCP address and port for the main listener. The default binds dual-stack and falls back to `0.0.0.0:443` when a dual-stack IPv6 socket cannot be created or bound; set `0.0.0.0:443` to force IPv4. IPv6 literals must be quoted. |
 | `upstream` | `http://127.0.0.1:8080` | Base URL of the upstream HTTP server. |
 | `mode` | `blocking` | `blocking` enforces `BLOCK` actions and behavioral bans; `detection` records them and forwards traffic. Availability controls stay enforced in both modes. |
+| `sandbox` | `mode: auto` | In-process Landlock/seccomp sandbox. Omitted means `mode: auto`. See the sandbox table below. |
 | `allowed_hosts` | `host` only | Additional Host names and IP literals. The primary `host` is always accepted. An explicit empty list or null is invalid. |
 | `client_ip` | absent | Trusted-proxy client identity resolution. See the client-IP table below. |
 | `geoip` | embedded DB-IP Lite | Country database and admission policy. See the GeoIP table below. |
@@ -406,6 +410,32 @@ decoys:
 | `response_headers` | empty | Remove or replace response headers on upstream and WAF responses. |
 | `php` | off until `hosts` or `paths` is set | PHP lifecycle and session-cookie checks. |
 | `decoys` | enabled when `host` is set | Local deception, generated site, Phantom Oracles, coupling, and steering. |
+
+## Sandbox
+
+The proxy and the console apply an in-process filesystem allowlist with
+Landlock and a syscall deny-list with seccomp. The whole block is optional; if
+it is omitted, `mode: auto` is used.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `sandbox.mode` | `auto` | `auto` applies each mechanism the kernel and service manager allow, and warns when one is unavailable. `require` refuses to start unless both Landlock and seccomp are active and every required path was applied. `off` disables the in-process sandbox and logs a warning; systemd hardening remains. |
+
+The sandbox is applied before the Tokio runtime is created and before the
+rules, overrides, and external GeoIP database are read. It needs no root
+privileges. `auto` keeps compatibility with kernels that do not provide
+Landlock and with service units that do not yet allow the `@sandbox` syscall
+group; `require` is the fail-closed choice for high-assurance deployments.
+
+`sandbox` is evaluated at startup. Changing the mode or a sandbox-relevant path
+requires a restart; a hot reload that would widen the active ruleset is
+rejected and the previous configuration remains active.
+
+Landlock TCP port rules and network namespaces are not part of this setting.
+They do not replace an egress firewall: a compromised proxy can still reach
+loopback services on ports it is allowed to use, and UNIX domain sockets are
+not restricted by Landlock. See [sandbox-design.md](sandbox-design.md) for the threat model,
+path policy, and residual risks.
 
 ## Timeouts
 

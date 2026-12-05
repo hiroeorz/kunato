@@ -55,7 +55,7 @@ check_unit() {
         'MemoryDenyWriteExecute=true' \
         'SystemCallArchitectures=native' \
         'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' \
-        'SystemCallFilter=@system-service' \
+        'SystemCallFilter=@system-service @sandbox' \
         'UMask=0077' \
         'RemoveIPC=true'
     do

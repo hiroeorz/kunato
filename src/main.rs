@@ -15,11 +15,11 @@ use kunato::error::Error;
 use kunato::metrics::Metrics;
 use kunato::proxy::server::Server;
 use kunato::rules_update::{self, UpdateOutcome};
+use kunato::sandbox::SandboxPolicy;
 use kunato::snapshot::Snapshot;
 use kunato::telemetry;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
     if let Err(err) = telemetry::init(cli.log_level.as_deref(), cli.log_format) {
@@ -27,7 +27,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match run(cli).await {
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("{err}");
@@ -37,35 +37,47 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Error> {
-    if let Some(command) = cli.command {
-        return match command {
-            Command::Init(args) => run_init(&args),
-            Command::Validate => {
-                let config = config::load(&cli.config)?;
-                warn_configuration(&config);
-                println!("configuration OK: {}", cli.config.display());
-                Ok(())
-            }
-            Command::UpdateRules => run_update_rules(&cli.config).await,
-            Command::Upgrade(args) => kunato::upgrade::run(args).await,
-            Command::Log(args) => kunato::logs::run(*args).await,
-            Command::Metrics(args) => kunato::admin_client::run(args).await,
-            Command::Maintenance(args) => kunato::admin_client::run_maintenance(args).await,
-            Command::AdminAccess(args) => kunato::admin_client::run_admin_access(args).await,
-            Command::Console => kunato::console::runtime::run(&cli.config).await,
-            Command::Edr(args) => kunato::edr::run(*args),
-            Command::Banner(args) => kunato::banner::run(args),
-        };
+fn dispatch(mut cli: Cli) -> Result<(), Error> {
+    if let Some(command) = cli.command.take() {
+        return run_command(cli, command);
     }
+    if cli.validate {
+        return validate_configuration(&cli.config);
+    }
+    run_server(cli)
+}
+
+fn run_command(cli: Cli, command: Command) -> Result<(), Error> {
+    match command {
+        Command::Init(args) => run_init(&args),
+        Command::Validate => validate_configuration(&cli.config),
+        Command::UpdateRules => block_on(run_update_rules(&cli.config)),
+        Command::Upgrade(args) => block_on(kunato::upgrade::run(args)),
+        Command::Log(args) => block_on(kunato::logs::run(*args)),
+        Command::Metrics(args) => block_on(kunato::admin_client::run(args)),
+        Command::Maintenance(args) => block_on(kunato::admin_client::run_maintenance(args)),
+        Command::AdminAccess(args) => block_on(kunato::admin_client::run_admin_access(args)),
+        Command::Console => run_console(&cli.config),
+        Command::Edr(args) => kunato::edr::run(*args),
+        Command::Banner(args) => kunato::banner::run(args),
+    }
+}
+
+fn validate_configuration(path: &std::path::Path) -> Result<(), Error> {
+    let config = config::load(path)?;
+    warn_configuration(&config);
+    println!("configuration OK: {}", path.display());
+    Ok(())
+}
+
+fn run_server(cli: Cli) -> Result<(), Error> {
+    let paths = config::load_paths(&cli.config)?;
+    let policy = Arc::new(SandboxPolicy::for_proxy(&paths).map_err(sandbox_error)?);
+    let report = policy.apply().map_err(sandbox_error)?;
+    log_sandbox("proxy", &report);
 
     let mut initial = config::load(&cli.config)?;
     warn_configuration(&initial);
-
-    if cli.validate {
-        println!("configuration OK: {}", cli.config.display());
-        return Ok(());
-    }
 
     #[cfg(unix)]
     {
@@ -86,6 +98,15 @@ async fn run(cli: Cli) -> Result<(), Error> {
         }
     }
 
+    let runtime = build_runtime()?;
+    runtime.block_on(run_server_async(cli, initial, policy))
+}
+
+async fn run_server_async(
+    cli: Cli,
+    initial: CompiledConfig,
+    policy: Arc<SandboxPolicy>,
+) -> Result<(), Error> {
     let listen = initial.listen;
     let admin_config = initial.admin.clone();
     let acme_spec = initial.tls.as_ref().and_then(|tls| tls.acme.clone());
@@ -128,6 +149,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         config.clone(),
         metrics.clone(),
         cli.disable_protection,
+        Some(Arc::clone(&policy)),
         shutdown_rx.clone(),
     ));
     let rules_update_task = tokio::spawn(rules_update::run(
@@ -172,6 +194,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         config.clone(),
         metrics.clone(),
         cli.disable_protection,
+        policy,
     );
 
     wait_for_shutdown_signal().await?;
@@ -193,6 +216,50 @@ async fn run(cli: Cli) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+fn run_console(config_path: &std::path::Path) -> Result<(), Error> {
+    let paths = config::load_paths(config_path)?;
+    let policy = SandboxPolicy::for_console(&paths).map_err(sandbox_error)?;
+    let report = policy.apply().map_err(sandbox_error)?;
+    log_sandbox("console", &report);
+
+    let runtime = build_runtime()?;
+    runtime.block_on(kunato::console::runtime::run(config_path))
+}
+
+fn build_runtime() -> Result<tokio::runtime::Runtime, Error> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Error::Message(format!("failed to start async runtime: {error}")))
+}
+
+fn block_on<F>(future: F) -> Result<(), Error>
+where
+    F: std::future::Future<Output = Result<(), Error>>,
+{
+    build_runtime()?.block_on(future)
+}
+
+fn sandbox_error(error: kunato::sandbox::SandboxError) -> Error {
+    Error::Sandbox(error.to_string())
+}
+
+fn log_sandbox(profile: &str, report: &kunato::sandbox::SandboxReport) {
+    if report.active_mechanisms() > 0 {
+        info!(
+            profile,
+            landlock_abi = report.landlock_abi.unwrap_or(0),
+            seccomp = report.seccomp_active,
+            "sandbox active"
+        );
+    } else {
+        warn!(profile, "in-process sandbox inactive");
+    }
+    for warning in &report.warnings {
+        warn!(profile, "{warning}");
+    }
 }
 
 fn warn_configuration(config: &CompiledConfig) {
@@ -409,6 +476,7 @@ fn spawn_sighup_reload(
     config: Arc<Snapshot<CompiledConfig>>,
     metrics: Arc<Metrics>,
     disable_protection: bool,
+    policy: Arc<SandboxPolicy>,
 ) {
     tokio::spawn(async move {
         let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -420,12 +488,14 @@ fn spawn_sighup_reload(
             let reload_path = path.clone();
             let reload_config = Arc::clone(&config);
             let reload_metrics = Arc::clone(&metrics);
+            let reload_policy = Arc::clone(&policy);
             if let Err(err) = tokio::task::spawn_blocking(move || {
-                watcher::reload(
+                watcher::reload_with_policy(
                     &reload_path,
                     &reload_config,
                     &reload_metrics,
                     disable_protection,
+                    Some(reload_policy.as_ref()),
                 );
             })
             .await

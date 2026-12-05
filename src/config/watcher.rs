@@ -8,6 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{self, CompiledConfig};
 use crate::metrics::Metrics;
+use crate::sandbox::SandboxPolicy;
 use crate::snapshot::Snapshot;
 
 #[cfg(not(test))]
@@ -83,6 +84,7 @@ pub async fn watch(
     config: Arc<Snapshot<CompiledConfig>>,
     metrics: Arc<Metrics>,
     disable_protection: bool,
+    policy: Option<Arc<SandboxPolicy>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let main = absolute(&path);
@@ -119,8 +121,15 @@ pub async fn watch(
             let path = main.clone();
             let reload_config = Arc::clone(&config);
             let metrics = Arc::clone(&metrics);
+            let policy = policy.clone();
             if let Err(err) = tokio::task::spawn_blocking(move || {
-                reload(&path, &reload_config, &metrics, disable_protection)
+                reload_with_policy(
+                    &path,
+                    &reload_config,
+                    &metrics,
+                    disable_protection,
+                    policy.as_deref(),
+                )
             })
             .await
             {
@@ -155,6 +164,39 @@ pub fn reload(
     metrics: &Metrics,
     disable_protection: bool,
 ) -> Option<Vec<PathBuf>> {
+    reload_with_policy(path, config, metrics, disable_protection, None)
+}
+
+/// Reload with a sandbox preflight. A candidate that needs a path outside the
+/// active Landlock ruleset is rejected before any new path is opened.
+pub fn reload_with_policy(
+    path: &Path,
+    config: &Snapshot<CompiledConfig>,
+    metrics: &Metrics,
+    disable_protection: bool,
+    policy: Option<&SandboxPolicy>,
+) -> Option<Vec<PathBuf>> {
+    if let Some(policy) = policy {
+        match config::load_paths(path) {
+            Ok(paths) => match SandboxPolicy::for_proxy(&paths) {
+                Ok(candidate) => {
+                    if let Err(error) = policy.check_reload(&candidate) {
+                        error!(error = %error, "configuration reload rejected by sandbox policy");
+                        return None;
+                    }
+                }
+                Err(error) => {
+                    error!(error = %error, "configuration reload rejected by sandbox policy");
+                    return None;
+                }
+            },
+            Err(error) => {
+                error!(error = %error, "configuration reload rejected by sandbox policy");
+                return None;
+            }
+        }
+    }
+
     let _serialized = lock_reload();
     let main_abs = absolute(path);
     let main_stamp = file_stamp(&main_abs);
@@ -449,6 +491,7 @@ mod tests {
             Arc::clone(&config),
             Arc::new(Metrics::new()),
             false,
+            None,
             shutdown_rx,
         ));
 
