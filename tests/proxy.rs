@@ -972,6 +972,33 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("gzip finish")
 }
 
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut crc = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            table[index] = crc;
+            index += 1;
+        }
+        table
+    };
+    let mut crc = 0xffff_ffff;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
+    }
+    crc ^ 0xffff_ffff
+}
+
 fn zstd(data: &[u8]) -> Vec<u8> {
     ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
 }
@@ -1007,6 +1034,7 @@ fn multipart_upload(filename: &str, content_type: &str, value: &[u8]) -> Vec<u8>
 }
 
 fn zip_with_stored_file(name: &str, data: &[u8]) -> Vec<u8> {
+    let crc = crc32(data);
     let mut archive = Vec::new();
     archive.extend_from_slice(b"PK\x03\x04");
     archive.extend_from_slice(&20u16.to_le_bytes());
@@ -1014,7 +1042,7 @@ fn zip_with_stored_file(name: &str, data: &[u8]) -> Vec<u8> {
     archive.extend_from_slice(&0u16.to_le_bytes());
     archive.extend_from_slice(&0u16.to_le_bytes());
     archive.extend_from_slice(&0u16.to_le_bytes());
-    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&crc.to_le_bytes());
     archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
     archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
     archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1029,7 +1057,7 @@ fn zip_with_stored_file(name: &str, data: &[u8]) -> Vec<u8> {
     archive.extend_from_slice(&0u16.to_le_bytes());
     archive.extend_from_slice(&0u16.to_le_bytes());
     archive.extend_from_slice(&0u16.to_le_bytes());
-    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&crc.to_le_bytes());
     archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
     archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
     archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1056,6 +1084,7 @@ fn zip_bomb(entries: usize, entry_size: usize) -> Vec<u8> {
     use std::io::Write;
 
     let payload = vec![0u8; entry_size];
+    let crc = crc32(&payload);
     let mut archive = Vec::new();
     let mut central = Vec::new();
     for index in 0..entries {
@@ -1071,7 +1100,7 @@ fn zip_bomb(entries: usize, entry_size: usize) -> Vec<u8> {
         archive.extend_from_slice(&8u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&crc.to_le_bytes());
         archive.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1085,7 +1114,7 @@ fn zip_bomb(entries: usize, entry_size: usize) -> Vec<u8> {
         central.extend_from_slice(&8u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -6345,6 +6374,26 @@ async fn websocket_extensions_are_not_negotiated() {
 }
 
 #[tokio::test]
+async fn websocket_draft76_handshake_is_rejected() {
+    let upstream = spawn_upgrade_upstream().await;
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n"
+    ))
+    .await;
+    let (handshake, _stream) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws",
+        &[
+            ("sec-websocket-key1", "9 9 9 9 9 9 9 9 9 9 9"),
+            ("sec-websocket-key2", "1 2"),
+        ],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 400"), "{handshake}");
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn websocket_rule_limits_apply_per_message() {
     let upstream = spawn_upgrade_upstream().await;
     let yaml = format!(
@@ -8653,7 +8702,7 @@ async fn upload_expansion_does_not_block_the_async_runtime() {
         "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits:\n  upload_expansion:\n    max_bytes: 1073741824\n    max_total_bytes: 1073741824\n    max_entries: 4096\ncategories: []\n"
     );
     let running = start_kunato(&yaml).await;
-    let archive = zip_bomb(4096, 256 * 1024);
+    let archive = zip_bomb(64, 256 * 1024);
     let body = multipart_upload("bomb.zip", "application/zip", &archive);
     let address = running.addr;
     let upload = tokio::spawn(async move {

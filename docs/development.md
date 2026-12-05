@@ -904,8 +904,9 @@ and HTTP/3 would otherwise replay them past the header limits and the rules).
 Each multipart interpretation is checked independently (at most four declared
 boundaries). Missing boundaries, missing closing delimiters, folded part
 headers, competing Content-Type fields, duplicate disposition/name/filename
-metadata, more than 64 disposition parameters, and competing `filename`/`filename*` parameters are rejected rather
-than silently skipped. Ordinary quoted, single-quoted, and unquoted parameters,
+metadata, more than 64 disposition parameters, repeated `charset` parameters in
+a part `Content-Type`, and competing `filename`/`filename*` parameters are
+rejected rather than silently skipped. Ordinary quoted, single-quoted, and unquoted parameters,
 empty browser file controls, and valid nested uploads remain supported. The
 name-byte limit also applies to filenames. URL-encoded names are decoded once
 (including `+` as space) before checking their length and nesting; duplicate
@@ -1515,7 +1516,9 @@ name but has no recognizable archive structure keeps the previous content
 checks.
 ZIP deflate entries are counted by their actual output, ZIP64 is read, and
 encrypted or unsupported-compression entries fall back to the declared
-uncompressed size. A ZIP whose end record declares zero entries but whose body
+uncompressed size. Every stored and deflated entry's CRC-32 is checked against
+the central directory, and a mismatch is rejected as malformed with `400` before
+the origin extracts it (CVE-2026-144590). A ZIP whose end record declares zero entries but whose body
 contains a local file header is rejected as malformed, while a genuinely empty
 archive still passes: a streaming extractor such as Java `ZipInputStream`
 follows local headers, so a zero-count central directory must not hide one.
@@ -3243,7 +3246,10 @@ that names an end-to-end field (including `Origin`, `Cookie`, or a custom
 header present on the request) is rejected with `400` before the handshake, so
 the inspected header set cannot differ from the forwarded one. Standard
 hop-by-hop fields are removed, then `Connection: upgrade` and
-`Upgrade: websocket` are rebuilt for the forwarded handshake.
+`Upgrade: websocket` are rebuilt for the forwarded handshake. A draft-76
+handshake that carries `Sec-WebSocket-Key1` or `Sec-WebSocket-Key2` is rejected
+with `400` before an upstream connection is opened; current clients use the
+RFC 6455 `Sec-WebSocket-Key` and `Sec-WebSocket-Version: 13` fields.
 
 Application payloads are inspected in both directions. Client-to-server
 messages are reassembled (up to `limits.websocket_message_bytes`) and matched

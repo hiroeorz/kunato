@@ -69,6 +69,17 @@ pub(crate) async fn forward_handshake(
     source: ClientSource,
     upgrade: Upgrade,
 ) -> Result<Handshake, HttpError> {
+    // Draft-76 handshakes derive a 32-bit value from these fields in the
+    // upstream parser. RFC 6455 replaced them with Sec-WebSocket-Key and
+    // Sec-WebSocket-Version, so no current client sends them.
+    if parts.headers.contains_key("sec-websocket-key1")
+        || parts.headers.contains_key("sec-websocket-key2")
+    {
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported legacy WebSocket handshake",
+        ));
+    }
     let path_and_query = parts
         .uri
         .path_and_query()

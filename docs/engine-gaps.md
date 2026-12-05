@@ -20,9 +20,14 @@ a cell breaks the table.
 | CVE | Product | Engine change | Why a rule cannot cover it | Reported | Status |
 | --- | --- | --- | --- | --- | --- |
 
-No open engine gaps as of 2026-11-14. The base64 SAML decoding gap (CVE-2026-123798
-and CVE-2026-123802) is implemented on main as `limits.saml`; installs gain it
-with the next binary release, and the managed rule set does not depend on it
-because the check is an engine limit. Generic JSON/XML nesting depth and the
-GraphQL batch/depth differentials are handled by the request-body checks added in
-the 0.18.0 release.
+No open engine gaps as of 2026-12-05. The base64 SAML decoding gap
+(CVE-2026-123798 and CVE-2026-123802) is implemented on main as `limits.saml`;
+installs gain it with the next binary release, and the managed rule set does not
+depend on it because the check is an engine limit. Generic JSON/XML nesting
+depth and the GraphQL batch/depth differentials are handled by the request-body
+checks added in the 0.18.0 release. The 2026-12-05 local intake implemented
+ZIP entry CRC-32 verification (`limits.upload_expansion`, CVE-2026-144590),
+repeated multipart `charset` parameter rejection (`limits.form`,
+CVE-2026-142592), and draft-76 WebSocket handshake rejection
+(CVE-2026-140003) on main; those engine limits ship with the next binary
+release, and no managed rule depends on them.

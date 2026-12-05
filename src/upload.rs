@@ -467,10 +467,42 @@ fn archive_content_kind(value: &[u8]) -> Option<DangerousKind> {
 struct ZipEntry {
     flags: u16,
     method: u16,
+    crc: u32,
     compressed: u64,
     uncompressed: u64,
     local_offset: u64,
     next: usize,
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+};
+
+fn crc32(bytes: &[u8]) -> u32 {
+    crc32_update(0xffff_ffff, bytes) ^ 0xffff_ffff
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
+    }
+    crc
 }
 
 /// Rejects an uploaded gzip or ZIP archive whose contents expand past the
@@ -826,6 +858,7 @@ fn parse_zip_entry(value: &[u8], position: usize, end: usize) -> Result<ZipEntry
     }
     let flags = read_u16(value, position + 8)?;
     let method = read_u16(value, position + 10)?;
+    let crc = read_u32(value, position + 16)?;
     let mut compressed = read_u32(value, position + 20)? as u64;
     let mut uncompressed = read_u32(value, position + 24)? as u64;
     let name = read_u16(value, position + 28)? as usize;
@@ -895,6 +928,7 @@ fn parse_zip_entry(value: &[u8], position: usize, end: usize) -> Result<ZipEntry
     Ok(ZipEntry {
         flags,
         method,
+        crc,
         compressed,
         uncompressed,
         local_offset,
@@ -924,9 +958,13 @@ fn zip_entry_expansion(
                 return Err(ExpansionError::Malformed);
             }
             let (data, data_end) = zip_data_range(value, entry)?;
+            let data = &value[data..data_end];
+            if crc32(data) != entry.crc {
+                return Err(ExpansionError::Malformed);
+            }
             Ok(Expansion {
                 bytes: entry.compressed,
-                dangerous: archive_content_kind(&value[data..data_end]),
+                dangerous: archive_content_kind(data),
             })
         }
         8 => zip_deflate_expansion(value, entry, remaining),
@@ -962,16 +1000,23 @@ fn zip_deflate_expansion(
     remaining: usize,
 ) -> Result<Expansion, ExpansionError> {
     if entry.compressed == 0 {
+        if entry.uncompressed != 0 || entry.crc != 0 {
+            return Err(ExpansionError::Malformed);
+        }
         return Ok(Expansion::default());
     }
     let (data, data_end) = zip_data_range(value, entry)?;
     let mut decoder = DeflateDecoder::new(&value[data..data_end]);
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0usize;
+    let mut crc = 0xffff_ffff;
     let mut scanner = ContentScanner::default();
     loop {
         match decoder.read(&mut buffer) {
             Ok(0) => {
+                if total as u64 != entry.uncompressed || crc ^ 0xffff_ffff != entry.crc {
+                    return Err(ExpansionError::Malformed);
+                }
                 return Ok(Expansion {
                     bytes: total as u64,
                     dangerous: scanner.dangerous,
@@ -982,6 +1027,7 @@ fn zip_deflate_expansion(
                 if total > remaining {
                     return Err(ExpansionError::TooLarge);
                 }
+                crc = crc32_update(crc, &buffer[..read]);
                 scanner.push(&buffer[..read]);
                 if scanner.dangerous.is_some() {
                     return Ok(Expansion {
@@ -2002,6 +2048,7 @@ mod tests {
         } else {
             data.to_vec()
         };
+        let crc = crc32(data);
         let mut archive = Vec::new();
         archive.extend_from_slice(&ZIP_LOCAL_HEADER[..]);
         archive.extend_from_slice(&20u16.to_le_bytes());
@@ -2009,7 +2056,7 @@ mod tests {
         archive.extend_from_slice(&method.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&crc.to_le_bytes());
         archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -2024,7 +2071,7 @@ mod tests {
         archive.extend_from_slice(&method.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&crc.to_le_bytes());
         archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -2048,6 +2095,7 @@ mod tests {
     }
 
     fn zip64_stored(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
         let mut archive = Vec::new();
         archive.extend_from_slice(&ZIP_LOCAL_HEADER[..]);
         archive.extend_from_slice(&20u16.to_le_bytes());
@@ -2055,7 +2103,7 @@ mod tests {
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&crc.to_le_bytes());
         archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
         archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -2070,7 +2118,7 @@ mod tests {
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&crc.to_le_bytes());
         archive.extend_from_slice(&u32::MAX.to_le_bytes());
         archive.extend_from_slice(&u32::MAX.to_le_bytes());
         archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -2280,6 +2328,24 @@ mod tests {
                 .expect("rejected");
         assert_eq!(rejection.kind, DangerousKind::ArchiveMalformed);
         assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn zip_entry_crc_mismatch_is_rejected() {
+        for method in [0, 8] {
+            let mut archive = zip(b"hello world", method);
+            let central = archive
+                .windows(4)
+                .position(|window| window == ZIP_CENTRAL_HEADER)
+                .expect("central directory");
+            archive[central + 16..central + 20].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            let body = body(&[("data.zip", Some("application/zip"), &archive)]);
+            let rejection =
+                super::inspect(&headers(), &body, UploadInspection::Strict, expansion(1024))
+                    .expect("rejected");
+            assert_eq!(rejection.kind, DangerousKind::ArchiveMalformed);
+            assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]

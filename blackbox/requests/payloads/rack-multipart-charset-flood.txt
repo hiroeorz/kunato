@@ -1,0 +1,6 @@
+--X
+Content-Disposition: form-data; name="note"
+Content-Type: text/plain; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus; charset=bogus
+
+hello
+--X--

@@ -1070,3 +1070,61 @@ POST /upload header="Content-Type: text/plain" chunked=1 body="hello"
 # A properly shaped single-assertion SAML response.
 POST /saml/acs header="Content-Type: application/x-www-form-urlencoded" body="SAMLResponse=PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6bmFtZXM6dGM6U0FNTDoyLjA6cHJvdG9jb2wiIHhtbG5zOnNhbWw9InVybjpvYXNpczpuYW1lczp0YzpTQU1MOjIuMDphc3NlcnRpb24iIHhtbG5zOmRzPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwLzA5L3htbGRzaWcjIiBJRD0iX3IxIiBWZXJzaW9uPSIyLjAiIElzc3VlSW5zdGFudD0iMjAyNi0xMS0yNVQwMDowMDowMFoiPjxzYW1sOklzc3Vlcj5odHRwczovL2lkcC5leGFtcGxlPC9zYW1sOklzc3Vlcj48c2FtbDpBc3NlcnRpb24gSUQ9Il9hMSIgVmVyc2lvbj0iMi4wIiBJc3N1ZUluc3RhbnQ9IjIwMjYtMTEtMjVUMDA6MDA6MDBaIj48c2FtbDpJc3N1ZXI%2BaHR0cHM6Ly9pZHAuZXhhbXBsZTwvc2FtbDpJc3N1ZXI%2BPGRzOlNpZ25hdHVyZT48ZHM6U2lnbmVkSW5mbz48ZHM6UmVmZXJlbmNlIFVSST0iI19hMSIvPjwvZHM6U2lnbmVkSW5mbz48L2RzOlNpZ25hdHVyZT48c2FtbDpTdWJqZWN0PjxzYW1sOk5hbWVJRD5hbGljZUBleGFtcGxlLmNvbTwvc2FtbDpOYW1lSUQ%2BPC9zYW1sOlN1YmplY3Q%2BPC9zYW1sOkFzc2VydGlvbj48L3NhbWxwOlJlc3BvbnNlPg%3D%3D"
 POST /saml/acs header="Content-Type: application/json" body="{\"SAMLResponse\":\"PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6bmFtZXM6dGM6U0FNTDoyLjA6cHJvdG9jb2wiIHhtbG5zOnNhbWw9InVybjpvYXNpczpuYW1lczp0YzpTQU1MOjIuMDphc3NlcnRpb24iIHhtbG5zOmRzPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwLzA5L3htbGRzaWcjIiBJRD0iX3IxIiBWZXJzaW9uPSIyLjAiIElzc3VlSW5zdGFudD0iMjAyNi0xMS0yNVQwMDowMDowMFoiPjxzYW1sOklzc3Vlcj5odHRwczovL2lkcC5leGFtcGxlPC9zYW1sOklzc3Vlcj48c2FtbDpBc3NlcnRpb24gSUQ9Il9hMSIgVmVyc2lvbj0iMi4wIiBJc3N1ZUluc3RhbnQ9IjIwMjYtMTEtMjVUMDA6MDA6MDBaIj48c2FtbDpJc3N1ZXI+aHR0cHM6Ly9pZHAuZXhhbXBsZTwvc2FtbDpJc3N1ZXI+PGRzOlNpZ25hdHVyZT48ZHM6U2lnbmVkSW5mbz48ZHM6UmVmZXJlbmNlIFVSST0iI19hMSIvPjwvZHM6U2lnbmVkSW5mbz48L2RzOlNpZ25hdHVyZT48c2FtbDpTdWJqZWN0PjxzYW1sOk5hbWVJRD5hbGljZUBleGFtcGxlLmNvbTwvc2FtbDpOYW1lSUQ+PC9zYW1sOlN1YmplY3Q+PC9zYW1sOkFzc2VydGlvbj48L3NhbWxwOlJlc3BvbnNlPg==\",\"RelayState\":\"state\"}"
+
+# --- 2026-12-05 biweekly intake near-miss benign guards ---
+# Normal Apache Roller XML-RPC request without vendor serializable extensions.
+POST /roller-services/xmlrpc header="Content-Type: text/xml" body="<?xml version=\"1.0\"?><methodCall><methodName>blogger.getUsersBlogs</methodName><params><param><value><string>app</string></value></param></params></methodCall>"
+
+# Normal Xen Orchestra string token cookie (not an Express JSON-object cookie).
+GET /rest/v0/users/me header="Cookie: authenticationToken=tok_9f8e7d6c5b4a3210"
+
+# Normal Drupal and Joomla application routes (not the installers).
+GET /core/misc/drupal.js
+GET /installation/guide
+
+# Normal GeoServer OGC WFS request without a prefixed service name or XInclude.
+GET /geoserver/wfs?service=WFS&version=2.0.0&request=GetFeature&storedquery_id=urn:ogc:def:query:OGC-WFS::GetFeatureById&ID=states.1
+
+# Normal Movable Type public blog request (not the setup wizard).
+GET /mt/mt-search.cgi?search=kunato
+
+# Normal Symfony front-controller routes and ordinary double-slash static path.
+GET /index.php/articles
+GET /public/index.php/login
+GET //assets/app.js
+
+# Normal Eclipse Ditto API request without an internal pre-authenticated header.
+GET /api/2/things/org.example:sensor-1
+
+# Normal Grav password-reset request with an ordinary Origin and base URL.
+POST /api/v1/auth/forgot-password header="Origin: https://app.example" header="Content-Type: application/json" body="{\"email\":\"alice@example.com\",\"admin_base_url\":\"https://app.example/admin\"}"
+
+# Normal numeric scientific notation well within IEEE 754 bounds.
+GET /api/calc?value=1.5e3&tolerance=1e-6
+POST /api/metrics header="Content-Type: application/json" body="{\"rate\":2.5e4,\"epsilon\":1e-9}"
+
+# Normal CSV upload with shallow column names.
+POST /api/import header="Content-Type: text/csv" body="user.name,user.email,order.total\nAlice,alice@example.com,42\n"
+
+# Normal vLLM chat completion without untrusted chat_template_kwargs on /v1/systemone.
+POST /v1/chat/completions header="Content-Type: application/json" body="{\"model\":\"llama3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+POST /v1/systemone header="Content-Type: application/json" body="{\"model\":\"llama3\",\"input\":\"hello\"}"
+
+# Normal Apache Solr public search route and query-string session parameter.
+GET /solr/docs/select?q=kunato
+GET /app/profile?jsessionid=abc123
+
+# Normal Rails _method override with ASCII HTTP method tokens.
+POST /posts/42 header="Content-Type: application/x-www-form-urlencoded" body="_method=patch&title=Update"
+POST /posts/42 header="Content-Type: application/x-www-form-urlencoded" body="_method=delete"
+
+# Normal Vite production asset path and valid ZIP / multipart uploads.
+GET /assets/index-abc123.js
+POST /api/upload header="Content-Type: multipart/form-data; boundary=X" body_file=payloads/upload-zip-valid.bin
+POST /api/upload header="Content-Type: application/json" body="{\"items\":[{\"id\":1,\"tags\":[\"a\",\"b\"]}]}"
+GET /api/fetch?url=https://[2001:db8::1]/status
+GET /api/fetch?url=https://[0:0:0:0:0:ffff:0808:0808]/status
+POST /api/v1/orders header="Content-Type: application/x-www-form-urlencoded" body="id=42&name=widget"
+GET /datastore/image?image=scan-001.nii.gz
+GET /index.php?option=com_content&language=en-GB
+POST /ui/Login header="Content-Type: application/x-www-form-urlencoded" body="jato.pageSession=plain-state-token"

@@ -1289,9 +1289,10 @@ categories:
       - name: pearcmd-in-path
         match: { regex: '(?i)(^|/)pearcmd(\.php)?($|[/?])', in: [path, query] }
       # '/..' sequences without a leading dot (CVE-2021-3199, CVE-2026-108902)
-      # are not covered by dot-dot-slash.
+      # and dot-segments with servlet matrix parameters (CVE-2026-137481,
+      # CVE-2026-133642) are not covered by dot-dot-slash.
       - name: slash-dot-dot-traversal
-        match: { regex: '[/\\]\.\.(?:[/\\%]|$)', in: [path, query, body] }
+        match: { regex: '[/\\]\.\.(?:[/\\%]|;|$)', in: [path, query, body] }
       # CVE-2021-3199 (ONLYOFFICE): the upload PoC body starts with
       # ENCRYPTED;/.. to escape the document working directory.
       - name: onlyoffice-encrypted-upload-traversal
@@ -1329,7 +1330,7 @@ categories:
     action: BLOCK
     rules:
       - name: doctype-and-entity
-        match: { regex: '(?i)<!DOCTYPE\s+[^\s>]+\s*(?:\[|(?:SYSTEM|PUBLIC)\s)|<!ENTITY\b|<(?:xi:)?include\b', in: [body] }
+        match: { regex: '(?i)<!DOCTYPE\s+[^\s>]+\s*(?:\[|(?:SYSTEM|PUBLIC)\s)|<!ENTITY\b|<(?:xi:)?include\b|<(?:[a-z0-9_.-]+:)?include\b[^>]{0,200}\bhref\s*=', in: [query, body] }
 
   # Server-side request forgery: cloud metadata endpoints, private,
   # link-local, and CGNAT targets, encoded and shorthand loopback addresses,
@@ -1346,7 +1347,7 @@ categories:
       - name: encoded-private-or-metadata-addresses
         match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: ipv6-mapped-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://\[::ffff:(127\.0\.0\.1|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f00:1|a9fe:a9fe|a00:1|c0a8:1)\]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
       # CVE-2026-103980 (ideon): IPv6 transition addresses embed IPv4 targets
       # that destination checks miss. NAT64, 6to4, and Teredo literals in a
       # request-supplied URL have no legitimate request-side use.
@@ -1430,6 +1431,14 @@ categories:
         match: { headers: { Host: '^.{1024,}$' } }
       - name: multi-range-flood
         match: { headers: { Range: '(?i)bytes=(?:[^,]*,){4,}' } }
+      # CVE-2026-135802 (Symfony): a request target starting with `/\` turns
+      # Request::getBaseUrl() into a protocol-relative attacker host.
+      - name: leading-backslash-path
+        match: { regex: '^/\\', in: [path] }
+      # CVE-2026-145025 (Grav API): a backslash inside Origin passes PHP
+      # parse_url() host checks while browsers redirect to the attacker host.
+      - name: malformed-origin-header
+        match: { headers: { Origin: '\\' } }
 
   # nginx rewrite capture overflows (CVE-2026-42945, CVE-2026-9256) are driven
   # by request targets dense with URI-escapable bytes that expand during
@@ -1468,7 +1477,7 @@ categories:
     action: BLOCK
     rules:
       - name: executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
       # Ruby, extra shells, and Windows script hosts are not executable names
       # for the upload check, so the rule set carries them.
       - name: script-filenames
@@ -1529,7 +1538,7 @@ categories:
     action: BLOCK
     rules:
       - name: vite-dev-routes
-        match: { regex: '(?i)^(/@fs/|/@vite/|/@id/|/__vite_ping|/__nuxt_devtools__)', in: [path] }
+        match: { regex: '(?i)^(/@fs/|/@vite/|/@id/|/__vite_ping|/__vite-browser-external:|/__vite-optional-peer-dep:|/__nuxt_devtools__)', in: [path] }
 
   # Spring Boot Actuator endpoints that dump configuration, secrets, heaps, or
   # thread state; health and info stay open for monitoring probes.
@@ -2178,6 +2187,83 @@ categories:
       # chain. A ViewState or legitimate token stays below the bound.
       - name: dotnet-anticsrf-objectstateformatter-blob
         match: { regex: '(?i)__csrf(token|cookie)["\x27]?\s*[:=]\s*["\x27]?[A-Za-z0-9+/]{400,}', in: [cookies, query, body] }
+
+  # Signatures for the 2026-11-21..2026-12-05 biweekly vulnerability intake.
+  - name: cve-2026-12-05-signatures
+    action: BLOCK
+    rules:
+      # CVE-2026-129448 (Apache Roller, KEV): Apache XML-RPC vendor extension
+      # <ex:serializable> deserializes Java objects before authentication.
+      - name: apache-roller-xmlrpc-deserialization
+        match: { regex: '(?i)<[a-z0-9_.-]+:serializable\b', in: [body] }
+      # CVE-2026-133469 (Xen Orchestra, KEV): Express JSON-object cookie prefix
+      # j:{} turns authenticationToken into an unfiltered token lookup.
+      - name: xen-orchestra-cookie-object-bypass
+        match: { cookies: { authenticationToken: '(?i)^j:\{' } }
+      # CVE-2026-132165 and CVE-2026-136716 (Drupal Core, KEV): core/install.php
+      # must not be reachable on production deployments.
+      - name: drupal-core-installer-exposure
+        match: { path: '(?i)(^|/)core/install\.php(/|$)' }
+      # CVE-2026-123214 (Joomla Core): the web installer remains active on an
+      # installed site while /installation/index.php is reachable.
+      - name: joomla-web-installer-exposure
+        match: { path: '(?i)^/installation/index\.php(/|$)' }
+      # CVE-2026-129243 (OSGeo GeoServer, KEV): a slash-prefixed OGC service
+      # parameter (service=x/WFS) bypasses service security rules.
+      - name: geoserver-service-prefix-bypass
+        match: { regex: '(?i)(^|[&?])service=[^&#\s]{1,64}/(wfs|wms|wcs|wps|csw|wmts)(?:[&#\s]|$)', in: [query, body] }
+      # CVE-2026-125615 (Movable Type): unauthenticated OS command injection in
+      # the setup wizard CGI.
+      - name: movable-type-wizard-cgi
+        match: { path: '(?i)(^|/)mt-wizard\.cgi(/|$)' }
+      # CVE-2026-135801 (Symfony): Request::getPathInfo() strips /index.php even
+      # inside a longer segment (/index.phpadmin -> /admin).
+      - name: symfony-script-prefix-bypass
+        match: { path: '(?i)(^|/)index\.php[a-z0-9_-]' }
+      # CVE-2026-135802 (Symfony): leading //host/.../index.php turns
+      # Request::getBaseUrl() into a protocol-relative external URL.
+      - name: symfony-protocol-relative-front-controller
+        match: { regex: '(?i)^//[^/?#\s]+\.[^/?#\s]+(?:/[^/?#\s]+)*/index\.php(/|$)', in: [path] }
+      # CVE-2026-135150 (Eclipse Ditto): client-supplied pre-authenticated
+      # gateway identity header must never arrive from external callers.
+      - name: eclipse-ditto-pre-authenticated-header
+        match: { headers: { X-Ditto-Pre-Authenticated: '.+' } }
+      # CVE-2026-145025 (Grav API): backslash-containing admin_base_url bypasses
+      # parse_url() host checks in password-reset links.
+      - name: grav-api-backslash-admin-base-url
+        match:
+          path: '(?i)^/api/v1/auth/forgot-password(/|$)'
+          regex: '(?i)admin_base_url["\x27]?\s*[:=]\s*["\x27]?[^"&\s]*(\\|%5c)'
+          in: [query, body]
+      # CVE-2026-133640, CVE-2026-133641 (Apache Struts) and CVE-2026-142610
+      # (Laravel): extreme scientific-notation exponents (1e100000+) trigger
+      # arbitrary-precision CPU and memory amplification.
+      - name: extreme-scientific-exponent-dos
+        match: { regex: '(?i)(^|[&=:,\[\{\s"])[+-]?\d+(?:\.\d+)?e[+-]?0*[1-9]\d{5,}(?:[&\s,"\]\}]|$)', in: [query, body] }
+      # CVE-2026-133761 (Symfony Serializer): CsvEncoder nests one PHP array
+      # level per dot in CSV header cells, overflowing the C stack on free.
+      - name: symfony-csv-deep-header-dos
+        match:
+          headers:
+            Content-Type: '(?i)^text/csv\b'
+          regex: '(?:\.[^,\r\n"]*){32}'
+          in: [body]
+      # CVE-2026-145037 (vLLM): /v1/systemone skips validate_chat_template() for
+      # caller-supplied chat_template_kwargs.
+      - name: vllm-systemone-chat-template-bypass
+        match:
+          path: '(?i)^/v1/systemone(/|$)'
+          regex: '(?i)"chat_template(_kwargs)?"\s*:'
+          in: [body]
+      # CVE-2026-86312 (Apache Solr): /admin/ping can execute privileged handler
+      # behavior under the unauthenticated default health permission.
+      - name: apache-solr-admin-ping
+        match: { path: '(?i)^/solr/(?:[^/]+/)?admin/ping$' }
+      # CVE-2026-132825 (Ruby, "Ruby2Shell"): Rails Rack::MethodOverride runs
+      # String#upcase on _method; legitimate method overrides are short ASCII
+      # HTTP verbs, never legacy single-byte expansion bytes such as %df.
+      - name: rails-method-override-non-ascii
+        match: { regex: '(?i)(^|[&?])_method=(?:[^&\s]*%(?:[89a-f][0-9a-f])|[^&\s]*[^\x20-\x7e]|[a-z0-9_-]{20,})', in: [query, body] }
 
   # Response inspection runs after the upstream response arrives. Response
   # bodies are inspected up to limits.max_response_body_bytes; gzip, deflate,

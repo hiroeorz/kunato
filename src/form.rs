@@ -187,6 +187,17 @@ fn inspect_part(
                 return Err(Violation::Malformed);
             }
             content_type = true;
+            let value = String::from_utf8_lossy(&line[colon + 1..]);
+            if let Some(params) = disposition_parameters(&value) {
+                let charsets = params
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("charset"))
+                    .count();
+                if charsets > 1 {
+                    return Err(Violation::Malformed);
+                }
+                stats.charge(params.len(), limits)?;
+            }
         }
         stats.charge(1, limits)?;
     }
@@ -296,6 +307,37 @@ mod tests {
                 &limits
             ),
             Err(Violation::HeaderBytes)
+        );
+    }
+
+    #[test]
+    fn repeated_part_charset_parameters_are_rejected() {
+        let limits = FormLimits::default();
+        assert_eq!(
+            check(
+                &part(
+                    "note",
+                    "",
+                    "Content-Type: text/plain; charset=utf-8; charset=bogus\r\n"
+                ),
+                &limits
+            ),
+            Err(Violation::Malformed)
+        );
+        let flood = format!(
+            "Content-Type: text/plain{}\r\n",
+            "; charset=bogus".repeat(40)
+        );
+        assert_eq!(
+            check(&part("note", "", &flood), &limits),
+            Err(Violation::Malformed)
+        );
+        assert_eq!(
+            check(
+                &part("note", "", "Content-Type: text/plain; charset=utf-8\r\n"),
+                &limits
+            ),
+            Ok(())
         );
     }
 
