@@ -108,7 +108,7 @@ configuration, and enables the service. Key options:
 | ------------------------- | ------------------------------------------------------------------------ |
 | `--version TAG`           | Install a specific release (default: the latest).                        |
 | `--upstream URL`          | Upstream server the WAF forwards to; required on first install.          |
-| `--listen ADDR`           | Listen address (default `0.0.0.0:443`).                                   |
+| `--listen ADDR`           | Listen address (default `[::]:443`).                                      |
 | `--tls-cert`/`--tls-key`  | PEM certificate chain and key; copied to `/etc/kunato/tls/`.             |
 | `--acme-domain DOMAIN`    | Obtain Let's Encrypt certificates automatically; repeatable.             |
 | `--acme-contact EMAIL`    | Contact email registered with the ACME account.                          |
@@ -240,7 +240,8 @@ use a different file (for example `rules.example.yaml` when running from source)
 - `host` — primary public host name. This is the only required setting for a
   normal single-site deployment: it seeds `allowed_hosts`, ACME, the default
   decoy site, the remote console host list, and the managed rule-set paths.
-- `listen` — address and port to bind; default `0.0.0.0:443`.
+- `listen` — address and port to bind; default `[::]:443` (dual-stack, with an
+  IPv4 fallback when IPv6 is unavailable).
 - `upstream` — base URL of the upstream HTTP server; default
   `http://127.0.0.1:8080`.
 - `mode` — global enforcement policy: `blocking` (the default when omitted)
@@ -273,7 +274,7 @@ A manually written single-site production configuration can therefore be only:
 host: example.com
 ```
 
-That starts a blocking WAF on `0.0.0.0:443`, forwards to
+That starts a blocking WAF on `[::]:443` (dual-stack), forwards to
 `http://127.0.0.1:8080`, obtains certificates with ACME for `host`, enables the
 default decoy policy and its generated `https://example.com` site, enables
 behavioral protection, runs the console on `127.0.0.1:9091`, and keeps the
@@ -284,9 +285,10 @@ decoy site, the default `allowed_hosts`, the managed rule file, and the rule
 updater) stay off; this keeps fully explicit and test configurations working.
 
 `listen` accepts IPv4 and IPv6 socket addresses; quote IPv6 literals in YAML
-(`listen: "[::]:443"`). On Linux, `[::]` is dual-stack and also serves IPv4
-clients as IPv4-mapped addresses, even if the host has no routable IPv6 address;
-use `0.0.0.0` where the kernel has IPv6 disabled or `net.ipv6.bindv6only=1`.
+(`listen: "[::]:443"`). An unspecified IPv6 address clears `IPV6_V6ONLY` so it
+also serves IPv4 clients as IPv4-mapped addresses, even if the host has no
+routable IPv6 address; when the kernel cannot create or bind an IPv6 socket,
+Kunato falls back to `0.0.0.0`. Set `listen: 0.0.0.0:443` to force IPv4-only.
 
 Configuration and rule files use a YAML subset: block and flow collections,
 plain, single-quoted, double-quoted, and block scalars, comments, explicit `?`

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +16,7 @@ use http::{Request, Response, StatusCode};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -634,6 +635,57 @@ pub struct Server {
     http3: Option<quinn::Endpoint>,
 }
 
+/// Bind the main listener. An unspecified IPv6 address is bound dual-stack so
+/// IPv4 clients keep working regardless of the host's `IPV6_V6ONLY` default;
+/// systems without IPv6 fall back to the IPv4 wildcard. Explicit IPv4 and IPv6
+/// unicast addresses keep their usual meaning.
+async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, Error> {
+    let dual_stack =
+        matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified() && v6.scope_id() == 0);
+    if dual_stack {
+        match bind_dual_stack(addr.port()) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                debug!(
+                    addr = %addr,
+                    error = %error,
+                    "dual-stack listener unavailable; falling back to IPv4"
+                );
+            }
+        }
+        let fallback = SocketAddr::from(([0, 0, 0, 0], addr.port()));
+        return TcpListener::bind(fallback)
+            .await
+            .map_err(|source| Error::Bind {
+                addr: fallback.to_string(),
+                source,
+            });
+    }
+    TcpListener::bind(addr).await.map_err(|source| Error::Bind {
+        addr: addr.to_string(),
+        source,
+    })
+}
+
+fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+    #[cfg(not(windows))]
+    let socket = Socket::new(
+        Domain::IPV6,
+        Type::STREAM.cloexec(),
+        Some(SocketProtocol::TCP),
+    )?;
+    #[cfg(windows)]
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(SocketProtocol::TCP))?;
+    socket.set_only_v6(false)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
 impl Server {
     pub async fn bind(
         addr: SocketAddr,
@@ -641,12 +693,7 @@ impl Server {
         metrics: Arc<Metrics>,
         acme: Option<&AcmeService>,
     ) -> Result<Self, Error> {
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|source| Error::Bind {
-                addr: addr.to_string(),
-                source,
-            })?;
+        let listener = bind_listener(addr).await?;
         let local_addr = listener.local_addr()?;
         let snapshot = config.load();
         metrics.observations.configure(&snapshot);
@@ -3704,6 +3751,27 @@ mod tests {
     #[test]
     fn rule_evaluation_concurrency_is_bounded() {
         assert!((1..=32).contains(&rule_evaluation_concurrency()));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_listener_accepts_ipv4() {
+        let listener = match bind_dual_stack(0) {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
+        let port = listener.local_addr().expect("local address").port();
+        let connect = tokio::spawn(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .expect("IPv4 connect timed out")
+            .expect("connect IPv4 client")
+        });
+        let accepted = listener.accept().await.expect("accept IPv4 client");
+        let stream = connect.await.expect("join");
+        drop((accepted, stream));
     }
 
     fn head_config() -> CompiledConfig {

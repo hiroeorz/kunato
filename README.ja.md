@@ -158,19 +158,19 @@ kunato admin-access status
 host: example.com
 ```
 
-その他は本番向けのデフォルトで動作します：`listen: 0.0.0.0:443`、上流 `http://127.0.0.1:8080`、`host` の ACME、デフォルトのデコイサイト、振る舞い保護、loopback の監視コンソール、マネージドルールの自動更新。
+その他は本番向けのデフォルトで動作します：デュアルスタックの `listen: "[::]:443"`（IPv6 が使えない場合は IPv4 にフォールバック）、上流 `http://127.0.0.1:8080`、`host` の ACME、デフォルトのデコイサイト、振る舞い保護、loopback の監視コンソール、マネージドルールの自動更新。
 
 デフォルトを変更したい項目だけを追加します。例：
 
 ```yaml
 host: example.com
 
-# 任意：追加のホスト名/IP、ACME の連絡先、別の待受アドレス。
+# 任意：追加のホスト名/IP、ACME の連絡先、明示的な待受アドレス。
 # allowed_hosts: [www.example.com]
 # tls:
 #   acme:
 #     contact: admin@example.com
-# listen: "[::]:443"
+# listen: 0.0.0.0:443   # IPv4 のみにする場合
 ```
 
 全設定項目・デフォルト値・完全な設定例は[YAML 設定リファレンス](docs/kunato-yaml-config.md)を参照してください。ルールは **`overrides_file`**（設定時） → **インラインの `categories`** → **`rules_file`**（マネージドルールセット）の順に評価されます。ルール構文の詳細は[開発ガイド](docs/development.md)を参照してください。

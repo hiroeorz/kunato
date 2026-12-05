@@ -22,7 +22,7 @@ CONSOLE_UNIT_PATH="/etc/systemd/system/kunato-console.service"
 VERSION="${KUNATO_VERSION:-}"
 UPSTREAM="${KUNATO_UPSTREAM:-}"
 DEFAULT_UPSTREAM="http://127.0.0.1:3000"
-LISTEN="0.0.0.0:443"
+LISTEN="[::]:443"
 TLS_CERT=""
 TLS_KEY=""
 ACME_DOMAINS=""
@@ -56,7 +56,7 @@ Usage:
 Options:
   --version TAG        Release tag to install (default: the latest release).
   --upstream URL       Upstream server the WAF forwards to (required on first install).
-  --listen ADDR        Address to listen on (default: 0.0.0.0:443).
+  --listen ADDR        Address to listen on (default: [::]:443).
   --tls-cert PATH      PEM certificate chain; copied to /etc/kunato/tls/cert.pem.
   --tls-key PATH       PEM private key; copied to /etc/kunato/tls/key.pem.
   --acme-domain DOMAIN Obtain Let's Encrypt certificates automatically (repeatable).

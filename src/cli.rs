@@ -1012,16 +1012,13 @@ mod tests {
     }
 
     #[test]
-    fn init_defaults_to_an_ipv4_listener() {
+    fn init_defaults_to_a_dual_stack_listener() {
         let cli = Cli::try_parse_from(["kunato", "init", "--upstream", "http://127.0.0.1:3000"])
             .expect("parse");
         let Some(Command::Init(args)) = cli.command else {
             panic!("expected the init command");
         };
-        assert_eq!(
-            args.listen,
-            "0.0.0.0:443".parse::<SocketAddr>().expect("addr")
-        );
+        assert_eq!(args.listen, "[::]:443".parse::<SocketAddr>().expect("addr"));
     }
 
     #[test]

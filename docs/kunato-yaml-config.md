@@ -10,7 +10,8 @@ is a working configuration; every field is listed in the tables that follow.
 host: example.com
 ```
 
-This starts a blocking WAF on `0.0.0.0:443`, forwards to
+This starts a blocking WAF on `[::]:443` (dual-stack, with an IPv4 fallback when
+the dual-stack bind is unavailable), forwards to
 `http://127.0.0.1:8080`, obtains certificates through ACME for `example.com`,
 enables the default decoy policy and generated `https://example.com` site,
 enables behavioral protection, runs the console on `127.0.0.1:9091`, and keeps
@@ -21,8 +22,8 @@ Add a field only to override a default. Common overrides:
 ```yaml
 host: example.com
 
-# Use the current dual-stack listener instead of 0.0.0.0:443.
-listen: "[::]:443"
+# Force IPv4-only instead of the dual-stack default.
+listen: 0.0.0.0:443
 
 # Receive ACME expiry notices; domains default to [host].
 tls:
@@ -51,7 +52,7 @@ default rules file is treated as empty at startup. This example validates with
 
 ```yaml
 host: example.com
-listen: 0.0.0.0:443
+listen: "[::]:443"
 upstream: http://127.0.0.1:8080
 mode: blocking
 
@@ -308,7 +309,7 @@ tls:
 
 http3:
   enabled: true
-  listen: 0.0.0.0:443
+  listen: "[::]:443"
 
 response_headers:
   remove: [server, x-powered-by]
@@ -384,7 +385,7 @@ decoys:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `host` | none | Primary public host name. It seeds `allowed_hosts`, ACME domains, the generated decoy site, the remote console host list, the default `rules_file`, and the rule updater. |
-| `listen` | `0.0.0.0:443` | TCP address and port for the main listener. IPv6 literals must be quoted. |
+| `listen` | `"[::]:443"` | TCP address and port for the main listener. The default binds dual-stack and falls back to `0.0.0.0:443` when a dual-stack IPv6 socket cannot be created or bound; set `0.0.0.0:443` to force IPv4. IPv6 literals must be quoted. |
 | `upstream` | `http://127.0.0.1:8080` | Base URL of the upstream HTTP server. |
 | `mode` | `blocking` | `blocking` enforces `BLOCK` actions and behavioral bans; `detection` records them and forwards traffic. Availability controls stay enforced in both modes. |
 | `allowed_hosts` | `host` only | Additional Host names and IP literals. The primary `host` is always accepted. An explicit empty list or null is invalid. |

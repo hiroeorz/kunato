@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -497,8 +497,10 @@ pub const DEFAULT_RULES_CHECKSUM_URL: &str =
     "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml.sha256";
 pub const DEFAULT_RULES_FILE: &str = "/var/lib/kunato/rules.yaml";
 
-fn default_listen() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0], 443))
+pub(crate) fn default_listen() -> SocketAddr {
+    // Dual-stack on systems with IPv6; the listener falls back to IPv4 when
+    // the kernel cannot create or bind an IPv6 socket.
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443)
 }
 
 fn default_upstream() -> String {
@@ -5734,7 +5736,7 @@ mod tests {
     #[test]
     fn host_seeds_single_site_defaults() {
         let config = parse("host: example.com\n").expect("valid minimal config");
-        assert_eq!(config.listen, "0.0.0.0:443".parse().unwrap());
+        assert_eq!(config.listen, "[::]:443".parse().unwrap());
         assert_eq!(config.upstream.authority(), "127.0.0.1:8080");
         let allowed = config.allowed_hosts.as_ref().expect("host allowlist");
         assert!(allowed.matches("example.com"));

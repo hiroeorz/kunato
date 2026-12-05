@@ -943,9 +943,7 @@ impl Parser {
                 }
                 Some(Command::Init(Box::new(InitArgs {
                     upstream,
-                    listen: init
-                        .listen
-                        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 443))),
+                    listen: init.listen.unwrap_or_else(crate::config::default_listen),
                     cert_file: init.cert_file,
                     key_file: init.key_file,
                     acme_domains: init.acme_domains,
@@ -1184,7 +1182,7 @@ Usage: kunato init --upstream <URL> [OPTIONS]
 
 Options:
       --upstream <URL>          Upstream URL that Kunato forwards requests to
-      --listen <ADDR>           Address to listen on [default: 0.0.0.0:443]
+      --listen <ADDR>           Address to listen on [default: [::]:443]
       --cert-file <PATH>        TLS certificate chain in PEM format (requires --key-file)
       --key-file <PATH>         TLS private key in PEM format (requires --cert-file)
       --acme-domain <DOMAIN>    Obtain certificates automatically through ACME; repeat per domain
@@ -1533,7 +1531,10 @@ mod tests {
         let Some(Command::Init(args)) = cli.command else {
             panic!("expected the init command");
         };
-        assert_eq!(args.listen, SocketAddr::from(([0, 0, 0, 0], 443)));
+        assert_eq!(
+            args.listen,
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 443))
+        );
         assert_eq!(args.rules_file, PathBuf::from(DEFAULT_RULES_FILE));
         assert_eq!(args.rules_url, DEFAULT_RULES_URL);
         assert_eq!(args.output, PathBuf::from("kunato.yaml"));

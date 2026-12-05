@@ -234,21 +234,22 @@ restart. The minimum single-site configuration is one line:
 host: example.com
 ```
 
-Everything else has production defaults: `listen: 0.0.0.0:443`, upstream
-`http://127.0.0.1:8080`, ACME for `host`, the default decoy site, behavioral
-protection, a loopback monitoring console, and the managed rule updater.
+Everything else has production defaults: dual-stack `listen: "[::]:443"` with an
+IPv4 fallback, upstream `http://127.0.0.1:8080`, ACME for `host`, the default
+decoy site, behavioral protection, a loopback monitoring console, and the
+managed rule updater.
 
 Add a field only to override a default, for example:
 
 ```yaml
 host: example.com
 
-# Optional: extra names/IPs, ACME contact, or a non-default listener.
+# Optional: extra names/IPs, ACME contact, or an explicit listener.
 # allowed_hosts: [www.example.com]
 # tls:
 #   acme:
 #     contact: admin@example.com
-# listen: "[::]:443"
+# listen: 0.0.0.0:443   # force IPv4-only
 ```
 
 See the [YAML configuration reference](docs/kunato-yaml-config.md) for every
