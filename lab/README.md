@@ -354,7 +354,7 @@ a cyclic fragment document to `/graphql`. All three must be rejected locally
 with `400` and no origin receipt; a normal query with variables must reach the
 origin. The current result is 6 prevented and 1 benign case passed. Deep GET and
 `application/graphql` alias floods are rejected with `400`; introspection is
-rejected with `403` by the opt-in `block_introspection` policy. Shallow GET and
+rejected with `403` by the GraphQL suite's `block_introspection` policy. Shallow GET and
 `application/graphql` probes remain observations.
 
 ### SSRF / XXE canaries

@@ -1,9 +1,9 @@
 # Behavioral bot and authentication-abuse detection
 
-Status: Phase 1 and the opt-in `behavior.scraping` / `global_auth.action: BLOCK`
-parts of Phase 3 are implemented; the experimental session country mismatch
-feeds the existing `sequence` score. Challenges, configurable static
-exclusions, and the remaining Phase 2/3 items are future work.
+Status: Phase 1 and the `behavior.scraping` / `global_auth.action: BLOCK`
+parts of Phase 3 are implemented; the session country mismatch feeds the
+existing `sequence` score. Challenges, configurable static exclusions, and the
+remaining Phase 2/3 items are future work.
 
 Related documents:
 
@@ -28,8 +28,9 @@ Related documents:
 - Add one low-weight evidence kind for a confirmed **session country
   mismatch**: the source IP presenting a known session from a new country is
   scored, never the session's original IP or the session itself.
-- Default the engine to `LOG` and allow `BLOCK` per signal; the shipped
-  config raises every signal to `BLOCK`. A `BLOCK` flag bans the source
+- Default enumeration, authentication, global authentication, and sequence to
+  `BLOCK`; keep scraping at `LOG` so legitimate crawlers are not banned. The
+  shipped config raises scraping to `BLOCK`. A `BLOCK` flag bans the source
   for subsequent requests and reuses the existing ban escalation.
 - Under the global `mode: detection`, a configured `BLOCK` is recorded as a
   detection (`blocked=false`) without a per-source ban or global
@@ -74,9 +75,9 @@ on the YAML rule set.
   on authentication paths.
 - Detect **distributed authentication abuse**: a high aggregate number of
   authentication failures across many sources.
-- Make the first release **observation-first**: metrics and sampled logs, with
-  blocking opt-in. This avoids shipping a heuristic that can break legitimate
-  traffic before it has been tuned.
+- Keep scraping **observation-first** (`LOG`) because legitimate crawlers can
+  trip it; the other signals default to `BLOCK`, and each can be lowered to
+  `LOG` where its false-positive rate is not yet understood.
 - Reuse existing per-source tracking, IPv6 aggregation, allowlists, ban
   escalation, and the bounded tracking table.
 - Keep the deployment surface unchanged: one binary, one YAML file, no external
@@ -95,9 +96,9 @@ on the YAML rule set.
   or one spread across many source addresses.
 - Blocking the response that triggered a flag. Detection runs after the upstream
   response; a `BLOCK` action bans the source for subsequent requests.
-- A global deny-all or global ban. `global_auth.action` defaults to `LOG`; an
-  opt-in `BLOCK` action can deny authentication to legitimate users during an
-  attack and must be tuned and allowlisted before use.
+- A global deny-all or global ban. `global_auth.action` defaults to `BLOCK`;
+  lower it to `LOG` while tuning because it can deny authentication to
+  legitimate users during an attack.
 - Persisting behavior state across restarts. State is in-memory and resets on
   restart, like the existing rate-limit state.
 
@@ -123,7 +124,9 @@ on the YAML rule set.
   sources over a global window and flag once when the configured threshold is
   met. This is the only signal that can catch distributed spraying where each
   source remains under F3.
-- **F5 — Actions.** Every signal supports `LOG` (engine default) and `BLOCK`.
+- **F5 — Actions.** Every signal supports `LOG` and `BLOCK`; enumeration,
+  authentication, global authentication, and sequence default to `BLOCK`, while
+  scraping defaults to `LOG`.
   A per-source `BLOCK` applies a ban to the source; the current response is
   still forwarded. The global signal with `BLOCK` rejects authentication paths
   for `global_auth.ban` only for sources that contributed a recent failure.
@@ -258,8 +261,8 @@ Defaults are deliberately conservative:
 
 | Setting | Default | Rationale |
 | --- | --- | --- |
-| `behavior.enabled` | `true` | Observation-only by default; no traffic change |
-| `enumeration.action`, `auth.action` | `LOG` | Blocking is opt-in until thresholds are tuned |
+| `behavior.enabled` | `true` | Observation and enforcement are active; no traffic change until a signal fires |
+| `enumeration.action`, `auth.action` | `BLOCK` | High-confidence source-local signals; lower to `LOG` while tuning |
 | `behavior.window` | `60s` | Short enough to catch bursts, long enough to avoid noise |
 | `behavior.min_requests` | `30` | Avoids judging low-volume clients |
 | `enumeration.not_found_ratio` | `0.5` | The distinct-path threshold is primary; the ratio rejects normal browsing without being trivially diluted |
@@ -267,16 +270,16 @@ Defaults are deliberately conservative:
 | `auth.min_failures` | `20` | Above the bundled login throttle's 10/60 s |
 | `global_auth.window` | `60s` | Matches the source window |
 | `global_auth.min_failures` | `100` | Distributed attempts only |
-| `global_auth.action` | `LOG` | Blocking is opt-in after tuning |
+| `global_auth.action` | `BLOCK` | Distributed authentication abuse; lower to `LOG` while tuning |
 | `global_auth.ban` | `60s` | Duration of the global auth-path block when action is `BLOCK` |
+| `scraping.action` | `LOG` | Enabled but observation-only so legitimate crawlers are not banned |
 
 These are the engine defaults when a configuration omits the signal. The
-shipped policy is deliberately more aggressive: `rules.example.yaml` and the
-`kunato init` template set every signal (`enumeration`, `auth`, `global_auth`,
-the opt-in `scraping` signal, and `sequence`) to `BLOCK`, and that stays the
-release default. Keeping the engine default at `LOG` means a configuration that
-omits the block cannot start banning on upgrade; review `client_ip` and
-`protection.allowlist` before relying on the shipped policy on shared egress.
+shipped policy raises scraping to `BLOCK`; `enumeration`, `auth`,
+`global_auth`, and `sequence` are already `BLOCK`. `kunato init` omits the
+behavior block, so a generated configuration uses these defaults. Review
+`client_ip` and `protection.allowlist` before relying on source bans behind
+shared egress.
 
 A slow prober that stays below every threshold is not detected. That is an
 accepted limitation; rate limits and the rule set remain the outer controls.
@@ -418,7 +421,7 @@ banned are not observed again, so it cannot extend its own ban.
 
 ### 4.8 Session country mismatch
 
-This is an experimental, opt-in signal. It identifies a session by a configured
+This signal is enabled by default. It identifies a session by a configured
 cookie name and a truncated SHA-256 of `Host + cookie name + value`; the raw
 cookie is never stored or logged. Only the first country observed for a session
 is the baseline. A `Set-Cookie` response observed at issuance confirms that
@@ -561,18 +564,24 @@ protection:
     min_requests: 30
     enumeration:
       enabled: true
-      action: LOG          # LOG (default) or BLOCK
+      action: BLOCK        # BLOCK (default) or LOG
       not_found_ratio: 0.5
       distinct_paths: 40
     auth:
       enabled: true
-      action: LOG          # LOG (default) or BLOCK
+      action: BLOCK        # BLOCK (default) or LOG
       min_failures: 20
       # paths: []          # omit to use the built-in login/token/session list
     global_auth:
       enabled: true
+      action: BLOCK        # BLOCK (default) or LOG
       window: 60s
       min_failures: 100
+    scraping:
+      enabled: true
+      action: LOG          # LOG (default) or BLOCK
+      min_requests: 40
+      distinct_paths: 40
     session:
       enabled: true
       cookies: [session, _session_id, JSESSIONID, PHPSESSID]
@@ -581,7 +590,7 @@ protection:
       max_tracked: 10000
     sequence:
       enabled: true
-      action: LOG          # LOG (default) or BLOCK
+      action: BLOCK        # BLOCK (default) or LOG
       short_window: 10m
       long_window: 24h
       half_life: 6h
@@ -610,14 +619,14 @@ Semantics:
   ban and its escalation. It does not increment the rate-limit violation
   counter; a behavior flag is a direct ban trigger.
 - `behavior.sequence.enabled` controls the continuity signal independently. It
-  defaults to on with `action: LOG`. A `sequence` `BLOCK` bans for
+  defaults to on with `action: BLOCK`. A `sequence` `BLOCK` bans for
   `sequence.ban` (escalated up to `protection.ban.max_duration`), then resets
   the evidence; it does not reuse `behavior.window`.
 - `min_windows: 2` is the smallest value that still expresses continuity: the
   source must appear in at least two short windows. `min_dimensions: 1` turns
   the signal into a burst detector and is not recommended outside a test.
-- `behavior.session` is opt-in and adds `session-country-mismatch` evidence to
-  the source IP that presents a moved session. It requires a configured cookie
+- `behavior.session` is enabled by default and adds `session-country-mismatch`
+  evidence to the source IP that presents a moved session. It requires a configured cookie
   name, stores only a truncated SHA-256 key, and is bounded by `max_tracked`.
   A `Set-Cookie` baseline is confirmed immediately; a request-only baseline
   needs `baseline_min_observations` same-country requests. The default
@@ -678,9 +687,11 @@ and no migration.
   `forward_request` and non-`101` `forward_handshake` responses; keep local
   responses out.
 - `src/metrics.rs` — add the counters from Section 8 and their render/help text.
-- `src/cli.rs` — render a short commented behavior block in `kunato init`.
-- `rules.example.yaml` — add the block with enumeration `BLOCK`, auth `LOG`,
-  and tuning comments.
+- `src/cli.rs` — omit the behavior block in `kunato init` so the engine defaults
+  apply.
+- `rules.example.yaml` — keep the block with tuning comments; enumeration,
+  auth, global auth, and sequence are `BLOCK`, scraping is `BLOCK` in the
+  example and `LOG` by default.
 - `tests/proxy.rs` — add enumeration/auth/block/disabled integration tests.
 - `docs/development.md`, `docs/DESIGN.md`, `README.md` — document the feature and
   the state bound.
@@ -980,21 +991,22 @@ limits remain the primary controls.
 | Legitimate crawlers and link checkers | They are bot-like by definition; rate limits remain |
 | A developer's own encoding or path experiments hitting blocked admin paths | `min_windows` and `min_dimensions` require a return visit and two evidence kinds; allowlist the workstation |
 
-The engine default action for every signal is `LOG`, so a configuration that
-omits the block cannot ban. The shipped policy (`rules.example.yaml` and
-`kunato init`) raises every signal to `BLOCK`, and that is the release default.
-Expect bans, use `protection.allowlist` for test clients and shared egress, and
-lower a signal to `LOG` in a deployment where its false-positive rate is not
-understood yet.
+The engine defaults are `BLOCK` for enumeration, authentication, global
+authentication, and sequence, and `LOG` for scraping. The shipped policy
+(`rules.example.yaml`) raises scraping to `BLOCK`; `kunato init` omits the
+behavior block, so a generated configuration uses the engine defaults. Expect
+bans, use `protection.allowlist` for test clients and shared egress, and lower a
+signal to `LOG` in a deployment where its false-positive rate is not understood
+yet.
 
 Deployments behind a CDN or load balancer must configure and verify `client_ip`
-before enabling `BLOCK`. Without it, per-source thresholds aggregate unrelated
+before relying on `BLOCK`. Without it, per-source thresholds aggregate unrelated
 users and a `BLOCK` action bans the proxy's identity. Follow the
 [readiness checklist](behavioral-readiness.md) to verify source separation and
 the application's authentication response semantics. NAT clients still share
 an identity. Trusted proxy support does not add per-user/account tracking; the
-opt-in session signal tracks only a hashed cookie baseline and attributes its
-evidence to the source IP presenting the cookie.
+session signal tracks only a hashed cookie baseline and attributes its evidence
+to the source IP presenting the cookie.
 
 ### 9.2 Evasion
 
@@ -1118,11 +1130,11 @@ Phase 1 updated these files:
   false-positive guidance.
 - `docs/DESIGN.md` Section 7: add behavioral detection as item 8, describe the
   state bound and the observation point, and include the config sketch.
-- `rules.example.yaml`: add the block and keep its actions aligned with the
-  shipped policy (every signal `BLOCK`; an operator lowers one signal to `LOG`
-  locally).
-- `src/cli.rs` (`kunato init`): render an active behavior block with `BLOCK`
-  actions so new installs exercise the ban path.
+- `rules.example.yaml`: keep its actions aligned with the shipped policy
+  (enumeration, auth, global auth, and sequence `BLOCK`; scraping `BLOCK` in the
+  example and `LOG` in the engine default).
+- `src/cli.rs` (`kunato init`): omit the behavior block so generated
+  configurations use the engine defaults, which already exercise the ban path.
 - `README.md` feature list: mention per-source probing and authentication-abuse
   detection.
 - `docs/attack-coverage.md`:
@@ -1147,19 +1159,20 @@ Phase 1 updated these files:
 
 1. **Phase 1 (implemented).** Per-source enumeration and auth observation,
    global auth observation, metrics, logs, tests, docs. Engine defaults are
-   `enabled: true` with per-signal `action: LOG`, so configurations that omit
-   the signal do not block traffic.
-2. **Phase 2 (shipped policy).** `rules.example.yaml` and `kunato init` set
-   every signal to `BLOCK`, including the continuity signal, and that stays the
-   release default. Bans, escalation, metrics, and logs are therefore exercised
-   by default and in the integration tests. Operators lower a signal to `LOG`
-   when a deployment cannot tolerate it: inspect `kunato_behavior_*` counters
-   and logs, configure `client_ip` and `protection.allowlist` for shared egress,
-   and tune the thresholds before raising it again.
-3. **Phase 3 (partial).** The opt-in global auth `BLOCK` and `200`-only
-   `scraping` signal are available. A challenge, sliding window, configurable
-   static exclusions, and account-creation failure bursts remain future work
-   because their false-positive and availability tradeoffs differ.
+   `enabled: true`; enumeration, auth, global auth, and sequence use `BLOCK`,
+   while scraping stays at `LOG`.
+2. **Phase 2 (shipped policy).** `rules.example.yaml` raises scraping to
+   `BLOCK`, and `kunato init` omits the behavior block so the engine defaults
+   apply. Bans, escalation, metrics, and logs are therefore exercised by default
+   and in the integration tests. Operators lower a signal to `LOG` when a
+   deployment cannot tolerate it: inspect `kunato_behavior_*` counters and logs,
+   configure `client_ip` and `protection.allowlist` for shared egress, and tune
+   the thresholds before raising it again.
+3. **Phase 3 (partial).** Global auth `BLOCK` and the `200`-only `scraping`
+   signal are available; scraping defaults to `LOG` to protect legitimate
+   crawlers. A challenge, sliding window, configurable static exclusions, and
+   account-creation failure bursts remain future work because their
+   false-positive and availability tradeoffs differ.
 
 Phase 1 acceptance criteria:
 
@@ -1182,10 +1195,10 @@ Phase 1 acceptance criteria:
 - **Weighted suspicion score instead of explicit thresholds.** A score hides
   which condition fired and makes the log line hard to explain. Explicit
   counters and thresholds are easier to test, tune, and document.
-- **Global ban instead of global log-only.** A global ban is trivially triggered
-  by an attacker who wants to deny authentication traffic. The first release
-  records the signal and leaves mitigation to per-source bans and the existing
-  rate limits.
+- **Global ban instead of a global log-only window.** A global ban is trivially
+  triggered by an attacker who wants to deny authentication traffic. The
+  `global_auth` action therefore blocks only sources that contributed a recent
+  failure, never every client, and can be lowered to `LOG` while tuning.
 - **Sliding window instead of tumbling window.** A two-bucket window reduces the
   boundary effect but doubles the counter state and complicates tests. It is a
   reasonable Phase 3 change if operators observe boundary evasion.
@@ -1200,8 +1213,8 @@ Phase 1 acceptance criteria:
 
 ## 14. Open questions
 
-- Should the enumeration action become `BLOCK` by default after a tuning period,
-  or remain opt-in indefinitely?
+- Should the scraping action become `BLOCK` by default once a verified-crawler
+  exemption exists?
 - What global mitigation is safe against distributed credential stuffing without
   letting an attacker deny authentication to everyone?
 - Should a future version use the `WWW-Authenticate` response header to classify

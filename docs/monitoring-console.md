@@ -10,10 +10,10 @@ as libraries. [Phase 5](monitoring-console-phase5.md) adds the optional console
 process, a read-only HTTP/SSE API, and an embedded real-data UI.
 [Phase 6](monitoring-console-phase6.md) adds the source allowlist, Host
 validation, authentication, and TLS for remote access. The release packages the
-console as `kunato-console.service`, which stays disabled: the configuration
-default is off for both new installations and upgrades, and enabling requires
-`console.enabled: true` plus enabling the unit. Historical event drill-down,
-CSV export, and comparison periods remain future work; the browser prototype is
+console as `kunato-console.service`, which stays disabled: the engine and
+`kunato init` enable the console, `rules.example.yaml` disables it for
+unprivileged source runs, and running it requires enabling the unit. Historical
+event drill-down, CSV export, and comparison periods remain future work; the browser prototype is
 retained as a design reference and still uses fictional data.
 
 Related documents:
@@ -291,7 +291,7 @@ References: [Let's Encrypt challenges](https://letsencrypt.org/docs/challenge-ty
 | Restart identity and observation completeness | Process generation, source revisions, missed attribution, and gap metadata implemented | Bounded recovery; no promise of lossless history |
 | EDR findings and ring | `console.edr` hourly report plus a 7-day/256-record ring in `edr-state.json` | Latest-window view; limited to the four implemented detectors and the capped view findings. Country is GeoIP geolocation, not attribution |
 | Source BGP operator | Embedded DB-IP ASN Lite plus an optional external MMDB | ASN and organization only; no registrant, range, registration date, or abuse contact. A lead, not attribution; Lite data is monthly and can lag the current BGP holder |
-| Source registry record | Optional server-side RDAP, disabled by default | Network, range, dates, registrant, and abuse contact from the authoritative RIR; in-memory cache, bounded responses, redaction and rate limits apply. External HTTPS egress only when enabled |
+| Source registry record | Optional server-side RDAP, enabled by default | Network, range, dates, registrant, and abuse contact from the authoritative RIR; in-memory cache, bounded responses, redaction and rate limits apply. External HTTPS egress only when enabled |
 
 Current logs do not record ALLOW rule matches, request query strings, headers,
 or bodies. Classification is category-based. Do not imply that the console can

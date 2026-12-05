@@ -508,6 +508,16 @@ def prepared_inputs():
 
 
 def make_config(source, upstream="http://origin:8080", protection=None, timeouts=None):
+    # Keep the lab baseline deterministic: the dedicated hardening and graphql
+    # suites enable the engine defaults they exercise.
+    source = source.replace(
+        "    block_introspection: true", "    block_introspection: false")
+    source = source.replace(
+        "    duplicate_parameters:\n      enabled: true",
+        "    duplicate_parameters:\n      enabled: false")
+    source = source.replace(
+        "    cache_deception:\n      enabled: true",
+        "    cache_deception:\n      enabled: false")
     # The example has a stable two-level category layout; fail if it changes.
     if source.count("  - name: trusted-sources\n") != 1:
         raise ValueError("Expected one trusted-sources category in the example")

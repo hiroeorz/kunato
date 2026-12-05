@@ -174,7 +174,8 @@ rule-set updates.
 - `mode` is the global enforcement policy. `blocking` (the default when omitted)
   enforces `BLOCK` actions, behavioral bans, and decoy reuse rejection.
   `detection` records those decisions in the audit log and forwards the traffic;
-  `kunato init` writes `mode: detection` for new installations. Availability
+  `kunato init` writes `mode: blocking` and accepts `--detection` for a
+  recording-only rollout. Availability
   controls (rate limits, connection caps, body/form/upload/SAML/GraphQL/PHP
   checks, hardening, country policy, host policy, `admin_access`, and
   maintenance) remain enforced in both modes. Detection
@@ -234,6 +235,12 @@ rule-set updates.
   upload-progress fields, and validates only configured PHP session response
   cookies before body reads and response ALLOW. Neither mechanism replaces PHP
   security updates.
+- `limits.graphql.block_introspection` defaults to enabled.
+  `limits.hardening.duplicate_parameters` (sensitive names only until `strict:
+  true`) and `limits.hardening.cache_deception` are enabled by default; SSRF
+  and redirect policies stay opt-in because they need deployment-specific host
+  lists. Truncated bodies skip body-shape hardening, so `max_body_bytes` does
+  not become an upload limit.
 - `limits.saml` defaults to `strict`: a `SAMLResponse`/`SAMLRequest` in a form or
   JSON body is base64-decoded (and DEFLATE-inflated for the redirect binding)
   and structurally checked before rules run. `strict` rejects malformed or
@@ -241,9 +248,9 @@ rule-set updates.
   their enclosing element, and assertions outside the response; `log` records
   findings only. `max_decoded_bytes` is a request-wide budget, at most four
   messages are inspected per request, and a hinted JSON body this build cannot
-  parse fails closed in `strict` mode. `multi_assertion` and `unsigned` choose
-  `log` (default) or `block`. XML signature verification remains with the
-  service provider.
+  parse fails closed in `strict` mode. `multi_assertion` defaults to `block`;
+  `unsigned` defaults to `log` and can be raised to `block` when every identity
+  provider signs. XML signature verification remains with the service provider.
 - `host` is always allowed. `allowed_hosts` adds other Host/authority names;
   when either is set, a missing, malformed, duplicate, or unlisted Host
   (HTTP/1.1) or `:authority` (HTTP/2 / HTTP/3) is rejected with `400`/`421`
@@ -282,9 +289,9 @@ rule-set updates.
   uppercase tokens (an empty list is rejected), and up to 64 entries are
   accepted. See `docs/development.md`, "Content routes"; the exemption is a
   local policy and must not be used for public parameter endpoints.
-- `admin_access` declares named administrative functions (path regex groups)
-  and a default state: `default: open` (the shipped default) or `default:
-  close` for fail-closed operation. Matching uses any decoded/normalized form
+- `admin_access` is enabled by default with built-in presets and declares named
+  administrative functions (path regex groups) plus a default state: `default:
+  open` (the shipped default) or `default: close` for fail-closed operation. Matching uses any decoded/normalized form
   of the path, with servlet matrix parameters (`;jsessionid=...`) stripped for
   both paths and exclusions (the inverse of `content_routes`); a closed request
   gets `404`
@@ -368,7 +375,7 @@ rule-set updates.
   campaign-success findings; it never scores, flags, or bans, and requires
   `auth.enabled` or `global_auth.enabled`. Unconfigured endpoints have no
   success telemetry, and the analyzer reports that as a missing-telemetry note.
-  `behavior.session` (opt-in) hashes configured cookies, confirms a country
+  `behavior.session` (enabled by default) hashes configured cookies, confirms a country
   baseline from `Set-Cookie` or repeated same-country requests, and adds a
   low-weight `session-country-mismatch` evidence to the **current source IP's**
   sequence score; it never blocks the session or its original IP. A single

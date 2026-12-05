@@ -2432,9 +2432,9 @@ limits:
   max_response_body_bytes: 1048576
   body_inspection: strict
   # SAML messages are decoded and structurally checked before forwarding. The
-  # engine logs multiple subjects and unsigned responses by default; this
-  # production example blocks the multi-assertion shape used in SAML signature
-  # confusion attacks. Raise `unsigned` to block only when every identity
+  # engine blocks multiple subjects by default and logs unsigned responses; this
+  # production example keeps the multi-assertion block used against SAML
+  # signature confusion. Raise `unsigned` to block only when every identity
   # provider signs its response.
   saml:
     multi_assertion: block
@@ -2458,10 +2458,10 @@ limits:
     enabled: true
     max_depth: 20
     max_fields: 1000
-    block_introspection: false
+    block_introspection: true
     # paths: [/query]
-  # Reject JWTs whose header algorithm is not in this list. Disabled by
-  # default because the accepted algorithms are application-specific.
+  # Reject JWTs whose header algorithm is not in this list. List the algorithms
+  # the application accepts to enable the policy; this example keeps it off.
   jwt:
     enabled: false
     allowed_algorithms: []
@@ -2469,30 +2469,34 @@ limits:
     allowed_issuers: []
     allowed_audiences: []
     leeway: 30s
-  # Optional request-shape hardening. Disabled by default; enable only the
-  # policies the application needs.
+  # Request-shape hardening. Duplicate privilege/redirect parameters and
+  # authenticated static-asset cache deception are checked by default; SSRF and
+  # redirect policies enable when their host lists are populated.
   hardening:
     ssrf:
-      enabled: false
       internal_hosts: []
       internal_suffixes: []
     duplicate_parameters:
-      enabled: false
+      enabled: true
+      # false checks only privilege, identity, and redirect names, so ordinary
+      # repeated array parameters are not rejected. Set true to check all names.
+      strict: false
       json_keys: true
       allow_parameters: []
     cache_deception:
-      enabled: false
+      enabled: true
+      # Empty lists use the built-in static suffixes and authentication cookies.
       static_suffixes: []
       auth_cookies: []
     redirects:
-      enabled: false
       allowed_hosts: []
       parameters: []
 
-# Optional PHP-specific mitigation. Explicit paths: [/] covers the entire
-# upstream; use hosts and/or path prefixes to restrict a mixed deployment.
-# This profile requires a newer binary; managed rules remain format-compatible.
-# Always update PHP: this profile cannot repair a corrupted PHP worker.
+# Optional PHP-specific mitigation. Remove `enabled: false` to activate the
+# scoped profile; explicit paths: [/] covers the entire upstream, while hosts
+# and/or path prefixes restrict a mixed deployment. This profile requires a
+# newer binary; managed rules remain format-compatible. Always update PHP: this
+# profile cannot repair a corrupted PHP worker.
 php:
   enabled: false
   # hosts: [php.example.com]
@@ -2519,11 +2523,11 @@ protection:
     window: 10s
     duration: 60s
     max_duration: 1h
-  # Behavioral detection observes upstream responses. Every signal blocks in the
-  # shipped policy, including the release default; the engine default for an
-  # omitted block stays LOG so only this file decides to ban. Lower a signal to
-  # LOG here when it is noisy for this deployment, and review `client_ip` and
-  # this allowlist before running behind a shared egress.
+  # Behavioral detection observes upstream responses. Enumeration, auth, global
+  # auth, and sequence block by default; scraping logs by default and is raised
+  # to BLOCK in this shipped policy. Lower a signal to LOG here when it is noisy
+  # for this deployment, and review `client_ip` and this allowlist before running
+  # behind a shared egress.
   behavior:
     enabled: true
     window: 60s
@@ -2683,10 +2687,10 @@ admin:
 #     window: 1h
 #     baseline: 168h
 
-# Optional administrative functions with a configurable default state.
-# `default: open` (the shipped default) keeps normal access and lets `close`
-# temporarily restrict it; `default: close` is fail-closed and requires an
-# `open` override to use admin pages. The built-in presets cover WordPress,
+# Administrative functions are enabled by default with the built-in presets and
+# `default: open`, which keeps normal access and lets `close` temporarily
+# restrict it. Uncomment this block to customize. `default: close` is
+# fail-closed and requires an `open` override to use admin pages. The presets cover WordPress,
 # Rails, Laravel, generic /admin panels, phpMyAdmin, Adminer, Tomcat/JBoss
 # consoles, Solr, Spring Actuator, Nextcloud, Ghost, and TYPO3; a `functions`
 # entry with the same name replaces a preset, and `presets: false` removes all

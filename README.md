@@ -33,26 +33,26 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 ### Reverse Proxy, TLS & Protocols
 - **Reverse proxy** — Sits between browsers/apps and your HTTP server, forwarding traffic while inspecting every request.
 - **Host allowlist** — Rejects requests whose Host or `:authority` is missing, malformed, or not allowed with `400`/`421` before rules run. The primary `host` is declared once; `allowed_hosts` adds other names or IPs.
-- **TLS 1.3 termination & HTTP/1.1, HTTP/2, HTTP/3** — Terminates **TLS 1.3 only** (TLS 1.2 and older are disabled) and is **post-quantum ready for everything except public Web PKI certificates**: `aws-lc-rs` prefers hybrid post-quantum key exchange (`X25519MLKEM768`, with transparent `X25519` fallback) alongside TLS 1.3 AEAD encryption across HTTP/2 (ALPN), optional HTTP/3 over QUIC, HTTP/1.1, the monitoring console, and outbound HTTPS, and also accepts static FIPS 204 `ML-DSA-44/65/87` certificates for private CAs. Cleartext h2c (prior knowledge) is supported when TLS is disabled; upstream requests are sent over HTTP/1.1.
+- **TLS 1.3 termination & HTTP/1.1, HTTP/2, HTTP/3** — Terminates **TLS 1.3 only** (TLS 1.2 and older are disabled) and is **post-quantum ready for everything except public Web PKI certificates**: `aws-lc-rs` prefers hybrid post-quantum key exchange (`X25519MLKEM768`, with transparent `X25519` fallback) alongside TLS 1.3 AEAD encryption across HTTP/2 (ALPN), HTTP/3 over QUIC, HTTP/1.1, the monitoring console, and outbound HTTPS, and also accepts static FIPS 204 `ML-DSA-44/65/87` certificates for private CAs. Cleartext h2c (prior knowledge) is supported when TLS is disabled; upstream requests are sent over HTTP/1.1.
 - **Automatic TLS certificates** — Obtains and renews Let's Encrypt certificates directly over the ACME protocol (TLS-ALPN-01 on the HTTPS port) using **ECDSA P-384 (`secp384r1`)** leaf keys by default (`tls.acme.key_type: p384 | p256`) and optional ACME certificate profiles (`tls.acme.profile`). No external tools such as certbot, no cron job, and no deploy hooks: list your domains under `tls.acme` and Kunato handles issuance, renewal, and in-place rotation, caching the certificate locally between restarts.
 - **WebSocket proxying** — Forwards HTTP/1.1 upgrade handshakes to the upstream and tunnels the connection both ways. The handshake passes through the rule engine and protection budgets; idle tunnels are closed automatically.
 - **Trusted proxy support** — Explicit proxy IP/CIDR trust resolves client identities behind CDNs and load balancers for rules, request limits, and behavioral bans. See the [deployment checklist](docs/behavioral-readiness.md).
 
 ### Threat Detection & Deep Inspection
 - **Categorized rule sets** — Rules are grouped into named categories (for example `sql-injection` or `xss`). Each category defines a default action, and individual rules can override it.
-- **Detection-only rollout** — New installations start with `mode: detection`, which keeps each rule's BLOCK/LOG designation but records BLOCK matches (and behavioral/decoy would-be blocks) in the audit log while forwarding the traffic. Review `sudo kunato log --action BLOCK`, add minimal exclusions (a scoped `ALLOW` rule or `overrides_file`), then set `mode: blocking`. Availability controls such as rate limits and body limits stay enforced throughout. See [Detection-only rollout](docs/development.md#detection-only-rollout).
+- **Blocking by default, detection when requested** — New installations enforce `BLOCK` rules, behavioral bans, and decoy reuse rejection. For a recording-only rollout, generate the configuration with `kunato init --detection` or set `mode: detection`; BLOCK matches are then logged while traffic is forwarded. Review `sudo kunato log --action BLOCK`, add minimal exclusions (a scoped `ALLOW` rule or `overrides_file`), then switch to `mode: blocking`. Availability controls such as rate limits and body limits stay enforced throughout. See [Detection-only rollout](docs/development.md#detection-only-rollout).
 - **Daily CVE-driven rule updates** — The updater automatically refreshes the managed rule set once a day with signatures for the latest exploited CVEs, using conditional requests, SHA256 verification, and full validation before an atomic swap.
 - **Encoded body inspection** — Bodies compressed with gzip, deflate, brotli, or zstd are decompressed for matching, and request bodies are additionally decoded by content type (`application/x-www-form-urlencoded` and JSON escapes). Forwarded traffic is never modified.
 - **Upload content inspection** — Multipart file parts are checked against their declared type, filename extension, and leading bytes: a part that claims an image, PDF, office, media, or font type must start with that format's signature, so source code renamed to `.jpg` or `.pdf` is rejected together with executable, script, or markup content behind a safe claim, PHP short tags, and raw write bodies sent to an executable or script path. `strict` mode also covers generic binary claims.
 - **Response inspection** — Response-phase categories match upstream responses on status, headers, and body (up to a size limit) and can block, log, or pass them through. The remainder of oversized responses is streamed uninspected.
 - **Browser error pages** — Selected WAF-generated 4xx/5xx responses show a mascot-led Kunato page with a large status code and a generic explanation when the client accepts HTML; API clients keep plain text, and upstream 404 pages are left untouched.
-- **Response header rewriting** — Removes or replaces identifying response headers such as `Server` and `X-Powered-By` on upstream responses and Kunato's own block/error responses alike.
+- **Response header rewriting** — Removes `Server` and `X-Powered-By` by default, and can remove or replace other identifying response headers on upstream responses and Kunato's own block/error responses alike.
 - **Country lookup** — Official binaries embed the DB-IP Lite country database and expose ISO country codes to `country` match conditions and the monitoring console. `geoip.policy` can admit or reject at the country gate before inspection; admitted traffic still passes through every rule and detection. An external MMDB or `.mmdb.gz` can replace the embedded copy; invalid data falls back safely unless `geoip.strict` is set.
 
 ### DoS / DDoS & Behavioral Protection
 - **Experimental decoys** — Local configuration lures carry fictional HTTP API credentials whose return can be correlated across source addresses. Decoys are enabled by default when `host` is set, using the full shipped policy (`MIRAGE` reuse, Phantom Oracles, coupling, steering, ghost 404s, and discovery documents). Set `decoys: { enabled: false }` to turn them off. See the [configuration reference](docs/kunato-yaml-config.md#decoys).
 - **DoS / DDoS detection and mitigation** — Detects abnormal request patterns and automatically throttles or blocks abusive sources.
-- **Behavioral abuse detection** — Per-source windows over upstream responses flag iterative `404` probing, authentication-failure bursts, and `200`-only crawling, a global window records distributed authentication failures, and a continuity score follows an attacker's progress across requests — including the ones Kunato blocked — before it acts on a return visit with a second evidence kind. An opt-in session signal hashes configured cookies, records a country baseline from `Set-Cookie` or repeated same-country requests, and adds a low-weight evidence to the IP that presents a moved session, never to the original session. Enumeration, authentication-failure, global-authentication, and sequence defaults block; scraping is enabled with logging so crawlers are not banned, and each signal's `action` is configurable.
+- **Behavioral abuse detection** — Per-source windows over upstream responses flag iterative `404` probing, authentication-failure bursts, and `200`-only crawling, a global window records distributed authentication failures, and a continuity score follows an attacker's progress across requests — including the ones Kunato blocked — before it acts on a return visit with a second evidence kind. A session signal, enabled by default, hashes configured cookies, records a country baseline from `Set-Cookie` or repeated same-country requests, and adds a low-weight evidence to the IP that presents a moved session, never to the original session. Enumeration, authentication-failure, global-authentication, and sequence defaults block; scraping is enabled with logging so crawlers are not banned, and each signal's `action` is configurable.
 
 ### Operations & Reliability
 - **YAML rules with hot reload** — Rules are written in YAML. Changes to the rule file are detected at runtime and reloaded on the fly without restarting the process or dropping connections.
@@ -82,7 +82,7 @@ Client ──────►  ┌───────────────�
 5. If no rule matches, the request is forwarded to the upstream (pass-through).
 6. Response-phase categories run on the upstream response the same way. `BLOCK` replaces the upstream response with the configured response; `ALLOW` stops response evaluation and passes the response through unchanged.
 
-With `mode: detection`, a `BLOCK` match is recorded as a detection and evaluation continues; the request or response is forwarded instead of rejected. `ALLOW` and `LOG` keep their usual meaning. This is the default for new installations, and switching to `mode: blocking` enforces the rules without restarting.
+With `mode: detection`, a `BLOCK` match is recorded as a detection and evaluation continues; the request or response is forwarded instead of rejected. `ALLOW` and `LOG` keep their usual meaning. `blocking` is the default; generate a recording-only configuration with `kunato init --detection` or set `mode: detection`, and switch back without restarting.
 
 ## Getting Started
 
@@ -137,10 +137,9 @@ be inferred, `kunato init` stops instead of writing a placeholder; pass
 
 The service starts automatically; the first start orders the certificate in
 the background, so allow a few seconds before TLS works. `kunato init` writes
-`mode: detection` for a new installation: BLOCK rules, behavioral signals, and
-decoy reuse are recorded in the audit log but not enforced, so you can review
-false positives before enabling blocking. Edit `/etc/kunato/kunato.yaml`, set
-`mode: blocking`, and the watcher applies it without a restart. A successful
+`mode: blocking` for a new installation. For a recording-only rollout, use
+`kunato init --detection` (or set `mode: detection` in
+`/etc/kunato/kunato.yaml`); the watcher applies changes without a restart. A successful
 install or `kunato upgrade` ends with a colored logo banner; `--no-banner` on
 the installer (or `KUNATO_NO_BANNER`) suppresses it, and `NO_COLOR` prints it
 without colors.
@@ -204,7 +203,7 @@ kunato maintenance off
 
 `kunato admin-access` controls declared administrative functions (for example
 `/wp-admin`, plugin installation, and file-update pages) with a default state
-and time-limited overrides. Enabling `admin_access` loads built-in presets for
+and time-limited overrides. `admin_access` is enabled by default with built-in presets for
 WordPress, Rails, Laravel, generic `/admin` panels, phpMyAdmin, Adminer,
 Tomcat/JBoss consoles, Solr, Spring Actuator, Nextcloud, Ghost, and TYPO3, and
 starts them `open` by default; set `default: close` to keep them unreachable

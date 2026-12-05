@@ -170,7 +170,7 @@ cyclic fragment document, plus a deep GET query and an `application/graphql`
 alias flood. The engine rejects all five with `400` and no origin receipt; a
 normal query with variables reaches the origin. The result is 6 prevented and
 1 benign pass. Shallow GET and `application/graphql` probes reach the origin as
-observations; introspection is blocked by the opt-in policy.
+observations; introspection is blocked by the default policy.
 
 ### SSRF and XXE canaries
 

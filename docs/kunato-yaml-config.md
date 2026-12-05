@@ -146,7 +146,7 @@ limits:
     paths: [/graphql]
     max_depth: 20
     max_fields: 1000
-    block_introspection: false
+    block_introspection: true
   jwt:
     enabled: true
     allowed_algorithms: [RS256, ES256]
@@ -156,11 +156,11 @@ limits:
     leeway: 60s
   hardening:
     ssrf:
-      enabled: true
       internal_hosts: [localhost, 127.0.0.1]
       internal_suffixes: [.internal, .local]
     duplicate_parameters:
       enabled: true
+      strict: false
       json_keys: true
       allow_parameters: [tag]
     cache_deception:
@@ -168,7 +168,6 @@ limits:
       static_suffixes: [.css, .js, .png]
       auth_cookies: [session, auth]
     redirects:
-      enabled: true
       allowed_hosts: [example.com]
       parameters: [next, return_to]
   form:
@@ -184,7 +183,7 @@ limits:
   saml:
     mode: strict
     max_decoded_bytes: 1048576
-    multi_assertion: log
+    multi_assertion: block
     unsigned: log
 
 protection:
@@ -232,7 +231,7 @@ protection:
       min_requests: 40
       distinct_paths: 40
     session:
-      enabled: false
+      enabled: true
       cookies: [session, _session_id, JSESSIONID, PHPSESSID, connect.sid]
       baseline_min_observations: 2
       baseline_ttl: 720h
@@ -401,11 +400,11 @@ decoys:
 | `protection` | enabled | Rate limits, connection caps, bans, and behavioral detection. |
 | `admin` | enabled, `127.0.0.1:9090` | Loopback listener for metrics, maintenance, and admin-access commands. |
 | `console` | enabled, `127.0.0.1:9091` | Read-only monitoring console process. |
-| `admin_access` | disabled | Named administrative functions and time-limited open/close overrides. |
+| `admin_access` | enabled with presets, `default: open` | Named administrative functions and time-limited open/close overrides. |
 | `tls` | ACME for `host` | Listener TLS. Omitted with `host` means ACME; static certificates are an alternative. |
-| `http3` | disabled | HTTP/3 over QUIC. Requires TLS. |
+| `http3` | enabled when TLS is configured | HTTP/3 over QUIC. Explicit `enabled: false` disables it. |
 | `response_headers` | empty | Remove or replace response headers on upstream and WAF responses. |
-| `php` | disabled | Opt-in PHP lifecycle and session-cookie checks. |
+| `php` | off until `hosts` or `paths` is set | PHP lifecycle and session-cookie checks. |
 | `decoys` | enabled when `host` is set | Local deception, generated site, Phantom Oracles, coupling, and steering. |
 
 ## Timeouts
@@ -442,23 +441,24 @@ decoys:
 | `limits.graphql.paths` | `[]` | Extra exact GraphQL endpoint paths; `/graphql`, `/api/graphql`, and `/gql` are recognized automatically. |
 | `limits.graphql.max_depth` | `20` | Maximum selection depth. |
 | `limits.graphql.max_fields` | `1000` | Maximum expanded field selections. |
-| `limits.graphql.block_introspection` | `false` | Reject `__schema` and `__type` queries. |
-| `limits.jwt.enabled` | `false` | Enable JWT algorithm/claim policy. |
+| `limits.graphql.block_introspection` | `true` | Reject `__schema` and `__type` queries. |
+| `limits.jwt.enabled` | `false`; enabled when `allowed_algorithms` is non-empty | Enable JWT algorithm/claim policy; explicit `false` disables it. |
 | `limits.jwt.allowed_algorithms` | `[]` | Accepted JWT `alg` values; required when enabled. |
 | `limits.jwt.require_exp` | `false` | Require an `exp` claim. |
 | `limits.jwt.allowed_issuers` | `[]` | Accepted `iss` values. |
 | `limits.jwt.allowed_audiences` | `[]` | Accepted `aud` values. |
 | `limits.jwt.leeway` | `60s` | Clock skew allowance for time claims. |
-| `limits.hardening.ssrf.enabled` | `false` | Reject SSRF-shaped internal destinations. |
+| `limits.hardening.ssrf.enabled` | enabled when a host or suffix is listed | Reject SSRF-shaped internal destinations; explicit `false` disables it. |
 | `limits.hardening.ssrf.internal_hosts` | `[]` | Exact internal host names to protect. |
 | `limits.hardening.ssrf.internal_suffixes` | `[]` | Internal suffixes; a leading dot is optional. |
-| `limits.hardening.duplicate_parameters.enabled` | `false` | Reject duplicate query/form parameters. |
+| `limits.hardening.duplicate_parameters.enabled` | `true` | Reject conflicting duplicate query/form parameters. |
+| `limits.hardening.duplicate_parameters.strict` | `false` | Check every name; the default checks privilege, identity, and redirect names only. |
 | `limits.hardening.duplicate_parameters.json_keys` | `true` | Also inspect duplicate JSON keys. |
 | `limits.hardening.duplicate_parameters.allow_parameters` | `[]` | Parameter names allowed to repeat. |
-| `limits.hardening.cache_deception.enabled` | `false` | Reject cache-deception path/cookie shapes. |
+| `limits.hardening.cache_deception.enabled` | `true` | Reject cache-deception path/cookie shapes. |
 | `limits.hardening.cache_deception.static_suffixes` | `[]` | Static suffixes; empty uses the built-in list. |
 | `limits.hardening.cache_deception.auth_cookies` | `[]` | Authentication cookies; empty uses the built-in list. |
-| `limits.hardening.redirects.enabled` | `false` | Validate redirect targets. |
+| `limits.hardening.redirects.enabled` | enabled when an allowed host is listed | Validate redirect targets; explicit `false` disables it. |
 | `limits.hardening.redirects.allowed_hosts` | `[]` | Hosts accepted as redirect targets. |
 | `limits.hardening.redirects.parameters` | `[]` | Redirect parameter names; empty uses the built-in list. |
 | `limits.form.enabled` | `true` | Validate decoded multipart and URL-encoded forms. |
@@ -472,7 +472,7 @@ decoys:
 | `limits.form.max_complexity` | `4096` | Maximum aggregate form complexity. |
 | `limits.saml.mode` | `strict` | `off`, `log`, or `strict` SAML structural inspection. |
 | `limits.saml.max_decoded_bytes` | `1048576` (1 MiB) | Request-wide decoded SAML budget. |
-| `limits.saml.multi_assertion` | `log` | `log` or `block` for multiple assertions with different subjects. |
+| `limits.saml.multi_assertion` | `block` | `log` or `block` for multiple assertions with different subjects. |
 | `limits.saml.unsigned` | `log` | `log` or `block` for an unsigned SAML response. |
 
 ## Protection
@@ -513,7 +513,7 @@ decoys:
 | `protection.behavior.scraping.action` | `LOG` | `LOG` by default so legitimate crawlers are not banned. |
 | `protection.behavior.scraping.min_requests` | `40` | Minimum 200 responses. |
 | `protection.behavior.scraping.distinct_paths` | `40` | Distinct 200 paths. |
-| `protection.behavior.session.enabled` | `false` | Opt-in session country tracking. |
+| `protection.behavior.session.enabled` | `true` | Bounded session country tracking; contributes sequence evidence only. |
 | `protection.behavior.session.cookies` | `[session, _session_id, JSESSIONID, PHPSESSID, connect.sid]` | Cookies hashed for the session baseline. |
 | `protection.behavior.session.baseline_min_observations` | `2` | Request-side baseline observations. |
 | `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
@@ -561,7 +561,7 @@ decoys:
 | --- | --- | --- |
 | `admin.enabled` | `true` | Run the loopback admin listener. |
 | `admin.listen` | `127.0.0.1:9090` | Admin listener address; must be loopback. |
-| `admin_access.enabled` | `false` | Enable the administrative-function gate. |
+| `admin_access.enabled` | `true` | Enable the administrative-function gate; `default: open` keeps normal access. |
 | `admin_access.default` | `open` | `open` or `close` when no override matches. |
 | `admin_access.presets` | `true` | Load built-in presets for common admin panels. |
 | `admin_access.default_ttl` | `10m` | Default override lifetime. |
@@ -588,16 +588,16 @@ decoys:
 | `tls.acme.allowed_origins` | `[]` | Additional HTTPS origins allowed for ACME responses. |
 | `tls.acme.profile` | none | Optional ACME certificate profile. |
 | `tls.acme.key_type` | `p384` | `p384` or `p256` leaf key type. |
-| `http3.enabled` | `false` | Enable HTTP/3 over QUIC; requires TLS. |
+| `http3.enabled` | enabled when `tls` is present; otherwise disabled | Enable HTTP/3 over QUIC. A missing TLS block keeps it off; explicit `false` disables it with TLS. |
 | `http3.listen` | main listener | Optional UDP listener address. |
 
 ## Response headers, PHP, and client identity
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `response_headers.remove` | `[]` | Response header names to remove. |
+| `response_headers.remove` | `[server, x-powered-by]` | Response header names to remove. |
 | `response_headers.set` | `{}` | Response headers to set or replace. |
-| `php.enabled` | `false` | Enable the scoped PHP profile. |
+| `php.enabled` | enabled when `hosts` or `paths` is set | Enable the scoped PHP profile; explicit `false` disables it. |
 | `php.hosts` | none | Host names where the PHP profile applies. |
 | `php.paths` | `[]` | Normalized absolute path prefixes where the profile applies. |
 | `php.block_multipart` | `false` | Reject multipart requests in scope. |

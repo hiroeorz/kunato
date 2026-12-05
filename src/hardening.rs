@@ -1,12 +1,13 @@
-//! Optional request-shape hardening that cannot be expressed as a robust regex.
+//! Request-shape hardening that cannot be expressed as a robust regex.
 //!
-//! The policy is disabled by default. When enabled, Kunato rejects URL values
-//! that target configured internal hostnames, conflicting duplicate parameters
-//! or JSON keys, and authenticated requests addressed as static assets.
+//! Duplicate parameter and cache-deception checks are enabled by default; the
+//! SSRF and redirect policies remain opt-in because they need deployment
+//! specific host lists. Body inspection is skipped for binary uploads so a
+//! large file is not rejected just because a header check is enabled.
 
 use std::collections::{HashMap, HashSet};
 
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, HeaderMap};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::config::Hardening;
@@ -15,7 +16,6 @@ use crate::request_view::{RequestView, cookie_pairs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Violation {
-    Incomplete,
     Uninspectable,
     InternalHost(String),
     DuplicateParameter(String),
@@ -26,7 +26,6 @@ pub enum Violation {
 impl Violation {
     pub fn status(&self) -> http::StatusCode {
         match self {
-            Self::Incomplete => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::Uninspectable | Self::DuplicateParameter(_) => http::StatusCode::BAD_REQUEST,
             Self::InternalHost(_) | Self::CacheDeception | Self::Redirect(_) => {
                 http::StatusCode::FORBIDDEN
@@ -36,7 +35,6 @@ impl Violation {
 
     pub fn reason(&self) -> &'static str {
         match self {
-            Self::Incomplete => "request body is too large to inspect",
             Self::Uninspectable => "structured request body could not be inspected",
             Self::InternalHost(_) => "request targets an internal host",
             Self::DuplicateParameter(_) => "conflicting duplicate request parameter",
@@ -47,26 +45,28 @@ impl Violation {
 }
 
 pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> {
-    if view.body_truncated
-        && (policy.ssrf.enabled || policy.duplicates.enabled || policy.redirects.enabled)
+    // A truncated body cannot be checked completely. The form, GraphQL, and
+    // body-rule guards decide whether the request may stream; hardening only
+    // inspects the bytes it actually received.
+    let inspect_body = body_is_inspectable(view.headers) && !view.body_truncated;
+    if inspect_body
+        && (policy.duplicates.enabled || policy.redirects.enabled)
+        && json_body_is_uninspectable(view)
     {
-        return Some(Violation::Incomplete);
-    }
-    if (policy.duplicates.enabled || policy.redirects.enabled) && json_body_is_uninspectable(view) {
         return Some(Violation::Uninspectable);
     }
     if policy.ssrf.enabled
-        && let Some(host) = internal_host(view, policy)
+        && let Some(host) = internal_host(view, policy, inspect_body)
     {
         return Some(Violation::InternalHost(host));
     }
     if policy.duplicates.enabled
-        && let Some(name) = duplicate_parameter(view, policy)
+        && let Some(name) = duplicate_parameter(view, policy, inspect_body)
     {
         return Some(Violation::DuplicateParameter(name));
     }
     if policy.redirects.enabled
-        && let Some(host) = redirect_target(view, policy)
+        && let Some(host) = redirect_target(view, policy, inspect_body)
     {
         return Some(Violation::Redirect(host));
     }
@@ -76,7 +76,32 @@ pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> 
     None
 }
 
-fn internal_host(view: &RequestView<'_>, policy: &Hardening) -> Option<String> {
+/// Whether the declared body shape is text-like enough that inspecting a
+/// truncated body is meaningful. Binary uploads are forwarded without the
+/// body-shape checks so enabling them cannot turn `max_body_bytes` into an
+/// upload limit.
+pub(crate) fn body_is_inspectable(headers: &HeaderMap) -> bool {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    !content_type.is_empty()
+        && (content_type.starts_with("text/")
+            || content_type == "application/x-www-form-urlencoded"
+            || content_type == "multipart/form-data"
+            || content_type == "application/graphql"
+            || content_type == "application/javascript"
+            || content_type == "application/x-javascript"
+            || content_type.contains("json")
+            || content_type.contains("xml"))
+}
+
+fn internal_host(view: &RequestView<'_>, policy: &Hardening, inspect_body: bool) -> Option<String> {
     for form in &view.query_forms {
         if let Some(host) = internal_host_in(form, policy) {
             return Some(host);
@@ -84,14 +109,16 @@ fn internal_host(view: &RequestView<'_>, policy: &Hardening) -> Option<String> {
     }
     // `body_forms` only carries the decoded variants that differ from the raw
     // body, so the raw body has to be scanned as well.
-    if !view.body.is_empty()
-        && let Some(host) = internal_host_in(&String::from_utf8_lossy(view.body), policy)
-    {
-        return Some(host);
-    }
-    for form in &view.body_forms {
-        if let Some(host) = internal_host_in(form, policy) {
+    if inspect_body {
+        if !view.body.is_empty()
+            && let Some(host) = internal_host_in(&String::from_utf8_lossy(view.body), policy)
+        {
             return Some(host);
+        }
+        for form in &view.body_forms {
+            if let Some(host) = internal_host_in(form, policy) {
+                return Some(host);
+            }
         }
     }
     for value in view.headers.values() {
@@ -351,14 +378,25 @@ fn json_body_is_uninspectable(view: &RequestView<'_>) -> bool {
             || serde_json::from_slice::<serde::de::IgnoredAny>(json_body).is_err())
 }
 
-fn duplicate_parameter(view: &RequestView<'_>, policy: &Hardening) -> Option<String> {
+fn duplicate_parameter(
+    view: &RequestView<'_>,
+    policy: &Hardening,
+    inspect_body: bool,
+) -> Option<String> {
     // Every decoding pass is a query string the origin may parse, matching
     // `internal_host`: a pair separator or name that is still encoded in the
     // raw form only becomes a duplicate after a second pass.
     for raw in &view.query_forms {
-        if let Some(name) = duplicate_in_pairs(raw, &policy.duplicates.allow_parameters) {
+        if let Some(name) = duplicate_in_pairs(
+            raw,
+            &policy.duplicates.allow_parameters,
+            policy.duplicates.strict,
+        ) {
             return Some(name);
         }
+    }
+    if !inspect_body {
+        return None;
     }
     let content_type_header = view
         .headers
@@ -368,7 +406,11 @@ fn duplicate_parameter(view: &RequestView<'_>, policy: &Hardening) -> Option<Str
     let content_type = content_type_header.to_ascii_lowercase();
     if content_type.starts_with("application/x-www-form-urlencoded")
         && let Ok(body) = std::str::from_utf8(view.body)
-        && let Some(name) = duplicate_in_pairs(body, &policy.duplicates.allow_parameters)
+        && let Some(name) = duplicate_in_pairs(
+            body,
+            &policy.duplicates.allow_parameters,
+            policy.duplicates.strict,
+        )
     {
         return Some(name);
     }
@@ -393,6 +435,44 @@ fn duplicate_parameter(view: &RequestView<'_>, policy: &Hardening) -> Option<Str
     None
 }
 
+/// Names whose conflicting duplicates change authorization, identity, or a
+/// redirect target. The non-strict policy checks only these because repeated
+/// array parameters are otherwise indistinguishable from an attack.
+const SENSITIVE_DUPLICATE_PARAMETERS: &[&str] = &[
+    "admin",
+    "administrator",
+    "callback",
+    "callback_url",
+    "continue",
+    "dest",
+    "destination",
+    "goto",
+    "is_admin",
+    "isadmin",
+    "next",
+    "permission",
+    "permissions",
+    "privilege",
+    "privileges",
+    "redirect",
+    "redirect_to",
+    "redirect_uri",
+    "redirect_url",
+    "return",
+    "return_to",
+    "return_url",
+    "role",
+    "roles",
+    "scope",
+    "scopes",
+    "tenant",
+    "tenant_id",
+];
+
+fn is_sensitive_duplicate(name: &str) -> bool {
+    SENSITIVE_DUPLICATE_PARAMETERS.contains(&name)
+}
+
 fn duplicate_in_multipart(
     view: &RequestView<'_>,
     content_type: &str,
@@ -403,6 +483,7 @@ fn duplicate_in_multipart(
         if is_file
             || name.is_empty()
             || name.ends_with("[]")
+            || (!policy.strict && !is_sensitive_duplicate(&name))
             || policy.allow_parameters.iter().any(|entry| entry == &name)
         {
             continue;
@@ -450,13 +531,17 @@ fn multipart_fields<'a>(body: &'a [u8], content_type: &str) -> Vec<(String, &'a 
     fields
 }
 
-fn duplicate_in_pairs(pairs: &str, allow: &[String]) -> Option<String> {
+fn duplicate_in_pairs(pairs: &str, allow: &[String], strict: bool) -> Option<String> {
     let mut values: HashMap<String, String> = HashMap::new();
     for pair in pairs.split('&') {
         let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = form_value(raw_name);
         let name = php_parameter_name(&name);
-        if name.is_empty() || name.ends_with("[]") || allow.iter().any(|entry| entry == &name) {
+        if name.is_empty()
+            || name.ends_with("[]")
+            || (!strict && !is_sensitive_duplicate(&name))
+            || allow.iter().any(|entry| entry == &name)
+        {
             continue;
         }
         let value = form_value(raw_value);
@@ -507,13 +592,20 @@ fn redirect_host(value: &str, policy: &Hardening) -> Option<String> {
     Some(host)
 }
 
-fn redirect_target(view: &RequestView<'_>, policy: &Hardening) -> Option<String> {
+fn redirect_target(
+    view: &RequestView<'_>,
+    policy: &Hardening,
+    inspect_body: bool,
+) -> Option<String> {
     // Every decoding pass is a query string the origin may parse (see
     // `duplicate_parameter`).
     for raw in &view.query_forms {
         if let Some(host) = redirect_in_pairs(raw, policy) {
             return Some(host);
         }
+    }
+    if !inspect_body {
+        return None;
     }
     let content_type_header = view
         .headers
@@ -772,6 +864,7 @@ mod tests {
             },
             duplicates: DuplicatePolicy {
                 enabled: true,
+                strict: true,
                 json_keys: true,
                 allow_parameters: vec!["tag".to_owned()],
             },
@@ -993,6 +1086,38 @@ mod tests {
     }
 
     #[test]
+    fn non_strict_duplicates_only_check_sensitive_names() {
+        let mut policy = policy();
+        policy.duplicates.strict = false;
+        let headers = HeaderMap::new();
+        let uri: Uri = "/?ids=one&ids=two".parse().unwrap();
+        assert_eq!(inspect(&view(&uri, &headers, b""), &policy), None);
+        let uri: Uri = "/?role=user&role=admin".parse().unwrap();
+        assert!(matches!(
+            inspect(&view(&uri, &headers, b""), &policy),
+            Some(Violation::DuplicateParameter(_))
+        ));
+    }
+
+    #[test]
+    fn truncated_binary_uploads_skip_body_shape_checks() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let uri: Uri = "/upload".parse().unwrap();
+        let mut request = view(&uri, &headers, b"\x00\x01\x02");
+        request.body_truncated = true;
+        assert_eq!(inspect(&request, &policy()), None);
+
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut request = view(&uri, &headers, br#"{"a":"#);
+        request.body_truncated = true;
+        assert_eq!(inspect(&request, &policy()), None);
+    }
+
+    #[test]
     fn detects_duplicate_json_keys() {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1047,12 +1172,13 @@ mod tests {
     }
 
     #[test]
-    fn truncated_bodies_fail_closed_for_body_policies() {
-        let headers = HeaderMap::new();
+    fn truncated_text_bodies_skip_body_shape_checks() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let uri: Uri = "/".parse().unwrap();
         let mut view = view(&uri, &headers, b"");
         view.body_truncated = true;
-        assert_eq!(inspect(&view, &policy()), Some(Violation::Incomplete));
+        assert_eq!(inspect(&view, &policy()), None);
     }
 
     #[test]

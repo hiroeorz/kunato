@@ -114,10 +114,10 @@ Compile-time validation:
 - Disabled consoles still reject malformed values so a typo is found before
   enablement.
 
-The example is illustrative for Phase 6. The console is disabled by default for
-both new installations and upgrades: `rules.example.yaml` and `kunato init`
-ship the block commented out, and the release archive ships the
-`kunato-console.service` unit disabled.
+The console is enabled by default in the engine and by `kunato init`.
+`rules.example.yaml` disables it so an unprivileged source run does not try to
+create `/var/lib/kunato/console`; the packaged `kunato-console.service` still
+has to be enabled explicitly.
 
 ## 4. Command
 
@@ -284,7 +284,7 @@ with `"stale": true`.
 
 `GET /api/v1/rdap?ip=<IPv4-or-IPv6-literal>`
 
-Returns at most 16 KiB. RDAP is disabled by default; a disabled lookup returns
+Returns at most 16 KiB. RDAP is enabled by default; a disabled lookup returns
 `{"version":1,"ip":"8.8.8.8","enabled":false,"state":"disabled",...}` without a
 network request. When `console.ip_info.rdap.enabled` is true, the console
 selects the authoritative HTTPS registry from the embedded IANA bootstrap and

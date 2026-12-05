@@ -49,9 +49,10 @@ authority (requirement or design clause) that defines acceptance.
 
 OP-01 is implemented: the release archive ships `kunato-console.service`,
 `scripts/install.sh` installs it, and `scripts/check-unit-hardening.sh` checks
-both units. The console stays off by default: `kunato init` and
-`rules.example.yaml` ship the block commented out and the installer leaves the
-unit disabled, so it runs only after both are explicitly enabled.
+both units. The console is enabled by default in the engine and by `kunato
+init`; `rules.example.yaml` disables it for unprivileged source runs. The
+installer leaves the service unit disabled, so the console process runs only
+after the unit is explicitly enabled.
 
 ### 2.2 Measurements and presentation gaps
 

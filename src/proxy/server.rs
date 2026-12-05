@@ -2859,9 +2859,15 @@ async fn process_inner(
             .any(|form| config.limits.graphql.matches_path(form));
     let body_rules = config.has_body_target_rules();
     let body_rules_exempt = config.is_content_route(&parts.method, &parts.uri);
-    let hardening_body = config.limits.hardening.ssrf.enabled
-        || config.limits.hardening.duplicates.enabled
-        || config.limits.hardening.redirects.enabled;
+    // Forms already have their own complete-body guard. Hardening only forces
+    // body inspection for text-like bodies that no other policy consumes, so a
+    // disabled form guard still permits streaming a large form.
+    let hardening_body = !body.is_empty()
+        && crate::hardening::body_is_inspectable(&parts.headers)
+        && !crate::form::is_form(&parts.headers)
+        && (config.limits.hardening.ssrf.enabled
+            || config.limits.hardening.duplicates.enabled
+            || config.limits.hardening.redirects.enabled);
     let php_profile = config.php.matches(&parts);
     let saml_body = config.limits.saml.mode != SamlInspection::Off
         && crate::saml::is_saml_content_type(&parts.headers);

@@ -780,9 +780,10 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         enabled.decoys.coupling.lock_admin_access.ttl.as_secs(),
         1200
     );
-    // Warning for disabled admin_access (protection.behavior.sequence defaults enabled).
+    // admin_access is enabled by default, so this configuration must not warn
+    // about a disabled gate.
     let warnings = enabled.decoy_warnings().join("\n");
-    assert!(warnings.contains("admin_access is disabled"));
+    assert!(!warnings.contains("admin_access is disabled"));
 
     // Warning for disabled sequence when explicitly turned off.
     let seq_warn = crate::config::parse(&format!(

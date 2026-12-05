@@ -218,7 +218,7 @@ impl Default for SamlLimits {
         Self {
             mode: SamlInspection::Strict,
             max_decoded_bytes: 1024 * 1024,
-            multi_assertion: SamlFindingAction::Log,
+            multi_assertion: SamlFindingAction::Block,
             unsigned: SamlFindingAction::Log,
         }
     }
@@ -842,7 +842,7 @@ impl Default for FormLimits {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhpSpec {
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(deserialize_with = "de_allowed_hosts")]
     pub hosts: Option<Vec<String>>,
     pub paths: Vec<String>,
@@ -857,7 +857,7 @@ pub struct PhpSpec {
 impl Default for PhpSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             hosts: None,
             paths: Vec::new(),
             block_multipart: false,
@@ -902,7 +902,7 @@ pub struct GraphqlSpec {
     pub max_depth: usize,
     #[serde(default = "default_graphql_max_fields")]
     pub max_fields: usize,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub block_introspection: bool,
 }
 
@@ -913,7 +913,7 @@ impl Default for GraphqlSpec {
             paths: Vec::new(),
             max_depth: DEFAULT_GRAPHQL_MAX_DEPTH,
             max_fields: DEFAULT_GRAPHQL_MAX_FIELDS,
-            block_introspection: false,
+            block_introspection: true,
         }
     }
 }
@@ -1112,7 +1112,7 @@ pub struct AdminAccessSpec {
 impl Default for AdminAccessSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             default: AccessState::Open,
             presets: true,
             default_ttl: crate::admin_access::DEFAULT_TTL,
@@ -1209,20 +1209,33 @@ impl Default for AcmeSpec {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Http3Spec {
+    /// Omitted enables HTTP/3 whenever TLS is configured.
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub listen: Option<SocketAddr>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ResponseHeadersSpec {
-    #[serde(default)]
     pub remove: Vec<String>,
-    #[serde(default)]
     pub set: BTreeMap<String, String>,
 }
+
+impl Default for ResponseHeadersSpec {
+    fn default() -> Self {
+        Self {
+            remove: DEFAULT_RESPONSE_HEADER_REMOVE
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            set: BTreeMap::new(),
+        }
+    }
+}
+
+const DEFAULT_RESPONSE_HEADER_REMOVE: &[&str] = &["server", "x-powered-by"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1296,8 +1309,8 @@ impl Default for BanSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum BehaviorAction {
-    #[default]
     Log,
+    #[default]
     Block,
 }
 
@@ -1489,14 +1502,18 @@ impl Default for GlobalAuthSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScrapingSpec {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_behavior_log")]
     pub action: BehaviorAction,
     #[serde(default = "default_scraping_min_requests")]
     pub min_requests: u32,
     #[serde(default = "default_scraping_distinct_paths")]
     pub distinct_paths: u32,
+}
+
+fn default_behavior_log() -> BehaviorAction {
+    BehaviorAction::Log
 }
 
 impl Default for ScrapingSpec {
@@ -1521,8 +1538,8 @@ fn default_scraping_distinct_paths() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSpec {
-    /// Opt-in: session country tracking stores a bounded hash table.
-    #[serde(default)]
+    /// Session country tracking stores a bounded hash table.
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_session_cookies")]
     pub cookies: Vec<String>,
@@ -1540,7 +1557,7 @@ pub struct SessionSpec {
 impl Default for SessionSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             cookies: default_session_cookies(),
             baseline_min_observations: default_session_min_observations(),
             baseline_ttl: days30(),
@@ -1813,15 +1830,15 @@ impl Graphql {
     }
 }
 
-/// Optional JWT algorithm policy. The check is disabled by default because the
-/// accepted algorithms are application-specific; when configured, bearer
-/// tokens and JWT-shaped cookie values that name another algorithm are
-/// rejected before rule evaluation.
+/// Optional JWT algorithm policy. The check is disabled until a block names at
+/// least one accepted algorithm because the list is application-specific; when
+/// configured, bearer tokens and JWT-shaped cookie values that name another
+/// algorithm are rejected before rule evaluation.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JwtSpec {
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub allowed_algorithms: Vec<String>,
     #[serde(default)]
@@ -1837,7 +1854,7 @@ pub struct JwtSpec {
 impl Default for JwtSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             allowed_algorithms: Vec::new(),
             require_exp: false,
             allowed_issuers: Vec::new(),
@@ -1860,7 +1877,7 @@ pub struct Jwt {
 impl From<&JwtSpec> for Jwt {
     fn from(spec: &JwtSpec) -> Self {
         Self {
-            enabled: spec.enabled,
+            enabled: jwt_enabled(spec),
             allowed_algorithms: spec
                 .allowed_algorithms
                 .iter()
@@ -1872,6 +1889,10 @@ impl From<&JwtSpec> for Jwt {
             leeway: spec.leeway,
         }
     }
+}
+
+fn jwt_enabled(spec: &JwtSpec) -> bool {
+    spec.enabled.unwrap_or(!spec.allowed_algorithms.is_empty())
 }
 
 impl Jwt {
@@ -1901,7 +1922,7 @@ pub struct HardeningSpec {
 #[serde(deny_unknown_fields)]
 pub struct SsrfSpec {
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub internal_hosts: Vec<String>,
     #[serde(default)]
@@ -1909,42 +1930,51 @@ pub struct SsrfSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct DuplicateSpec {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_true")]
+    /// Check every conflicting parameter name. The default checks only
+    /// privilege, identity, and redirect names so ordinary array parameters
+    /// are not rejected.
+    pub strict: bool,
     pub json_keys: bool,
-    #[serde(default)]
     pub allow_parameters: Vec<String>,
 }
 
 impl Default for DuplicateSpec {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
+            strict: false,
             json_keys: true,
             allow_parameters: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheDeceptionSpec {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub static_suffixes: Vec<String>,
-    #[serde(default)]
     pub auth_cookies: Vec<String>,
+}
+
+impl Default for CacheDeceptionSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            static_suffixes: Vec::new(),
+            auth_cookies: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedirectSpec {
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
@@ -1969,6 +1999,7 @@ pub struct SsrfPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct DuplicatePolicy {
     pub enabled: bool,
+    pub strict: bool,
     pub json_keys: bool,
     pub allow_parameters: Vec<String>,
 }
@@ -1987,11 +2018,20 @@ pub struct RedirectPolicy {
     pub parameters: Vec<String>,
 }
 
+fn ssrf_enabled(spec: &SsrfSpec) -> bool {
+    spec.enabled
+        .unwrap_or(!spec.internal_hosts.is_empty() || !spec.internal_suffixes.is_empty())
+}
+
+fn redirects_enabled(spec: &RedirectSpec) -> bool {
+    spec.enabled.unwrap_or(!spec.allowed_hosts.is_empty())
+}
+
 impl From<&HardeningSpec> for Hardening {
     fn from(spec: &HardeningSpec) -> Self {
         Self {
             ssrf: SsrfPolicy {
-                enabled: spec.ssrf.enabled,
+                enabled: ssrf_enabled(&spec.ssrf),
                 internal_hosts: spec
                     .ssrf
                     .internal_hosts
@@ -2007,6 +2047,7 @@ impl From<&HardeningSpec> for Hardening {
             },
             duplicates: DuplicatePolicy {
                 enabled: spec.duplicate_parameters.enabled,
+                strict: spec.duplicate_parameters.strict,
                 json_keys: spec.duplicate_parameters.json_keys,
                 allow_parameters: spec
                     .duplicate_parameters
@@ -2016,7 +2057,7 @@ impl From<&HardeningSpec> for Hardening {
                     .collect(),
             },
             redirects: RedirectPolicy {
-                enabled: spec.redirects.enabled,
+                enabled: redirects_enabled(&spec.redirects),
                 allowed_hosts: spec
                     .redirects
                     .allowed_hosts
@@ -2175,10 +2216,14 @@ pub struct Http3 {
     pub listen: Option<SocketAddr>,
 }
 
-impl From<&Http3Spec> for Http3 {
-    fn from(spec: &Http3Spec) -> Self {
+fn http3_enabled(spec: &Http3Spec, tls: &Option<TlsSpec>) -> bool {
+    spec.enabled.unwrap_or(tls.is_some())
+}
+
+impl Http3 {
+    fn from_spec(spec: &Http3Spec, tls: &Option<TlsSpec>) -> Self {
         Self {
-            enabled: spec.enabled,
+            enabled: http3_enabled(spec, tls),
             listen: spec.listen,
         }
     }
@@ -3208,7 +3253,7 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         console,
         admin_access,
         tls: spec.tls.as_ref().map(Tls::from),
-        http3: Http3::from(&spec.http3),
+        http3: Http3::from_spec(&spec.http3, &spec.tls),
         response_headers,
         php,
         rules_file: sources.rules_file,
@@ -3810,7 +3855,10 @@ fn validate_limits(limits: &LimitsSpec, issues: &mut Vec<String>) {
 }
 
 fn compile_php(spec: &PhpSpec, issues: &mut Vec<String>) -> Option<Php> {
-    if spec.enabled && spec.hosts.is_none() && spec.paths.is_empty() {
+    let enabled = spec
+        .enabled
+        .unwrap_or(spec.hosts.is_some() || !spec.paths.is_empty());
+    if enabled && spec.hosts.is_none() && spec.paths.is_empty() {
         issues.push(
             "php.enabled requires hosts or paths; use paths: [/] to explicitly cover every path"
                 .to_owned(),
@@ -3878,7 +3926,7 @@ fn compile_php(spec: &PhpSpec, issues: &mut Vec<String>) -> Option<Php> {
         }
     };
     Some(Php {
-        enabled: spec.enabled,
+        enabled,
         hosts,
         paths: spec
             .paths
@@ -3901,7 +3949,7 @@ fn compile_php(spec: &PhpSpec, issues: &mut Vec<String>) -> Option<Php> {
 }
 
 fn validate_hardening(spec: &HardeningSpec, issues: &mut Vec<String>) {
-    if spec.ssrf.enabled
+    if ssrf_enabled(&spec.ssrf)
         && spec.ssrf.internal_hosts.is_empty()
         && spec.ssrf.internal_suffixes.is_empty()
     {
@@ -3980,7 +4028,7 @@ fn validate_hardening(spec: &HardeningSpec, issues: &mut Vec<String>) {
             ));
         }
     }
-    if spec.redirects.enabled && spec.redirects.allowed_hosts.is_empty() {
+    if redirects_enabled(&spec.redirects) && spec.redirects.allowed_hosts.is_empty() {
         issues.push("limits.hardening.redirects requires at least one allowed host".to_owned());
     }
     if spec.redirects.allowed_hosts.len() > 64 || spec.redirects.parameters.len() > 64 {
@@ -4015,7 +4063,7 @@ fn validate_hardening(spec: &HardeningSpec, issues: &mut Vec<String>) {
 }
 
 fn validate_jwt(jwt: &JwtSpec, issues: &mut Vec<String>) {
-    if jwt.enabled && jwt.allowed_algorithms.is_empty() {
+    if jwt_enabled(jwt) && jwt.allowed_algorithms.is_empty() {
         issues.push("limits.jwt.allowed_algorithms must not be empty when enabled".to_owned());
     }
     if jwt.allowed_algorithms.len() > 16 {
@@ -4260,7 +4308,7 @@ fn validate_acme_domain(domain: &str) -> Result<(), &'static str> {
 }
 
 fn validate_http3(spec: &Http3Spec, tls: &Option<TlsSpec>, issues: &mut Vec<String>) {
-    if spec.enabled && tls.is_none() {
+    if http3_enabled(spec, tls) && tls.is_none() {
         issues.push("http3 requires a tls block".to_owned());
     }
 }
@@ -5726,7 +5774,7 @@ mod tests {
         assert_eq!(config.limits.upload_inspection, UploadInspection::Strict);
         assert_eq!(config.limits.saml.mode, SamlInspection::Strict);
         assert_eq!(config.limits.saml.max_decoded_bytes, 1024 * 1024);
-        assert_eq!(config.limits.saml.multi_assertion, SamlFindingAction::Log);
+        assert_eq!(config.limits.saml.multi_assertion, SamlFindingAction::Block);
         assert_eq!(config.limits.saml.unsigned, SamlFindingAction::Log);
         assert_eq!(config.timeouts.header_read, Duration::from_secs(10));
         assert_eq!(config.timeouts.connection_idle, Duration::from_secs(60));
@@ -5968,6 +6016,18 @@ console: { listen: 0.0.0.0:9091, allowed_clients: [127.0.0.1/32] }
         assert_eq!(config.admin_access.default_ttl, Duration::from_secs(120));
         assert_eq!(config.admin_access.max_ttl, Duration::from_secs(1800));
         assert_eq!(config.admin_access.max_overrides, 4);
+    }
+
+    #[test]
+    fn admin_access_is_enabled_by_default_with_presets() {
+        let config = parse(BASE).expect("valid config");
+        assert!(config.admin_access.enabled);
+        assert_eq!(
+            config.admin_access.default,
+            crate::admin_access::AccessState::Open
+        );
+        assert!(!config.admin_access.functions.is_empty());
+        assert!(config.admin_access_warning().is_none());
     }
 
     #[test]
@@ -7194,6 +7254,29 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     }
 
     #[test]
+    fn partial_behavior_blocks_keep_block_actions_and_scraping_log() {
+        let config = parse_with(
+            BASE,
+            "protection:
+  behavior:
+    enumeration: { distinct_paths: 10 }
+    auth: { min_failures: 5 }
+    global_auth: { min_failures: 10 }
+    sequence: { threshold: 7 }
+    scraping: { min_requests: 5 }
+",
+        )
+        .expect("valid config");
+        let behavior = &config.protection.behavior;
+        assert_eq!(behavior.enumeration.action, BehaviorAction::Block);
+        assert_eq!(behavior.auth.action, BehaviorAction::Block);
+        assert_eq!(behavior.global_auth.action, BehaviorAction::Block);
+        assert_eq!(behavior.sequence.action, BehaviorAction::Block);
+        assert!(behavior.scraping.enabled);
+        assert_eq!(behavior.scraping.action, BehaviorAction::Log);
+    }
+
+    #[test]
     fn parses_scraping_behavior() {
         let config = parse_with(
             BASE,
@@ -7231,10 +7314,20 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     }
 
     #[test]
-    fn session_behavior_is_disabled_by_default() {
+    fn session_behavior_is_enabled_by_default() {
         let config = parse_with(BASE, "protection: { behavior: { enabled: true } }\n")
             .expect("valid config");
-        assert!(!config.protection.behavior.session.enabled);
+        assert!(config.protection.behavior.session.enabled);
+        assert_eq!(
+            config.protection.behavior.session.cookies,
+            [
+                "session",
+                "_session_id",
+                "JSESSIONID",
+                "PHPSESSID",
+                "connect.sid"
+            ]
+        );
     }
 
     #[test]
@@ -7781,6 +7874,23 @@ http3: { enabled: true, listen: 127.0.0.1:8443 }
     }
 
     #[test]
+    fn http3_is_enabled_by_default_when_tls_is_configured() {
+        let config = parse_with(BASE, "tls: { cert_file: cert.pem, key_file: key.pem }\n")
+            .expect("valid config");
+        assert!(config.http3.enabled);
+    }
+
+    #[test]
+    fn http3_explicit_false_stays_disabled_with_tls() {
+        let config = parse_with(
+            BASE,
+            "tls: { cert_file: cert.pem, key_file: key.pem }\nhttp3: { enabled: false }\n",
+        )
+        .expect("valid config");
+        assert!(!config.http3.enabled);
+    }
+
+    #[test]
     fn http3_is_disabled_by_default() {
         let config = parse_with(BASE, "categories: []\n").expect("valid config");
         assert!(!config.http3.enabled);
@@ -7817,6 +7927,20 @@ http3: { enabled: true, listen: 127.0.0.1:8443 }
             headers.get("x-served-by").map(|value| value.as_bytes()),
             Some(b"kunato".as_slice())
         );
+    }
+
+    #[test]
+    fn response_headers_remove_banners_by_default() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        let mut headers = HeaderMap::new();
+        headers.insert("server", HeaderValue::from_static("nginx/1.27"));
+        headers.insert("x-powered-by", HeaderValue::from_static("php"));
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        config.response_headers.apply(&mut headers);
+
+        assert!(!headers.contains_key("server"));
+        assert!(!headers.contains_key("x-powered-by"));
+        assert!(headers.contains_key("content-type"));
     }
 
     #[test]
@@ -8984,6 +9108,21 @@ categories:
     }
 
     #[test]
+    fn jwt_policy_is_enabled_by_presence() {
+        let config = parse_with(BASE, "limits:\n  jwt:\n    allowed_algorithms: [RS256]\n")
+            .expect("valid config");
+        assert!(config.limits.jwt.enabled);
+        assert_eq!(config.limits.jwt.allowed(), &["RS256".to_owned()]);
+
+        let config = parse_with(
+            BASE,
+            "limits:\n  jwt:\n    enabled: false\n    allowed_algorithms: [RS256]\n",
+        )
+        .expect("valid config");
+        assert!(!config.limits.jwt.enabled);
+    }
+
+    #[test]
     fn parses_and_normalizes_a_jwt_policy() {
         let config = parse_with(
             BASE,
@@ -8998,20 +9137,40 @@ categories:
     }
 
     #[test]
-    fn hardening_and_introspection_are_disabled_by_default() {
+    fn hardening_defaults_enable_duplicate_and_cache_deception_checks() {
         let config = parse_with(BASE, "categories: []\n").expect("valid config");
         assert!(!config.limits.hardening.ssrf.enabled);
-        assert!(!config.limits.hardening.duplicates.enabled);
-        assert!(!config.limits.hardening.cache.enabled);
+        assert!(config.limits.hardening.duplicates.enabled);
+        assert!(!config.limits.hardening.duplicates.strict);
+        assert!(config.limits.hardening.cache.enabled);
         assert!(!config.limits.hardening.redirects.enabled);
-        assert!(!config.limits.graphql.block_introspection);
+        assert!(config.limits.graphql.block_introspection);
+    }
+
+    #[test]
+    fn ssrf_and_redirects_are_enabled_by_presence() {
+        let config = parse_with(
+            BASE,
+            "limits:\n  hardening:\n    ssrf: { internal_hosts: [vuln.corp] }\n    redirects: { allowed_hosts: [app.test] }\n",
+        )
+        .expect("valid config");
+        assert!(config.limits.hardening.ssrf.enabled);
+        assert!(config.limits.hardening.redirects.enabled);
+
+        let config = parse_with(
+            BASE,
+            "limits:\n  hardening:\n    ssrf: { enabled: false, internal_hosts: [vuln.corp] }\n    redirects: { enabled: false, allowed_hosts: [app.test] }\n",
+        )
+        .expect("valid config");
+        assert!(!config.limits.hardening.ssrf.enabled);
+        assert!(!config.limits.hardening.redirects.enabled);
     }
 
     #[test]
     fn parses_hardening_policy() {
         let config = parse_with(
             BASE,
-            "limits:\n  hardening:\n    ssrf: { enabled: true, internal_hosts: [VULN.CORP], internal_suffixes: [.corp] }\n    duplicate_parameters: { enabled: true, allow_parameters: [Tag] }\n    cache_deception: { enabled: true, static_suffixes: [.avif], auth_cookies: [Session] }\n    redirects: { enabled: true, allowed_hosts: [App.Test], parameters: [redirect_uri] }\n",
+            "limits:\n  hardening:\n    ssrf: { enabled: true, internal_hosts: [VULN.CORP], internal_suffixes: [.corp] }\n    duplicate_parameters: { enabled: true, strict: true, allow_parameters: [Tag] }\n    cache_deception: { enabled: true, static_suffixes: [.avif], auth_cookies: [Session] }\n    redirects: { enabled: true, allowed_hosts: [App.Test], parameters: [redirect_uri] }\n",
         )
         .expect("valid config");
         let hardening = &config.limits.hardening;
@@ -9019,6 +9178,7 @@ categories:
         assert_eq!(hardening.ssrf.internal_hosts, vec!["vuln.corp".to_owned()]);
         assert_eq!(hardening.ssrf.internal_suffixes, vec!["corp".to_owned()]);
         assert!(hardening.duplicates.enabled);
+        assert!(hardening.duplicates.strict);
         assert_eq!(
             hardening.duplicates.allow_parameters,
             vec!["tag".to_owned()]
@@ -9196,6 +9356,16 @@ categories:
         assert!(config.php.enabled);
         assert_eq!(config.php.session_cookies, ["SID"]);
         assert_eq!(config.php.upload_progress_names, ["PROGRESS"]);
+    }
+
+    #[test]
+    fn php_profile_is_enabled_by_presence() {
+        let config = parse_with(BASE, "php: { paths: [/php] }\n").expect("valid config");
+        assert!(config.php.enabled);
+
+        let config =
+            parse_with(BASE, "php: { enabled: false, paths: [/php] }\n").expect("valid config");
+        assert!(!config.php.enabled);
     }
 
     #[test]

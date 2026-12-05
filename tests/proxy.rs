@@ -2919,6 +2919,28 @@ async fn stalled_encoded_bodies_do_not_exhaust_the_inspection_budget() {
 }
 
 #[tokio::test]
+async fn default_hardening_does_not_limit_binary_uploads() {
+    let upstream = spawn_body_echo_upstream().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits: {{ max_body_bytes: 32 }}\ncategories: []\n"
+    );
+    let running = start_kunato(&yaml).await;
+
+    let body = vec![0xAB; 4096];
+    let (status, echoed) = send_bytes(
+        running.addr,
+        Method::POST,
+        "/upload",
+        body.clone(),
+        &[("content-type", "application/x-kunato-test-binary")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(echoed, body);
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn stream_body_inspection_only_inspects_the_prefix() {
     let upstream = spawn_upstream(StatusCode::OK, "hello").await;
     let yaml = format!(
@@ -6096,16 +6118,10 @@ categories: []
     }
 
     // A duplicate parameter is rejected with 400 by the hardening policy.
-    let (status, _) = send(
-        running.addr,
-        Method::GET,
-        "/?account=one%26account%3Dtwo",
-        "",
-    )
-    .await;
+    let (status, _) = send(running.addr, Method::GET, "/?role=one%26role%3Dtwo", "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, _) = send(running.addr, Method::GET, "/?account=one", "").await;
+    let (status, _) = send(running.addr, Method::GET, "/?role=one", "").await;
     assert_eq!(status, StatusCode::OK);
 
     running.stop().await;

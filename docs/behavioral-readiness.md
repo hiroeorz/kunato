@@ -6,10 +6,12 @@ the detector; it does not measure false positives or authorize deployment.
 Copy the tables into deployment notes and fill them with observed evidence.
 An unfilled item is pending, not a passing result.
 
-The shipped policy (`rules.example.yaml` and `kunato init`) sets every signal
-to `BLOCK`, and that is the release default. A deployment that has not completed
-this assessment should lower the signals to `LOG` as shown below until it has;
-the rest of the checklist is the gate for keeping `BLOCK`.
+The engine defaults set enumeration, authentication, global authentication,
+and sequence to `BLOCK`; scraping defaults to `LOG`, and `rules.example.yaml`
+raises it to `BLOCK`. `kunato init` omits the behavior block, so a generated
+configuration uses these defaults. A deployment that has not completed this
+assessment should lower the blocking signals to `LOG` as shown below until it
+has; the rest of the checklist is the gate for keeping `BLOCK`.
 
 ## Deployment inventory
 
@@ -43,11 +45,11 @@ protection:
     sequence: { action: LOG }
 ```
 
-`global_auth.action: BLOCK` is opt-in and blocks subsequent requests on
+`global_auth.action: BLOCK` is the default and blocks subsequent requests on
 `auth.paths` for `global_auth.ban` once the cross-source threshold is crossed.
-It can deny authentication to legitimate users during an attack, so enable it
-only with trusted-source allowlisting, tuned thresholds, and an operational
-rollback. LOG applies only to behavioral actions: existing request/rule rate limits and
+It can deny authentication to legitimate users during an attack, so lower it to
+`LOG` while tuning thresholds unless trusted-source allowlisting and an
+operational rollback are in place. LOG applies only to behavioral actions: existing request/rule rate limits and
 bans remain active. `protection.allowlist` exempts a source from those request
 protections as well as behavioral observation; an ALLOW rule does not exempt it
 from observation. Trusting a proxy is separate from allowlisting its clients.

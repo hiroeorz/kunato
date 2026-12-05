@@ -125,6 +125,7 @@ struct InitState {
     allowed_hosts: Vec<String>,
     decoy_origin: Option<String>,
     no_decoys: bool,
+    detection: bool,
     rules_file: Option<PathBuf>,
     rules_url: Option<String>,
     overrides_file: Option<PathBuf>,
@@ -379,6 +380,10 @@ impl Parser {
             "no-decoys" => {
                 self.no_value(inline, "--no-decoys")?;
                 self.init.no_decoys = true;
+            }
+            "detection" => {
+                self.no_value(inline, "--detection")?;
+                self.init.detection = true;
             }
             "rules-file" => {
                 let value = self.value_path(inline, "--rules-file <PATH>")?;
@@ -952,6 +957,7 @@ impl Parser {
                     allowed_hosts: init.allowed_hosts,
                     decoy_origin: init.decoy_origin,
                     no_decoys: init.no_decoys,
+                    detection: init.detection,
                     rules_file: init
                         .rules_file
                         .unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_FILE)),
@@ -1191,6 +1197,7 @@ Options:
       --allowed-host <HOST>     Extra Host name or IP literal; repeat for more names
       --decoy-origin <ORIGIN>   Public HTTPS origin for local decoys (default: first allowed host)
       --no-decoys               Write a configuration without local decoys
+      --detection               Write a detection-only configuration instead of blocking
       --rules-file <PATH>       Rules file refreshed by the daily updater [default: {}]
       --rules-url <URL>         URL to download the rules file from [default: {}]
       --overrides-file <PATH>   Optional local overrides file
@@ -1538,6 +1545,23 @@ mod tests {
         assert_eq!(args.rules_file, PathBuf::from(DEFAULT_RULES_FILE));
         assert_eq!(args.rules_url, DEFAULT_RULES_URL);
         assert_eq!(args.output, PathBuf::from("kunato.yaml"));
+        assert!(!args.detection);
+    }
+
+    #[test]
+    fn init_accepts_detection_mode() {
+        let cli = parse(&[
+            "kunato",
+            "init",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--detection",
+        ])
+        .expect("parse");
+        let Some(Command::Init(args)) = cli.command else {
+            panic!("expected the init command");
+        };
+        assert!(args.detection);
     }
 
     #[test]

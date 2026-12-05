@@ -11,7 +11,7 @@
     "id": "hardening-hpp-generic",
     "expect": "block",
     "method": "GET",
-    "target": "/search?account=one&account=two",
+    "target": "/search?role=one&role=two",
     "block_status": 400,
     "mechanism": "duplicate"
   },

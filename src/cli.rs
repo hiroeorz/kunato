@@ -371,6 +371,9 @@ pub struct InitArgs {
     /// Write a configuration without local decoys.
     pub no_decoys: bool,
 
+    /// Write a detection-only configuration instead of the blocking default.
+    pub detection: bool,
+
     /// Rules file refreshed by the daily updater.
     pub rules_file: PathBuf,
 
@@ -442,15 +445,26 @@ impl InitArgs {
         }
         out.push_str(&format!("upstream: {}\n", yaml_scalar(&self.upstream)));
 
-        out.push_str(
-            "\n# Detection-only rollout. BLOCK rules, behavioral bans, and decoy credential\n\
-             # rejection are recorded in the audit log but not enforced, so a new\n\
-             # installation can remove false positives first. Review\n\
-             # `kunato log --action BLOCK`, add minimal exclusions to overrides_file, then\n\
-             # change this to `blocking`. Availability limits (rate limits, connection\n\
-             # caps, body/form/upload limits, host policy) stay enforced in both modes.\n\
-             mode: detection\n",
-        );
+        if self.detection {
+            out.push_str(
+                "\n# Detection-only rollout. BLOCK rules, behavioral bans, and decoy credential\n\
+                 # rejection are recorded in the audit log but not enforced, so a new\n\
+                 # installation can remove false positives first. Review\n\
+                 # `kunato log --action BLOCK`, add minimal exclusions to overrides_file, then\n\
+                 # change this to `blocking`. Availability limits (rate limits, connection\n\
+                 # caps, body/form/upload limits, host policy) stay enforced in both modes.\n\
+                 mode: detection\n",
+            );
+        } else {
+            out.push_str(
+                "\n# Enforcement mode. BLOCK rules, behavioral bans, and decoy credential\n\
+                 # rejection are enforced. Use `mode: detection` (or `kunato init\n\
+                 # --detection`) for a recording-only rollout. Availability limits (rate\n\
+                 # limits, connection caps, body/form/upload limits, host policy) stay\n\
+                 # enforced in both modes.\n\
+                 mode: blocking\n",
+            );
+        }
 
         if extra_hosts.is_empty() {
             if host.is_none() {
@@ -676,6 +690,7 @@ mod tests {
             allowed_hosts: Vec::new(),
             decoy_origin: Some("https://example.com".to_owned()),
             no_decoys: false,
+            detection: false,
             rules_file: PathBuf::from(DEFAULT_RULES_FILE),
             rules_url: DEFAULT_RULES_URL.to_owned(),
             overrides_file: Some(PathBuf::from("/etc/kunato/overrides.yaml")),
@@ -703,8 +718,19 @@ mod tests {
     }
 
     #[test]
-    fn generated_configuration_starts_in_detection_mode() {
+    fn generated_configuration_starts_in_blocking_mode() {
         let text = args().render().expect("render");
+        assert!(text.contains("\nmode: blocking\n"));
+        let compiled = config::parse(&text).expect("generated config must be valid");
+        assert_eq!(compiled.mode(), config::EnforcementMode::Blocking);
+        assert!(compiled.detection_warning().is_none());
+    }
+
+    #[test]
+    fn generated_configuration_can_opt_into_detection_mode() {
+        let mut args = args();
+        args.detection = true;
+        let text = args.render().expect("render");
         assert!(text.contains("\nmode: detection\n"));
         let compiled = config::parse(&text).expect("generated config must be valid");
         assert_eq!(compiled.mode(), config::EnforcementMode::Detection);

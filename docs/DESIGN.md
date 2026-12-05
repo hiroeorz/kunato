@@ -546,12 +546,12 @@ Protection is automatic and independent of the rule set. It consists of:
    `404`s hit many distinct non-static paths, and for authentication abuse when
    many `401`/`403`s hit login/token/session/MFA/SSO paths. A separate global
    window sums authentication failures across sources for distributed attempts.
-   The compiled defaults for every signal are `LOG`. The shipped policy,
-   `rules.example.yaml` and the `kunato init` template, raises
-   enumeration, authentication, global authentication, and `200`-only scraping
-   to `BLOCK` so the ban path is exercised; the global signal with `BLOCK`
-   rejects authentication paths only for sources that contributed a recent
-   failure. A `BLOCK` flag applies a normal ban after the current response.
+   Enumeration, authentication, global authentication, and sequence default to
+   `BLOCK`; `200`-only scraping defaults to `LOG` so legitimate crawlers are not
+   banned. The shipped policy raises scraping to `BLOCK`; `kunato init` omits
+   the behavior block, so the engine defaults apply. The global signal with
+   `BLOCK` rejects authentication paths only for sources that contributed a
+   recent failure. A `BLOCK` flag applies a normal ban after the current response.
    Under the global `mode: detection`, a `BLOCK` flag is recorded with
    `blocked=false` and applies neither a ban nor a global authentication block.
    State is inline in the tracked-source entry, and no
@@ -713,8 +713,9 @@ invariant.
   (`GET /maintenance_in_progress.png`) instead of being forwarded; bodies are
   not read. `GET /maintenance` reports the current state. The switch survives
   configuration reloads and resets when the process restarts.
-- `admin_access` declares named administrative functions as path patterns and
-  a default state (`open` by default, or `close` for fail-closed operation). A
+- `admin_access` is enabled by default and declares named administrative
+  functions as path patterns and a default state (`open` by default, or `close`
+  for fail-closed operation). A
   request that matches any decoded or normalized form of a function path is
   answered from the most recent matching `open`/`close` override, or from the
   default when none is active; a closed request gets `404`, and open requests
@@ -958,10 +959,10 @@ configuration.
 | M6        | Hardening and packaging: limits, shutdown, musl release.     | All invariants tested; example config shipped.                  |
 | M7        | Optional TLS termination behind config.                      | TLS integration test passes.                                    |
 | M8        | HTTP/2: ALPN over TLS, h2c prior knowledge, protocol detect. | HTTP/2 integration tests pass; HTTP/1.1 behavior unchanged.     |
-| M9        | HTTP/3: opt-in QUIC listener, Alt-Svc advertisement.         | HTTP/3 requests are proxied and rule-checked; Alt-Svc is sent.  |
+| M9        | HTTP/3: QUIC listener enabled with TLS, Alt-Svc advertisement. | HTTP/3 requests are proxied and rule-checked; Alt-Svc is sent.  |
 | M10       | WebSocket: HTTP/1.1 upgrade forwarding and tunneling.        | Handshake rules, tunnel I/O, and idle timeout tests pass.       |
 | M11       | Response inspection: response-phase categories, status/header/body matching, bounded buffering. | Response rules block/log; oversized bodies stream through after prefix inspection. |
-| M12       | Behavioral detection: per-source probing/auth-abuse signals, global auth log, opt-in bans. | Unit and integration tests pass; black-box suite unaffected. |
+| M12       | Behavioral detection: per-source probing/auth-abuse signals, global auth log, BLOCK defaults with logging for scraping. | Unit and integration tests pass; black-box suite unaffected. |
 
 M0 through M12 are implemented: metrics and the admin listener, maintenance
 mode, the example configuration, the systemd unit, musl static builds, CI, a
