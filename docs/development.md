@@ -165,19 +165,25 @@ writable executable mappings, restricts sockets to `AF_INET`, `AF_INET6`, and
 `AF_UNIX`, applies the `@system-service` syscall allowlist, and sets
 `UMask=0077` (the rule updater still writes its file with an explicit mode).
 
-The unit also allows the `@sandbox` syscall group. The proxy and console apply
-an in-process Landlock filesystem allowlist and a seccomp deny-list before the
-Tokio runtime is created. `sandbox.mode` defaults to `auto`, which warns and
-continues when a mechanism is unavailable; `require` fails startup unless both
-mechanisms are active, and `off` is an explicit restart-only escape hatch. A
-reload that would widen the active path set is rejected. See
-[sandbox-design.md](sandbox-design.md) for the path policy, syscall list, and
-residual risks.
+The shipped units separate `kunato` (proxy), `kunato-console`, and
+`kunato-updater` (`kunato-rules-update.service` + `.timer`) into distinct
+system users and `/var/lib/kunato/{acme,console,rules}` state subtrees, and
+explicitly permit `landlock_create_ruleset`, `landlock_add_rule`, and
+`landlock_restrict_self` instead of `@sandbox` (systemd 254+) so Landlock
+remains active on Debian 12 (252), Ubuntu 22.04 (249), and RHEL 9 (252). Each
+process applies a two-stage Landlock (ABI 1–6, including TCP port rules on ABI
+4+ and IPC scoping on ABI 6+) and single-BPF seccomp sandbox before creating
+the Tokio runtime, dropping `CAP_NET_BIND_SERVICE` right after binding its
+listeners. Static `musl` builds default to a strict syscall allowlist with
+`socket(AF_UNIX, ...)` denied; `glibc` builds default to a hardened deny-list.
+See [sandbox-design.md](sandbox-design.md) for the full design and residual
+risks.
 
-The full set needs systemd 247 or later (`ProtectProc=` and `ProcSubset=`);
-older releases log a warning and ignore the unknown settings while keeping the
-rest. The rule updater calls `fchown`, which `@system-service` permits; adding
-`~@privileged` to the filter produces a warning on every rules update.
+The full unit set needs systemd 247 or later (`ProtectProc=` and
+`ProcSubset=`); older releases warn and ignore unknown settings while keeping
+the rest. Managed rule updates run unprivileged as `kunato-updater:kunato-rules`
+via `kunato update-rules --due` without calling `fchown`, so the proxy has only
+read-only access to `/var/lib/kunato/rules`.
 
 The installer replaces the unit on every install and upgrade, so local edits
 do not survive. Running the binary directly bypasses the unit: the daemon logs

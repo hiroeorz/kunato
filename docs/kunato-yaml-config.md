@@ -413,29 +413,42 @@ decoys:
 
 ## Sandbox
 
-The proxy and the console apply an in-process filesystem allowlist with
-Landlock and a syscall deny-list with seccomp. The whole block is optional; if
-it is omitted, `mode: auto` is used.
+`kunato` (proxy), `kunato console`, `kunato update-rules`, and `kunato edr`
+apply a two-stage Landlock (ABI 1–6) and single-BPF seccomp sandbox before
+creating the Tokio runtime. The whole block is optional; omitting it uses
+`auto` for every field.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `sandbox.mode` | `auto` | `auto` applies each mechanism the kernel and service manager allow, and warns when one is unavailable. `require` refuses to start unless both Landlock and seccomp are active and every required path was applied. `off` disables the in-process sandbox and logs a warning; systemd hardening remains. |
+| `sandbox.mode` | `auto` | `auto` applies each mechanism the kernel and service manager allow, warning when one is unavailable. `require` fails startup unless Landlock FS and seccomp are both active (and single-thread verification passes). `off` skips confinement, policy path validation, and directory preparation completely; systemd hardening remains. |
+| `sandbox.network` | `auto` | `auto` applies Landlock ABI 4+ TCP `BIND_TCP` / `CONNECT_TCP` port rules when supported (Linux 6.7+). `require` fails startup unless ABI 4+ TCP port rules are active (cannot be combined with `mode: off`). `off` disables Landlock TCP port rules while keeping filesystem and ABI 6 IPC scoping. |
+| `sandbox.seccomp` | `auto` | `auto` selects a strict profile syscall `allowlist` on static `musl` release builds (blocking `socket(AF_UNIX, ...)`) and a hardened `denylist` on dynamically linked `glibc` builds. `allowlist` and `denylist` override the choice explicitly. |
 
-The sandbox is applied before the Tokio runtime is created and before the
-rules, overrides, and external GeoIP database are read. It needs no root
-privileges. `auto` keeps compatibility with kernels that do not provide
-Landlock and with service units that do not yet allow the `@sandbox` syscall
-group; `require` is the fail-closed choice for high-assurance deployments.
+Stage 1 confines initialization while one-shot inputs (manual TLS private keys,
+native root CA certificates, `console-token`, and listening sockets) are loaded
+and bound. Before the Tokio runtime starts, Kunato drops `CAP_NET_BIND_SERVICE`
+(and all other capabilities for non-root runs), stacks Stage 2 without the
+one-shot paths, sets `PR_SET_DUMPABLE(0)`, and installs a single seccomp filter
+that also locks out `landlock_*`, `seccomp`, `capset`, `listen`, `PROT_EXEC`
+mappings, namespace `clone` flags, and `prctl(PR_SET_DUMPABLE, ...)`.
 
-`sandbox` is evaluated at startup. Changing the mode or a sandbox-relevant path
-requires a restart; a hot reload that would widen the active ruleset is
-rejected and the previous configuration remains active.
+All relative paths in `kunato.yaml` resolve against `kunato.yaml`'s parent
+directory. Default state directories are separated under `/var/lib/kunato/`
+(`rules/rules.yaml`, `acme/account/`, `acme/certs/`, `console/`), and managed
+rule updates run outside the proxy via `kunato update-rules --due`
+(`kunato-rules-update.timer`), leaving the proxy read-only on `rules/`.
 
-Landlock TCP port rules and network namespaces are not part of this setting.
-They do not replace an egress firewall: a compromised proxy can still reach
-loopback services on ports it is allowed to use, and UNIX domain sockets are
-not restricted by Landlock. See [sandbox-design.md](sandbox-design.md) for the threat model,
-path policy, and residual risks.
+`sandbox` is evaluated at startup. Changing `sandbox` fields, moving a
+reloadable directory (`rules_file`, `overrides_file`, `geoip.database`) outside
+the active domain, switching `upstream` from an IP literal to a hostname when
+DNS was excluded, or changing `upstream` to an unlisted TCP port (under ABI 4+)
+requires a restart. Restart-only `tls` path edits warn without blocking rule
+reloads. `kunato --validate` probes Landlock/seccomp support, prints Stage 2
+summaries, and fails when `mode: require` or `network: require` is not met.
+
+Landlock ABI 4 filters TCP ports only and does not replace an IP-level egress
+firewall. See [sandbox-design.md](sandbox-design.md) for the threat model,
+state/user isolation matrix, optional `nftables` snippet, and residual risks.
 
 ## Timeouts
 

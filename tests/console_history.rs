@@ -146,7 +146,7 @@ fn supplementary_history_survives_coarsening_reopen_and_missing_old_measurements
         additional.upstream_statuses.insert(200, requests);
         additional.unique_sources.insert("source", b"192.0.2.1");
         additional.sources.record("192.0.2.1", false, false);
-        additional.operations.insert(Operation::RulesUnchanged, 1);
+        additional.operations.insert(Operation::ReloadSuccess, 1);
         let mut latency = LatencyMeasurements::default();
         for _ in 0..requests {
             latency.record(1000);
@@ -180,7 +180,7 @@ fn supplementary_history_survives_coarsening_reopen_and_missing_old_measurements
     assert_eq!(value.countries["JP"].requests, 5);
     assert_eq!(value.countries["JP"].rejected, 3);
     assert_eq!(value.countries["US"].requests, 5);
-    assert_eq!(value.operations[&Operation::RulesUnchanged], 5);
+    assert_eq!(value.operations[&Operation::ReloadSuccess], 5);
     assert_eq!(value.dimensions[0].counts.latency.mean_us(), Some(1000.0));
     assert!(value.unique_sources.estimate().unwrap() < 1.1);
     assert!(!value.incomplete);

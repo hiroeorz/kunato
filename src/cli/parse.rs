@@ -9,7 +9,7 @@ use super::{
     AdminAccessAction, AdminAccessArgs, BannerArgs, Cli, Command, DEFAULT_CONFIG_PATH,
     DEFAULT_EDR_DATABASE, DEFAULT_METRICS_LISTEN, DEFAULT_RULES_FILE, DEFAULT_RULES_URL, EdrArgs,
     EdrOutputFormat, InitArgs, LogArgs, LogFormat, LogOutputFormat, MaintenanceAction,
-    MaintenanceArgs, MetricsArgs, UpgradeArgs,
+    MaintenanceArgs, MetricsArgs, UpdateRulesArgs, UpgradeArgs,
 };
 use crate::admin_access::AccessState;
 
@@ -214,6 +214,7 @@ struct Parser {
     log_level: Option<String>,
     log_format: Option<LogFormat>,
     init: InitState,
+    update_rules_due: bool,
     upgrade: UpgradeState,
     log: LogState,
     metrics: MetricsState,
@@ -235,6 +236,7 @@ impl Parser {
             log_level: None,
             log_format: None,
             init: InitState::default(),
+            update_rules_due: false,
             upgrade: UpgradeState::default(),
             log: LogState::default(),
             metrics: MetricsState::default(),
@@ -326,7 +328,15 @@ impl Parser {
             Some(Kind::AdminAccess) => self.parse_admin_access_long(name, inline),
             Some(Kind::Edr) => self.parse_edr_long(name, inline),
             Some(Kind::Banner) => self.parse_banner_long(name, inline),
-            Some(Kind::Console | Kind::Validate | Kind::UpdateRules) | None => {
+            Some(Kind::UpdateRules) => match name {
+                "due" => {
+                    self.no_value(inline, "--due")?;
+                    self.update_rules_due = true;
+                    Ok(())
+                }
+                _ => Err(self.unexpected(format!("--{name}"))),
+            },
+            Some(Kind::Console | Kind::Validate) | None => {
                 Err(self.unexpected(format!("--{name}")))
             }
         }
@@ -773,7 +783,9 @@ impl Parser {
         let command = match self.kind {
             None => None,
             Some(Kind::Validate) => Some(Command::Validate),
-            Some(Kind::UpdateRules) => Some(Command::UpdateRules),
+            Some(Kind::UpdateRules) => Some(Command::UpdateRules(UpdateRulesArgs {
+                due: self.update_rules_due,
+            })),
             Some(Kind::Upgrade) => Some(Command::Upgrade(UpgradeArgs {
                 version: self.upgrade.version,
                 dry_run: self.upgrade.dry_run,
@@ -1407,7 +1419,10 @@ fn update_rules_help() -> String {
     format!(
         r#"Download the rules file once and exit.
 
-Usage: kunato update-rules
+Usage: kunato update-rules [--due]
+
+Options:
+      --due                  Exit 0 without fetching when `next_due` has not elapsed
 
 {}"#,
         GLOBAL_OPTIONS

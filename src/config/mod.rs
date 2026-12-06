@@ -152,11 +152,67 @@ impl SandboxMode {
     }
 }
 
+/// Landlock ABI 4+ TCP port restriction policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetworkMode {
+    /// Enforce TCP bind/connect port rules when Landlock ABI 4+ is available.
+    #[default]
+    Auto,
+    /// Require Landlock ABI 4+ TCP port rules and fail startup otherwise.
+    Require,
+    /// Disable Landlock TCP port rules while keeping filesystem and IPC scoping.
+    Off,
+}
+
+impl SandboxNetworkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Require => "require",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Seccomp syscall filtering strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxSeccompMode {
+    /// Use the profile allowlist on static musl builds and the hardened deny-list on glibc.
+    #[default]
+    Auto,
+    /// Always use the strict profile syscall allowlist.
+    Allowlist,
+    /// Always use the hardened syscall deny-list.
+    Denylist,
+}
+
+impl SandboxSeccompMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Allowlist => "allowlist",
+            Self::Denylist => "denylist",
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto if cfg!(target_env = "musl") => Self::Allowlist,
+            Self::Auto => Self::Denylist,
+            other => other,
+        }
+    }
+}
+
 /// `sandbox` configuration block. The whole block is optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxSpec {
     pub mode: SandboxMode,
+    pub network: SandboxNetworkMode,
+    pub seccomp: SandboxSeccompMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -528,7 +584,7 @@ pub const DEFAULT_RULES_URL: &str =
     "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml";
 pub const DEFAULT_RULES_CHECKSUM_URL: &str =
     "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml.sha256";
-pub const DEFAULT_RULES_FILE: &str = "/var/lib/kunato/rules.yaml";
+pub const DEFAULT_RULES_FILE: &str = "/var/lib/kunato/rules/rules.yaml";
 
 pub(crate) fn default_listen() -> SocketAddr {
     // Dual-stack on systems with IPv6; the listener falls back to IPv4 when
@@ -643,7 +699,7 @@ fn apply_global_defaults(spec: &mut ConfigSpec) {
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR));
                 spec.console.tls = Some(ConsoleTlsSpec {
-                    cert_file: cache_dir.join("cert.pem"),
+                    cert_file: cache_dir.join("certs").join("cert.pem"),
                     key_file: None,
                 });
             }
@@ -2203,6 +2259,10 @@ pub struct Acme {
     pub allowed_origins: Vec<String>,
     pub profile: Option<String>,
     pub key_type: AcmeKeyType,
+    /// Whether `certs/cert.pem` and `certs/cert.meta.json` are written group-readable
+    /// (`0640` in `0750`) so a remote `kunato-console` user can read them without
+    /// touching `account/account.key`.
+    pub cert_share_mode: bool,
 }
 
 impl From<&TlsSpec> for Tls {
@@ -2239,6 +2299,7 @@ impl From<&AcmeSpec> for Acme {
             allowed_origins: spec.allowed_origins.clone(),
             profile: spec.profile.clone(),
             key_type: spec.key_type,
+            cert_share_mode: false,
         }
     }
 }
@@ -2564,6 +2625,18 @@ pub struct Upstream {
 impl Upstream {
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    pub fn port(&self) -> u16 {
+        let default = if self.scheme == "https" { 443 } else { 80 };
+        url_port_and_dns(&format!("{}://{}", self.scheme, self.authority), default)
+            .map(|(port, _)| port)
+            .unwrap_or(default)
+    }
+
+    pub fn is_ip_literal(&self) -> bool {
+        url_port_and_dns(&format!("{}://{}", self.scheme, self.authority), 80)
+            .is_some_and(|(_, needs_dns)| !needs_dns)
     }
 
     pub fn request_uri(&self, path_and_query: &str) -> Result<Uri, http::Error> {
@@ -3004,72 +3077,20 @@ pub struct RuleLimit {
 }
 
 pub fn load(path: &Path) -> Result<CompiledConfig, Error> {
-    load_candidate(path, None)
+    PreparedSpec::read(path)?.compile_full()
 }
 
 /// Validate a managed rules candidate against the main and overrides files
 /// before it is installed, including on the first download.
 pub fn load_with_rules_candidate(path: &Path, rules: &str) -> Result<CompiledConfig, Error> {
-    load_candidate(path, Some(rules))
-}
-
-fn load_candidate(path: &Path, candidate: Option<&str>) -> Result<CompiledConfig, Error> {
-    let mut spec = read_spec(path)?;
-    apply_global_defaults(&mut spec);
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    if let Some(database) = spec.geoip.database.as_mut() {
-        *database = resolve_path(base, database);
-    }
-    if let Some(database) = spec.console.ip_info.asn_database.as_mut() {
-        *database = resolve_path(base, database);
-    }
-    let rules_file = spec
-        .rules_file
-        .as_deref()
-        .map(|rules| resolve_path(base, rules));
-    let overrides_file = spec
-        .overrides_file
-        .as_deref()
-        .map(|overrides| resolve_path(base, overrides));
-    let rules = match candidate {
-        Some(text) => yaml::from_str(text)?,
-        None => load_rules_spec(&rules_file)?,
-    };
-    let overrides = load_rules_spec(&overrides_file)?;
-    let sources = RulesSources {
-        overrides,
-        rules,
-        rules_file,
-        overrides_file,
-    };
-    compile(spec, sources).map_err(Error::ConfigInvalid)
+    PreparedSpec::read(path)?.compile_with_rules_candidate(rules)
 }
 
 /// Load the main configuration file without reading `rules_file` or
-/// `overrides_file`. Used by `kunato update-rules`, which must work before the
-/// managed rules file exists for the first time.
+/// `overrides_file`. Used by `kunato console` and `kunato update-rules`, which
+/// must work before the managed rules file exists for the first time.
 pub fn load_settings(path: &Path) -> Result<CompiledConfig, Error> {
-    let mut spec = read_spec(path)?;
-    apply_global_defaults(&mut spec);
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    if let Some(database) = spec.geoip.database.as_mut() {
-        *database = resolve_path(base, database);
-    }
-    if let Some(database) = spec.console.ip_info.asn_database.as_mut() {
-        *database = resolve_path(base, database);
-    }
-    let sources = RulesSources {
-        rules_file: spec
-            .rules_file
-            .as_deref()
-            .map(|rules| resolve_path(base, rules)),
-        overrides_file: spec
-            .overrides_file
-            .as_deref()
-            .map(|overrides| resolve_path(base, overrides)),
-        ..RulesSources::default()
-    };
-    compile(spec, sources).map_err(Error::ConfigInvalid)
+    PreparedSpec::read(path)?.compile_settings()
 }
 
 /// Certificate and private-key paths used by the listener or console.
@@ -3079,150 +3100,485 @@ pub struct TlsPaths {
     pub key_file: Option<PathBuf>,
 }
 
-/// ACME cache settings relevant to the filesystem policy.
+/// ACME cache paths and network requirements derived from the main config.
 #[derive(Debug, Clone)]
-pub struct AcmePaths {
-    pub enabled: bool,
+pub struct AcmeInputs {
     pub cache_dir: PathBuf,
+    pub cert_share_mode: bool,
+    pub connect_ports: Vec<u16>,
+    pub needs_dns: bool,
 }
 
-/// Console paths relevant to the console's sandbox profile.
+/// Rules-updater network requirements derived from the main config.
 #[derive(Debug, Clone)]
-pub struct ConsolePaths {
+pub struct RulesUpdateInputs {
     pub enabled: bool,
+    pub connect_ports: Vec<u16>,
+    pub needs_dns: bool,
+    pub needs_tls_roots: bool,
+}
+
+/// Console paths and network requirements relevant to the console profile.
+#[derive(Debug, Clone)]
+pub struct ConsoleInputs {
+    pub enabled: bool,
+    pub admin_enabled: bool,
+    pub source_port: u16,
     pub storage_dir: PathBuf,
     pub auth_token_file: Option<PathBuf>,
     pub tls: Option<TlsPaths>,
     pub asn_database: Option<PathBuf>,
+    pub rdap_enabled: bool,
 }
 
-/// Filesystem paths and the sandbox mode derived from the main configuration.
-///
-/// This is the path-only part of the configuration: it deliberately does not
-/// read `rules_file`, `overrides_file`, or an external GeoIP database. The
-/// proxy and console build their Landlock policy from it before opening those
-/// files.
+/// Sandbox-relevant metadata derived from a [`PreparedSpec`] without opening
+/// external rules, overrides, TLS keys, or GeoIP/ASN databases.
 #[derive(Debug, Clone)]
-pub struct ConfigPaths {
+pub struct SandboxInputs {
+    /// Lexical absolute path to the main configuration file (preserves a
+    /// symlink's original parent directory so reloading after symlink
+    /// replacement stays permitted).
     pub config_file: PathBuf,
     pub rules_file: Option<PathBuf>,
     pub overrides_file: Option<PathBuf>,
-    pub rules_update_enabled: bool,
+    pub rules_update: RulesUpdateInputs,
+    pub upstream_port: Option<u16>,
+    pub upstream_needs_dns: bool,
     pub tls: Option<TlsPaths>,
-    pub acme: Option<AcmePaths>,
+    pub acme: Option<AcmeInputs>,
     pub geoip_database: Option<PathBuf>,
-    pub console: ConsolePaths,
+    pub console: ConsoleInputs,
     pub sandbox: SandboxSpec,
 }
 
-/// Parse the main configuration and resolve every sandbox-relevant path
-/// without opening rules, overrides, or an external GeoIP database.
-pub fn load_paths(path: &Path) -> Result<ConfigPaths, Error> {
-    let mut spec = read_spec(path)?;
-    apply_global_defaults(&mut spec);
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
+/// A parsed, defaulted, and path-resolved main configuration before external
+/// sources (`rules_file`, `overrides_file`, GeoIP/ASN databases, TLS material)
+/// are opened.
+///
+/// Startup and reload both parse the YAML once into `PreparedSpec`, derive the
+/// sandbox policy from it, and then compile the exact same in-memory struct.
+#[derive(Debug, Clone)]
+pub struct PreparedSpec {
+    config_file: PathBuf,
+    spec: ConfigSpec,
+}
 
-    let config_file = absolute_path(path)?;
-    let rules_file = spec
-        .rules_file
-        .as_deref()
-        .map(|rules| absolute_path(&resolve_path(base, rules)))
-        .transpose()?;
-    let overrides_file = spec
-        .overrides_file
-        .as_deref()
-        .map(|overrides| absolute_path(&resolve_path(base, overrides)))
-        .transpose()?;
-    let rules_update_enabled = spec
-        .rules_update
-        .as_ref()
-        .is_some_and(|update| update.enabled);
+impl PreparedSpec {
+    /// Read and parse `path` once, apply global defaults, and resolve every
+    /// relative path field against `path`'s parent directory.
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let mut spec = read_spec(path)?;
+        apply_global_defaults(&mut spec);
+        let config_file = std::path::absolute(path).map_err(Error::Io)?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        resolve_all_paths(base, &mut spec);
+        Ok(Self { config_file, spec })
+    }
 
-    let tls = spec
-        .tls
-        .as_ref()
-        .map(|tls| {
+    pub fn sandbox(&self) -> SandboxSpec {
+        self.spec.sandbox
+    }
+
+    pub fn console_should_run(&self) -> bool {
+        self.spec.console.enabled && self.spec.admin.enabled
+    }
+
+    pub fn console_enabled(&self) -> bool {
+        self.spec.console.enabled
+    }
+
+    pub fn admin_enabled(&self) -> bool {
+        self.spec.admin.enabled
+    }
+
+    /// Derive paths, ports, and feature requirements for `SandboxPolicy`.
+    /// Empty path fields and contradictory sandbox flags fail with
+    /// `Error::ConfigInvalid` so operators get schema errors before sandbox
+    /// setup errors.
+    pub fn sandbox_inputs(&self) -> Result<SandboxInputs, Error> {
+        let mut issues = Vec::new();
+        validate_sandbox(&self.spec.sandbox, &mut issues);
+        validate_non_empty_paths(&self.spec, &mut issues);
+        if !issues.is_empty() {
+            return Err(Error::ConfigInvalid(issues));
+        }
+
+        let spec = &self.spec;
+        let rules_file = spec
+            .rules_file
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(Error::Io)?;
+        let overrides_file = spec
+            .overrides_file
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(Error::Io)?;
+        let geoip_database = spec
+            .geoip
+            .database
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(Error::Io)?;
+
+        let (upstream_port, upstream_needs_dns) = match url_port_and_dns(&spec.upstream, 80) {
+            Some((port, dns)) => (Some(port), dns),
+            None => (None, false),
+        };
+
+        let acme_enabled = spec
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.acme.as_ref())
+            .is_some_and(|acme| acme.enabled);
+        let tls = spec.tls.as_ref().filter(|_| !acme_enabled).map(|tls| {
             Ok::<_, Error>(TlsPaths {
-                cert_file: tls.cert_file.as_deref().map(absolute_path).transpose()?,
-                key_file: tls.key_file.as_deref().map(absolute_path).transpose()?,
+                cert_file: tls
+                    .cert_file
+                    .as_deref()
+                    .map(std::path::absolute)
+                    .transpose()
+                    .map_err(Error::Io)?,
+                key_file: tls
+                    .key_file
+                    .as_deref()
+                    .map(std::path::absolute)
+                    .transpose()
+                    .map_err(Error::Io)?,
             })
-        })
-        .transpose()?;
-    let acme = spec
-        .tls
-        .as_ref()
-        .and_then(|tls| tls.acme.as_ref())
-        .map(|acme| {
-            let cache_dir = acme
-                .cache_dir
+        });
+        let tls = tls.transpose()?;
+
+        let acme = if acme_enabled {
+            let compiled_acme = spec
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.acme.as_ref())
+                .map(Acme::from)
+                .map(|mut acme| {
+                    acme.cert_share_mode = acme_cert_shared_with_console(&spec.console, &acme);
+                    acme
+                });
+            compiled_acme
+                .map(|acme| {
+                    let mut ports = BTreeSet::new();
+                    let mut needs_dns = false;
+                    for raw in std::iter::once(acme.directory.as_str())
+                        .chain(acme.allowed_origins.iter().map(String::as_str))
+                    {
+                        if let Some((port, dns)) = url_port_and_dns(raw, 443) {
+                            ports.insert(port);
+                            needs_dns |= dns;
+                        }
+                    }
+                    Ok::<_, Error>(AcmeInputs {
+                        cache_dir: std::path::absolute(&acme.cache_dir).map_err(Error::Io)?,
+                        cert_share_mode: acme.cert_share_mode,
+                        connect_ports: ports.into_iter().collect(),
+                        needs_dns,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        let update_spec = spec.rules_update.clone().unwrap_or_default();
+        let mut update_ports = BTreeSet::new();
+        let mut update_dns = false;
+        let mut update_https = false;
+        if update_spec.enabled {
+            for raw in [
+                update_spec.url.as_deref(),
+                update_spec.checksum_url.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let is_https = raw
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+                let default_port = if is_https { 443 } else { 80 };
+                if is_https {
+                    update_https = true;
+                    // Allow port 443 for cross-host HTTPS CDN redirects.
+                    update_ports.insert(443);
+                }
+                if let Some((port, dns)) = url_port_and_dns(raw, default_port) {
+                    update_ports.insert(port);
+                    update_dns |= dns;
+                }
+            }
+        }
+        let rules_update = RulesUpdateInputs {
+            enabled: update_spec.enabled,
+            connect_ports: update_ports.into_iter().collect(),
+            needs_dns: update_dns,
+            needs_tls_roots: update_https,
+        };
+
+        let console_storage = std::path::absolute(&spec.console.storage_dir).map_err(Error::Io)?;
+        let auth_token_file = if spec.console.auth.enabled {
+            let token = spec
+                .console
+                .auth
+                .token_file
                 .clone()
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_ACME_CACHE_DIR));
-            Ok::<_, Error>(AcmePaths {
-                enabled: acme.enabled,
-                cache_dir: absolute_path(&cache_dir)?,
+                .unwrap_or_else(|| spec.console.storage_dir.join("console-token"));
+            Some(std::path::absolute(&token).map_err(Error::Io)?)
+        } else {
+            None
+        };
+        let console_tls = spec
+            .console
+            .tls
+            .as_ref()
+            .map(|tls| {
+                Ok::<_, Error>(TlsPaths {
+                    cert_file: Some(std::path::absolute(&tls.cert_file).map_err(Error::Io)?),
+                    key_file: tls
+                        .key_file
+                        .as_deref()
+                        .map(std::path::absolute)
+                        .transpose()
+                        .map_err(Error::Io)?,
+                })
             })
+            .transpose()?;
+        let console_asn = spec
+            .console
+            .ip_info
+            .asn_database
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(Error::Io)?;
+        let source_port = spec.console.source.unwrap_or(spec.admin.listen).port();
+
+        Ok(SandboxInputs {
+            config_file: self.config_file.clone(),
+            rules_file,
+            overrides_file,
+            rules_update,
+            upstream_port,
+            upstream_needs_dns,
+            tls,
+            acme,
+            geoip_database,
+            console: ConsoleInputs {
+                enabled: spec.console.enabled,
+                admin_enabled: spec.admin.enabled,
+                source_port,
+                storage_dir: console_storage,
+                auth_token_file,
+                tls: console_tls,
+                asn_database: console_asn,
+                rdap_enabled: spec.console.enabled && spec.console.ip_info.rdap.enabled,
+            },
+            sandbox: spec.sandbox,
         })
-        .transpose()?;
-    let geoip_database = spec
+    }
+
+    pub fn compile_full(self) -> Result<CompiledConfig, Error> {
+        self.compile_with_optional_rules(None)
+    }
+
+    pub fn compile_with_rules_candidate(self, rules_yaml: &str) -> Result<CompiledConfig, Error> {
+        self.compile_with_optional_rules(Some(rules_yaml))
+    }
+
+    pub fn compile_settings(self) -> Result<CompiledConfig, Error> {
+        let sources = RulesSources {
+            rules_file: self.spec.rules_file.clone(),
+            overrides_file: self.spec.overrides_file.clone(),
+            ..RulesSources::default()
+        };
+        compile(self.spec, sources).map_err(Error::ConfigInvalid)
+    }
+
+    fn compile_with_optional_rules(self, candidate: Option<&str>) -> Result<CompiledConfig, Error> {
+        let rules_file = self.spec.rules_file.clone();
+        let overrides_file = self.spec.overrides_file.clone();
+        let rules = match candidate {
+            Some(text) => yaml::from_str(text)?,
+            None => load_rules_spec(&rules_file)?,
+        };
+        let overrides = load_rules_spec(&overrides_file)?;
+        let sources = RulesSources {
+            overrides,
+            rules,
+            rules_file,
+            overrides_file,
+        };
+        compile(self.spec, sources).map_err(Error::ConfigInvalid)
+    }
+}
+
+/// Resolve every non-empty relative path in `spec` against `base` (the main
+/// configuration file's parent directory). Empty paths are left untouched so
+/// schema validation emits the exact field-specific error.
+fn resolve_all_paths(base: &Path, spec: &mut ConfigSpec) {
+    let resolve_non_empty = |path: &mut PathBuf| {
+        if !path.as_os_str().is_empty() {
+            *path = resolve_path(base, path);
+        }
+    };
+    if let Some(rules) = spec.rules_file.as_mut() {
+        resolve_non_empty(rules);
+    }
+    if let Some(overrides) = spec.overrides_file.as_mut() {
+        resolve_non_empty(overrides);
+    }
+    if let Some(database) = spec.geoip.database.as_mut() {
+        resolve_non_empty(database);
+    }
+    if let Some(tls) = spec.tls.as_mut() {
+        if let Some(cert) = tls.cert_file.as_mut() {
+            resolve_non_empty(cert);
+        }
+        if let Some(key) = tls.key_file.as_mut() {
+            resolve_non_empty(key);
+        }
+        if let Some(acme) = tls.acme.as_mut()
+            && let Some(cache_dir) = acme.cache_dir.as_mut()
+        {
+            resolve_non_empty(cache_dir);
+        }
+    }
+    resolve_non_empty(&mut spec.console.storage_dir);
+    if let Some(token) = spec.console.auth.token_file.as_mut() {
+        resolve_non_empty(token);
+    }
+    if let Some(tls) = spec.console.tls.as_mut() {
+        resolve_non_empty(&mut tls.cert_file);
+        if let Some(key) = tls.key_file.as_mut() {
+            resolve_non_empty(key);
+        }
+    }
+    if let Some(database) = spec.console.ip_info.asn_database.as_mut() {
+        resolve_non_empty(database);
+    }
+}
+
+fn validate_non_empty_paths(spec: &ConfigSpec, issues: &mut Vec<String>) {
+    if spec
+        .rules_file
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        issues.push("rules_file must not be empty".to_owned());
+    }
+    if spec
+        .overrides_file
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        issues.push("overrides_file must not be empty".to_owned());
+    }
+    if spec
         .geoip
         .database
-        .as_deref()
-        .map(|database| absolute_path(&resolve_path(base, database)))
-        .transpose()?;
-
-    let console_storage = absolute_path(&spec.console.storage_dir)?;
-    let auth_token_file = if spec.console.auth.enabled {
-        let token = spec
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        issues.push("geoip.database must not be empty".to_owned());
+    }
+    if let Some(tls) = &spec.tls {
+        let acme_enabled = tls.acme.as_ref().is_some_and(|acme| acme.enabled);
+        if !acme_enabled {
+            if tls
+                .cert_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                issues.push("tls.cert_file must not be empty".to_owned());
+            }
+            if tls
+                .key_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                issues.push("tls.key_file must not be empty".to_owned());
+            }
+        } else if tls
+            .acme
+            .as_ref()
+            .and_then(|acme| acme.cache_dir.as_ref())
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            issues.push("tls.acme.cache_dir must not be empty".to_owned());
+        }
+    }
+    if spec.console.storage_dir.as_os_str().is_empty() {
+        issues.push("console.storage_dir must not be empty".to_owned());
+    }
+    if spec.console.auth.enabled
+        && spec
             .console
             .auth
             .token_file
-            .clone()
-            .unwrap_or_else(|| spec.console.storage_dir.join("console-token"));
-        Some(absolute_path(&token)?)
-    } else {
-        None
-    };
-    let console_tls = spec
-        .console
-        .tls
-        .as_ref()
-        .map(|tls| {
-            Ok::<_, Error>(TlsPaths {
-                cert_file: Some(absolute_path(&tls.cert_file)?),
-                key_file: tls.key_file.as_deref().map(absolute_path).transpose()?,
-            })
-        })
-        .transpose()?;
-    let console_asn = spec
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        issues.push("console.auth.token_file must not be empty".to_owned());
+    }
+    if let Some(tls) = &spec.console.tls {
+        if tls.cert_file.as_os_str().is_empty() {
+            issues.push("console.tls.cert_file must not be empty".to_owned());
+        }
+        if tls
+            .key_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            issues.push("console.tls.key_file must not be empty".to_owned());
+        }
+    }
+    if spec
         .console
         .ip_info
         .asn_database
-        .as_deref()
-        .map(|database| absolute_path(&resolve_path(base, database)))
-        .transpose()?;
-
-    Ok(ConfigPaths {
-        config_file,
-        rules_file,
-        overrides_file,
-        rules_update_enabled,
-        tls,
-        acme,
-        geoip_database,
-        console: ConsolePaths {
-            enabled: spec.console.enabled,
-            storage_dir: console_storage,
-            auth_token_file,
-            tls: console_tls,
-            asn_database: console_asn,
-        },
-        sandbox: spec.sandbox,
-    })
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        issues.push("console.ip_info.asn_database must not be empty".to_owned());
+    }
 }
 
-fn absolute_path(path: &Path) -> Result<PathBuf, Error> {
-    let absolute = std::path::absolute(path).map_err(Error::Io)?;
-    Ok(std::fs::canonicalize(&absolute).unwrap_or(absolute))
+fn validate_sandbox(spec: &SandboxSpec, issues: &mut Vec<String>) {
+    if spec.mode == SandboxMode::Off && spec.network == SandboxNetworkMode::Require {
+        issues.push(
+            "sandbox.network: `require` cannot be combined with sandbox.mode: `off`".to_owned(),
+        );
+    }
+}
+
+fn acme_cert_shared_with_console(console: &ConsoleSpec, acme: &Acme) -> bool {
+    if !console.enabled || console.listen.ip().is_loopback() {
+        return false;
+    }
+    let expected = acme.cache_dir.join("certs").join("cert.pem");
+    console
+        .tls
+        .as_ref()
+        .is_some_and(|tls| tls.cert_file == expected)
+}
+
+/// Extract `(port, needs_dns)` from an HTTP/HTTPS URL or host:port authority.
+pub(crate) fn url_port_and_dns(raw: &str, default_port: u16) -> Option<(u16, bool)> {
+    let uri = Uri::from_str(raw).ok()?;
+    let host = uri.host()?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let needs_dns = bare.parse::<IpAddr>().is_err();
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => 443,
+        Some(s) if s.eq_ignore_ascii_case("http") => 80,
+        _ => default_port,
+    });
+    Some((port, needs_dns))
 }
 
 fn read_spec(path: &Path) -> Result<ConfigSpec, Error> {
@@ -3357,6 +3713,7 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
 
     validate_limits(&spec.limits, &mut issues);
     validate_timeouts(&spec.timeouts, &mut issues);
+    validate_sandbox(&spec.sandbox, &mut issues);
     let protection = compile_protection(&spec.protection, spec.mode, &mut issues);
     validate_admin(&spec.admin, &mut issues);
     let console = compile_console(&spec.console, &spec.admin, &mut issues);
@@ -3439,7 +3796,13 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         admin: Admin::from(&spec.admin),
         console,
         admin_access,
-        tls: spec.tls.as_ref().map(Tls::from),
+        tls: spec.tls.as_ref().map(|tls_spec| {
+            let mut tls = Tls::from(tls_spec);
+            if let Some(acme) = tls.acme.as_mut() {
+                acme.cert_share_mode = acme_cert_shared_with_console(&spec.console, acme);
+            }
+            tls
+        }),
         http3: Http3::from_spec(&spec.http3, &spec.tls),
         response_headers,
         php,
@@ -6061,7 +6424,7 @@ console: { listen: 0.0.0.0:9091, allowed_clients: [127.0.0.1/32] }
                 .tls
                 .as_ref()
                 .map(|tls| tls.cert_file.as_path()),
-            Some(Path::new("/var/lib/kunato/acme/cert.pem"))
+            Some(Path::new("/var/lib/kunato/acme/certs/cert.pem"))
         );
         assert!(
             config
@@ -8700,21 +9063,38 @@ categories:
     fn sandbox_defaults_to_auto_when_omitted() {
         let config = parse_with(BASE, "categories: []\n").expect("valid config");
         assert_eq!(config.sandbox.mode, SandboxMode::Auto);
+        assert_eq!(config.sandbox.network, SandboxNetworkMode::Auto);
+        assert_eq!(config.sandbox.seccomp, SandboxSeccompMode::Auto);
     }
 
     #[test]
-    fn sandbox_mode_parses_and_rejects_unknown_values() {
-        let config = parse_with(BASE, "sandbox: { mode: require }\ncategories: []\n")
-            .expect("valid sandbox");
+    fn sandbox_mode_parses_and_rejects_unknown_or_contradictory_values() {
+        let config = parse_with(
+            BASE,
+            "sandbox: { mode: require, network: require, seccomp: allowlist }\ncategories: []\n",
+        )
+        .expect("valid sandbox");
         assert_eq!(config.sandbox.mode, SandboxMode::Require);
+        assert_eq!(config.sandbox.network, SandboxNetworkMode::Require);
+        assert_eq!(config.sandbox.seccomp, SandboxSeccompMode::Allowlist);
 
         let error = parse_with(BASE, "sandbox: { mode: strict }\ncategories: []\n")
             .expect_err("unknown mode");
         assert!(error.to_string().contains("unknown variant"), "{error}");
+
+        let conflict = parse_with(
+            BASE,
+            "sandbox: { mode: off, network: require }\ncategories: []\n",
+        )
+        .expect_err("off + network require must fail");
+        assert!(
+            conflict.to_string().contains("sandbox.network"),
+            "{conflict}"
+        );
     }
 
     #[test]
-    fn load_paths_does_not_read_external_sources() {
+    fn prepared_spec_resolves_all_relative_paths_without_reading_external_sources() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("kunato.yaml");
         std::fs::write(
@@ -8722,20 +9102,31 @@ categories:
             format!(
                 "{BASE}rules_file: missing-rules.yaml\n\
                  geoip: {{ database: missing.mmdb }}\n\
+                 tls: {{ cert_file: tls/cert.pem, key_file: tls/key.pem }}\n\
+                 console: {{ enabled: true, storage_dir: state/console }}\n\
                  categories: []\n"
             ),
         )
         .expect("write config");
 
-        let paths = load_paths(&path).expect("path discovery must not open external files");
-        assert_eq!(paths.sandbox.mode, SandboxMode::Auto);
-        let missing_rules = dir.path().join("missing-rules.yaml");
-        assert_eq!(paths.rules_file.as_deref(), Some(missing_rules.as_path()));
-        let missing_geoip = dir.path().join("missing.mmdb");
+        let prepared = PreparedSpec::read(&path).expect("read spec");
+        let inputs = prepared
+            .sandbox_inputs()
+            .expect("path discovery must not open external files");
+        assert_eq!(inputs.sandbox.mode, SandboxMode::Auto);
         assert_eq!(
-            paths.geoip_database.as_deref(),
-            Some(missing_geoip.as_path())
+            inputs.rules_file.as_deref(),
+            Some(dir.path().join("missing-rules.yaml").as_path())
         );
+        assert_eq!(
+            inputs.geoip_database.as_deref(),
+            Some(dir.path().join("missing.mmdb").as_path())
+        );
+        assert_eq!(
+            inputs.tls.as_ref().and_then(|t| t.cert_file.as_deref()),
+            Some(dir.path().join("tls/cert.pem").as_path())
+        );
+        assert_eq!(inputs.console.storage_dir, dir.path().join("state/console"));
     }
 
     #[test]
@@ -8750,7 +9141,7 @@ categories:
 
     fn update_block(url: &str, checksum_url: &str) -> String {
         format!(
-            "rules_file: /var/lib/kunato/rules.yaml
+            "rules_file: /var/lib/kunato/rules/rules.yaml
 rules_update:
   enabled: true
   url: {url}

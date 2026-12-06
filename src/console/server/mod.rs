@@ -98,7 +98,78 @@ struct SessionGuard {
     expiry: Option<Instant>,
 }
 
+/// Pre-bound listener and one-shot startup material loaded synchronously in
+/// Stage 1 before Stage 2 removes the configuration file, `console-token`
+/// parent, GeoIP/ASN databases, and CA directories from the Landlock domain.
+pub struct PreparedConsoleServer {
+    listener: std::net::TcpListener,
+    auth: Option<Arc<Auth>>,
+    tls: Option<TlsState>,
+    asn: Arc<AsnDb>,
+    rdap_roots: Option<Arc<rustls::RootCertStore>>,
+}
+
 impl ConsoleServer {
+    pub fn prepare_sync(console: &Console) -> Result<PreparedConsoleServer, Error> {
+        let listener = crate::proxy::server::bind_tcp_std(console.listen, false)?;
+        let auth = match &console.auth {
+            Some(auth) => Some(Arc::new(Auth::load(&auth.token_file)?)),
+            None => None,
+        };
+        let tls = match &console.tls {
+            Some(tls) => Some(TlsState::load_sync(tls)?),
+            None => None,
+        };
+        let asn = Arc::new(AsnDb::load(console.ip_info.asn_database.as_deref()));
+        let rdap_roots = console
+            .ip_info
+            .rdap
+            .enabled
+            .then(|| crate::tls_roots::load_native_roots("rdap"));
+        Ok(PreparedConsoleServer {
+            listener,
+            auth,
+            tls,
+            asn,
+            rdap_roots,
+        })
+    }
+
+    pub fn from_prepared(
+        console: &Console,
+        prepared: PreparedConsoleServer,
+        live: watch::Receiver<Option<Arc<LiveState>>>,
+        edr: watch::Receiver<Option<Arc<EdrView>>>,
+        reader: HistoryReader,
+        geoip: Arc<GeoIp>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self, Error> {
+        let listener = TcpListener::from_std(prepared.listener).map_err(|source| Error::Bind {
+            addr: console.listen.to_string(),
+            source,
+        })?;
+        let rdap = match prepared.rdap_roots {
+            Some(roots) => Arc::new(RdapService::with_roots(console.ip_info.rdap, roots)),
+            None => Arc::new(RdapService::new(console.ip_info.rdap)),
+        };
+        Ok(Self {
+            listener,
+            context: Arc::new(Context {
+                console: console.clone(),
+                live,
+                edr,
+                reader,
+                geoip,
+                asn: prepared.asn,
+                rdap,
+                auth: prepared.auth,
+                tls: prepared.tls,
+                live_slots: Arc::new(Semaphore::new(MAX_LIVE_STREAMS)),
+                shutdown,
+            }),
+        })
+    }
+
     pub async fn bind(
         console: &Console,
         live: watch::Receiver<Option<Arc<LiveState>>>,
@@ -1370,6 +1441,24 @@ struct FileStamp {
 }
 
 impl TlsState {
+    fn load_sync(tls: &ConsoleTls) -> Result<Self, Error> {
+        let config =
+            crate::proxy::tls::load_console_server_config(&tls.cert_file, tls.key_file.as_deref())?;
+        let stamp = Stamp {
+            cert: file_stamp_sync(&tls.cert_file),
+            key: tls.key_file.as_deref().map(file_stamp_sync),
+        };
+        Ok(Self {
+            cert_file: tls.cert_file.clone(),
+            key_file: tls.key_file.clone(),
+            inner: tokio::sync::Mutex::new(TlsInner {
+                config,
+                stamp,
+                attempted: Instant::now(),
+            }),
+        })
+    }
+
     async fn load(tls: &ConsoleTls) -> Result<Self, Error> {
         let config =
             crate::proxy::tls::load_console_server_config(&tls.cert_file, tls.key_file.as_deref())?;
@@ -1414,6 +1503,19 @@ async fn stamp(cert_file: &Path, key_file: Option<&Path>) -> Stamp {
         key: match key_file {
             Some(key_file) => Some(file_stamp(key_file).await),
             None => None,
+        },
+    }
+}
+
+fn file_stamp_sync(path: &Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(metadata) => FileStamp {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+        Err(_) => FileStamp {
+            len: 0,
+            modified: None,
         },
     }
 }

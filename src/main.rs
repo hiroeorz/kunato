@@ -7,17 +7,18 @@ use tracing::{error, info, warn};
 
 use kunato::acme::AcmeService;
 use kunato::admin::AdminServer;
-use kunato::cli::{Cli, Command, InitArgs};
-use kunato::config;
-use kunato::config::CompiledConfig;
+use kunato::cli::{Cli, Command, EdrArgs, InitArgs, UpdateRulesArgs};
 use kunato::config::watcher;
+use kunato::config::{self, CompiledConfig, PreparedSpec, SandboxSpec};
+use kunato::console::server::ConsoleServer;
 use kunato::error::Error;
 use kunato::metrics::Metrics;
-use kunato::proxy::server::Server;
+use kunato::proxy::server::{PreparedProxySockets, Server};
 use kunato::rules_update::{self, UpdateOutcome};
-use kunato::sandbox::SandboxPolicy;
+use kunato::sandbox::{ActiveSandbox, SandboxPlan, SandboxProbe, SandboxReport};
 use kunato::snapshot::Snapshot;
 use kunato::telemetry;
+use kunato::tls_roots;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -51,32 +52,103 @@ fn run_command(cli: Cli, command: Command) -> Result<(), Error> {
     match command {
         Command::Init(args) => run_init(&args),
         Command::Validate => validate_configuration(&cli.config),
-        Command::UpdateRules => block_on(run_update_rules(&cli.config)),
+        Command::UpdateRules(args) => run_update_rules(&cli.config, args),
         Command::Upgrade(args) => block_on(kunato::upgrade::run(args)),
         Command::Log(args) => block_on(kunato::logs::run(*args)),
         Command::Metrics(args) => block_on(kunato::admin_client::run(args)),
         Command::Maintenance(args) => block_on(kunato::admin_client::run_maintenance(args)),
         Command::AdminAccess(args) => block_on(kunato::admin_client::run_admin_access(args)),
         Command::Console => run_console(&cli.config),
-        Command::Edr(args) => kunato::edr::run(*args),
+        Command::Edr(args) => run_edr(&cli.config, *args),
         Command::Banner(args) => kunato::banner::run(args),
     }
 }
 
 fn validate_configuration(path: &std::path::Path) -> Result<(), Error> {
-    let config = config::load(path)?;
+    let prepared = PreparedSpec::read(path)?;
+    let inputs = prepared.sandbox_inputs()?;
+    let config = prepared.compile_full()?;
     warn_configuration(&config);
+
+    let probe = SandboxProbe::detect();
+    let proxy_plan = SandboxPlan::for_proxy(&inputs).map_err(sandbox_error)?;
+    let console_plan = if inputs.console.enabled {
+        let rdap_ports = if inputs.console.rdap_enabled {
+            kunato::console::rdap::bootstrap_ports()
+        } else {
+            Vec::new()
+        };
+        Some(SandboxPlan::for_console(&inputs, &rdap_ports).map_err(sandbox_error)?)
+    } else {
+        None
+    };
+    let updater_plan = if inputs.rules_update.enabled {
+        Some(SandboxPlan::for_rules_updater(&inputs, false).map_err(sandbox_error)?)
+    } else {
+        None
+    };
+
     println!("configuration OK: {}", path.display());
+    let abi_label = probe
+        .landlock_abi
+        .map_or_else(|| "none".to_owned(), |abi| format!("abi{abi}"));
+    let seccomp_label = if probe.seccomp_available {
+        "available"
+    } else {
+        "unavailable"
+    };
+    println!(
+        "sandbox: mode={} network={} landlock={abi_label} (fs={}, net={}, scope={}) seccomp={} ({seccomp_label})",
+        inputs.sandbox.mode.as_str(),
+        inputs.sandbox.network.as_str(),
+        yes_no(probe.landlock_abi.is_some()),
+        yes_no(probe.supports_net()),
+        yes_no(probe.supports_scope()),
+        inputs.sandbox.seccomp.resolve().as_str(),
+    );
+    if let Some(error) = &probe.landlock_error {
+        println!("sandbox note: {error}");
+    }
+    print_plan_summary("proxy", &proxy_plan);
+    if let Some(plan) = &console_plan {
+        print_plan_summary("console", plan);
+    }
+    if let Some(plan) = &updater_plan {
+        print_plan_summary("rules-updater", plan);
+    }
+
+    probe
+        .check_requirements(inputs.sandbox)
+        .map_err(sandbox_error)?;
     Ok(())
 }
 
-fn run_server(cli: Cli) -> Result<(), Error> {
-    let paths = config::load_paths(&cli.config)?;
-    let policy = Arc::new(SandboxPolicy::for_proxy(&paths).map_err(sandbox_error)?);
-    let report = policy.apply().map_err(sandbox_error)?;
-    log_sandbox("proxy", &report);
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
 
-    let mut initial = config::load(&cli.config)?;
+fn print_plan_summary(label: &str, plan: &SandboxPlan) {
+    let summary = plan.stage2_summary();
+    println!(
+        "sandbox[{label}]: stage2 read_dirs={} read_files={} write_dirs={} bind_ports={:?} connect_ports={:?} dns={}",
+        summary.read_dirs,
+        summary.read_files,
+        summary.write_dirs,
+        summary.bind_tcp_ports,
+        summary.connect_tcp_ports,
+        yes_no(summary.needs_dns),
+    );
+}
+
+fn run_server(cli: Cli) -> Result<(), Error> {
+    let prepared = PreparedSpec::read(&cli.config)?;
+    let inputs = prepared.sandbox_inputs()?;
+    let plan = SandboxPlan::for_proxy(&inputs).map_err(sandbox_error)?;
+    let stage1 = plan.enter_stage1().map_err(sandbox_error)?;
+
+    // Stage 1: single-threaded synchronous compilation, one-shot TLS/CA load,
+    // and socket binding before dropping capabilities and locking Stage 2.
+    let mut initial = prepared.compile_full()?;
     warn_configuration(&initial);
 
     #[cfg(unix)]
@@ -98,20 +170,63 @@ fn run_server(cli: Cli) -> Result<(), Error> {
         }
     }
 
+    let prepared_proxy = Server::prepare_sync(&initial)?;
+    let admin_listener = if initial.admin.enabled {
+        match AdminServer::bind_std(&initial.admin) {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to start admin listener; metrics, maintenance, and administrative \
+                     access controls unavailable, and administrative functions stay closed"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let acme_roots = initial
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.acme.as_ref())
+        .map(|_| tls_roots::load_native_roots("acme"));
+    let initial_rules_last_success = initial
+        .rules_file
+        .as_deref()
+        .and_then(rules_update::read_last_success);
+
+    let (report, active) = stage1.lock_stage2().map_err(sandbox_error)?;
+    log_sandbox(&report);
+
     let runtime = build_runtime()?;
-    runtime.block_on(run_server_async(cli, initial, policy))
+    runtime.block_on(run_server_async(
+        cli,
+        initial,
+        prepared_proxy,
+        admin_listener,
+        acme_roots,
+        initial_rules_last_success,
+        Arc::new(active),
+    ))
 }
 
 async fn run_server_async(
     cli: Cli,
     initial: CompiledConfig,
-    policy: Arc<SandboxPolicy>,
+    prepared_proxy: PreparedProxySockets,
+    admin_listener: Option<std::net::TcpListener>,
+    acme_roots: Option<Arc<rustls::RootCertStore>>,
+    initial_rules_last_success: Option<u64>,
+    sandbox: Arc<ActiveSandbox>,
 ) -> Result<(), Error> {
-    let listen = initial.listen;
     let admin_config = initial.admin.clone();
     let acme_spec = initial.tls.as_ref().and_then(|tls| tls.acme.clone());
     let config = Arc::new(Snapshot::new(initial));
     let metrics = Arc::new(Metrics::new());
+    if let Some(ts) = initial_rules_last_success {
+        metrics.record_rules_last_success(ts);
+    }
 
     if admin_config.enabled {
         let compiled = config.load();
@@ -127,12 +242,26 @@ async fn run_server_async(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let acme = match &acme_spec {
         Some(settings) => {
-            Some(AcmeService::start(settings, metrics.clone(), shutdown_rx.clone()).await?)
+            let roots = acme_roots.unwrap_or_else(|| Arc::new(rustls::RootCertStore::empty()));
+            Some(
+                AcmeService::start_with_roots(
+                    settings,
+                    roots,
+                    metrics.clone(),
+                    shutdown_rx.clone(),
+                )
+                .await?,
+            )
         }
         None => None,
     };
 
-    let server = Server::bind(listen, config.clone(), metrics.clone(), acme.as_ref()).await?;
+    let server = Server::from_prepared(
+        prepared_proxy,
+        config.clone(),
+        metrics.clone(),
+        acme.as_ref(),
+    )?;
     let protection = server.protection();
     let maintenance = server.maintenance();
     let admin_access = server.admin_access();
@@ -149,28 +278,19 @@ async fn run_server_async(
         config.clone(),
         metrics.clone(),
         cli.disable_protection,
-        Some(Arc::clone(&policy)),
-        shutdown_rx.clone(),
-    ));
-    let rules_update_task = tokio::spawn(rules_update::run(
-        config.clone(),
-        cli.config.clone(),
-        metrics.clone(),
-        cli.disable_protection,
+        Some(Arc::clone(&sandbox)),
         shutdown_rx.clone(),
     ));
 
-    let admin_task = if admin_config.enabled {
-        match AdminServer::bind(
-            &admin_config,
+    let admin_task = match admin_listener {
+        Some(listener) => match AdminServer::from_listener(
+            listener,
             config.clone(),
             metrics.clone(),
             protection,
             maintenance,
             admin_access,
-        )
-        .await
-        {
+        ) {
             Ok(admin) => {
                 info!(addr = %admin.local_addr()?, "admin listening");
                 Some(tokio::spawn(admin.run(shutdown_rx.clone())))
@@ -183,9 +303,8 @@ async fn run_server_async(
                 );
                 None
             }
-        }
-    } else {
-        None
+        },
+        None => None,
     };
 
     #[cfg(unix)]
@@ -194,7 +313,7 @@ async fn run_server_async(
         config.clone(),
         metrics.clone(),
         cli.disable_protection,
-        policy,
+        sandbox,
     );
 
     wait_for_shutdown_signal().await?;
@@ -207,7 +326,6 @@ async fn run_server_async(
         Err(err) => error!(error = %err, "server task failed"),
     }
     let _ = watcher_task.await;
-    let _ = rules_update_task.await;
     if let Some(admin_task) = admin_task {
         let _ = admin_task.await;
     }
@@ -219,13 +337,60 @@ async fn run_server_async(
 }
 
 fn run_console(config_path: &std::path::Path) -> Result<(), Error> {
-    let paths = config::load_paths(config_path)?;
-    let policy = SandboxPolicy::for_console(&paths).map_err(sandbox_error)?;
-    let report = policy.apply().map_err(sandbox_error)?;
-    log_sandbox("console", &report);
+    let prepared = PreparedSpec::read(config_path)?;
+    if !prepared.console_enabled() {
+        info!(
+            config = %config_path.display(),
+            "console is disabled by configuration; nothing to do"
+        );
+        return Ok(());
+    }
+    if !prepared.admin_enabled() {
+        warn!(
+            config = %config_path.display(),
+            "console needs the loopback admin listener but admin.enabled is false; nothing to do"
+        );
+        return Ok(());
+    }
+
+    let inputs = prepared.sandbox_inputs()?;
+    let rdap_ports = if inputs.console.rdap_enabled {
+        kunato::console::rdap::bootstrap_ports()
+    } else {
+        Vec::new()
+    };
+    let plan = SandboxPlan::for_console(&inputs, &rdap_ports).map_err(sandbox_error)?;
+    let stage1 = plan.enter_stage1().map_err(sandbox_error)?;
+
+    // Stage 1: load settings, GeoIP, ASN DB, console auth token, initial TLS,
+    // native CA roots (for RDAP), and bind the listening socket synchronously.
+    let loaded = prepared.compile_settings()?;
+    let prepared_server = ConsoleServer::prepare_sync(&loaded.console)?;
+
+    let (report, _active) = stage1.lock_stage2().map_err(sandbox_error)?;
+    log_sandbox(&report);
 
     let runtime = build_runtime()?;
-    runtime.block_on(kunato::console::runtime::run(config_path))
+    runtime.block_on(kunato::console::runtime::run_prepared(
+        config_path,
+        loaded.console,
+        loaded.geoip,
+        prepared_server,
+    ))
+}
+
+fn run_edr(config_path: &std::path::Path, args: EdrArgs) -> Result<(), Error> {
+    if !args.database.exists() {
+        return kunato::edr::run(args);
+    }
+    let spec = PreparedSpec::read(config_path)
+        .map(|prepared| prepared.sandbox())
+        .unwrap_or_else(|_| SandboxSpec::default());
+    let plan = SandboxPlan::for_edr(&args.database, spec).map_err(sandbox_error)?;
+    let stage1 = plan.enter_stage1().map_err(sandbox_error)?;
+    let (report, _active) = stage1.lock_stage2().map_err(sandbox_error)?;
+    log_sandbox(&report);
+    kunato::edr::run(args)
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, Error> {
@@ -246,16 +411,36 @@ fn sandbox_error(error: kunato::sandbox::SandboxError) -> Error {
     Error::Sandbox(error.to_string())
 }
 
-fn log_sandbox(profile: &str, report: &kunato::sandbox::SandboxReport) {
+fn log_sandbox(report: &SandboxReport) {
+    let profile = report.profile.as_str();
+    let landlock_abi = report
+        .landlock_abi
+        .map_or_else(|| "none".to_owned(), |abi| abi.to_string());
+    let seccomp = report.seccomp_mode.map_or("none", |mode| mode.as_str());
+    let bind_ports = format!("{:?}", report.summary.bind_tcp_ports);
+    let connect_ports = format!("{:?}", report.summary.connect_tcp_ports);
     if report.active_mechanisms() > 0 {
         info!(
             profile,
-            landlock_abi = report.landlock_abi.unwrap_or(0),
-            seccomp = report.seccomp_active,
+            mode = report.mode.as_str(),
+            landlock_abi = %landlock_abi,
+            landlock_net = report.landlock_net,
+            landlock_scope = report.landlock_scope,
+            seccomp,
+            caps_dropped = report.caps_dropped,
+            read_dirs = report.summary.read_dirs,
+            read_files = report.summary.read_files,
+            write_dirs = report.summary.write_dirs,
+            bind_ports = %bind_ports,
+            connect_ports = %connect_ports,
             "sandbox active"
         );
     } else {
-        warn!(profile, "in-process sandbox inactive");
+        warn!(
+            profile,
+            mode = report.mode.as_str(),
+            "in-process sandbox inactive"
+        );
     }
     for warning in &report.warnings {
         warn!(profile, "{warning}");
@@ -446,9 +631,26 @@ fn write_starter_rules(path: &std::path::Path, header: &str) -> Result<(), Error
     Ok(())
 }
 
-async fn run_update_rules(config_path: &std::path::Path) -> Result<(), Error> {
-    let loaded = config::load_settings(config_path)?;
-    let Some(rules_file) = &loaded.rules_file else {
+fn run_update_rules(config_path: &std::path::Path, args: UpdateRulesArgs) -> Result<(), Error> {
+    let prepared = PreparedSpec::read(config_path)?;
+    let inputs = prepared.sandbox_inputs()?;
+    if args.due && !inputs.rules_update.enabled {
+        info!(
+            config = %config_path.display(),
+            "rules_update is disabled by configuration; nothing to do"
+        );
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let is_root = false;
+
+    let plan = SandboxPlan::for_rules_updater(&inputs, is_root).map_err(sandbox_error)?;
+    let stage1 = plan.enter_stage1().map_err(sandbox_error)?;
+
+    let loaded = prepared.compile_settings()?;
+    let Some(rules_file) = loaded.rules_file.clone() else {
         return Err(Error::Message(format!(
             "`{}` does not configure `rules_file`",
             config_path.display()
@@ -460,12 +662,42 @@ async fn run_update_rules(config_path: &std::path::Path) -> Result<(), Error> {
             config_path.display()
         )));
     }
-    let state_file = rules_update::state_path(rules_file);
-    match rules_update::update_once(config_path, &loaded.rules_update, rules_file, &state_file)
-        .await?
-    {
+    let roots = if inputs.rules_update.needs_tls_roots {
+        tls_roots::load_native_roots("rules_update")
+    } else {
+        Arc::new(rustls::RootCertStore::empty())
+    };
+
+    let (report, _active) = stage1.lock_stage2().map_err(sandbox_error)?;
+    log_sandbox(&report);
+
+    let state_file = rules_update::state_path(&rules_file);
+    let runtime = build_runtime()?;
+    let outcome = runtime.block_on(async {
+        if args.due {
+            rules_update::update_due_with_roots(
+                config_path,
+                &loaded.rules_update,
+                &rules_file,
+                &state_file,
+                roots,
+            )
+            .await
+        } else {
+            rules_update::update_once_with_roots(
+                config_path,
+                &loaded.rules_update,
+                &rules_file,
+                &state_file,
+                roots,
+            )
+            .await
+        }
+    })?;
+    match outcome {
         UpdateOutcome::Updated => println!("rules updated: {}", rules_file.display()),
         UpdateOutcome::NotModified => println!("rules are up to date: {}", rules_file.display()),
+        UpdateOutcome::NotDue => info!(path = %rules_file.display(), "rules update not due yet"),
     }
     Ok(())
 }
@@ -476,7 +708,7 @@ fn spawn_sighup_reload(
     config: Arc<Snapshot<CompiledConfig>>,
     metrics: Arc<Metrics>,
     disable_protection: bool,
-    policy: Arc<SandboxPolicy>,
+    sandbox: Arc<ActiveSandbox>,
 ) {
     tokio::spawn(async move {
         let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -488,14 +720,15 @@ fn spawn_sighup_reload(
             let reload_path = path.clone();
             let reload_config = Arc::clone(&config);
             let reload_metrics = Arc::clone(&metrics);
-            let reload_policy = Arc::clone(&policy);
+            let reload_sandbox = Arc::clone(&sandbox);
             if let Err(err) = tokio::task::spawn_blocking(move || {
-                watcher::reload_with_policy(
+                watcher::reload_with_sandbox(
                     &reload_path,
                     &reload_config,
                     &reload_metrics,
                     disable_protection,
-                    Some(reload_policy.as_ref()),
+                    Some(reload_sandbox.as_ref()),
+                    true,
                 );
             })
             .await

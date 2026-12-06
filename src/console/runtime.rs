@@ -15,7 +15,7 @@ use crate::console::collector::{Collector, CollectorConfig, CollectorHealth, Htt
 use crate::console::edr::{self, EdrView, TaskState};
 use crate::console::history::HOUR_MS;
 use crate::console::model::MINUTE_MS;
-use crate::console::server::ConsoleServer;
+use crate::console::server::{ConsoleServer, PreparedConsoleServer};
 use crate::console::{StorageConfig, WriterConfig};
 use crate::edr::live::{LiveConfig, LiveEdr};
 use crate::edr::{Evidence, Report, Thresholds};
@@ -41,6 +41,22 @@ pub struct ConsoleRuntime {
 
 impl ConsoleRuntime {
     pub async fn start(console: Console, geoip: Arc<GeoIp>) -> Result<Self, Error> {
+        Self::start_inner(console, geoip, None).await
+    }
+
+    pub async fn start_prepared(
+        console: Console,
+        geoip: Arc<GeoIp>,
+        prepared: PreparedConsoleServer,
+    ) -> Result<Self, Error> {
+        Self::start_inner(console, geoip, Some(prepared)).await
+    }
+
+    async fn start_inner(
+        console: Console,
+        geoip: Arc<GeoIp>,
+        prepared: Option<PreparedConsoleServer>,
+    ) -> Result<Self, Error> {
         if !console.enabled {
             return Err(Error::Message(
                 "console.enabled is false; nothing to start".to_owned(),
@@ -66,16 +82,29 @@ impl ConsoleRuntime {
         let (edr_tx, edr_rx) = watch::channel(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let server = match ConsoleServer::bind(
-            &console,
-            live_rx,
-            edr_rx,
-            reader,
-            Arc::clone(&geoip),
-            shutdown_rx.clone(),
-        )
-        .await
-        {
+        let bound = match prepared {
+            Some(prepared) => ConsoleServer::from_prepared(
+                &console,
+                prepared,
+                live_rx,
+                edr_rx,
+                reader,
+                Arc::clone(&geoip),
+                shutdown_rx.clone(),
+            ),
+            None => {
+                ConsoleServer::bind(
+                    &console,
+                    live_rx,
+                    edr_rx,
+                    reader,
+                    Arc::clone(&geoip),
+                    shutdown_rx.clone(),
+                )
+                .await
+            }
+        };
+        let server = match bound {
             Ok(server) => server,
             Err(error) => {
                 let _ = collector.shutdown(Duration::from_secs(2)).await;
@@ -506,6 +535,25 @@ fn publish(live: &watch::Sender<Option<Arc<LiveState>>>, collector: &Collector) 
         snapshot: collector.latest().map(|snapshot| (*snapshot).clone()),
         health: collector.health(),
     })));
+}
+
+/// Run the console using sockets and one-shot material already loaded during
+/// sandbox Stage 1.
+pub async fn run_prepared(
+    config_path: &Path,
+    console: Console,
+    geoip: Arc<GeoIp>,
+    prepared: PreparedConsoleServer,
+) -> Result<(), Error> {
+    let runtime = ConsoleRuntime::start_prepared(console, geoip, prepared).await?;
+    info!(
+        addr = %runtime.address,
+        config = %config_path.display(),
+        "console started"
+    );
+    wait_for_signal().await?;
+    info!("console shutdown signal received");
+    runtime.shutdown().await
 }
 
 /// Run the console until SIGINT or SIGTERM.

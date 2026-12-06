@@ -454,8 +454,9 @@ impl Observations {
     pub fn certificate(&self, expires: u64) {
         self.additional.certificate(self.now_ms(), expires);
     }
-    pub fn rules_success(&self) {
-        self.additional.rules_success(self.now_ms());
+    pub fn rules_success(&self, last_success_secs: u64) {
+        self.additional
+            .rules_success(self.now_ms(), last_success_secs);
     }
     pub fn credential_id(&self, at: Option<u64>, id: &str) {
         if self.enabled {

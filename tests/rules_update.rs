@@ -3,8 +3,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION};
@@ -18,7 +16,6 @@ use tokio::net::TcpListener;
 use kunato::config::{self, RulesUpdate};
 use kunato::proxy::Full;
 use kunato::rules_update::{self, UpdateOutcome};
-use kunato::snapshot::Snapshot;
 
 const RULES: &str = "categories:
   - name: auto
@@ -657,7 +654,7 @@ rules_update:
 }
 
 #[tokio::test]
-async fn run_counts_rule_sets_that_need_a_newer_build() {
+async fn update_due_rejects_rule_sets_that_need_a_newer_build_and_backs_off() {
     let dir = tempfile::tempdir().expect("tempdir");
     let rules_file = dir.path().join("rules.yaml");
     write_placeholder_rules(&rules_file);
@@ -679,7 +676,7 @@ rules_update:
   url: http://127.0.0.1:{port}/rules.yaml
   checksum_url: http://127.0.0.1:{port}/rules.yaml.sha256
   allow_unsigned: true
-  interval: 1s
+  interval: 24h
   jitter_percent: 0
 ",
         rules_file = rules_file.display(),
@@ -687,69 +684,45 @@ rules_update:
     );
     std::fs::write(&main, &text).expect("write config");
     let compiled = config::load(&main).expect("load config");
-    let config = Arc::new(Snapshot::new(compiled));
-    let metrics = Arc::new(kunato::metrics::Metrics::new());
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(rules_update::run(
-        config,
-        main,
-        metrics.clone(),
-        false,
-        shutdown_rx,
-    ));
+    let state_file = rules_update::state_path(&rules_file);
+    let roots = Arc::new(rustls::RootCertStore::empty());
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while metrics.rules_update_failure.load(Ordering::Relaxed) == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the updater never attempted a download"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    shutdown_tx.send(true).expect("send shutdown");
-    let result = tokio::time::timeout(Duration::from_secs(5), task).await;
-    assert!(result.is_ok(), "rules update task must stop on shutdown");
-
+    let err = rules_update::update_due_with_roots(
+        &main,
+        &compiled.rules_update,
+        &rules_file,
+        &state_file,
+        Arc::clone(&roots),
+    )
+    .await
+    .expect_err("incompatible rule set must fail");
     assert!(
-        metrics.rules_update_incompatible.load(Ordering::Relaxed) >= 1,
-        "the incompatible rule set must be counted separately"
+        matches!(err, kunato::error::Error::RulesNeedNewerBuild(_)),
+        "expected RulesNeedNewerBuild, got {err:?}"
     );
-    assert_eq!(
-        metrics.rules_update_incompatible.load(Ordering::Relaxed),
-        metrics.rules_update_failure.load(Ordering::Relaxed),
-        "every failure in this scenario is an incompatible rule set"
-    );
-    assert_eq!(metrics.rules_update_success.load(Ordering::Relaxed), 0);
     assert_eq!(
         std::fs::read_to_string(&rules_file).expect("rules intact"),
         PLACEHOLDER_RULES
     );
+    // Failure persisted a retry backoff `next_due`, so an immediate `--due` skips.
+    let second = rules_update::update_due_with_roots(
+        &main,
+        &compiled.rules_update,
+        &rules_file,
+        &state_file,
+        roots,
+    )
+    .await
+    .expect("backed off --due succeeds");
+    assert_eq!(second, UpdateOutcome::NotDue);
 }
 
 #[tokio::test]
-async fn run_stops_promptly_when_shutdown_interrupts_a_stalled_download() {
+async fn update_due_skips_when_fresh_and_exposes_last_success() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind stalled server");
-    let addr = listener.local_addr().expect("address");
-    let (headers_sent, headers_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
-        };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut request = [0u8; 1024];
-        let _ = stream.read(&mut request).await;
-        let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
-            .await;
-        let _ = headers_sent.send(());
-        tokio::time::sleep(Duration::from_secs(60)).await;
-    });
-
     let rules_file = dir.path().join("rules.yaml");
     write_placeholder_rules(&rules_file);
+    let addr = spawn_server(rules_routes(RULES.as_bytes())).await;
     let main = dir.path().join("kunato.yaml");
     let text = format!(
         "listen: 127.0.0.1:8080
@@ -760,6 +733,7 @@ rules_update:
   url: http://127.0.0.1:{port}/rules.yaml
   checksum_url: http://127.0.0.1:{port}/rules.yaml.sha256
   allow_unsigned: true
+  interval: 24h
   jitter_percent: 0
 ",
         rules_file = rules_file.display(),
@@ -767,19 +741,31 @@ rules_update:
     );
     std::fs::write(&main, &text).expect("write config");
     let compiled = config::load(&main).expect("load config");
-    let config = Arc::new(Snapshot::new(compiled));
-    let metrics = Arc::new(kunato::metrics::Metrics::new());
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(rules_update::run(config, main, metrics, false, shutdown_rx));
+    let state_file = rules_update::state_path(&rules_file);
+    let roots = Arc::new(rustls::RootCertStore::empty());
 
-    headers_rx.await.expect("stalled server contacted");
-    shutdown_tx.send(true).expect("send shutdown");
-    let result = tokio::time::timeout(Duration::from_secs(5), task).await;
-    assert!(result.is_ok(), "rules update task must stop on shutdown");
-    assert_eq!(
-        std::fs::read_to_string(&rules_file).expect("rules intact"),
-        PLACEHOLDER_RULES
-    );
+    let first = rules_update::update_due_with_roots(
+        &main,
+        &compiled.rules_update,
+        &rules_file,
+        &state_file,
+        Arc::clone(&roots),
+    )
+    .await
+    .expect("initial due update");
+    assert_eq!(first, UpdateOutcome::Updated);
+    assert!(rules_update::read_last_success(&rules_file).is_some());
+
+    let second = rules_update::update_due_with_roots(
+        &main,
+        &compiled.rules_update,
+        &rules_file,
+        &state_file,
+        roots,
+    )
+    .await
+    .expect("subsequent due update");
+    assert_eq!(second, UpdateOutcome::NotDue);
 }
 
 const PLACEHOLDER_RULES: &str = "categories: []\n";

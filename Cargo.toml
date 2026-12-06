@@ -53,3 +53,7 @@ tokio = { version = "1", features = ["test-util"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[[test]]
+name = "sandbox"
+harness = false

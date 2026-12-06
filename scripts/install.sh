@@ -14,10 +14,15 @@ CONFIG_PATH="/etc/kunato/kunato.yaml"
 CONFIG_DIR="/etc/kunato"
 TLS_DIR="/etc/kunato/tls"
 STATE_DIR="/var/lib/kunato"
-RULES_FILE="$STATE_DIR/rules.yaml"
+RULES_DIR="$STATE_DIR/rules"
+RULES_FILE="$RULES_DIR/rules.yaml"
+ACME_DIR="$STATE_DIR/acme"
+CONSOLE_DIR="$STATE_DIR/console"
 BIN_PATH="/usr/local/bin/kunato"
 UNIT_PATH="/etc/systemd/system/kunato.service"
 CONSOLE_UNIT_PATH="/etc/systemd/system/kunato-console.service"
+UPDATER_UNIT_PATH="/etc/systemd/system/kunato-rules-update.service"
+UPDATER_TIMER_PATH="/etc/systemd/system/kunato-rules-update.timer"
 
 VERSION="${KUNATO_VERSION:-}"
 UPSTREAM="${KUNATO_UPSTREAM:-}"
@@ -253,6 +258,8 @@ version_lt() {
 
 stop_service_if_present() {
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop kunato-rules-update.timer 2>/dev/null || true
+        systemctl stop kunato-rules-update.service 2>/dev/null || true
         systemctl stop kunato-console 2>/dev/null || true
         systemctl stop kunato 2>/dev/null || true
     fi
@@ -267,10 +274,42 @@ show_banner() {
     "$BIN_PATH" banner 2>/dev/null || true
 }
 
-ensure_user() {
+ensure_group() {
+    group=$1
+    if ! getent group "$group" >/dev/null 2>&1; then
+        log "creating the $group system group"
+        groupadd --system "$group"
+    fi
+}
+
+ensure_users() {
+    shell=$(nologin_shell)
+    for group in kunato-config kunato-rules kunato-certs; do
+        ensure_group "$group"
+    done
+
     if ! id -u kunato >/dev/null 2>&1; then
         log "creating the kunato system user"
-        useradd --system --no-create-home --shell "$(nologin_shell)" kunato
+        useradd --system --no-create-home --shell "$shell" \
+            --groups kunato-config,kunato-rules,kunato-certs kunato
+    else
+        usermod -a -G kunato-config,kunato-rules,kunato-certs kunato
+    fi
+
+    if ! id -u kunato-console >/dev/null 2>&1; then
+        log "creating the kunato-console system user"
+        useradd --system --no-create-home --shell "$shell" \
+            --groups kunato-config,kunato-certs kunato-console
+    else
+        usermod -a -G kunato-config,kunato-certs kunato-console
+    fi
+
+    if ! id -u kunato-updater >/dev/null 2>&1; then
+        log "creating the kunato-updater system user"
+        useradd --system --no-create-home --shell "$shell" \
+            --gid kunato-rules --groups kunato-config kunato-updater
+    else
+        usermod -g kunato-rules -a -G kunato-config kunato-updater
     fi
 }
 
@@ -363,13 +402,29 @@ install_release() {
     if [ -n "$console_unit" ]; then
         install -m 0644 "$console_unit" "$CONSOLE_UNIT_PATH"
     fi
+
+    updater_unit=$(find "$workdir" -maxdepth 3 -type f -name kunato-rules-update.service -print -quit)
+    if [ -n "$updater_unit" ]; then
+        install -m 0644 "$updater_unit" "$UPDATER_UNIT_PATH"
+    fi
+
+    updater_timer=$(find "$workdir" -maxdepth 3 -type f -name kunato-rules-update.timer -print -quit)
+    if [ -n "$updater_timer" ]; then
+        install -m 0644 "$updater_timer" "$UPDATER_TIMER_PATH"
+    fi
 }
 
 initialize_configuration() {
-    ensure_user
+    ensure_users
+    install -d -m 0750 -o root -g kunato-config "$CONFIG_DIR"
     copy_tls_material
     [ ! -L "$STATE_DIR" ] || die "$STATE_DIR must not be a symbolic link"
-    install -d -m 0750 -o kunato -g kunato "$STATE_DIR"
+    install -d -m 0755 -o root -g root "$STATE_DIR"
+    install -d -m 0750 -o kunato-updater -g kunato-rules "$RULES_DIR"
+    install -d -m 0750 -o kunato -g kunato-certs "$ACME_DIR"
+    install -d -m 0700 -o kunato -g kunato "$ACME_DIR/account"
+    install -d -m 2750 -o kunato -g kunato-certs "$ACME_DIR/certs"
+    install -d -m 0700 -o kunato-console -g kunato-console "$CONSOLE_DIR"
 
     had_rules=0
     if [ -f "$RULES_FILE" ]; then
@@ -442,7 +497,7 @@ initialize_configuration() {
             set -- "$@" --acme-staging
         fi
         "$BIN_PATH" init "$@"
-        chown root:kunato "$CONFIG_PATH"
+        chown root:kunato-config "$CONFIG_PATH"
         chmod 0640 "$CONFIG_PATH"
         log "the generated configuration uses mode: blocking: BLOCK rules and behavioral/decoy blocks are enforced. To record first, regenerate with 'kunato init --detection' (or set mode: detection), review the audit log, then switch back to blocking."
     fi
@@ -468,31 +523,29 @@ initialize_configuration() {
             die "the initial rules download failed; fix the network or --rules-url and re-run the installer (kunato update-rules --config $CONFIG_PATH retries it; --allow-empty-rules starts without rules anyway)"
         fi
     fi
-    # `init` and `update-rules` run as root; hand the state directory and its
-    # rule and `.update-state` files to the service user so later reloads and
-    # updates can read and replace them. `find` never follows symlinks, so a
-    # compromised service cannot point a link at a root-owned file and gain it
-    # through the next `sudo kunato upgrade`.
-    [ ! -L "$STATE_DIR" ] || die "$STATE_DIR must not be a symbolic link"
-    find "$STATE_DIR" -xdev -exec chown -h kunato:kunato {} + 2>/dev/null || true
-    # The console database and the ACME cache hold private material. The
-    # console requires 0700 directories and 0600 files under its storage dir,
-    # and the ACME cache is created the same way. Leave those subtrees alone
-    # and repair modes that an earlier installer may have loosened.
-    find "$STATE_DIR" -xdev \
-        \( -path "$STATE_DIR/console" -o -path "$STATE_DIR/console/*" \
-        -o -path "$STATE_DIR/acme" -o -path "$STATE_DIR/acme/*" \) -prune \
-        -o -type d -exec chmod 0750 {} + 2>/dev/null || true
-    find "$STATE_DIR" -xdev \
-        \( -path "$STATE_DIR/console" -o -path "$STATE_DIR/console/*" \
-        -o -path "$STATE_DIR/acme" -o -path "$STATE_DIR/acme/*" \) -prune \
-        -o -type f -exec chmod 0640 {} + 2>/dev/null || true
-    for private_dir in console acme; do
-        path="$STATE_DIR/$private_dir"
-        [ -d "$path" ] && [ ! -L "$path" ] || continue
-        find "$path" -xdev -type d -exec chmod 0700 {} + 2>/dev/null || true
-        find "$path" -xdev -type f -exec chmod 0600 {} + 2>/dev/null || true
+    # `init` and initial `update-rules` run as root; hand each separated state
+    # subtree to its dedicated service user without following symlinks, so a
+    # compromised service cannot redirect a later `sudo kunato upgrade`.
+    for check_dir in "$STATE_DIR" "$RULES_DIR" "$ACME_DIR" "$ACME_DIR/account" "$ACME_DIR/certs" "$CONSOLE_DIR"; do
+        [ ! -L "$check_dir" ] || die "$check_dir must not be a symbolic link"
     done
+    chown root:root "$STATE_DIR"
+    chmod 0755 "$STATE_DIR"
+    find "$RULES_DIR" -xdev -exec chown -h kunato-updater:kunato-rules {} + 2>/dev/null || true
+    find "$RULES_DIR" -xdev -type d -exec chmod 0750 {} + 2>/dev/null || true
+    find "$RULES_DIR" -xdev -type f -exec chmod 0640 {} + 2>/dev/null || true
+
+    chown kunato:kunato-certs "$ACME_DIR"
+    chmod 0750 "$ACME_DIR"
+    find "$ACME_DIR/account" -xdev -exec chown -h kunato:kunato {} + 2>/dev/null || true
+    find "$ACME_DIR/account" -xdev -type d -exec chmod 0700 {} + 2>/dev/null || true
+    find "$ACME_DIR/account" -xdev -type f -exec chmod 0600 {} + 2>/dev/null || true
+    find "$ACME_DIR/certs" -xdev -exec chown -h kunato:kunato-certs {} + 2>/dev/null || true
+    chmod 2750 "$ACME_DIR/certs"
+
+    find "$CONSOLE_DIR" -xdev -exec chown -h kunato-console:kunato-console {} + 2>/dev/null || true
+    find "$CONSOLE_DIR" -xdev -type d -exec chmod 0700 {} + 2>/dev/null || true
+    find "$CONSOLE_DIR" -xdev -type f -exec chmod 0600 {} + 2>/dev/null || true
 
     "$BIN_PATH" validate --config "$CONFIG_PATH"
 }
@@ -500,11 +553,13 @@ initialize_configuration() {
 uninstall() {
     log "stopping and disabling the kunato services"
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now kunato-rules-update.timer 2>/dev/null || true
+        systemctl stop kunato-rules-update.service 2>/dev/null || true
         systemctl disable --now kunato-console 2>/dev/null || true
         systemctl disable --now kunato 2>/dev/null || true
         systemctl daemon-reload 2>/dev/null || true
     fi
-    rm -f "$BIN_PATH" "$UNIT_PATH" "$CONSOLE_UNIT_PATH"
+    rm -f "$BIN_PATH" "$UNIT_PATH" "$CONSOLE_UNIT_PATH" "$UPDATER_UNIT_PATH" "$UPDATER_TIMER_PATH"
     if [ "$PURGE" -eq 1 ]; then
         rm -rf "$CONFIG_DIR" "$STATE_DIR"
         log "removed $CONFIG_DIR and $STATE_DIR"
@@ -545,6 +600,11 @@ main() {
     else
         stop_service_if_present
         die "kunato failed to start; inspect the logs with: kunato log -n 50 (or journalctl -u kunato -e)"
+    fi
+
+    if [ -f "$UPDATER_TIMER_PATH" ]; then
+        log "enabling kunato-rules-update.timer"
+        systemctl enable --now kunato-rules-update.timer || true
     fi
 
     if [ -f "$CONSOLE_UNIT_PATH" ]; then

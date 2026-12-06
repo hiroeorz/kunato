@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verify that the shipped systemd unit keeps its hardening defaults.
+# Verify that the shipped systemd units keep their hardening defaults.
 #
 # The exposure score is a heuristic and its weights change between systemd
 # releases. The exact directives below are the regression guard; review both
@@ -15,6 +15,7 @@ command -v systemd-analyze >/dev/null 2>&1 || {
 
 check_unit() {
     unit=$1
+    needs_bind_cap=$2
     # --threshold is a percentage of the maximum exposure score.
     err=$(mktemp)
     trap 'rm -f "$err"' EXIT
@@ -32,9 +33,24 @@ check_unit() {
         exit 1
     fi
 
+    if [ "$needs_bind_cap" = "yes" ]; then
+        for directive in \
+            'AmbientCapabilities=CAP_NET_BIND_SERVICE' \
+            'CapabilityBoundingSet=CAP_NET_BIND_SERVICE'
+        do
+            if ! grep -qxF "$directive" "$unit"; then
+                echo "missing hardening directive ($unit): $directive" >&2
+                exit 1
+            fi
+        done
+    else
+        if ! grep -qxF 'CapabilityBoundingSet=' "$unit"; then
+            echo "missing empty CapabilityBoundingSet= ($unit)" >&2
+            exit 1
+        fi
+    fi
+
     for directive in \
-        'AmbientCapabilities=CAP_NET_BIND_SERVICE' \
-        'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' \
         'NoNewPrivileges=true' \
         'ProtectSystem=strict' \
         'ProtectHome=true' \
@@ -55,22 +71,35 @@ check_unit() {
         'MemoryDenyWriteExecute=true' \
         'SystemCallArchitectures=native' \
         'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' \
-        'SystemCallFilter=@system-service @sandbox' \
+        'SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self' \
         'UMask=0077' \
         'RemoveIPC=true'
     do
         if ! grep -qxF "$directive" "$unit"; then
-            echo "missing hardening directive: $directive" >&2
+            echo "missing hardening directive ($unit): $directive" >&2
             exit 1
         fi
     done
 
+    for prefix in 'MemoryMax=' 'TasksMax='; do
+        if ! grep -q "^${prefix}" "$unit"; then
+            echo "missing resource limit ($unit): ${prefix}" >&2
+            exit 1
+        fi
+    done
+
+    rm -f "$err"
+    trap - EXIT
     echo "unit hardening OK: $unit"
 }
 
 if [ $# -gt 0 ]; then
-    check_unit "$1"
+    case "$1" in
+        *rules-update.service) check_unit "$1" no ;;
+        *) check_unit "$1" yes ;;
+    esac
 else
-    check_unit "$script_dir/../packaging/kunato.service"
-    check_unit "$script_dir/../packaging/kunato-console.service"
+    check_unit "$script_dir/../packaging/kunato.service" yes
+    check_unit "$script_dir/../packaging/kunato-console.service" yes
+    check_unit "$script_dir/../packaging/kunato-rules-update.service" no
 fi

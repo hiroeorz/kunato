@@ -57,7 +57,7 @@ pub enum Command {
     Validate,
 
     /// Download the rules file once and exit.
-    UpdateRules,
+    UpdateRules(UpdateRulesArgs),
 
     /// Upgrade the installed binary and systemd unit from a release,
     /// keeping the configuration, by rerunning the official installer.
@@ -91,6 +91,12 @@ pub struct BannerArgs {
     ///
     /// Colors are used only when stdout is a terminal and NO_COLOR is not set.
     pub no_color: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateRulesArgs {
+    /// Skip the download when the recorded `next_due` timestamp has not elapsed.
+    pub due: bool,
 }
 
 #[derive(Debug)]

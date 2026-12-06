@@ -26,7 +26,7 @@ use crate::metrics::Metrics;
 use crate::proxy::tls;
 
 pub(crate) mod base64;
-mod cache;
+pub mod cache;
 mod client;
 mod der;
 mod jose;
@@ -151,6 +151,16 @@ impl AcmeService {
         metrics: Arc<Metrics>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self, Error> {
+        let roots = crate::tls_roots::load_native_roots("acme");
+        Self::start_with_roots(settings, roots, metrics, shutdown).await
+    }
+
+    pub async fn start_with_roots(
+        settings: &Acme,
+        roots: Arc<rustls::RootCertStore>,
+        metrics: Arc<Metrics>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self, Error> {
         info!(
             directory = %settings.directory,
             domains = ?settings.domains,
@@ -165,7 +175,9 @@ impl AcmeService {
 
         let resolver = Arc::new(AcmeResolver::new());
         let renew_at = Arc::new(AtomicU64::new(0));
-        let cache_allowed = match load_cache_metadata(&settings.cache_dir).await {
+        let cache_allowed = match load_cache_metadata(&settings.cache_dir, settings.cert_share_mode)
+            .await
+        {
             Ok(Some(metadata)) => {
                 let matches = metadata_matches(&metadata, settings);
                 if !matches {
@@ -187,7 +199,7 @@ impl AcmeService {
         };
 
         if cache_allowed {
-            match cache::load_cert(&settings.cache_dir).await {
+            match cache::load_cert(&settings.cache_dir, settings.cert_share_mode).await {
                 Ok(Some(blob)) => match parse_certificate_cache(&blob) {
                     Ok(cached) => {
                         let now = der::unix_now();
@@ -245,6 +257,7 @@ impl AcmeService {
         let (activate, activate_rx) = watch::channel(false);
         let driver = tokio::spawn(run_driver(
             settings.clone(),
+            roots,
             resolver,
             account_key,
             renew_at,
@@ -285,8 +298,11 @@ impl AcmeService {
     }
 }
 
-async fn load_cache_metadata(cache_dir: &Path) -> Result<Option<CacheMetadata>, Error> {
-    let Some(bytes) = cache::load_meta(cache_dir)
+async fn load_cache_metadata(
+    cache_dir: &Path,
+    share_with_group: bool,
+) -> Result<Option<CacheMetadata>, Error> {
+    let Some(bytes) = cache::load_meta(cache_dir, share_with_group)
         .await
         .map_err(|err| Error::Message(format!("failed to read ACME cache metadata: {err}")))?
     else {
@@ -367,8 +383,10 @@ async fn load_account_key(cache_dir: &Path, metrics: &Metrics) -> Result<Arc<Acc
     Ok(Arc::new(key))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_driver(
     settings: Acme,
+    roots: Arc<rustls::RootCertStore>,
     resolver: Arc<AcmeResolver>,
     account_key: Arc<AccountKey>,
     renew_at: Arc<AtomicU64>,
@@ -411,7 +429,7 @@ async fn run_driver(
         resolver.clear_challenges();
         let result = tokio::select! {
             _ = shutdown.changed() => break,
-            result = order_certificate(&settings, &resolver, &account_key) => result,
+            result = order_certificate(&settings, &roots, &resolver, &account_key) => result,
         };
 
         resolver.clear_challenges();
@@ -442,8 +460,12 @@ async fn run_driver(
                                     );
                                     mark_last_success(&metrics);
                                     info!("ACME certificate issued and deployed");
-                                    if let Err(err) =
-                                        cache::store_cert(&settings.cache_dir, &blob).await
+                                    if let Err(err) = cache::store_cert(
+                                        &settings.cache_dir,
+                                        &blob,
+                                        settings.cert_share_mode,
+                                    )
+                                    .await
                                     {
                                         metrics.record_operation(crate::console::measurements::Operation::CertificateFailure);
                                         warn!(error = %err, "failed to cache the ACME certificate");
@@ -456,8 +478,12 @@ async fn run_driver(
                                     };
                                     match serde_json::to_vec(&metadata) {
                                         Ok(bytes) => {
-                                            if let Err(err) =
-                                                cache::store_meta(&settings.cache_dir, &bytes).await
+                                            if let Err(err) = cache::store_meta(
+                                                &settings.cache_dir,
+                                                &bytes,
+                                                settings.cert_share_mode,
+                                            )
+                                            .await
                                             {
                                                 metrics.record_operation(crate::console::measurements::Operation::CertificateFailure);
                                                 warn!(error = %err, "failed to cache ACME certificate metadata");
@@ -512,12 +538,13 @@ async fn run_driver(
 
 async fn order_certificate(
     settings: &Acme,
+    roots: &Arc<rustls::RootCertStore>,
     resolver: &AcmeResolver,
     account_key: &Arc<AccountKey>,
 ) -> Result<Vec<u8>, AcmeError> {
     tokio::time::timeout(
         ORDER_TIMEOUT,
-        order_certificate_inner(settings, resolver, account_key),
+        order_certificate_inner(settings, roots, resolver, account_key),
     )
     .await
     .map_err(|_| AcmeError::Timeout)?
@@ -611,6 +638,7 @@ async fn process_order(
 
 async fn order_certificate_inner(
     settings: &Acme,
+    roots: &Arc<rustls::RootCertStore>,
     resolver: &AcmeResolver,
     account_key: &Arc<AccountKey>,
 ) -> Result<Vec<u8>, AcmeError> {
@@ -618,6 +646,7 @@ async fn order_certificate_inner(
         settings.directory.clone(),
         &settings.allowed_origins,
         Arc::clone(account_key),
+        Arc::clone(roots),
     )?;
     client.register_account(settings.contact.as_deref()).await?;
 
@@ -975,6 +1004,7 @@ mod tests {
             allowed_origins: Vec::new(),
             profile: None,
             key_type: AcmeKeyType::P384,
+            cert_share_mode: false,
         };
         // Legacy metadata written before P-384 migration defaults to P-256 so an
         // upgrade to the P-384 default triggers automatic re-issuance.

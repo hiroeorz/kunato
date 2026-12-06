@@ -944,10 +944,14 @@ configuration.
   rules. Multipart flattening and decode passes are bounded, and no decoding
   ever changes the forwarded bytes.
 - **Logging** — no secrets or full request bodies are logged.
-- **In-process sandboxing** — a Landlock filesystem allowlist and seccomp
-  deny-list run before the Tokio runtime starts. `sandbox.mode` defaults to
-  `auto`; `require` fails closed when either mechanism is unavailable. chroot is
-  intentionally out of scope. See [sandbox-design.md](sandbox-design.md).
+- **In-process sandboxing** — a two-stage Landlock ratchet (ABI 1–6, including
+  TCP port rules on ABI 4+ and IPC scoping on ABI 6+) and a single-BPF seccomp
+  filter (profile syscall allowlist on static `musl`, hardened deny-list on
+  `glibc`) run before the Tokio runtime starts, dropping `CAP_NET_BIND_SERVICE`
+  right after binding listeners. Managed rule updates run externally under a
+  separate `kunato-updater` user (`kunato-rules-update.timer`), leaving the
+  proxy read-only on `/var/lib/kunato/rules`. `chroot` is intentionally out of
+  scope. See [sandbox-design.md](sandbox-design.md).
 - **Supply chain** — minimal dependency set; `cargo audit` in CI is planned.
 
 ## 15. Implementation Milestones

@@ -1,161 +1,171 @@
-//! Path allowlist derivation for the proxy and console.
+//! Two-stage Landlock & seccomp policy derivation, deep path normalization,
+//! and reload verification for `Proxy`, `Console`, `RulesUpdater`, and `Edr`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use tracing::warn;
-
-use crate::config::{ConfigPaths, SandboxMode};
+use crate::acme::cache as acme_cache;
+use crate::config::{SandboxInputs, SandboxMode, SandboxNetworkMode, SandboxSpec};
 
 use super::SandboxError;
-use super::landlock::{
-    self, MAKE_DIR, MAKE_REG, READ_DIR, READ_FILE, REFER, REMOVE_DIR, REMOVE_FILE, TRUNCATE,
-    WRITE_FILE,
-};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use super::landlock::{self, MAKE_REG, READ_DIR, READ_FILE, REMOVE_FILE, TRUNCATE, WRITE_FILE};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use super::seccomp::SyscallProfile;
 
-/// Filesystem paths for one process. `write_dirs` always include read rights.
-#[derive(Debug)]
-pub struct SandboxPolicy {
-    mode: SandboxMode,
-    read_dirs: BTreeSet<PathBuf>,
-    read_files: BTreeSet<PathBuf>,
-    write_dirs: BTreeSet<PathBuf>,
-    create_write_dirs: BTreeSet<PathBuf>,
+const MAX_PATH_ENTRIES: usize = 128;
+const MAX_PORT_ENTRIES: usize = 64;
+
+/// Which Kunato command is being confined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Proxy,
+    Console,
+    RulesUpdater,
+    Edr,
 }
 
-impl SandboxPolicy {
-    /// Proxy profile: configuration, rules, certificates, GeoIP, CA, resolver.
-    pub fn for_proxy(paths: &ConfigPaths) -> Result<Self, SandboxError> {
-        let mut policy = Self::new(paths.sandbox.mode);
-        let config_dir = parent_dir(&paths.config_file)?;
-        policy.add_read_dir(&config_dir, true)?;
-        policy.add_common()?;
+impl Profile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Console => "console",
+            Self::RulesUpdater => "rules-updater",
+            Self::Edr => "edr",
+        }
+    }
+}
 
-        if let Some(rules) = &paths.rules_file {
-            let parent = parent_dir(rules)?;
-            if paths.rules_update_enabled {
-                policy.add_write_dir(&parent, true)?;
-            } else {
-                policy.add_read_dir(&parent, false)?;
+/// Summary counters exposed by `--validate` and startup structured logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicySummary {
+    pub read_dirs: usize,
+    pub read_files: usize,
+    pub write_dirs: usize,
+    pub bind_tcp_ports: Vec<u16>,
+    pub connect_tcp_ports: Vec<u16>,
+    pub needs_dns: bool,
+}
+
+/// Filesystem path sets for a single Landlock layer.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PathSet {
+    pub(crate) read_dirs: BTreeSet<PathBuf>,
+    pub(crate) read_files: BTreeSet<PathBuf>,
+    pub(crate) write_dirs: BTreeSet<PathBuf>,
+    /// Writable directories to create before installing Landlock, mapped to
+    /// their target Unix permission mode (`0o700`, or `0o750` for shared certs).
+    pub(crate) create_write_dirs: BTreeMap<PathBuf, u32>,
+}
+
+impl PathSet {
+    fn add_read_dir(&mut self, path: &Path, required: bool) -> Result<PathBuf, SandboxError> {
+        let normalized = normalize_deep(path)?;
+        match std::fs::metadata(&normalized) {
+            Ok(metadata) if metadata.is_dir() => {
+                self.read_dirs.insert(normalized.clone());
+                Ok(normalized)
             }
-        }
-        if let Some(overrides) = &paths.overrides_file {
-            policy.add_read_dir(&parent_dir(overrides)?, false)?;
-        }
-        if let Some(tls) = &paths.tls {
-            for path in [tls.cert_file.as_ref(), tls.key_file.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                policy.add_read_dir(&parent_dir(path)?, true)?;
+            Ok(_) => Err(SandboxError::Policy(format!(
+                "sandbox read path is not a directory: {}",
+                normalized.display()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+                Ok(normalized)
             }
-        }
-        if let Some(acme) = &paths.acme
-            && acme.enabled
-        {
-            policy.add_write_dir(&acme.cache_dir, true)?;
-        }
-        if let Some(database) = &paths.geoip_database {
-            policy.add_read_dir(&parent_dir(database)?, false)?;
-        }
-        policy.ensure_bounded()?;
-        Ok(policy)
-    }
-
-    /// Console profile: settings, console state, console TLS, GeoIP/ASN, CA,
-    /// resolver. The console never reads the proxy's rules or TLS key. The
-    /// configuration file is read once, so it is granted as a file rather than
-    /// exposing the whole configuration directory.
-    pub fn for_console(paths: &ConfigPaths) -> Result<Self, SandboxError> {
-        let mut policy = Self::new(paths.sandbox.mode);
-        policy.add_read_file(&paths.config_file, true)?;
-        policy.add_common()?;
-
-        if paths.console.enabled {
-            let storage = &paths.console.storage_dir;
-            policy.add_write_dir(storage, true)?;
-            if let Some(token) = &paths.console.auth_token_file {
-                let parent = parent_dir(token)?;
-                let under_storage = parent == *storage || parent.starts_with(storage);
-                if under_storage {
-                    policy.add_write_dir(&parent, true)?;
-                } else {
-                    policy.add_write_dir(&parent, false)?;
-                }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(SandboxError::Policy(format!(
+                    "required sandbox directory is missing: {}",
+                    normalized.display()
+                )))
             }
-            if let Some(tls) = &paths.console.tls {
-                for path in [tls.cert_file.as_ref(), tls.key_file.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    policy.add_read_dir(&parent_dir(path)?, true)?;
-                }
+            Err(error) => Err(SandboxError::Setup(format!(
+                "failed to inspect sandbox directory {}: {error}",
+                normalized.display()
+            ))),
+        }
+    }
+
+    fn add_read_file(&mut self, path: &Path, required: bool) -> Result<PathBuf, SandboxError> {
+        let normalized = normalize_deep(path)?;
+        match std::fs::metadata(&normalized) {
+            Ok(metadata) if metadata.is_dir() => Err(SandboxError::Policy(format!(
+                "sandbox read file is a directory: {}",
+                normalized.display()
+            ))),
+            Ok(_) => {
+                self.read_files.insert(normalized.clone());
+                Ok(normalized)
             }
-        }
-        if let Some(database) = &paths.geoip_database {
-            policy.add_read_dir(&parent_dir(database)?, false)?;
-        }
-        if let Some(database) = &paths.console.asn_database {
-            policy.add_read_dir(&parent_dir(database)?, false)?;
-        }
-        policy.ensure_bounded()?;
-        Ok(policy)
-    }
-
-    pub(crate) fn mode(&self) -> SandboxMode {
-        self.mode
-    }
-
-    fn ensure_bounded(&self) -> Result<(), SandboxError> {
-        let count = self.read_dirs.len() + self.read_files.len() + self.write_dirs.len();
-        if count > 128 {
-            return Err(SandboxError::Policy(format!(
-                "sandbox policy has {count} paths; at most 128 are supported"
-            )));
-        }
-        Ok(())
-    }
-
-    fn new(mode: SandboxMode) -> Self {
-        Self {
-            mode,
-            read_dirs: BTreeSet::new(),
-            read_files: BTreeSet::new(),
-            write_dirs: BTreeSet::new(),
-            create_write_dirs: BTreeSet::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+                Ok(normalized)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(SandboxError::Policy(format!(
+                    "required sandbox file is missing: {}",
+                    normalized.display()
+                )))
+            }
+            Err(error) => Err(SandboxError::Setup(format!(
+                "failed to inspect sandbox file {}: {error}",
+                normalized.display()
+            ))),
         }
     }
 
-    fn add_common(&mut self) -> Result<(), SandboxError> {
-        for path in [
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/nsswitch.conf",
-            "/etc/gai.conf",
-            "/etc/host.conf",
-            "/etc/ssl/cert.pem",
-            "/dev/urandom",
-            "/dev/random",
-        ] {
-            self.add_read_file(Path::new(path), false)?;
+    fn add_write_dir(
+        &mut self,
+        path: &Path,
+        create: bool,
+        mode: u32,
+    ) -> Result<PathBuf, SandboxError> {
+        let normalized = normalize_deep(path)?;
+        if normalized == Path::new("/") {
+            return Err(SandboxError::Policy(
+                "the filesystem root cannot be a sandbox write directory".to_owned(),
+            ));
         }
-        for path in [
-            "/etc/ssl/certs",
-            "/etc/pki/tls/certs",
-            "/etc/pki/ca-trust/extracted/pem",
-            "/usr/share/ca-certificates",
-            "/run/systemd/resolve",
-        ] {
-            self.add_read_dir(Path::new(path), false)?;
+        self.write_dirs.insert(normalized.clone());
+        if create {
+            self.create_write_dirs
+                .entry(normalized.clone())
+                .and_modify(|existing| *existing |= mode)
+                .or_insert(mode);
         }
+        Ok(normalized)
+    }
 
+    fn add_runtime_basics(&mut self) -> Result<(), SandboxError> {
+        self.add_read_file(Path::new("/dev/urandom"), false)?;
         if cfg!(target_env = "gnu") {
             self.add_read_file(Path::new("/etc/ld.so.cache"), false)?;
             for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
                 self.add_read_dir(Path::new(path), false)?;
             }
         }
+        Ok(())
+    }
 
+    fn add_ca_roots(&mut self) -> Result<(), SandboxError> {
+        self.add_read_file(Path::new("/etc/ssl/cert.pem"), false)?;
+        for path in [
+            "/etc/ssl/certs",
+            "/etc/pki/tls/certs",
+            "/etc/pki/ca-trust/extracted/pem",
+            "/etc/pki/ca-trust/extracted/openssl",
+            "/usr/share/ca-certificates",
+            "/usr/local/share/ca-certificates",
+            "/etc/ca-certificates/extracted",
+            "/var/lib/ca-certificates/pem",
+        ] {
+            self.add_read_dir(Path::new(path), false)?;
+        }
         if let Some(value) = std::env::var_os("SSL_CERT_FILE")
             && !value.is_empty()
         {
@@ -185,84 +195,43 @@ impl SandboxPolicy {
         Ok(())
     }
 
-    fn add_read_dir(&mut self, path: &Path, required: bool) -> Result<(), SandboxError> {
-        let path = normalize(path)?;
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(SandboxError::Policy(format!(
-                    "sandbox read path is not a directory: {}",
-                    path.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SandboxError::Policy(format!(
-                    "required sandbox directory is missing: {}",
-                    path.display()
-                )));
-            }
-            Err(error) => {
-                return Err(SandboxError::Setup(format!(
-                    "failed to inspect sandbox directory {}: {error}",
-                    path.display()
-                )));
-            }
+    fn add_resolver(&mut self) -> Result<(), SandboxError> {
+        for path in [
+            "/run/systemd/resolve",
+            "/run/NetworkManager",
+            "/run/resolvconf",
+        ] {
+            self.add_read_dir(Path::new(path), false)?;
         }
-        self.read_dirs.insert(path);
-        Ok(())
-    }
-
-    fn add_read_file(&mut self, path: &Path, required: bool) -> Result<(), SandboxError> {
-        let path = normalize(path)?;
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {
-                return Err(SandboxError::Policy(format!(
-                    "sandbox read file is a directory: {}",
-                    path.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SandboxError::Policy(format!(
-                    "required sandbox file is missing: {}",
-                    path.display()
-                )));
-            }
-            Err(error) => {
-                return Err(SandboxError::Setup(format!(
-                    "failed to inspect sandbox file {}: {error}",
-                    path.display()
-                )));
-            }
-        }
-        self.read_files.insert(path);
-        Ok(())
-    }
-
-    fn add_write_dir(&mut self, path: &Path, create: bool) -> Result<(), SandboxError> {
-        let path = normalize(path)?;
-        if path == Path::new("/") {
-            return Err(SandboxError::Policy(
-                "the filesystem root cannot be a sandbox write directory".to_owned(),
-            ));
-        }
-        self.write_dirs.insert(path.clone());
-        if create {
-            self.create_write_dirs.insert(path);
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/etc/host.conf",
+        ] {
+            self.add_read_file(Path::new(path), false)?;
         }
         Ok(())
     }
 
-    /// Create the exact writable directories before `landlock_add_rule`.
-    /// Falling back to a parent would silently widen the ruleset.
-    pub(crate) fn prepare_write_dirs(&self) -> Result<(), SandboxError> {
-        for path in &self.write_dirs {
+    fn ensure_bounded(&self) -> Result<(), SandboxError> {
+        let count = self.read_dirs.len() + self.read_files.len() + self.write_dirs.len();
+        if count > MAX_PATH_ENTRIES {
+            return Err(SandboxError::Policy(format!(
+                "sandbox policy has {count} paths; at most {MAX_PATH_ENTRIES} are supported"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Create exact missing writable directories (never falling back to an
+    /// ancestor) and refresh `write_dirs` with their canonical paths so reload
+    /// checks stay aligned even across multi-level symlinks.
+    pub(crate) fn prepare_write_dirs(&mut self) -> Result<(), SandboxError> {
+        let pending: Vec<PathBuf> = self.write_dirs.iter().cloned().collect();
+        let mut canonical_dirs = BTreeSet::new();
+        for path in pending {
             if path.exists() {
                 if !path.is_dir() {
                     return Err(SandboxError::Policy(format!(
@@ -270,140 +239,603 @@ impl SandboxPolicy {
                         path.display()
                     )));
                 }
-                continue;
-            }
-            if !self.create_write_dirs.contains(path) {
-                return Err(SandboxError::Policy(format!(
-                    "required sandbox write directory is missing: {}",
-                    path.display()
-                )));
-            }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(path).map_err(|error| {
-                SandboxError::Setup(format!(
-                    "failed to create sandbox write directory {}: {error}",
-                    path.display()
-                ))
-            })?;
-        }
-        Ok(())
-    }
-
-    /// A Landlock domain covers only the installing thread and later threads.
-    /// A second task at this point would leave a worker unconfined.
-    pub(crate) fn assert_single_thread(&self) -> Result<(), SandboxError> {
-        match std::fs::read_dir("/proc/self/task") {
-            Ok(entries) => {
-                let count = entries.filter_map(Result::ok).count();
-                if count != 1 {
-                    return Err(SandboxError::Setup(format!(
-                        "refusing to install Landlock with {count} existing threads; \
-                         apply the sandbox before creating the runtime"
+            } else {
+                let Some(&mode) = self.create_write_dirs.get(&path) else {
+                    return Err(SandboxError::Policy(format!(
+                        "required sandbox write directory is missing: {}",
+                        path.display()
                     )));
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(mode);
                 }
+                builder.create(&path).map_err(|error| {
+                    SandboxError::Setup(format!(
+                        "failed to create sandbox write directory {}: {error}",
+                        path.display()
+                    ))
+                })?;
             }
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    "cannot verify the thread count before Landlock; /proc is unavailable"
-                );
-            }
+            canonical_dirs.insert(canonical_existing(&path)?);
         }
+        self.write_dirs = canonical_dirs;
         Ok(())
     }
 
-    pub(crate) fn rules(&self, handled: u64) -> Result<Vec<landlock::PathRule>, SandboxError> {
-        let read_directory = handled & (READ_FILE | READ_DIR);
-        let read_file = handled & READ_FILE;
-        let write_directory = handled
-            & (READ_FILE
-                | READ_DIR
-                | WRITE_FILE
-                | REMOVE_FILE
-                | REMOVE_DIR
-                | MAKE_REG
-                | MAKE_DIR
-                | TRUNCATE
-                | REFER);
+    pub(crate) fn refresh_canonical_existing(&mut self) -> Result<(), SandboxError> {
+        self.read_dirs = self
+            .read_dirs
+            .iter()
+            .map(|p| canonical_existing(p))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        self.read_files = self
+            .read_files
+            .iter()
+            .map(|p| canonical_existing(p))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        self.write_dirs = self
+            .write_dirs
+            .iter()
+            .map(|p| canonical_existing(p))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(())
+    }
 
-        let mut rules: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn to_landlock_rules(
+        &self,
+        handled_fs: u64,
+    ) -> Result<Vec<landlock::PathRule>, SandboxError> {
+        let read_directory = handled_fs & (READ_FILE | READ_DIR);
+        let read_file = handled_fs & READ_FILE;
+        // Single-directory atomic writes and SQLite rollback journals do not
+        // need subdirectory creation/removal (`MAKE_DIR`/`REMOVE_DIR`) or
+        // cross-directory renames (`REFER`).
+        let write_directory =
+            handled_fs & (READ_FILE | READ_DIR | WRITE_FILE | REMOVE_FILE | MAKE_REG | TRUNCATE);
+
+        let mut merged: BTreeMap<PathBuf, (u64, bool)> = BTreeMap::new();
         for path in &self.read_dirs {
             let path = canonical_existing(path)?;
-            *rules.entry(path).or_default() |= read_directory;
+            let entry = merged.entry(path).or_insert((0, false));
+            entry.0 |= read_directory;
+            entry.1 = true;
         }
         for path in &self.read_files {
             let path = canonical_existing(path)?;
-            *rules.entry(path).or_default() |= read_file;
+            let entry = merged.entry(path).or_insert((0, false));
+            entry.0 |= read_file;
         }
         for path in &self.write_dirs {
             let path = canonical_existing(path)?;
-            *rules.entry(path).or_default() |= write_directory;
+            let entry = merged.entry(path).or_insert((0, false));
+            entry.0 |= write_directory;
+            entry.1 = true;
         }
-        Ok(rules
+        Ok(merged
             .into_iter()
-            .filter(|(_, access)| *access != 0)
-            .map(|(path, access)| landlock::PathRule { path, access })
+            .filter(|(_, (access, _))| *access != 0)
+            .map(|(path, (access, expect_dir))| landlock::PathRule {
+                path,
+                access,
+                expect_dir,
+            })
             .collect())
     }
+}
 
-    /// A reload must stay inside the startup ruleset. Adding a new rules file
-    /// under an already-writable directory is accepted; changing the directory,
-    /// a TLS path, or the mode requires a restart.
-    pub fn check_reload(&self, candidate: &Self) -> Result<(), SandboxError> {
-        if self.mode != candidate.mode {
+/// Two-stage confinement plan built before entering Stage 1.
+#[derive(Debug, Clone)]
+pub struct SandboxPlan {
+    pub(crate) profile: Profile,
+    pub(crate) spec: SandboxSpec,
+    pub(crate) stage1: PathSet,
+    pub(crate) stage2: PathSet,
+    pub(crate) bind_tcp_ports: BTreeSet<u16>,
+    pub(crate) connect_tcp_ports: BTreeSet<u16>,
+    pub(crate) needs_dns: bool,
+    pub(crate) fs_write: bool,
+    pub(crate) network: bool,
+    pub(crate) accept: bool,
+    pub(crate) fchown: bool,
+}
+
+impl SandboxPlan {
+    /// Inert plan returned when `sandbox.mode == off` so callers never hit
+    /// path normalization failures or directory creation side effects.
+    pub fn disabled(profile: Profile, spec: SandboxSpec) -> Self {
+        Self {
+            profile,
+            spec,
+            stage1: PathSet::default(),
+            stage2: PathSet::default(),
+            bind_tcp_ports: BTreeSet::new(),
+            connect_tcp_ports: BTreeSet::new(),
+            needs_dns: false,
+            fs_write: false,
+            network: false,
+            accept: false,
+            fchown: false,
+        }
+    }
+
+    /// Reverse-proxy profile (`kunato`).
+    ///
+    /// `rules_file` parent is **strictly read-only** because managed updates
+    /// run in the separate `kunato update-rules` process. Manual TLS keys and
+    /// CA trust stores are allowed only in Stage 1 and removed before Stage 2.
+    pub fn for_proxy(inputs: &SandboxInputs) -> Result<Self, SandboxError> {
+        if inputs.sandbox.mode == SandboxMode::Off {
+            return Ok(Self::disabled(Profile::Proxy, inputs.sandbox));
+        }
+        let mut stage1 = PathSet::default();
+        let mut stage2 = PathSet::default();
+        stage1.add_runtime_basics()?;
+        stage2.add_runtime_basics()?;
+
+        // Config directory: include both the lexical parent (for symlink
+        // replacement) and the canonical parent (when `kunato.yaml` itself is
+        // a symlink into another directory).
+        let lexical_config_dir = parent_dir(&inputs.config_file)?;
+        stage1.add_read_dir(&lexical_config_dir, true)?;
+        stage2.add_read_dir(&lexical_config_dir, true)?;
+        if let Ok(canonical_cfg) = std::fs::canonicalize(&inputs.config_file)
+            && let Ok(canonical_dir) = parent_dir(&canonical_cfg)
+            && canonical_dir != lexical_config_dir
+        {
+            stage1.add_read_dir(&canonical_dir, true)?;
+            stage2.add_read_dir(&canonical_dir, true)?;
+        }
+
+        // Managed rules directory is read-only for the proxy.
+        if let Some(rules) = &inputs.rules_file {
+            let parent = parent_dir(rules)?;
+            stage1.add_read_dir(&parent, false)?;
+            stage2.add_read_dir(&parent, false)?;
+        }
+        if let Some(overrides) = &inputs.overrides_file {
+            let parent = parent_dir(overrides)?;
+            stage1.add_read_dir(&parent, false)?;
+            stage2.add_read_dir(&parent, false)?;
+        }
+        if let Some(database) = &inputs.geoip_database {
+            let parent = parent_dir(database)?;
+            stage1.add_read_dir(&parent, false)?;
+            stage2.add_read_dir(&parent, false)?;
+        }
+
+        // Manual TLS material is loaded once synchronously during Stage 1.
+        if let Some(tls) = &inputs.tls {
+            for path in [tls.cert_file.as_ref(), tls.key_file.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                stage1.add_read_file(path, true)?;
+            }
+        }
+
+        let mut connect_tcp_ports = BTreeSet::new();
+        if let Some(port) = inputs.upstream_port {
+            connect_tcp_ports.insert(port);
+        }
+        let mut needs_dns = inputs.upstream_needs_dns;
+        let mut fs_write = false;
+
+        if let Some(acme) = &inputs.acme {
+            fs_write = true;
+            let account = acme_cache::account_dir(&acme.cache_dir);
+            let certs = acme_cache::certs_dir(&acme.cache_dir);
+            let certs_mode = if acme.cert_share_mode { 0o750 } else { 0o700 };
+            // Create certs before account when shared so a fresh parent dir is
+            // traversable by the shared group while `account` stays 0700.
+            stage1.add_write_dir(&certs, true, certs_mode)?;
+            stage1.add_write_dir(&account, true, 0o700)?;
+            stage2.add_write_dir(&certs, false, certs_mode)?;
+            stage2.add_write_dir(&account, false, 0o700)?;
+            stage1.add_ca_roots()?;
+            connect_tcp_ports.extend(acme.connect_ports.iter().copied());
+            needs_dns |= acme.needs_dns;
+        }
+
+        if needs_dns {
+            // Landlock layers are intersected, so Stage 1 must be a superset of Stage 2.
+            stage1.add_resolver()?;
+            stage2.add_resolver()?;
+            connect_tcp_ports.insert(53);
+        }
+
+        ensure_ports_bounded(&BTreeSet::new(), &connect_tcp_ports)?;
+        stage1.ensure_bounded()?;
+        stage2.ensure_bounded()?;
+
+        Ok(Self {
+            profile: Profile::Proxy,
+            spec: inputs.sandbox,
+            stage1,
+            stage2,
+            bind_tcp_ports: BTreeSet::new(),
+            connect_tcp_ports,
+            needs_dns,
+            fs_write,
+            network: true,
+            accept: true,
+            fchown: false,
+        })
+    }
+
+    /// Monitoring-console profile (`kunato console`).
+    ///
+    /// One-shot resources (`kunato.yaml`, `console-token` parent, GeoIP/ASN
+    /// files, and CA roots) are dropped in Stage 2. Only `console.storage_dir`
+    /// and (when configured) the console TLS certificate parent remain open.
+    pub fn for_console(inputs: &SandboxInputs, rdap_ports: &[u16]) -> Result<Self, SandboxError> {
+        if inputs.sandbox.mode == SandboxMode::Off {
+            return Ok(Self::disabled(Profile::Console, inputs.sandbox));
+        }
+        let mut stage1 = PathSet::default();
+        let mut stage2 = PathSet::default();
+        stage1.add_runtime_basics()?;
+        stage2.add_runtime_basics()?;
+
+        stage1.add_read_file(&inputs.config_file, true)?;
+
+        let storage = normalize_deep(&inputs.console.storage_dir)?;
+        stage1.add_write_dir(&storage, true, 0o700)?;
+        stage2.add_write_dir(&storage, false, 0o700)?;
+
+        if let Some(token) = &inputs.console.auth_token_file {
+            let token_exists = std::fs::symlink_metadata(token).is_ok();
+            if token_exists {
+                // Existing token is read once in Stage 1; never expose its parent directory.
+                stage1.add_read_file(token, true)?;
+            } else {
+                let parent = normalize_deep(&parent_dir(token)?)?;
+                let under_storage = parent == storage || parent.starts_with(&storage);
+                if under_storage {
+                    stage1.add_write_dir(&parent, true, 0o700)?;
+                } else {
+                    // External directory must already exist; write access is
+                    // removed right after Stage 1 creates the token.
+                    stage1.add_write_dir(&parent, false, 0o700)?;
+                }
+            }
+        }
+
+        // Console TLS reloads renewed certificates on disk at runtime.
+        if let Some(tls) = &inputs.console.tls {
+            for path in [tls.cert_file.as_ref(), tls.key_file.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let parent = parent_dir(path)?;
+                stage1.add_read_dir(&parent, true)?;
+                stage2.add_read_dir(&parent, true)?;
+            }
+        }
+
+        if let Some(database) = &inputs.geoip_database {
+            stage1.add_read_file(database, false)?;
+        }
+        if let Some(database) = &inputs.console.asn_database {
+            stage1.add_read_file(database, false)?;
+        }
+
+        let mut bind_tcp_ports = BTreeSet::new();
+        let mut connect_tcp_ports = BTreeSet::new();
+        connect_tcp_ports.insert(inputs.console.source_port);
+
+        let needs_dns = inputs.console.rdap_enabled;
+        if inputs.console.rdap_enabled {
+            stage1.add_ca_roots()?;
+            stage1.add_resolver()?;
+            stage2.add_resolver()?;
+            // `src/console/rdap.rs` binds IPv4 ephemeral port 0 on fallback.
+            // `listen(2)` is blocked by seccomp so this cannot open a server.
+            bind_tcp_ports.insert(0);
+            connect_tcp_ports.extend(rdap_ports.iter().copied());
+            connect_tcp_ports.insert(53);
+        }
+
+        ensure_ports_bounded(&bind_tcp_ports, &connect_tcp_ports)?;
+        stage1.ensure_bounded()?;
+        stage2.ensure_bounded()?;
+
+        Ok(Self {
+            profile: Profile::Console,
+            spec: inputs.sandbox,
+            stage1,
+            stage2,
+            bind_tcp_ports,
+            connect_tcp_ports,
+            needs_dns,
+            fs_write: true,
+            network: true,
+            accept: true,
+            fchown: false,
+        })
+    }
+
+    /// Managed-rules updater profile (`kunato update-rules`).
+    pub fn for_rules_updater(inputs: &SandboxInputs, is_root: bool) -> Result<Self, SandboxError> {
+        if inputs.sandbox.mode == SandboxMode::Off {
+            return Ok(Self::disabled(Profile::RulesUpdater, inputs.sandbox));
+        }
+        let mut stage1 = PathSet::default();
+        let mut stage2 = PathSet::default();
+        stage1.add_runtime_basics()?;
+        stage2.add_runtime_basics()?;
+
+        // Both stages read the main config and overrides to validate downloaded
+        // rules against the full site configuration before atomic installation.
+        stage1.add_read_file(&inputs.config_file, true)?;
+        stage2.add_read_file(&inputs.config_file, true)?;
+        if let Some(overrides) = &inputs.overrides_file {
+            stage1.add_read_file(overrides, false)?;
+            stage2.add_read_file(overrides, false)?;
+        }
+        if let Some(database) = &inputs.geoip_database {
+            stage1.add_read_file(database, false)?;
+            stage2.add_read_file(database, false)?;
+        }
+        if let Some(rules) = &inputs.rules_file {
+            let parent = parent_dir(rules)?;
+            stage1.add_write_dir(&parent, true, 0o750)?;
+            stage2.add_write_dir(&parent, false, 0o750)?;
+        }
+        if inputs.rules_update.needs_tls_roots {
+            stage1.add_ca_roots()?;
+        }
+
+        let mut connect_tcp_ports: BTreeSet<u16> =
+            inputs.rules_update.connect_ports.iter().copied().collect();
+        let needs_dns = inputs.rules_update.needs_dns;
+        if needs_dns {
+            // Landlock layers are intersected, so Stage 1 must be a superset of Stage 2.
+            stage1.add_resolver()?;
+            stage2.add_resolver()?;
+            connect_tcp_ports.insert(53);
+        }
+
+        ensure_ports_bounded(&BTreeSet::new(), &connect_tcp_ports)?;
+        stage1.ensure_bounded()?;
+        stage2.ensure_bounded()?;
+
+        Ok(Self {
+            profile: Profile::RulesUpdater,
+            spec: inputs.sandbox,
+            stage1,
+            stage2,
+            bind_tcp_ports: BTreeSet::new(),
+            connect_tcp_ports,
+            needs_dns,
+            fs_write: true,
+            network: true,
+            accept: false,
+            fchown: is_root,
+        })
+    }
+
+    /// Offline EDR analysis profile (`kunato edr`): read-only SQLite file, zero network.
+    pub fn for_edr(database: &Path, spec: SandboxSpec) -> Result<Self, SandboxError> {
+        if spec.mode == SandboxMode::Off {
+            return Ok(Self::disabled(Profile::Edr, spec));
+        }
+        let mut stage1 = PathSet::default();
+        let mut stage2 = PathSet::default();
+        stage1.add_runtime_basics()?;
+        stage2.add_runtime_basics()?;
+
+        let abs = std::path::absolute(database).map_err(|error| {
+            SandboxError::Setup(format!(
+                "failed to make database path absolute ({}): {error}",
+                database.display()
+            ))
+        })?;
+        stage1.add_read_file(&abs, true)?;
+        stage2.add_read_file(&abs, true)?;
+
+        stage1.ensure_bounded()?;
+        stage2.ensure_bounded()?;
+
+        Ok(Self {
+            profile: Profile::Edr,
+            spec,
+            stage1,
+            stage2,
+            bind_tcp_ports: BTreeSet::new(),
+            connect_tcp_ports: BTreeSet::new(),
+            needs_dns: false,
+            fs_write: false,
+            network: false,
+            accept: false,
+            fchown: false,
+        })
+    }
+
+    pub fn stage2_summary(&self) -> PolicySummary {
+        PolicySummary {
+            read_dirs: self.stage2.read_dirs.len(),
+            read_files: self.stage2.read_files.len(),
+            write_dirs: self.stage2.write_dirs.len(),
+            bind_tcp_ports: self.bind_tcp_ports.iter().copied().collect(),
+            connect_tcp_ports: self.connect_tcp_ports.iter().copied().collect(),
+            needs_dns: self.needs_dns,
+        }
+    }
+
+    pub(crate) fn enforce_net(&self) -> bool {
+        self.spec.network != SandboxNetworkMode::Off
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn syscall_profile(&self) -> SyscallProfile {
+        SyscallProfile {
+            network: self.network,
+            accept: self.accept,
+            fs_write: self.fs_write,
+            fchown: self.fchown,
+            allow_unix_socket: !cfg!(target_env = "musl"),
+        }
+    }
+}
+
+/// Immutable snapshot of the active Stage 2 confinement used to preflight hot
+/// configuration reloads inside `lock_reload()`.
+#[derive(Debug, Clone)]
+pub struct ActiveSandbox {
+    spec: SandboxSpec,
+    landlock_active: bool,
+    landlock_net_active: bool,
+    needs_dns: bool,
+    read_dirs: BTreeSet<PathBuf>,
+    read_files: BTreeSet<PathBuf>,
+    write_dirs: BTreeSet<PathBuf>,
+    connect_tcp_ports: BTreeSet<u16>,
+}
+
+impl ActiveSandbox {
+    pub(crate) fn from_stage2(
+        plan: &SandboxPlan,
+        landlock_active: bool,
+        landlock_net_active: bool,
+    ) -> Self {
+        Self {
+            spec: plan.spec,
+            landlock_active,
+            landlock_net_active,
+            needs_dns: plan.needs_dns,
+            read_dirs: plan.stage2.read_dirs.clone(),
+            read_files: plan.stage2.read_files.clone(),
+            write_dirs: plan.stage2.write_dirs.clone(),
+            connect_tcp_ports: plan.connect_tcp_ports.clone(),
+        }
+    }
+
+    pub fn inactive(spec: SandboxSpec) -> Self {
+        Self {
+            spec,
+            landlock_active: false,
+            landlock_net_active: false,
+            needs_dns: false,
+            read_dirs: BTreeSet::new(),
+            read_files: BTreeSet::new(),
+            write_dirs: BTreeSet::new(),
+            connect_tcp_ports: BTreeSet::new(),
+        }
+    }
+
+    /// Verify that a proxy reload candidate fits inside the active Stage 2
+    /// Landlock domain. Restart-only `tls` changes are intentionally skipped
+    /// here because `watcher` already warns and preserves the active TLS
+    /// listener, so preparing a new certificate path never blocks urgent WAF
+    /// rule updates.
+    pub fn check_proxy_reload(&self, candidate: &SandboxInputs) -> Result<(), SandboxError> {
+        if self.spec != candidate.sandbox {
             return Err(SandboxError::Policy(format!(
-                "sandbox mode changed from `{}` to `{}`; restart required",
-                self.mode.as_str(),
-                candidate.mode.as_str()
+                "sandbox settings changed (mode: `{}` -> `{}`, network: `{}` -> `{}`, seccomp: `{}` -> `{}`); restart required",
+                self.spec.mode.as_str(),
+                candidate.sandbox.mode.as_str(),
+                self.spec.network.as_str(),
+                candidate.sandbox.network.as_str(),
+                self.spec.seccomp.as_str(),
+                candidate.sandbox.seccomp.as_str(),
             )));
         }
-        for path in &candidate.read_dirs {
-            if !self.covers_read(path) {
+        if !self.landlock_active {
+            return Ok(());
+        }
+
+        let lexical_config_dir = normalize_deep(&parent_dir(&candidate.config_file)?)?;
+        if !self.covers_read_dir(&lexical_config_dir) {
+            return Err(SandboxError::Policy(format!(
+                "reload adds config directory outside the active sandbox: {}; restart required",
+                lexical_config_dir.display()
+            )));
+        }
+        if let Ok(canonical_cfg) = std::fs::canonicalize(&candidate.config_file)
+            && let Ok(canonical_dir) = parent_dir(&canonical_cfg)
+            && !self.covers_read_dir(&canonical_dir)
+        {
+            return Err(SandboxError::Policy(format!(
+                "reload config symlink points outside the active sandbox: {}; restart required",
+                canonical_dir.display()
+            )));
+        }
+
+        // Check every requested reloadable directory even when it does not
+        // exist on disk yet, so adding a nonexistent external path never
+        // silently bypasses the preflight.
+        for (label, file) in [
+            ("rules_file", candidate.rules_file.as_deref()),
+            ("overrides_file", candidate.overrides_file.as_deref()),
+            ("geoip.database", candidate.geoip_database.as_deref()),
+        ] {
+            let Some(file) = file else {
+                continue;
+            };
+            let parent = normalize_deep(&parent_dir(file)?)?;
+            if !self.covers_read_dir(&parent) {
                 return Err(SandboxError::Policy(format!(
-                    "reload adds read directory outside the active sandbox: {}; restart required",
-                    path.display()
+                    "reload moves `{label}` directory outside the active sandbox: {}; restart required",
+                    parent.display()
                 )));
             }
         }
-        for path in &candidate.read_files {
-            if !self.covers_read(path) {
-                return Err(SandboxError::Policy(format!(
-                    "reload adds read file outside the active sandbox: {}; restart required",
-                    path.display()
-                )));
-            }
+
+        if candidate.upstream_needs_dns && !self.needs_dns {
+            return Err(SandboxError::Policy(
+                "reload switches `upstream` from an IP literal to a hostname while DNS resolver paths are excluded from the active sandbox; restart required".to_owned(),
+            ));
         }
-        for path in &candidate.write_dirs {
-            if !self.covers_write(path) {
-                return Err(SandboxError::Policy(format!(
-                    "reload adds write directory outside the active sandbox: {}; restart required",
-                    path.display()
-                )));
-            }
+
+        if self.landlock_net_active
+            && let Some(port) = candidate.upstream_port
+            && !self.connect_tcp_ports.contains(&port)
+        {
+            return Err(SandboxError::Policy(format!(
+                "reload changes `upstream` port to {port}, outside the active Landlock TCP allowlist; restart required"
+            )));
         }
+
         Ok(())
     }
 
-    fn covers_read(&self, path: &Path) -> bool {
-        self.read_files.contains(path)
-            || self
-                .read_dirs
-                .iter()
-                .chain(self.write_dirs.iter())
-                .any(|allowed| path == allowed || path.starts_with(allowed))
+    pub fn covers_read_dir(&self, path: &Path) -> bool {
+        self.read_dirs
+            .iter()
+            .chain(self.write_dirs.iter())
+            .any(|allowed| path == allowed || path.starts_with(allowed))
     }
 
-    fn covers_write(&self, path: &Path) -> bool {
+    pub fn covers_read_file(&self, path: &Path) -> bool {
+        self.read_files.contains(path) || self.covers_read_dir(path)
+    }
+
+    pub fn covers_write_dir(&self, path: &Path) -> bool {
         self.write_dirs
             .iter()
             .any(|allowed| path == allowed || path.starts_with(allowed))
     }
+}
+
+fn ensure_ports_bounded(bind: &BTreeSet<u16>, connect: &BTreeSet<u16>) -> Result<(), SandboxError> {
+    let count = bind.len() + connect.len();
+    if count > MAX_PORT_ENTRIES {
+        return Err(SandboxError::Policy(format!(
+            "sandbox policy has {count} TCP port rules; at most {MAX_PORT_ENTRIES} are supported"
+        )));
+    }
+    Ok(())
 }
 
 fn parent_dir(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -418,7 +850,10 @@ fn parent_dir(path: &Path) -> Result<PathBuf, SandboxError> {
         })
 }
 
-fn normalize(path: &Path) -> Result<PathBuf, SandboxError> {
+/// Lexically normalize `.` and `..` (rejecting traversal past `/`), then
+/// canonicalize the deepest existing ancestor and re-attach any non-existent
+/// suffix components. Rejects the filesystem root `"/"`.
+pub(crate) fn normalize_deep(path: &Path) -> Result<PathBuf, SandboxError> {
     if path.as_os_str().is_empty() {
         return Err(SandboxError::Policy(
             "empty path in sandbox policy".to_owned(),
@@ -430,180 +865,445 @@ fn normalize(path: &Path) -> Result<PathBuf, SandboxError> {
             path.display()
         ))
     })?;
-    if absolute
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(SandboxError::Policy(format!(
-            "sandbox path contains `..`: {}",
-            path.display()
-        )));
+
+    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut saw_root = false;
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => saw_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(SandboxError::Policy(format!(
+                        "sandbox path traverses above root: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Component::Normal(part) => stack.push(part),
+            Component::Prefix(_) => {}
+        }
     }
-    if absolute == Path::new("/") {
+    if !saw_root || stack.is_empty() {
         return Err(SandboxError::Policy(
             "the filesystem root cannot be granted".to_owned(),
         ));
     }
-    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
-        if canonical == Path::new("/") {
-            return Err(SandboxError::Policy(
-                "the filesystem root cannot be granted".to_owned(),
-            ));
+
+    let mut normalized = PathBuf::from("/");
+    for part in stack {
+        normalized.push(part);
+    }
+
+    // Walk upwards until an existing ancestor can be canonicalized so multi-
+    // level nonexistent paths beneath a symlinked parent resolve identically
+    // before and after directory creation.
+    let mut probe = normalized.clone();
+    let mut tail = Vec::new();
+    let resolved = loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(mut canonical) => {
+                for part in tail.into_iter().rev() {
+                    canonical.push(part);
+                }
+                break canonical;
+            }
+            Err(_) => {
+                let Some(name) = probe.file_name().map(std::ffi::OsStr::to_os_string) else {
+                    break normalized;
+                };
+                tail.push(name);
+                if !probe.pop() {
+                    break normalized;
+                }
+            }
         }
-        return Ok(canonical);
+    };
+
+    if resolved == Path::new("/") {
+        return Err(SandboxError::Policy(
+            "the filesystem root cannot be granted".to_owned(),
+        ));
     }
-    if let Some(parent) = absolute.parent()
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-        && let Some(name) = absolute.file_name()
-    {
-        return Ok(canonical_parent.join(name));
-    }
-    Ok(absolute)
+    Ok(resolved)
 }
 
 fn canonical_existing(path: &Path) -> Result<PathBuf, SandboxError> {
-    std::fs::canonicalize(path).map_err(|error| {
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
         SandboxError::Setup(format!(
             "sandbox path disappeared after preparation ({}): {error}",
             path.display()
         ))
-    })
+    })?;
+    if canonical == Path::new("/") {
+        return Err(SandboxError::Policy(
+            "the filesystem root cannot be granted".to_owned(),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Count threads in `/proc/self/task` (falling back to `/proc/self/status`).
+/// Errors fail closed in `SandboxMode::Require`.
+pub(crate) fn assert_single_thread(mode: SandboxMode) -> Result<(), SandboxError> {
+    match current_thread_count() {
+        Ok(1) => Ok(()),
+        Ok(count) => Err(SandboxError::Setup(format!(
+            "refusing to install Landlock with {count} existing threads; apply the sandbox before creating the runtime"
+        ))),
+        Err(reason) if mode == SandboxMode::Require => Err(SandboxError::Setup(format!(
+            "cannot verify single-thread invariant in `require` mode: {reason}"
+        ))),
+        Err(reason) => {
+            tracing::warn!(
+                error = %reason,
+                "cannot verify the thread count before Landlock; /proc is unavailable"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn current_thread_count() -> Result<usize, String> {
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(entries) => {
+            let mut count = 0usize;
+            for entry in entries {
+                entry.map_err(|err| format!("/proc/self/task entry error: {err}"))?;
+                count += 1;
+            }
+            Ok(count)
+        }
+        Err(dir_err) => {
+            let status = std::fs::read_to_string("/proc/self/status")
+                .map_err(|status_err| format!("{dir_err}; /proc/self/status: {status_err}"))?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Threads:") {
+                    return rest
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|parse_err| format!("invalid Threads line: {parse_err}"));
+                }
+            }
+            Err(format!("{dir_err}; /proc/self/status lacks Threads:"))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ConfigPaths, ConsolePaths, SandboxSpec};
-    use std::os::unix::fs::PermissionsExt;
+    use crate::config::{
+        AcmeInputs, ConsoleInputs, PreparedSpec, RulesUpdateInputs, SandboxSeccompMode, TlsPaths,
+    };
 
-    fn paths(dir: &Path) -> ConfigPaths {
+    fn base_inputs(dir: &Path) -> SandboxInputs {
         let config_file = dir.join("kunato.yaml");
         std::fs::write(&config_file, "categories: []\n").expect("write config");
-        ConfigPaths {
+        SandboxInputs {
             config_file,
             rules_file: None,
             overrides_file: None,
-            rules_update_enabled: false,
+            rules_update: RulesUpdateInputs {
+                enabled: false,
+                connect_ports: Vec::new(),
+                needs_dns: false,
+                needs_tls_roots: false,
+            },
+            upstream_port: Some(3000),
+            upstream_needs_dns: false,
             tls: None,
             acme: None,
             geoip_database: None,
-            console: ConsolePaths {
-                enabled: false,
+            console: ConsoleInputs {
+                enabled: true,
+                admin_enabled: true,
+                source_port: 9091,
                 storage_dir: dir.join("console"),
                 auth_token_file: None,
                 tls: None,
                 asn_database: None,
+                rdap_enabled: false,
             },
-            sandbox: SandboxSpec {
-                mode: SandboxMode::Auto,
-            },
+            sandbox: SandboxSpec::default(),
         }
     }
 
     #[test]
-    fn rejects_a_reload_outside_the_active_paths() {
+    fn default_host_layout_isolates_proxy_and_console() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let initial = paths(dir.path());
-        let policy = SandboxPolicy::for_proxy(&initial).expect("initial policy");
+        let cfg = dir.path().join("kunato.yaml");
+        let rules_dir = dir.path().join("var/rules");
+        let acme_dir = dir.path().join("var/acme");
+        let console_dir = dir.path().join("var/console");
+        std::fs::create_dir_all(&rules_dir).expect("rules dir");
+        std::fs::create_dir_all(acme_cache::certs_dir(&acme_dir)).expect("acme certs");
+        std::fs::create_dir_all(acme_cache::account_dir(&acme_dir)).expect("acme account");
+        std::fs::create_dir_all(&console_dir).expect("console dir");
+        let token = dir.path().join("console-token");
+        std::fs::write(&token, "a".repeat(64)).expect("token");
 
-        let mut same = initial.clone();
-        same.overrides_file = Some(dir.path().join("overrides.yaml"));
-        let candidate = SandboxPolicy::for_proxy(&same).expect("candidate policy");
-        policy.check_reload(&candidate).expect("same paths");
+        std::fs::write(
+            &cfg,
+            format!(
+                "host: example.com\n\
+                 upstream: http://127.0.0.1:3000\n\
+                 rules_file: {}\n\
+                 tls:\n  acme:\n    enabled: true\n    cache_dir: {}\n\
+                 console:\n  enabled: true\n  listen: 0.0.0.0:9090\n  allowed_clients: [127.0.0.1/32]\n  storage_dir: {}\n  auth:\n    enabled: true\n    token_file: {}\n",
+                rules_dir.join("rules.yaml").display(),
+                acme_dir.display(),
+                console_dir.display(),
+                token.display(),
+            ),
+        )
+        .expect("write config");
 
-        let mut outside = initial;
-        outside.overrides_file = Some(PathBuf::from("/tmp/outside-overrides.yaml"));
-        let candidate = SandboxPolicy::for_proxy(&outside).expect("outside policy");
-        let error = policy
-            .check_reload(&candidate)
-            .expect_err("outside path must be rejected");
-        assert!(error.to_string().contains("restart required"), "{error}");
-    }
+        let prepared = PreparedSpec::read(&cfg).expect("read");
+        let inputs = prepared.sandbox_inputs().expect("inputs");
 
-    #[test]
-    fn rejects_a_sandbox_mode_change_on_reload() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let initial = paths(dir.path());
-        let policy = SandboxPolicy::for_proxy(&initial).expect("initial policy");
+        let proxy = SandboxPlan::for_proxy(&inputs).expect("proxy plan");
+        let canon_rules = std::fs::canonicalize(&rules_dir).expect("canon rules");
+        let canon_console = std::fs::canonicalize(&console_dir).expect("canon console");
+        assert!(proxy.stage2.read_dirs.contains(&canon_rules));
+        assert!(!proxy.stage2.write_dirs.contains(&canon_rules));
+        assert!(!proxy.stage2.read_dirs.contains(&canon_console));
+        assert!(!proxy.stage2.write_dirs.contains(&canon_console));
 
-        let mut candidate_paths = initial;
-        candidate_paths.sandbox.mode = SandboxMode::Require;
-        let candidate = SandboxPolicy::for_proxy(&candidate_paths).expect("candidate policy");
-        let error = policy
-            .check_reload(&candidate)
-            .expect_err("mode change must be rejected");
-        assert!(error.to_string().contains("restart required"), "{error}");
-    }
-
-    #[test]
-    fn rejects_a_symlink_that_resolves_to_the_root() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let link = dir.path().join("root-link");
-        std::os::unix::fs::symlink("/", &link).expect("symlink");
-        let error = normalize(&link).expect_err("root must be rejected");
-        assert!(error.to_string().contains("root"), "{error}");
-    }
-
-    #[test]
-    fn off_mode_does_not_install_mechanisms() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut initial = paths(dir.path());
-        initial.sandbox.mode = SandboxMode::Off;
-        let policy = SandboxPolicy::for_proxy(&initial).expect("policy");
-        let report = policy.apply().expect("off mode");
-        assert_eq!(report.active_mechanisms(), 0);
+        let console = SandboxPlan::for_console(&inputs, &[443]).expect("console plan");
+        let canon_cfg_dir = std::fs::canonicalize(dir.path()).expect("canon cfg dir");
+        let canon_account =
+            std::fs::canonicalize(acme_cache::account_dir(&acme_dir)).expect("canon account");
+        let canon_certs =
+            std::fs::canonicalize(acme_cache::certs_dir(&acme_dir)).expect("canon certs");
+        // Console gets `certs/` read-only, never `account/` and never `rules/`.
+        assert!(console.stage2.read_dirs.contains(&canon_certs));
+        assert!(!console.stage2.read_dirs.contains(&canon_account));
+        assert!(!console.stage2.read_dirs.contains(&canon_rules));
+        // Pre-existing external `console-token` never opens its parent dir!
+        assert!(!console.stage1.write_dirs.contains(&canon_cfg_dir));
+        assert!(!console.stage1.read_dirs.contains(&canon_cfg_dir));
         assert!(
-            report
-                .warnings
+            console
+                .stage1
+                .read_files
+                .contains(&std::fs::canonicalize(&token).expect("canon token"))
+        );
+        // Stage 2 drops `kunato.yaml` and `console-token` completely.
+        assert!(console.stage2.read_files.iter().all(|p| p != &token));
+        assert!(
+            console
+                .stage2
+                .read_files
                 .iter()
-                .any(|warning| warning.contains("disabled")),
-            "{:?}",
-            report.warnings
+                .all(|p| p != &std::fs::canonicalize(&cfg).expect("canon cfg"))
         );
     }
 
     #[test]
-    fn prepares_exact_writable_directories() {
+    fn manual_tls_key_is_dropped_from_proxy_stage2() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut initial = paths(dir.path());
-        initial.rules_file = Some(dir.path().join("state/rules.yaml"));
-        initial.rules_update_enabled = true;
-        let policy = SandboxPolicy::for_proxy(&initial).expect("policy");
-        policy.prepare_write_dirs().expect("prepare");
+        let tls_dir = dir.path().join("tls");
+        std::fs::create_dir_all(&tls_dir).expect("tls dir");
+        let cert = tls_dir.join("cert.pem");
+        let key = tls_dir.join("key.pem");
+        std::fs::write(&cert, "cert").expect("cert");
+        std::fs::write(&key, "key").expect("key");
 
-        let state = dir.path().join("state");
-        let metadata = std::fs::metadata(&state).expect("state");
-        assert!(metadata.is_dir());
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
-
-        let rules = policy.rules(0x7fff).expect("rules");
-        let state_rule = rules
-            .iter()
-            .find(|rule| rule.path == std::fs::canonicalize(&state).expect("canonical"))
-            .expect("state rule");
-        assert_ne!(state_rule.access & WRITE_FILE, 0);
-        assert_eq!(state_rule.access & landlock::EXECUTE, 0);
+        let mut inputs = base_inputs(dir.path());
+        inputs.tls = Some(TlsPaths {
+            cert_file: Some(cert.clone()),
+            key_file: Some(key.clone()),
+        });
+        let plan = SandboxPlan::for_proxy(&inputs).expect("proxy");
+        let canon_key = std::fs::canonicalize(&key).expect("canon key");
+        assert!(plan.stage1.read_files.contains(&canon_key));
+        assert!(!plan.stage2.read_files.contains(&canon_key));
+        assert!(plan.stage2.write_dirs.is_empty());
+        assert!(!plan.fs_write);
+        assert!(!plan.needs_dns);
     }
 
     #[test]
-    fn console_profile_does_not_grant_the_rules_or_proxy_tls_directory() {
+    fn normalize_deep_resolves_dotdot_and_multi_level_symlinks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let initial = paths(dir.path());
-        let policy = SandboxPolicy::for_console(&initial).expect("console policy");
-        policy.prepare_write_dirs().expect("prepare console state");
-        let rules = policy.rules(0x7fff).expect("rules");
-        assert!(
-            rules
-                .iter()
-                .any(|rule| rule.path
-                    == std::fs::canonicalize(&initial.config_file).expect("config")),
-            "the config file itself is readable"
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        // Multi-level nonexistent child beneath a symlinked parent.
+        let deep = link.join("a/b/../c/acme");
+        let resolved = normalize_deep(&deep).expect("resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&real)
+                .expect("canon")
+                .join("a/c/acme")
         );
-        assert!(
-            !rules
-                .iter()
-                .any(|rule| { rule.path == std::fs::canonicalize(dir.path()).expect("dir") }),
-            "the proxy configuration directory is not granted as a directory"
-        );
+
+        // Symlink to `/` is rejected.
+        let root_link = dir.path().join("root");
+        std::os::unix::fs::symlink("/", &root_link).expect("root symlink");
+        assert!(normalize_deep(&root_link).is_err());
+
+        // Traversal above `/` is rejected.
+        assert!(normalize_deep(Path::new("/a/../../b")).is_err());
+    }
+
+    #[test]
+    fn reload_succeeds_after_creating_nested_write_dir_under_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut inputs = base_inputs(dir.path());
+        inputs.acme = Some(AcmeInputs {
+            cache_dir: link.join("nested/deep/acme"),
+            cert_share_mode: false,
+            connect_ports: vec![443],
+            needs_dns: true,
+        });
+        let mut plan = SandboxPlan::for_proxy(&inputs).expect("plan");
+        plan.stage1.prepare_write_dirs().expect("prepare stage1");
+        plan.stage2
+            .refresh_canonical_existing()
+            .expect("refresh stage2");
+        let active = ActiveSandbox::from_stage2(&plan, true, true);
+        let canon_account = std::fs::canonicalize(real.join("nested/deep/acme/account"))
+            .expect("canonical account");
+        assert!(active.covers_write_dir(&canon_account));
+        active
+            .check_proxy_reload(&inputs)
+            .expect("reload after creation must succeed");
+    }
+
+    #[test]
+    fn reload_checks_ports_nonexistent_dirs_dns_mode_and_ignores_tls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let initial = base_inputs(dir.path());
+        let plan = SandboxPlan::for_proxy(&initial).expect("plan");
+        let active = ActiveSandbox::from_stage2(&plan, true, true);
+
+        // Changing restart-only TLS paths must NOT block rule reloads.
+        let mut tls_changed = initial.clone();
+        tls_changed.tls = Some(TlsPaths {
+            cert_file: Some(PathBuf::from("/etc/other-tls/cert.pem")),
+            key_file: Some(PathBuf::from("/etc/other-tls/key.pem")),
+        });
+        active
+            .check_proxy_reload(&tls_changed)
+            .expect("TLS changes are restart-only and must not block reloads");
+
+        // Adding a nonexistent external overrides directory MUST be rejected.
+        let mut outside_missing = initial.clone();
+        outside_missing.overrides_file =
+            Some(PathBuf::from("/nonexistent-sandbox-dir/overrides.yaml"));
+        assert!(active.check_proxy_reload(&outside_missing).is_err());
+
+        // Switching upstream to a different port MUST be rejected under ABI 4.
+        let mut new_port = initial.clone();
+        new_port.upstream_port = Some(8080);
+        assert!(active.check_proxy_reload(&new_port).is_err());
+
+        // Switching upstream from IP literal to hostname MUST be rejected.
+        let mut hostname = initial.clone();
+        hostname.upstream_needs_dns = true;
+        assert!(active.check_proxy_reload(&hostname).is_err());
+
+        // Changing sandbox settings MUST be rejected.
+        let mut mode_change = initial;
+        mode_change.sandbox.seccomp = SandboxSeccompMode::Allowlist;
+        assert!(active.check_proxy_reload(&mode_change).is_err());
+    }
+
+    #[test]
+    fn covers_read_dir_does_not_match_read_file_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("only-a-file");
+        std::fs::write(&file, "x").expect("write");
+        let mut active = ActiveSandbox::inactive(SandboxSpec::default());
+        active.read_files.insert(file.clone());
+        assert!(active.covers_read_file(&file));
+        assert!(!active.covers_read_dir(&file));
+    }
+
+    #[test]
+    fn off_mode_ignores_relative_paths_and_allows_path_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut inputs = base_inputs(dir.path());
+        inputs.sandbox.mode = SandboxMode::Off;
+        let plan = SandboxPlan::for_proxy(&inputs).expect("off plan");
+        let active = ActiveSandbox::from_stage2(&plan, false, false);
+        let mut moved = inputs.clone();
+        moved.overrides_file = Some(PathBuf::from("/tmp/anywhere/overrides.yaml"));
+        active
+            .check_proxy_reload(&moved)
+            .expect("inactive Landlock must allow path reloads");
+
+        let mut reenabled = inputs;
+        reenabled.sandbox.mode = SandboxMode::Require;
+        assert!(active.check_proxy_reload(&reenabled).is_err());
+    }
+
+    #[test]
+    fn stage2_is_always_a_subset_of_stage1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("history.sqlite3");
+        std::fs::write(&db, "db").expect("db");
+        let mut inputs = base_inputs(dir.path());
+        inputs.upstream_needs_dns = true;
+        inputs.console.rdap_enabled = true;
+        inputs.rules_file = Some(dir.path().join("rules/rules.yaml"));
+        inputs.rules_update = RulesUpdateInputs {
+            enabled: true,
+            connect_ports: vec![443],
+            needs_dns: true,
+            needs_tls_roots: true,
+        };
+        inputs.acme = Some(AcmeInputs {
+            cache_dir: dir.path().join("acme"),
+            cert_share_mode: false,
+            connect_ports: vec![443],
+            needs_dns: true,
+        });
+        let plans = [
+            SandboxPlan::for_proxy(&inputs).expect("proxy"),
+            SandboxPlan::for_console(&inputs, &[443]).expect("console"),
+            SandboxPlan::for_rules_updater(&inputs, false).expect("updater"),
+            SandboxPlan::for_edr(&db, SandboxSpec::default()).expect("edr"),
+        ];
+        for plan in plans {
+            assert!(
+                plan.stage2.read_dirs.is_subset(&plan.stage1.read_dirs),
+                "{:?}: stage2 read_dirs must be a subset of stage1",
+                plan.profile
+            );
+            assert!(
+                plan.stage2.read_files.is_subset(&plan.stage1.read_files),
+                "{:?}: stage2 read_files must be a subset of stage1",
+                plan.profile
+            );
+            assert!(
+                plan.stage2.write_dirs.is_subset(&plan.stage1.write_dirs),
+                "{:?}: stage2 write_dirs must be a subset of stage1",
+                plan.profile
+            );
+        }
+    }
+
+    #[test]
+    fn console_with_rdap_grants_ephemeral_bind_port_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut inputs = base_inputs(dir.path());
+        inputs.console.rdap_enabled = true;
+        let plan = SandboxPlan::for_console(&inputs, &[443, 8443]).expect("console");
+        assert!(plan.bind_tcp_ports.contains(&0));
+        assert!(plan.connect_tcp_ports.contains(&9091));
+        assert!(plan.connect_tcp_ports.contains(&443));
+        assert!(plan.connect_tcp_ports.contains(&8443));
+        assert!(plan.connect_tcp_ports.contains(&53));
     }
 }

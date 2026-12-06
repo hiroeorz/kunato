@@ -635,15 +635,35 @@ pub struct Server {
     http3: Option<quinn::Endpoint>,
 }
 
-/// Bind the main listener. An unspecified IPv6 address is bound dual-stack so
-/// IPv4 clients keep working regardless of the host's `IPV6_V6ONLY` default;
-/// systems without IPv6 fall back to the IPv4 wildcard. Explicit IPv4 and IPv6
-/// unicast addresses keep their usual meaning.
-async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, Error> {
-    let dual_stack =
-        matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified() && v6.scope_id() == 0);
+/// Pre-loaded manual TLS configuration built synchronously in Stage 1 so the
+/// private-key directory can be dropped from Landlock Stage 2.
+pub struct PreparedManualTls {
+    pub server: Arc<rustls::ServerConfig>,
+    pub quic: Option<Arc<rustls::ServerConfig>>,
+    pub expires: Option<u64>,
+}
+
+/// Listening sockets and one-shot manual TLS material prepared synchronously
+/// before dropping capabilities and locking down Stage 2.
+pub struct PreparedProxySockets {
+    pub listener: std::net::TcpListener,
+    pub local_addr: SocketAddr,
+    pub http3_socket: Option<std::net::UdpSocket>,
+    pub manual_tls: Option<PreparedManualTls>,
+}
+
+/// Bind a non-blocking TCP listener synchronously. When `dual_stack_wildcard`
+/// is true and `addr` is an unspecified IPv6 address (`[::]:port`), binds with
+/// `IPV6_V6ONLY = false` and falls back to `0.0.0.0:port` if dual-stack is
+/// unavailable.
+pub fn bind_tcp_std(
+    addr: SocketAddr,
+    dual_stack_wildcard: bool,
+) -> Result<std::net::TcpListener, Error> {
+    let dual_stack = dual_stack_wildcard
+        && matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified() && v6.scope_id() == 0);
     if dual_stack {
-        match bind_dual_stack(addr.port()) {
+        match bind_dual_stack_tcp_std(addr.port()) {
             Ok(listener) => return Ok(listener),
             Err(error) => {
                 debug!(
@@ -654,20 +674,35 @@ async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, Error> {
             }
         }
         let fallback = SocketAddr::from(([0, 0, 0, 0], addr.port()));
-        return TcpListener::bind(fallback)
-            .await
-            .map_err(|source| Error::Bind {
-                addr: fallback.to_string(),
-                source,
-            });
+        return bind_single_tcp_std(fallback);
     }
-    TcpListener::bind(addr).await.map_err(|source| Error::Bind {
+    bind_single_tcp_std(addr)
+}
+
+fn bind_single_tcp_std(addr: SocketAddr) -> Result<std::net::TcpListener, Error> {
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let bind = || -> std::io::Result<std::net::TcpListener> {
+        #[cfg(not(windows))]
+        let socket = Socket::new(domain, Type::STREAM.cloexec(), Some(SocketProtocol::TCP))?;
+        #[cfg(windows)]
+        let socket = Socket::new(domain, Type::STREAM, Some(SocketProtocol::TCP))?;
+        #[cfg(not(windows))]
+        socket.set_reuse_address(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(128)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    };
+    bind().map_err(|source| Error::Bind {
         addr: addr.to_string(),
         source,
     })
 }
 
-fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+fn bind_dual_stack_tcp_std(port: u16) -> std::io::Result<std::net::TcpListener> {
     #[cfg(not(windows))]
     let socket = Socket::new(
         Domain::IPV6,
@@ -683,10 +718,200 @@ fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
     socket.bind(&addr.into())?;
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket.into())
+}
+
+/// Bind a UDP socket synchronously for HTTP/3 (QUIC). Dual-stack unspecified
+/// IPv6 mirrors [`bind_tcp_std`].
+pub fn bind_udp_std(
+    addr: SocketAddr,
+    dual_stack_wildcard: bool,
+) -> Result<std::net::UdpSocket, Error> {
+    let dual_stack = dual_stack_wildcard
+        && matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified() && v6.scope_id() == 0);
+    if dual_stack {
+        let attempt = || -> std::io::Result<std::net::UdpSocket> {
+            #[cfg(not(windows))]
+            let socket = Socket::new(
+                Domain::IPV6,
+                Type::DGRAM.cloexec(),
+                Some(SocketProtocol::UDP),
+            )?;
+            #[cfg(windows)]
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SocketProtocol::UDP))?;
+            socket.set_only_v6(false)?;
+            let unspecified = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port());
+            socket.bind(&unspecified.into())?;
+            Ok(socket.into())
+        };
+        if let Ok(socket) = attempt() {
+            return Ok(socket);
+        }
+        let fallback = SocketAddr::from(([0, 0, 0, 0], addr.port()));
+        return std::net::UdpSocket::bind(fallback).map_err(|source| Error::Bind {
+            addr: fallback.to_string(),
+            source,
+        });
+    }
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let bind = || -> std::io::Result<std::net::UdpSocket> {
+        #[cfg(not(windows))]
+        let socket = Socket::new(domain, Type::DGRAM.cloexec(), Some(SocketProtocol::UDP))?;
+        #[cfg(windows)]
+        let socket = Socket::new(domain, Type::DGRAM, Some(SocketProtocol::UDP))?;
+        socket.bind(&addr.into())?;
+        Ok(socket.into())
+    };
+    bind().map_err(|source| Error::Bind {
+        addr: addr.to_string(),
+        source,
+    })
+}
+
+/// Bind the main listener. An unspecified IPv6 address is bound dual-stack so
+/// IPv4 clients keep working regardless of the host's `IPV6_V6ONLY` default;
+/// systems without IPv6 fall back to the IPv4 wildcard. Explicit IPv4 and IPv6
+/// unicast addresses keep their usual meaning.
+async fn bind_listener(addr: SocketAddr) -> Result<TcpListener, Error> {
+    let std_listener = bind_tcp_std(addr, true)?;
+    TcpListener::from_std(std_listener).map_err(|source| Error::Bind {
+        addr: addr.to_string(),
+        source,
+    })
 }
 
 impl Server {
+    /// Synchronously bind listening sockets and load one-shot manual TLS
+    /// material before dropping capabilities and installing Stage 2 confinement.
+    pub fn prepare_sync(config: &CompiledConfig) -> Result<PreparedProxySockets, Error> {
+        let listener = bind_tcp_std(config.listen, true)?;
+        let local_addr = listener.local_addr().map_err(|source| Error::Bind {
+            addr: config.listen.to_string(),
+            source,
+        })?;
+        let manual_tls = match config.tls.as_ref() {
+            Some(tls) if tls.acme.is_none() => {
+                let (Some(cert_file), Some(key_file)) = (&tls.cert_file, &tls.key_file) else {
+                    return Err(Error::Tls(
+                        "tls.cert_file and tls.key_file are required unless tls.acme is enabled"
+                            .to_owned(),
+                    ));
+                };
+                let server = tls::load_server_config(cert_file, key_file)?;
+                let quic = if config.http3.enabled {
+                    Some(tls::load_quic_server_config(cert_file, key_file)?)
+                } else {
+                    None
+                };
+                let expires = tls::certificate_expiry(cert_file);
+                Some(PreparedManualTls {
+                    server,
+                    quic,
+                    expires,
+                })
+            }
+            _ => None,
+        };
+        let http3_socket = if config.http3.enabled {
+            let udp_addr = config.http3.listen.unwrap_or(local_addr);
+            match bind_udp_std(udp_addr, true) {
+                Ok(socket) => Some(socket),
+                Err(err) => {
+                    warn!(error = %err, "failed to bind HTTP/3 listener; continuing without it");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(PreparedProxySockets {
+            listener,
+            local_addr,
+            http3_socket,
+            manual_tls,
+        })
+    }
+
+    /// Construct a running server inside the Tokio runtime from sockets and
+    /// manual TLS material already prepared by [`Server::prepare_sync`].
+    pub fn from_prepared(
+        prepared: PreparedProxySockets,
+        config: Arc<Snapshot<CompiledConfig>>,
+        metrics: Arc<Metrics>,
+        acme: Option<&AcmeService>,
+    ) -> Result<Self, Error> {
+        let listener = TcpListener::from_std(prepared.listener).map_err(|source| Error::Bind {
+            addr: prepared.local_addr.to_string(),
+            source,
+        })?;
+        let snapshot = config.load();
+        metrics.observations.configure(&snapshot);
+        let connect_timeout = snapshot.timeouts.upstream_connect;
+        let (tls, scheme, quic_tls) = match acme {
+            Some(service) => (
+                TlsMode::Static(tokio_rustls::TlsAcceptor::from(service.tls_config())),
+                "https",
+                Some(service.quic_config()),
+            ),
+            None => match prepared.manual_tls {
+                Some(manual) => {
+                    if let Some(expires) = manual.expires {
+                        metrics.observations.certificate(expires);
+                    }
+                    (
+                        TlsMode::Static(tokio_rustls::TlsAcceptor::from(manual.server)),
+                        "https",
+                        manual.quic,
+                    )
+                }
+                None => (TlsMode::Plain, "http", None),
+            },
+        };
+        let (http3, alt_svc) = match (prepared.http3_socket, quic_tls) {
+            (Some(socket), Some(quic_config)) => {
+                match http3::from_socket(&snapshot, socket, quic_config) {
+                    Ok(h3_listener) => {
+                        info!(addr = %h3_listener.local_addr, "HTTP/3 listening");
+                        (Some(h3_listener.endpoint), h3_listener.alt_svc)
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to start HTTP/3 listener; continuing without it"
+                        );
+                        (None, None)
+                    }
+                }
+            }
+            _ => (None, None),
+        };
+        drop(snapshot);
+        if let Some(service) = acme {
+            service.activate();
+        }
+        Ok(Self {
+            listener,
+            context: Context {
+                config,
+                client: Arc::new(Snapshot::new(UpstreamClient::new(connect_timeout))),
+                protection: Arc::new(ProtectionState::new()),
+                metrics,
+                maintenance: Arc::new(MaintenanceState::new()),
+                admin_access: Arc::new(AdminAccessState::new()),
+                inspection: Arc::new(InspectionBudget::new()),
+                upload_slots: Arc::new(Semaphore::new(upload_inspection_concurrency())),
+                rule_slots: Arc::new(Semaphore::new(rule_evaluation_concurrency())),
+                tls,
+                scheme,
+                alt_svc,
+            },
+            http3,
+        })
+    }
+
     pub async fn bind(
         addr: SocketAddr,
         config: Arc<Snapshot<CompiledConfig>>,
@@ -3761,7 +3986,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_stack_listener_accepts_ipv4() {
-        let listener = match bind_dual_stack(0) {
+        let listener = match bind_dual_stack_tcp_std(0).and_then(TcpListener::from_std) {
             Ok(listener) => listener,
             Err(_) => return,
         };

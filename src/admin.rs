@@ -48,6 +48,38 @@ struct AdminContext {
 }
 
 impl AdminServer {
+    /// Synchronously bind the loopback admin socket during Stage 1 before
+    /// capabilities are dropped and Stage 2 closes TCP `bind`.
+    pub fn bind_std(spec: &Admin) -> Result<std::net::TcpListener, Error> {
+        crate::proxy::server::bind_tcp_std(spec.listen, false)
+    }
+
+    pub fn from_listener(
+        listener: std::net::TcpListener,
+        config: Arc<Snapshot<CompiledConfig>>,
+        metrics: Arc<Metrics>,
+        protection: Arc<ProtectionState>,
+        maintenance: Arc<MaintenanceState>,
+        admin_access: Arc<AdminAccessState>,
+    ) -> Result<Self, Error> {
+        let addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "admin".to_owned());
+        let listener =
+            TcpListener::from_std(listener).map_err(|source| Error::Bind { addr, source })?;
+        Ok(Self {
+            listener,
+            context: AdminContext {
+                config,
+                metrics,
+                protection,
+                maintenance,
+                admin_access,
+            },
+        })
+    }
+
     pub async fn bind(
         spec: &Admin,
         config: Arc<Snapshot<CompiledConfig>>,

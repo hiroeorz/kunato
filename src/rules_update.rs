@@ -2,7 +2,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -13,19 +12,14 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
-use crate::config::watcher;
-use crate::config::{self, CompiledConfig, RulesUpdate};
+use crate::config::{self, RulesUpdate};
 use crate::error::Error;
-use crate::metrics::Metrics;
 use crate::proxy::{BodyExt, Full};
-use crate::snapshot::Snapshot;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FAILURE_RETRY: Duration = Duration::from_secs(600);
-const DISABLED_POLL: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 /// Redirects may leave the configured origin at most this many times. CDNs
 /// legitimately bounce release assets to object storage, so one hop keeps the
@@ -47,113 +41,13 @@ type RulesClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 pub enum UpdateOutcome {
     Updated,
     NotModified,
+    NotDue,
 }
 
-/// Background task that refreshes the managed rules file on the configured
-/// interval. Errors never terminate the loop: the previous rules stay active.
-pub async fn run(
-    config: Arc<Snapshot<CompiledConfig>>,
-    main_config: PathBuf,
-    metrics: Arc<Metrics>,
-    disable_protection: bool,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        let (settings, rules_file) = {
-            let current = config.load();
-            (current.rules_update.clone(), current.rules_file.clone())
-        };
-        let Some(rules_file) = rules_file.filter(|_| settings.enabled) else {
-            if wait_for_shutdown(&mut shutdown, DISABLED_POLL).await {
-                break;
-            }
-            continue;
-        };
-
-        let state_file = state_path(&rules_file);
-        let state = UpdateState::read(&state_file);
-        if let Some(delay) = delay_until_due(&state, &settings) {
-            if wait_for_shutdown(&mut shutdown, delay).await {
-                break;
-            }
-            continue;
-        }
-
-        metrics.record_operation(crate::console::measurements::Operation::RulesCheckStarted);
-        let outcome = tokio::select! {
-            result = update_candidate(
-                &main_config,
-                &settings,
-                &rules_file,
-                &state_file,
-                Some(LiveTarget {
-                    config: Arc::clone(&config),
-                    metrics: Arc::clone(&metrics),
-                    disable_protection,
-                }),
-            ) => result,
-            _ = shutdown.changed() => {
-                info!("rules update cancelled for shutdown");
-                break;
-            }
-        };
-
-        let succeeded = match outcome {
-            Ok(true) => {
-                metrics.record_operation(crate::console::measurements::Operation::RulesApplied);
-                metrics
-                    .rules_last_success
-                    .store(unix_now(), Ordering::Relaxed);
-                info!(path = %rules_file.display(), "rules file updated");
-                true
-            }
-            Ok(false) => {
-                metrics.record_operation(crate::console::measurements::Operation::RulesUnchanged);
-                metrics
-                    .rules_last_success
-                    .store(unix_now(), Ordering::Relaxed);
-                info!("rules are up to date");
-                true
-            }
-            Err(err) => {
-                metrics.record_operation(crate::console::measurements::Operation::RulesFailure);
-                if matches!(err, Error::Signature(_)) {
-                    metrics.record_operation(
-                        crate::console::measurements::Operation::RulesSignatureFailure,
-                    );
-                }
-                if matches!(err, Error::RulesNeedNewerBuild(_)) {
-                    metrics.record_operation(
-                        crate::console::measurements::Operation::RulesIncompatible,
-                    );
-                    error!(
-                        error = %err,
-                        "the published rule set needs a newer Kunato build; keeping the current rules"
-                    );
-                } else {
-                    error!(error = %err, "rules update failed; keeping the current rules");
-                }
-                false
-            }
-        };
-
-        if succeeded {
-            // The state file may be unwritable (read-only directory): never
-            // fall through into an immediate re-check loop. Reading the state
-            // again covers the normal case; otherwise wait one interval.
-            let delay = delay_until_due(&UpdateState::read(&state_file), &settings)
-                .filter(|delay| *delay <= settings.interval)
-                .unwrap_or(settings.interval);
-            if wait_for_shutdown(&mut shutdown, delay).await {
-                break;
-            }
-            continue;
-        }
-        let delay = settings.interval.min(FAILURE_RETRY);
-        if wait_for_shutdown(&mut shutdown, delay).await {
-            break;
-        }
-    }
+/// Read the Unix timestamp (seconds) of the last successful rules update check
+/// from `<rules_file>.update-state`, without mutating the state directory.
+pub fn read_last_success(rules_file: &Path) -> Option<u64> {
+    UpdateState::read(&state_path(rules_file)).last_success
 }
 
 /// Download, verify, validate against the whole configuration, and atomically
@@ -166,27 +60,62 @@ pub async fn update_once(
     rules_file: &Path,
     state_file: &Path,
 ) -> Result<UpdateOutcome, Error> {
-    match update_candidate(main_config, settings, rules_file, state_file, None).await? {
+    let roots = crate::tls_roots::load_native_roots("rules_update");
+    update_once_with_roots(main_config, settings, rules_file, state_file, roots).await
+}
+
+/// Same as [`update_once`], using a pre-loaded TLS trust store so callers can
+/// drop CA directory access before performing network I/O.
+pub async fn update_once_with_roots(
+    main_config: &Path,
+    settings: &RulesUpdate,
+    rules_file: &Path,
+    state_file: &Path,
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<UpdateOutcome, Error> {
+    match update_candidate(main_config, settings, rules_file, state_file, roots).await? {
         true => Ok(UpdateOutcome::Updated),
         false => Ok(UpdateOutcome::NotModified),
     }
 }
 
-struct LiveTarget {
-    config: Arc<Snapshot<CompiledConfig>>,
-    metrics: Arc<Metrics>,
-    disable_protection: bool,
+/// Run [`update_once_with_roots`] only when `next_due` has elapsed (or when
+/// the installed rules file is missing/empty). On failure, schedules a retry
+/// after `min(interval, 10 minutes)` while preserving validators and the
+/// signature replay floor. Used by `kunato update-rules --due`.
+pub async fn update_due_with_roots(
+    main_config: &Path,
+    settings: &RulesUpdate,
+    rules_file: &Path,
+    state_file: &Path,
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<UpdateOutcome, Error> {
+    let state = UpdateState::read(state_file);
+    let installed = std::fs::metadata(rules_file).is_ok_and(|meta| meta.len() > 0);
+    if installed && delay_until_due(&state, settings).is_some() {
+        return Ok(UpdateOutcome::NotDue);
+    }
+    match update_once_with_roots(main_config, settings, rules_file, state_file, roots).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            let current = UpdateState::read(state_file);
+            let retry = settings.interval.min(FAILURE_RETRY);
+            let next = UpdateState {
+                next_due: Some(unix_now().saturating_add(retry.as_secs())),
+                ..current
+            };
+            write_state(&next, state_file);
+            Err(err)
+        }
+    }
 }
 
-/// The update path that keeps the compiled configuration: validating the
-/// candidate already compiled it, so the caller can install that snapshot
-/// instead of re-reading and recompiling the same files.
 async fn update_candidate(
     main_config: &Path,
     settings: &RulesUpdate,
     rules_file: &Path,
     state_file: &Path,
-    live: Option<LiveTarget>,
+    roots: Arc<rustls::RootCertStore>,
 ) -> Result<bool, Error> {
     let Some(url) = &settings.url else {
         return Err(Error::Message(
@@ -205,7 +134,7 @@ async fn update_candidate(
         UpdateState::read_checked(state_file)?
     };
     let installed_signature_timestamp = state.signature_timestamp;
-    let client = build_client()?;
+    let client = build_client_with_roots(roots)?;
     let fetched = fetch(&client, url, settings.max_bytes, &state, "rules update").await?;
     let Fetched::Body {
         bytes,
@@ -290,9 +219,6 @@ async fn update_candidate(
             ));
         }
 
-        let _serialized = watcher::lock_reload();
-        let main_abs = std::path::absolute(&main_config).unwrap_or_else(|_| main_config.clone());
-        let main_stamp = watcher::file_stamp(&main_abs);
         let candidate = config::load_with_rules_candidate(&main_config, text)?;
         match &candidate.rules_file {
             Some(installed) if same_path(installed, &rules_file) => {}
@@ -304,11 +230,6 @@ async fn update_candidate(
                 )));
             }
         }
-        let overrides_stamp = candidate
-            .overrides_file
-            .as_ref()
-            .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()))
-            .map(|path| (path.clone(), watcher::file_stamp(&path)));
 
         write_atomic(&rules_file, &bytes)?;
         let now = unix_now();
@@ -322,24 +243,6 @@ async fn update_candidate(
             signature_timestamp,
         };
         write_state(&next, &state_file);
-
-        if let Some(live) = live {
-            let mut stamps = std::collections::BTreeMap::new();
-            stamps.insert(main_abs, main_stamp);
-            let rules_abs = std::path::absolute(&rules_file).unwrap_or_else(|_| rules_file.clone());
-            stamps.insert(rules_abs, watcher::file_stamp(&rules_file));
-            if let Some((overrides_path, stamp)) = overrides_stamp {
-                stamps.insert(overrides_path, stamp);
-            }
-            watcher::apply_with_stamps(
-                &main_config,
-                candidate,
-                &live.config,
-                &live.metrics,
-                live.disable_protection,
-                stamps,
-            );
-        }
         Ok(())
     })
     .await
@@ -668,14 +571,23 @@ fn parse_checksum(text: &str) -> Result<String, Error> {
     Ok(token)
 }
 
-fn build_client() -> Result<RulesClient, Error> {
+fn build_client_with_roots(roots: Arc<rustls::RootCertStore>) -> Result<RulesClient, Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| Error::Message(format!("failed to initialize TLS client: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|err| Error::Message(format!("failed to load system TLS roots: {err}")))?
+        .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .build();
     Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
+fn build_client() -> Result<RulesClient, Error> {
+    build_client_with_roots(crate::tls_roots::load_native_roots("rules_update"))
 }
 
 async fn read_body(mut body: Incoming, max_bytes: usize, what: &str) -> Result<Vec<u8>, Error> {
@@ -762,7 +674,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         // temporary name can be unlinked and replaced by a symlink after
         // `create_new`. Keep the descriptor and apply ownership through it;
         // resolving the path again would chown an attacker-chosen target.
-        if let Some((uid, gid)) = owner
+        // Only root runs (for example the installer) need `fchown` to hand the
+        // replaced file back to the service user. Unprivileged `kunato-updater`
+        // inherits its primary group (`kunato-rules`), so its seccomp allowlist
+        // does not need to permit `fchown`.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if is_root
+            && let Some((uid, gid)) = owner
             && let Err(err) = set_owner(&file, uid, gid)
         {
             warn!(error = %err, path = %temporary.display(), "failed to keep the rule file owner");
@@ -988,13 +906,6 @@ fn jittered(interval: Duration, percent: u8) -> Duration {
     Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
 }
 
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(delay) => false,
-        result = shutdown.changed() => result.is_err() || *shutdown.borrow_and_update(),
-    }
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1009,8 +920,8 @@ mod tests {
     #[test]
     fn state_path_appends_suffix() {
         assert_eq!(
-            state_path(Path::new("/var/lib/kunato/rules.yaml")),
-            PathBuf::from("/var/lib/kunato/rules.yaml.update-state")
+            state_path(Path::new("/var/lib/kunato/rules/rules.yaml")),
+            PathBuf::from("/var/lib/kunato/rules/rules.yaml.update-state")
         );
     }
 

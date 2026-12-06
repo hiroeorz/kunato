@@ -36,6 +36,7 @@ src/
   error.rs         # Error types
   error_page.rs    # Embedded browser-facing 4xx/5xx pages and mascot
   telemetry.rs     # Logging setup
+  tls_roots.rs     # Shared Stage 1 native root CA loader
   admin.rs         # Loopback admin listener: /metrics, /maintenance, /admin-access
   admin_access.rs  # Administrative function matching and open/close overrides
   admin_client.rs  # `kunato metrics`, `kunato maintenance`, `kunato admin-access`
@@ -130,8 +131,10 @@ docs/
   security-testing.md # Local attack-tool lab design and verification process
   sandbox-design.md   # Landlock and seccomp design for the proxy and console
 packaging/
-  kunato.service   # systemd unit
-  kunato-console.service # systemd unit for `kunato console`
+  kunato.service              # systemd unit for proxy (`kunato`)
+  kunato-console.service      # systemd unit for `kunato console` (`kunato-console`)
+  kunato-rules-update.service # systemd oneshot unit for `kunato update-rules --due` (`kunato-updater`)
+  kunato-rules-update.timer   # systemd timer driving periodic rule-set checks
 ui/
   console-prototype/ # Browser-only monitoring UI with fictional data; no backend
   console-web/       # Embedded read-only console UI served by `kunato console`
@@ -184,25 +187,35 @@ rule-set updates.
   records are `request.detected`/`response.detected` with `action=BLOCK` and
   `enforced=false`; behavioral flags log `blocked=false`; decoy reuse returns
   `401`. This is a configuration field only, never a managed rule-set field.
-- `sandbox.mode` defaults to `auto`. The proxy and console apply a Landlock
-  filesystem allowlist and a seccomp deny-list before creating the Tokio runtime.
-  `auto` warns and continues when a mechanism is unavailable; `require` refuses
-  to start unless both are active; `off` disables the in-process sandbox. The
-  block may be omitted. Changes require a restart, and a reload that would widen
-  the active path set is rejected. See `docs/sandbox-design.md`.
+- `sandbox` defaults to `{ mode: auto, network: auto, seccomp: auto }`. The
+  proxy, console, `update-rules`, and `edr` apply a two-stage Landlock
+  (ABI 1–6, incl. ABI 4 TCP port rules and ABI 6 IPC scoping) and single-BPF
+  seccomp sandbox before creating the Tokio runtime, dropping post-bind
+  capabilities (`CAP_NET_BIND_SERVICE`) between Stage 1 and Stage 2. Static
+  `musl` builds default to a profile-scoped syscall `allowlist` (blocking
+  `socket(AF_UNIX, ...)`); `glibc` builds default to a hardened `denylist`.
+  `mode: off` skips confinement and policy path checks entirely; `mode: require`
+  requires Landlock FS + seccomp; `network: require` requires ABI 4+ (and
+  rejects `mode: off`). Changes require a restart, and reloads are preflighted
+  inside `lock_reload()` with a single `PreparedSpec::read`. See
+  `docs/sandbox-design.md`.
 - `host` is the primary public host name and the only required setting for a
   normal single-site deployment. It seeds `allowed_hosts`, ACME domains, the
   generated decoy site, the remote console host list, the default
-  `/var/lib/kunato/rules.yaml`, and the rule updater. A configuration with only
-  `host` uses the defaults for everything else; without `host`, defaults that
-  need a public origin stay off.
-- Rules can also come from `rules_file` (managed, refreshed by `rules_update`,
-  default `/var/lib/kunato/rules.yaml` when `host` is set) and
-  `overrides_file` (local exceptions plus `disabled_rules`). Evaluation order
-  is overrides → inline categories → rules file; the external files are
-  categories-only. Relative paths resolve against the config file's directory.
-  When `host` is set, `rules_update` defaults to the project rules URL and
-  checksum and is enabled; a missing default rules file starts empty until the
+  `/var/lib/kunato/rules/rules.yaml`, and the rule updater. A configuration with
+  only `host` uses the defaults for everything else; without `host`, defaults
+  that need a public origin stay off.
+- Rules can also come from `rules_file` (managed, refreshed externally by
+  `kunato update-rules --due` / `kunato-rules-update.timer`, default
+  `/var/lib/kunato/rules/rules.yaml` when `host` is set; read-only to the proxy)
+  and `overrides_file` (local exceptions plus `disabled_rules`). Evaluation
+  order is overrides → inline categories → rules file; the external files are
+  categories-only. Every relative path in `kunato.yaml` resolves against the
+  config file's directory. ACME stores `account/account.key` separately from
+  `certs/{cert.pem,cert.meta.json}` so a remote console never reads
+  `account.key`. When `host` is set, `rules_update` defaults to the project
+  rules URL and checksum and is enabled; a missing default rules file starts
+  empty until the first download.
   first download.
 - Categories carry a `phase` (`request` by default, or `response`). Response-phase
   rules match upstream status, response headers, and the response body prefix

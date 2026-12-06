@@ -1,8 +1,10 @@
 //! Certificate and account-key cache for the ACME service.
 //!
-//! Files are written atomically next to their destination and narrowed to
-//! mode 0600 inside a 0700 directory, because `cert.pem` contains the
-//! certificate private key and `account.key` is the ACME account credential.
+//! Account credentials live in `<cache_dir>/account/account.key` (always mode
+//! `0600` in a `0700` directory) while deployed certificates and metadata live
+//! in `<cache_dir>/certs/{cert.pem,cert.meta.json}`. Splitting the two lets a
+//! remote monitoring console read `certs/cert.pem` without exposing the ACME
+//! account private key.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,8 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+pub const ACCOUNT_SUBDIR: &str = "account";
+pub const CERTS_SUBDIR: &str = "certs";
 pub(crate) const CERT_FILE_NAME: &str = "cert.pem";
 pub(crate) const ACCOUNT_FILE_NAME: &str = "account.key";
 pub(crate) const META_FILE_NAME: &str = "cert.meta.json";
@@ -18,31 +22,75 @@ pub(crate) const META_FILE_NAME: &str = "cert.meta.json";
 /// is not a cache entry we wrote and must not be read or rewritten.
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
-pub(crate) async fn load_cert(dir: &Path) -> io::Result<Option<Vec<u8>>> {
-    load(&dir.join(CERT_FILE_NAME)).await
+pub fn account_dir(base: &Path) -> PathBuf {
+    base.join(ACCOUNT_SUBDIR)
 }
 
-pub(crate) async fn store_cert(dir: &Path, contents: &[u8]) -> io::Result<()> {
-    store(dir, &dir.join(CERT_FILE_NAME), contents).await
+pub fn certs_dir(base: &Path) -> PathBuf {
+    base.join(CERTS_SUBDIR)
 }
 
-pub(crate) async fn load_account(dir: &Path) -> io::Result<Option<Vec<u8>>> {
-    load(&dir.join(ACCOUNT_FILE_NAME)).await
+pub(crate) async fn load_cert(base: &Path, share_with_group: bool) -> io::Result<Option<Vec<u8>>> {
+    let dir = certs_dir(base);
+    load(&dir.join(CERT_FILE_NAME), file_mode(share_with_group)).await
 }
 
-pub(crate) async fn store_account(dir: &Path, contents: &[u8]) -> io::Result<()> {
-    store(dir, &dir.join(ACCOUNT_FILE_NAME), contents).await
+pub(crate) async fn store_cert(
+    base: &Path,
+    contents: &[u8],
+    share_with_group: bool,
+) -> io::Result<()> {
+    let dir = certs_dir(base);
+    store(
+        &dir,
+        &dir.join(CERT_FILE_NAME),
+        contents,
+        dir_mode(share_with_group),
+        file_mode(share_with_group),
+    )
+    .await
 }
 
-pub(crate) async fn load_meta(dir: &Path) -> io::Result<Option<Vec<u8>>> {
-    load(&dir.join(META_FILE_NAME)).await
+pub(crate) async fn load_account(base: &Path) -> io::Result<Option<Vec<u8>>> {
+    let dir = account_dir(base);
+    load(&dir.join(ACCOUNT_FILE_NAME), 0o600).await
 }
 
-pub(crate) async fn store_meta(dir: &Path, contents: &[u8]) -> io::Result<()> {
-    store(dir, &dir.join(META_FILE_NAME), contents).await
+pub(crate) async fn store_account(base: &Path, contents: &[u8]) -> io::Result<()> {
+    let dir = account_dir(base);
+    store(&dir, &dir.join(ACCOUNT_FILE_NAME), contents, 0o700, 0o600).await
 }
 
-async fn load(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn load_meta(base: &Path, share_with_group: bool) -> io::Result<Option<Vec<u8>>> {
+    let dir = certs_dir(base);
+    load(&dir.join(META_FILE_NAME), file_mode(share_with_group)).await
+}
+
+pub(crate) async fn store_meta(
+    base: &Path,
+    contents: &[u8],
+    share_with_group: bool,
+) -> io::Result<()> {
+    let dir = certs_dir(base);
+    store(
+        &dir,
+        &dir.join(META_FILE_NAME),
+        contents,
+        dir_mode(share_with_group),
+        file_mode(share_with_group),
+    )
+    .await
+}
+
+fn dir_mode(share_with_group: bool) -> u32 {
+    if share_with_group { 0o750 } else { 0o700 }
+}
+
+fn file_mode(share_with_group: bool) -> u32 {
+    if share_with_group { 0o640 } else { 0o600 }
+}
+
+async fn load(path: &Path, expected_mode: u32) -> io::Result<Option<Vec<u8>>> {
     let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -60,7 +108,7 @@ async fn load(path: &Path) -> io::Result<Option<Vec<u8>>> {
             "cache entry is too large",
         ));
     }
-    restrict_existing_file(path, &metadata).await?;
+    restrict_existing_file(path, &metadata, expected_mode).await?;
 
     let file = tokio::fs::File::open(path).await?;
     let mut file = file.take(MAX_CACHE_BYTES + 1);
@@ -75,7 +123,13 @@ async fn load(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(contents))
 }
 
-async fn store(dir: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+async fn store(
+    dir: &Path,
+    path: &Path,
+    contents: &[u8],
+    expected_dir_mode: u32,
+    expected_file_mode: u32,
+) -> io::Result<()> {
     if contents.len() as u64 > MAX_CACHE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -83,14 +137,32 @@ async fn store(dir: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
         ));
     }
 
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        builder.mode(0o700);
+    // Skip `mkdir` when Stage 1 (or the installer) already created `dir`, so
+    // Landlock Stage 2 does not need `MAKE_DIR` and a pre-set `setgid` bit on
+    // `certs/` is never disturbed.
+    match tokio::fs::metadata(dir).await {
+        Ok(metadata) if metadata.is_dir() => {
+            ensure_dir_permissions(dir, &metadata, expected_dir_mode).await?;
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACME cache directory path is not a directory",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(expected_dir_mode);
+            }
+            builder.create(dir).await?;
+            let metadata = tokio::fs::metadata(dir).await?;
+            ensure_dir_permissions(dir, &metadata, expected_dir_mode).await?;
+        }
+        Err(err) => return Err(err),
     }
-    builder.create(dir).await?;
-    set_dir_permissions(dir).await?;
 
     // A random suffix plus `create_new` prevents a pre-created file or symlink
     // from redirecting the private-key write.
@@ -99,14 +171,14 @@ async fn store(dir: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        options.mode(0o600);
+        options.mode(expected_file_mode);
     }
     let mut file = options.open(&tmp).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Err(err) = file
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .set_permissions(std::fs::Permissions::from_mode(expected_file_mode))
             .await
         {
             drop(file);
@@ -148,27 +220,50 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-async fn restrict_existing_file(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+async fn restrict_existing_file(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    expected_mode: u32,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    let disallowed = 0o777 & !expected_mode;
+    if metadata.permissions().mode() & disallowed != 0 {
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(expected_mode)).await?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-async fn restrict_existing_file(_path: &Path, _metadata: &std::fs::Metadata) -> io::Result<()> {
+async fn restrict_existing_file(
+    _path: &Path,
+    _metadata: &std::fs::Metadata,
+    _expected_mode: u32,
+) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-async fn set_dir_permissions(path: &Path) -> io::Result<()> {
+async fn ensure_dir_permissions(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    expected_mode: u32,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await
+    // Skip `chmod` when the lower permission bits already match so a
+    // pre-configured `setgid` (`2750`) bit stays intact under systemd's
+    // `RestrictSUIDSGID=true`.
+    if metadata.permissions().mode() & 0o777 != expected_mode {
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(expected_mode)).await?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-async fn set_dir_permissions(_path: &Path) -> io::Result<()> {
+async fn ensure_dir_permissions(
+    _path: &Path,
+    _metadata: &std::fs::Metadata,
+    _expected_mode: u32,
+) -> io::Result<()> {
     Ok(())
 }
 
@@ -181,15 +276,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("acme");
 
-        assert_eq!(load_cert(&cache_dir).await.expect("load"), None);
+        assert_eq!(load_cert(&cache_dir, false).await.expect("load"), None);
 
-        store_cert(&cache_dir, b"cert").await.expect("store cert");
+        store_cert(&cache_dir, b"cert", false)
+            .await
+            .expect("store cert");
         store_account(&cache_dir, b"account")
             .await
             .expect("store account");
-        store_meta(&cache_dir, b"meta").await.expect("store meta");
+        store_meta(&cache_dir, b"meta", false)
+            .await
+            .expect("store meta");
         assert_eq!(
-            load_cert(&cache_dir).await.expect("load"),
+            load_cert(&cache_dir, false).await.expect("load"),
             Some(b"cert".to_vec())
         );
         assert_eq!(
@@ -197,15 +296,15 @@ mod tests {
             Some(b"account".to_vec())
         );
         assert_eq!(
-            load_meta(&cache_dir).await.expect("load"),
+            load_meta(&cache_dir, false).await.expect("load"),
             Some(b"meta".to_vec())
         );
 
-        store_cert(&cache_dir, b"renewed")
+        store_cert(&cache_dir, b"renewed", false)
             .await
             .expect("replace cert");
         assert_eq!(
-            load_cert(&cache_dir).await.expect("load"),
+            load_cert(&cache_dir, false).await.expect("load"),
             Some(b"renewed".to_vec())
         );
 
@@ -219,11 +318,44 @@ mod tests {
                     .mode()
                     & 0o777
             };
-            assert_eq!(mode(&cache_dir.join(CERT_FILE_NAME)), 0o600);
-            assert_eq!(mode(&cache_dir.join(ACCOUNT_FILE_NAME)), 0o600);
-            assert_eq!(mode(&cache_dir.join(META_FILE_NAME)), 0o600);
-            assert_eq!(mode(&cache_dir), 0o700);
+            assert_eq!(mode(&certs_dir(&cache_dir).join(CERT_FILE_NAME)), 0o600);
+            assert_eq!(
+                mode(&account_dir(&cache_dir).join(ACCOUNT_FILE_NAME)),
+                0o600
+            );
+            assert_eq!(mode(&certs_dir(&cache_dir).join(META_FILE_NAME)), 0o600);
+            assert_eq!(mode(&certs_dir(&cache_dir)), 0o700);
+            assert_eq!(mode(&account_dir(&cache_dir)), 0o700);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_cert_mode_allows_group_read_without_exposing_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("acme");
+
+        store_cert(&cache_dir, b"cert", true)
+            .await
+            .expect("store shared cert");
+        store_account(&cache_dir, b"account")
+            .await
+            .expect("store account");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&certs_dir(&cache_dir)), 0o750);
+        assert_eq!(mode(&certs_dir(&cache_dir).join(CERT_FILE_NAME)), 0o640);
+        assert_eq!(mode(&account_dir(&cache_dir)), 0o700);
+        assert_eq!(
+            mode(&account_dir(&cache_dir).join(ACCOUNT_FILE_NAME)),
+            0o600
+        );
     }
 
     #[cfg(unix)]
@@ -231,13 +363,12 @@ mod tests {
     async fn rejects_symlink_cache_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("acme");
-        tokio::fs::create_dir_all(&cache_dir)
-            .await
-            .expect("create dir");
+        let certs = certs_dir(&cache_dir);
+        tokio::fs::create_dir_all(&certs).await.expect("create dir");
         let target = dir.path().join("target");
         tokio::fs::write(&target, b"secret").await.expect("target");
-        std::os::unix::fs::symlink(&target, cache_dir.join(CERT_FILE_NAME)).expect("symlink");
-        let error = load_cert(&cache_dir).await.expect_err("must reject");
+        std::os::unix::fs::symlink(&target, certs.join(CERT_FILE_NAME)).expect("symlink");
+        let error = load_cert(&cache_dir, false).await.expect_err("must reject");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -246,19 +377,18 @@ mod tests {
     async fn does_not_follow_a_precreated_temp_symlink() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("acme");
-        tokio::fs::create_dir_all(&cache_dir)
-            .await
-            .expect("create dir");
+        let certs = certs_dir(&cache_dir);
+        tokio::fs::create_dir_all(&certs).await.expect("create dir");
         let target = dir.path().join("target");
         tokio::fs::write(&target, b"target").await.expect("target");
-        std::os::unix::fs::symlink(&target, cache_dir.join("cert.pem.tmp")).expect("symlink");
-        store_cert(&cache_dir, b"cert").await.expect("store");
+        std::os::unix::fs::symlink(&target, certs.join("cert.pem.tmp")).expect("symlink");
+        store_cert(&cache_dir, b"cert", false).await.expect("store");
         assert_eq!(
             tokio::fs::read(&target).await.expect("target"),
             b"target".to_vec()
         );
         assert_eq!(
-            load_cert(&cache_dir).await.expect("load"),
+            load_cert(&cache_dir, false).await.expect("load"),
             Some(b"cert".to_vec())
         );
     }
@@ -267,16 +397,15 @@ mod tests {
     async fn rejects_oversized_cache_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("acme");
-        tokio::fs::create_dir_all(&cache_dir)
-            .await
-            .expect("create dir");
+        let certs = certs_dir(&cache_dir);
+        tokio::fs::create_dir_all(&certs).await.expect("create dir");
         tokio::fs::write(
-            cache_dir.join(CERT_FILE_NAME),
+            certs.join(CERT_FILE_NAME),
             vec![0u8; (MAX_CACHE_BYTES + 1) as usize],
         )
         .await
         .expect("write");
-        let error = load_cert(&cache_dir).await.expect_err("must reject");
+        let error = load_cert(&cache_dir, false).await.expect_err("must reject");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -286,14 +415,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("acme");
-        tokio::fs::create_dir_all(&cache_dir)
-            .await
-            .expect("create dir");
-        let path = cache_dir.join(CERT_FILE_NAME);
+        let certs = certs_dir(&cache_dir);
+        tokio::fs::create_dir_all(&certs).await.expect("create dir");
+        let path = certs.join(CERT_FILE_NAME);
         tokio::fs::write(&path, b"cert").await.expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert_eq!(
-            load_cert(&cache_dir).await.expect("load"),
+            load_cert(&cache_dir, false).await.expect("load"),
             Some(b"cert".to_vec())
         );
         let mode = std::fs::metadata(&path)

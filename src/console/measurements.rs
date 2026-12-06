@@ -316,15 +316,9 @@ impl Ranking {
 pub enum Operation {
     ReloadSuccess,
     ReloadFailure,
-    RulesApplied,
-    RulesUnchanged,
-    RulesFailure,
-    RulesIncompatible,
-    RulesSignatureFailure,
     CertificateIssued,
     CertificateCached,
     CertificateFailure,
-    RulesCheckStarted,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

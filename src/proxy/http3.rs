@@ -57,6 +57,20 @@ pub fn bind(
             tls::load_quic_server_config(cert_file, key_file)?
         }
     };
+    let socket = server::bind_udp_std(listen, true)?;
+    from_socket(config, socket, server_config).map(Some)
+}
+
+/// Wrap a pre-bound `std::net::UdpSocket` and pre-loaded `rustls::ServerConfig`
+/// into a Quinn HTTP/3 endpoint inside the Tokio runtime.
+pub fn from_socket(
+    config: &CompiledConfig,
+    socket: std::net::UdpSocket,
+    server_config: Arc<rustls::ServerConfig>,
+) -> Result<Listener, Error> {
+    let fallback_addr = socket
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_config)
         .map_err(|err| Error::Tls(format!("failed to initialize QUIC: {err}")))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -72,19 +86,24 @@ pub fn bind(
     // keep that identity after moving to a new path address, so a client must
     // open a fresh connection instead.
     server_config.migration(false);
-    let endpoint =
-        quinn::Endpoint::server(server_config, listen).map_err(|source| Error::Bind {
-            addr: listen.to_string(),
-            source,
-        })?;
-    let local_addr = endpoint.local_addr().unwrap_or(listen);
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|source| Error::Bind {
+        addr: fallback_addr.to_string(),
+        source,
+    })?;
+    let local_addr = endpoint.local_addr().unwrap_or(fallback_addr);
     let alt_svc = HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", local_addr.port())).ok();
 
-    Ok(Some(Listener {
+    Ok(Listener {
         endpoint,
         alt_svc,
         local_addr,
-    }))
+    })
 }
 
 pub async fn serve(

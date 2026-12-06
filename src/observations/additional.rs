@@ -285,10 +285,14 @@ impl Partition {
             state.state.certificate_last_success_ms = Some(at);
         }
     }
-    pub fn rules_success(&self, at: u64) {
+    pub fn rules_success(&self, observed_at_ms: u64, last_success_secs: u64) {
         if let Ok(mut state) = self.state.lock() {
-            state.state.observed_at_ms = at;
-            state.state.rules_last_success_ms = Some(at);
+            state.state.observed_at_ms = observed_at_ms;
+            // Clamp to `observed_at_ms` so clock skew or an NTP step on an
+            // external `rules.yaml.update-state` file never invalidates the
+            // operational snapshot (`at > observed_at_ms`).
+            state.state.rules_last_success_ms =
+                Some(last_success_secs.saturating_mul(1000).min(observed_at_ms));
         }
     }
     pub fn capture(&self, at: u64) -> Option<Box<AdditionalMeasurements>> {
@@ -395,8 +399,8 @@ impl Recorder {
     pub fn certificate(&self, at: u64, expires: u64) {
         self.partitions[0].certificate(at, expires);
     }
-    pub fn rules_success(&self, at: u64) {
-        self.partitions[0].rules_success(at);
+    pub fn rules_success(&self, observed_at_ms: u64, last_success_secs: u64) {
+        self.partitions[0].rules_success(observed_at_ms, last_success_secs);
     }
     pub fn operation(&self, at: u64, kind: Operation) {
         self.partitions[0].operation(at, kind);

@@ -1,0 +1,47 @@
+[Unit]
+Description=Kunato managed rule-set updater
+Documentation=https://github.com/hiroeorz/kunato
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kunato update-rules --due --config /etc/kunato/kunato.yaml
+User=kunato-updater
+Group=kunato-rules
+SupplementaryGroups=kunato-config
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StateDirectory=kunato/rules
+StateDirectoryMode=0750
+LimitNOFILE=1024
+MemoryMax=256M
+TasksMax=32
+TimeoutStartSec=120
+OOMScoreAdjust=300
+
+# Sandboxing: systemd 247 or later for ProtectProc= and ProcSubset=.
+# Explicit landlock_* syscall names are listed instead of @sandbox (systemd 254+)
+# so Landlock stays active on Debian 12 (252), Ubuntu 22.04 (249), and RHEL 9 (252).
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self
+UMask=0077
+RemoveIPC=true

@@ -6,9 +6,10 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::config::{self, CompiledConfig};
+use crate::config::{CompiledConfig, PreparedSpec};
 use crate::metrics::Metrics;
-use crate::sandbox::SandboxPolicy;
+use crate::rules_update;
+use crate::sandbox::ActiveSandbox;
 use crate::snapshot::Snapshot;
 
 #[cfg(not(test))]
@@ -42,11 +43,37 @@ type Stamps = BTreeMap<PathBuf, Stamp>;
 /// same files again on its next tick.
 static APPLIED_STAMPS: std::sync::Mutex<Option<Stamps>> = std::sync::Mutex::new(None);
 
+/// Stamps of the last configuration edit rejected during polling, preventing
+/// the 2-second poll loop from repeating identical `error!` logs and
+/// `ReloadFailure` increments until a file actually changes again.
+static REJECTED_STAMPS: std::sync::Mutex<Option<Stamps>> = std::sync::Mutex::new(None);
+
 fn record_stamps_map(stamps: Stamps) {
     let mut applied = APPLIED_STAMPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *applied = Some(stamps);
+    clear_rejected_stamps();
+}
+
+fn record_rejected_stamps(stamps: Stamps) {
+    let mut rejected = REJECTED_STAMPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *rejected = Some(stamps);
+}
+
+fn rejected_stamps() -> Option<Stamps> {
+    REJECTED_STAMPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn clear_rejected_stamps() {
+    *REJECTED_STAMPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 fn record_stamps(sources: &[PathBuf]) {
@@ -77,6 +104,7 @@ fn reset_applied_stamps() {
     *APPLIED_STAMPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    clear_rejected_stamps();
 }
 
 pub async fn watch(
@@ -84,7 +112,7 @@ pub async fn watch(
     config: Arc<Snapshot<CompiledConfig>>,
     metrics: Arc<Metrics>,
     disable_protection: bool,
-    policy: Option<Arc<SandboxPolicy>>,
+    sandbox: Option<Arc<ActiveSandbox>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let main = absolute(&path);
@@ -94,6 +122,12 @@ pub async fn watch(
     if applied_stamps().is_none() {
         record_stamps(&initial);
     }
+    let mut last_state_stamp: Stamp = config
+        .load()
+        .rules_file
+        .as_deref()
+        .map(|rules| file_stamp(&rules_update::state_path(rules)))
+        .unwrap_or(None);
     let mut poll = tokio::time::interval(POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -109,34 +143,45 @@ pub async fn watch(
         let changed = tokio::select! {
             _ = shutdown.changed() => break,
             _ = poll.tick() => {
+                // Keep `kunato_rules_last_success_timestamp_seconds` up to date
+                // when the external `kunato update-rules` timer writes a
+                // `NotModified` update-state file without rewriting `rules.yaml`.
+                let current_rules = config.load().rules_file.clone();
+                if let Some(rules_file) = current_rules.as_deref() {
+                    let state_stamp = file_stamp(&rules_update::state_path(rules_file));
+                    if state_stamp != last_state_stamp {
+                        last_state_stamp = state_stamp;
+                        if let Some(ts) = rules_update::read_last_success(rules_file) {
+                            metrics.record_rules_last_success(ts);
+                        }
+                    }
+                }
                 let sources = source_paths(&main, &config.load());
                 let current = source_stamps(&sources);
-                match applied_stamps() {
-                    Some(applied) => current != applied,
-                    None => true,
-                }
+                let matches_applied = applied_stamps().is_some_and(|applied| current == applied);
+                let matches_rejected = rejected_stamps().is_some_and(|rejected| current == rejected);
+                !matches_applied && !matches_rejected
             }
         };
         if changed {
             let path = main.clone();
             let reload_config = Arc::clone(&config);
             let metrics = Arc::clone(&metrics);
-            let policy = policy.clone();
+            let sandbox = sandbox.clone();
             if let Err(err) = tokio::task::spawn_blocking(move || {
-                reload_with_policy(
+                reload_with_sandbox(
                     &path,
                     &reload_config,
                     &metrics,
                     disable_protection,
-                    policy.as_deref(),
+                    sandbox.as_deref(),
+                    false,
                 )
             })
             .await
             {
                 error!(error = %err, "configuration reload task failed");
             }
-            // The reload records the applied stamps itself; a failed reload
-            // leaves them unchanged so the next tick retries.
         }
     }
 }
@@ -164,41 +209,31 @@ pub fn reload(
     metrics: &Metrics,
     disable_protection: bool,
 ) -> Option<Vec<PathBuf>> {
-    reload_with_policy(path, config, metrics, disable_protection, None)
+    reload_with_sandbox(path, config, metrics, disable_protection, None, true)
 }
 
-/// Reload with a sandbox preflight. A candidate that needs a path outside the
-/// active Landlock ruleset is rejected before any new path is opened.
-pub fn reload_with_policy(
+/// Reload with a single-pass sandbox preflight executed **inside**
+/// `lock_reload()`, eliminating TOCTOU and double YAML parsing.
+///
+/// When `force` is `false` (periodic polling), an edit whose source stamps
+/// match the previous rejected attempt is skipped without logging or bumping
+/// `ReloadFailure` again; explicit `SIGHUP` passes `force = true`.
+pub fn reload_with_sandbox(
     path: &Path,
     config: &Snapshot<CompiledConfig>,
     metrics: &Metrics,
     disable_protection: bool,
-    policy: Option<&SandboxPolicy>,
+    sandbox: Option<&ActiveSandbox>,
+    force: bool,
 ) -> Option<Vec<PathBuf>> {
-    if let Some(policy) = policy {
-        match config::load_paths(path) {
-            Ok(paths) => match SandboxPolicy::for_proxy(&paths) {
-                Ok(candidate) => {
-                    if let Err(error) = policy.check_reload(&candidate) {
-                        error!(error = %error, "configuration reload rejected by sandbox policy");
-                        return None;
-                    }
-                }
-                Err(error) => {
-                    error!(error = %error, "configuration reload rejected by sandbox policy");
-                    return None;
-                }
-            },
-            Err(error) => {
-                error!(error = %error, "configuration reload rejected by sandbox policy");
-                return None;
-            }
-        }
-    }
-
     let _serialized = lock_reload();
     let main_abs = absolute(path);
+    let current_sources = source_paths(&main_abs, &config.load());
+    let candidate_stamps = source_stamps(&current_sources);
+    if !force && rejected_stamps().is_some_and(|rejected| rejected == candidate_stamps) {
+        return None;
+    }
+
     let main_stamp = file_stamp(&main_abs);
     let prior_overrides = config
         .load()
@@ -208,8 +243,44 @@ pub fn reload_with_policy(
     let prior_overrides_stamp = prior_overrides.as_deref().map(file_stamp);
     let prior_rules = config.load().rules_file.as_ref().map(|file| absolute(file));
     let prior_rules_stamp = prior_rules.as_deref().map(file_stamp);
-    match config::load(path) {
+
+    let prepared = match PreparedSpec::read(path) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            record_rejected_stamps(candidate_stamps);
+            metrics.record_operation(crate::console::measurements::Operation::ReloadFailure);
+            error!(error = %err, "configuration reload failed; keeping previous configuration");
+            return None;
+        }
+    };
+
+    if let Some(active) = sandbox {
+        match prepared.sandbox_inputs() {
+            Ok(inputs) => {
+                if let Err(error) = active.check_proxy_reload(&inputs) {
+                    record_rejected_stamps(candidate_stamps);
+                    metrics
+                        .record_operation(crate::console::measurements::Operation::ReloadFailure);
+                    error!(error = %error, "configuration reload rejected by sandbox policy");
+                    return None;
+                }
+            }
+            Err(error) => {
+                record_rejected_stamps(candidate_stamps);
+                metrics.record_operation(crate::console::measurements::Operation::ReloadFailure);
+                error!(error = %error, "configuration reload failed; keeping previous configuration");
+                return None;
+            }
+        }
+    }
+
+    match prepared.compile_full() {
         Ok(new_config) => {
+            if let Some(rules_file) = new_config.rules_file.as_deref()
+                && let Some(ts) = rules_update::read_last_success(rules_file)
+            {
+                metrics.record_rules_last_success(ts);
+            }
             let sources = source_paths(path, &new_config);
             let mut stamps = source_stamps(&sources);
             stamps.insert(main_abs, main_stamp);
@@ -233,6 +304,7 @@ pub fn reload_with_policy(
             )
         }
         Err(err) => {
+            record_rejected_stamps(candidate_stamps);
             metrics.record_operation(crate::console::measurements::Operation::ReloadFailure);
             error!(error = %err, "configuration reload failed; keeping previous configuration");
             None
@@ -252,24 +324,6 @@ pub fn apply(
 ) -> Option<Vec<PathBuf>> {
     let _serialized = lock_reload();
     install_with_stamps(path, new_config, config, disable_protection, None, metrics)
-}
-
-pub(crate) fn apply_with_stamps(
-    path: &Path,
-    new_config: CompiledConfig,
-    config: &Snapshot<CompiledConfig>,
-    metrics: &Metrics,
-    disable_protection: bool,
-    stamps: Stamps,
-) -> Option<Vec<PathBuf>> {
-    install_with_stamps(
-        path,
-        new_config,
-        config,
-        disable_protection,
-        Some(stamps),
-        metrics,
-    )
 }
 
 fn install_with_stamps(
@@ -683,7 +737,10 @@ tls: { cert_file: new-cert.pem, key_file: new-key.pem }
         reload(&path, &config, &Metrics::new(), false);
 
         let tls = config.load().tls.clone().expect("tls block");
-        assert_eq!(tls.cert_file.as_deref(), Some(Path::new("old-cert.pem")));
+        assert_eq!(
+            tls.cert_file.as_deref(),
+            Some(dir.path().join("old-cert.pem").as_path())
+        );
     }
 
     #[test]
@@ -819,5 +876,45 @@ rules_file: rules.yaml
         assert!(reload(&main, &config, &Metrics::new(), false).is_none());
 
         assert_eq!(config.load().categories.len(), 1);
+    }
+
+    #[test]
+    fn sandbox_rejected_reload_records_failure_once_per_edit_until_forced() {
+        use std::sync::atomic::Ordering;
+
+        reset_applied_stamps();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("kunato.yaml");
+        write(
+            &main,
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\ncategories: []\n",
+        );
+        let prepared = PreparedSpec::read(&main).expect("read");
+        let inputs = prepared.sandbox_inputs().expect("inputs");
+        let active = ActiveSandbox::inactive(inputs.sandbox);
+        let config = Snapshot::new(prepared.compile_full().expect("compile"));
+        let metrics = Metrics::new();
+
+        write(
+            &main,
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nsandbox: { mode: require }\ncategories: []\n",
+        );
+        // First non-forced poll rejects and increments ReloadFailure once.
+        assert!(
+            reload_with_sandbox(&main, &config, &metrics, false, Some(&active), false).is_none()
+        );
+        assert_eq!(metrics.reload_failure.load(Ordering::Relaxed), 1);
+
+        // Second non-forced poll with identical stamps is suppressed (no log/metric spam).
+        assert!(
+            reload_with_sandbox(&main, &config, &metrics, false, Some(&active), false).is_none()
+        );
+        assert_eq!(metrics.reload_failure.load(Ordering::Relaxed), 1);
+
+        // Explicit SIGHUP (`force = true`) re-evaluates and records another failure.
+        assert!(
+            reload_with_sandbox(&main, &config, &metrics, false, Some(&active), true).is_none()
+        );
+        assert_eq!(metrics.reload_failure.load(Ordering::Relaxed), 2);
     }
 }

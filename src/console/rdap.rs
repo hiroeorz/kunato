@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -166,6 +166,14 @@ impl RdapService {
         if !config.enabled {
             return Self::disabled();
         }
+        let roots = crate::tls_roots::load_native_roots("rdap");
+        Self::with_roots(config, roots)
+    }
+
+    pub fn with_roots(config: ConsoleRdap, roots: Arc<rustls::RootCertStore>) -> Self {
+        if !config.enabled {
+            return Self::disabled();
+        }
         let bootstrap = match Bootstrap::embedded() {
             Ok(bootstrap) => Some(bootstrap),
             Err(error) => {
@@ -173,14 +181,14 @@ impl RdapService {
                 None
             }
         };
-        let client = match build_client(false) {
+        let client = match build_client(false, Arc::clone(&roots)) {
             Ok(client) => Some(client),
             Err(error) => {
                 warn!(error = %error, "cannot initialize the RDAP HTTPS client");
                 None
             }
         };
-        let client_v4 = match build_client(true) {
+        let client_v4 = match build_client(true, roots) {
             Ok(client) => Some(client),
             Err(error) => {
                 warn!(error = %error, "cannot initialize the RDAP IPv4 fallback client");
@@ -430,7 +438,22 @@ impl RdapService {
     }
 }
 
-fn build_client(ipv4_only: bool) -> Result<RdapClient, String> {
+/// Return every unique TCP port referenced by the embedded IANA RDAP bootstrap
+/// registries (always includes 443 when any HTTPS registry omits a port).
+pub fn bootstrap_ports() -> Vec<u16> {
+    let mut ports = std::collections::BTreeSet::new();
+    ports.insert(443);
+    if let Ok(bootstrap) = Bootstrap::embedded() {
+        for entry in bootstrap.entries {
+            if let Ok(uri) = entry.base.parse::<Uri>() {
+                ports.insert(uri.port_u16().unwrap_or(443));
+            }
+        }
+    }
+    ports.into_iter().collect()
+}
+
+fn build_client(ipv4_only: bool, roots: Arc<rustls::RootCertStore>) -> Result<RdapClient, String> {
     let mut http = HttpConnector::new();
     // `HttpsConnectorBuilder::build` does this for the default connector; a
     // wrapped connector must still allow the `https` scheme through.
@@ -441,9 +464,14 @@ fn build_client(ipv4_only: bool) -> Result<RdapClient, String> {
         // cannot reach a registry that rate limits the console's IPv6 address.
         http.set_local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
     }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("failed to initialize RDAP TLS client: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|error| format!("failed to load native TLS roots: {error}"))?
+        .with_tls_config(tls_config)
         .https_only()
         .enable_http1()
         .wrap_connector(http);

@@ -93,13 +93,13 @@ impl AcmeClient {
         directory_url: String,
         allowed_origins: &[String],
         account_key: Arc<AccountKey>,
+        roots: Arc<rustls::RootCertStore>,
     ) -> Result<Self, AcmeError> {
         let directory_origin = Origin::parse(&directory_url)?;
         let allowed_origins = allowed_origins
             .iter()
             .map(|origin| Origin::parse(origin))
             .collect::<Result<Vec<_>, _>>()?;
-        let roots = native_roots();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -409,26 +409,6 @@ async fn read_body(mut body: Incoming, limit: usize) -> Result<Vec<u8>, AcmeErro
     Ok(output)
 }
 
-fn native_roots() -> rustls::RootCertStore {
-    let native = rustls_native_certs::load_native_certs();
-    if !native.errors.is_empty() {
-        debug!(
-            errors = native.errors.len(),
-            "failed to load some native CA certificates"
-        );
-    }
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in native.certs {
-        let _ = roots.add(certificate);
-    }
-    if roots.is_empty() {
-        warn!(
-            "no native CA certificates found; ACME directory requests will fail until a trust store is available"
-        );
-    }
-    roots
-}
-
 struct Response {
     status: StatusCode,
     headers: HeaderMap,
@@ -615,7 +595,8 @@ mod tests {
     fn test_client(directory: &str, allowed: &[&str]) -> AcmeClient {
         let key = Arc::new(AccountKey::generate().expect("account key").0);
         let allowed: Vec<String> = allowed.iter().map(|origin| (*origin).to_owned()).collect();
-        AcmeClient::new(directory.to_owned(), &allowed, key).expect("client")
+        let roots = Arc::new(rustls::RootCertStore::empty());
+        AcmeClient::new(directory.to_owned(), &allowed, key, roots).expect("client")
     }
 
     #[test]

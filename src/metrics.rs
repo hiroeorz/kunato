@@ -57,12 +57,6 @@ pub struct Metrics {
     pub upstream_timeouts: AtomicU64,
     pub reload_success: AtomicU64,
     pub reload_failure: AtomicU64,
-    pub rules_update_success: AtomicU64,
-    pub rules_update_checks: AtomicU64,
-    pub rules_update_failure: AtomicU64,
-    pub rules_update_incompatible: AtomicU64,
-    pub rules_signature_failure: AtomicU64,
-    pub rules_update_not_modified: AtomicU64,
     pub rules_last_success: AtomicU64,
     pub acme_issued: AtomicU64,
     pub acme_cached: AtomicU64,
@@ -80,21 +74,23 @@ impl Metrics {
         let counter = match kind {
             Operation::ReloadSuccess => &self.reload_success,
             Operation::ReloadFailure => &self.reload_failure,
-            Operation::RulesApplied => &self.rules_update_success,
-            Operation::RulesUnchanged => &self.rules_update_not_modified,
-            Operation::RulesFailure => &self.rules_update_failure,
-            Operation::RulesIncompatible => &self.rules_update_incompatible,
-            Operation::RulesSignatureFailure => &self.rules_signature_failure,
             Operation::CertificateIssued => &self.acme_issued,
             Operation::CertificateCached => &self.acme_cached,
             Operation::CertificateFailure => &self.acme_errors,
-            Operation::RulesCheckStarted => &self.rules_update_checks,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         self.observations.operation(kind);
-        if matches!(kind, Operation::RulesApplied | Operation::RulesUnchanged) {
-            self.observations.rules_success();
+    }
+
+    /// Record the Unix timestamp (in seconds) of the last successful external
+    /// `kunato update-rules` run read from `rules.yaml.update-state`.
+    pub fn record_rules_last_success(&self, timestamp_secs: u64) {
+        if timestamp_secs == 0 {
+            return;
         }
+        self.rules_last_success
+            .store(timestamp_secs, Ordering::Relaxed);
+        self.observations.rules_success(timestamp_secs);
     }
 
     pub fn new() -> Self {
@@ -152,12 +148,6 @@ impl Metrics {
             upstream_timeouts: AtomicU64::new(0),
             reload_success: AtomicU64::new(0),
             reload_failure: AtomicU64::new(0),
-            rules_update_success: AtomicU64::new(0),
-            rules_update_checks: AtomicU64::new(0),
-            rules_update_failure: AtomicU64::new(0),
-            rules_update_incompatible: AtomicU64::new(0),
-            rules_signature_failure: AtomicU64::new(0),
-            rules_update_not_modified: AtomicU64::new(0),
             rules_last_success: AtomicU64::new(0),
             acme_issued: AtomicU64::new(0),
             acme_cached: AtomicU64::new(0),
@@ -190,12 +180,6 @@ impl Metrics {
 
     pub fn render(&self, active_connections: u64) -> String {
         let mut out = String::with_capacity(1024);
-        counter(
-            &mut out,
-            "kunato_rules_update_checks_total",
-            "Runtime rule update checks started.",
-            self.rules_update_checks.load(Ordering::Relaxed),
-        );
         self.decoys.render(&mut out);
         for (name, help, count) in [
             (
@@ -439,36 +423,6 @@ impl Metrics {
             "Failed configuration reloads.",
             self.reload_failure.load(Ordering::Relaxed),
         );
-        counter(
-            &mut out,
-            "kunato_rules_update_success_total",
-            "Rules files downloaded and applied.",
-            self.rules_update_success.load(Ordering::Relaxed),
-        );
-        counter(
-            &mut out,
-            "kunato_rules_update_failure_total",
-            "Failed rules file updates.",
-            self.rules_update_failure.load(Ordering::Relaxed),
-        );
-        counter(
-            &mut out,
-            "kunato_rules_update_incompatible_total",
-            "Rules updates rejected because the published rule set needs a newer build.",
-            self.rules_update_incompatible.load(Ordering::Relaxed),
-        );
-        counter(
-            &mut out,
-            "kunato_rules_signature_failure_total",
-            "Rules updates rejected because the detached signature was missing or invalid.",
-            self.rules_signature_failure.load(Ordering::Relaxed),
-        );
-        counter(
-            &mut out,
-            "kunato_rules_update_not_modified_total",
-            "Rules update checks that found no new version.",
-            self.rules_update_not_modified.load(Ordering::Relaxed),
-        );
         gauge(
             &mut out,
             "kunato_rules_last_success_timestamp_seconds",
@@ -579,34 +533,33 @@ mod tests {
         .unwrap();
         metrics.observations.configure(&config);
         for kind in [
-            Operation::RulesCheckStarted,
-            Operation::RulesUnchanged,
-            Operation::RulesCheckStarted,
-            Operation::RulesApplied,
-            Operation::RulesFailure,
-            Operation::RulesIncompatible,
-            Operation::RulesSignatureFailure,
+            Operation::ReloadSuccess,
+            Operation::ReloadSuccess,
+            Operation::ReloadFailure,
             Operation::CertificateIssued,
             Operation::CertificateCached,
             Operation::CertificateFailure,
         ] {
             metrics.record_operation(kind);
         }
+        metrics.record_rules_last_success(1_700_000_000);
         metrics.observations.certificate(2_000_000_000);
         let packet = metrics.observations.snapshot(0).unwrap();
         let mut values = AdditionalMeasurements::measured();
         for bucket in &packet.buckets {
             values.merge(bucket.additional.as_ref().unwrap()).unwrap();
         }
-        assert_eq!(values.operations[&Operation::RulesCheckStarted], 2);
-        assert_eq!(values.operations[&Operation::RulesApplied], 1);
-        assert_eq!(values.operations[&Operation::RulesUnchanged], 1);
-        assert_eq!(metrics.rules_update_checks.load(Ordering::Relaxed), 2);
-        assert_eq!(metrics.rules_update_success.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.rules_update_not_modified.load(Ordering::Relaxed), 1);
+        assert_eq!(values.operations[&Operation::ReloadSuccess], 2);
+        assert_eq!(values.operations[&Operation::ReloadFailure], 1);
+        assert_eq!(metrics.reload_success.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.reload_failure.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            metrics.rules_last_success.load(Ordering::Relaxed),
+            1_700_000_000
+        );
         let state = values.state.unwrap();
         assert_eq!(state.certificate_expires_at_ms, Some(2_000_000_000_000));
-        assert!(state.rules_last_success_ms.is_some());
+        assert_eq!(state.rules_last_success_ms, Some(1_700_000_000_000));
         assert!(state.certificate_last_success_ms.is_some());
         assert_eq!(state.operation_totals[&Operation::CertificateFailure], 1);
     }
@@ -620,9 +573,7 @@ mod tests {
             .upload_inspection_active
             .fetch_add(1, Ordering::Relaxed);
         metrics.acme_issued.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .rules_update_incompatible
-            .fetch_add(1, Ordering::Relaxed);
+        metrics.record_rules_last_success(1_800_000_000);
         assert_eq!(
             metrics.record_tls_handshake(Some(rustls::NamedGroup::X25519MLKEM768)),
             "x25519mlkem768"
@@ -651,7 +602,7 @@ mod tests {
         assert!(text.contains("kunato_tls_handshakes_total{kx_group=\"other\"} 0"));
         assert!(text.contains("kunato_tls_handshake_errors_total{reason=\"error\"} 1"));
         assert!(text.contains("kunato_tls_handshake_errors_total{reason=\"timeout\"} 1"));
-        assert!(text.contains("kunato_rules_update_incompatible_total 1"));
+        assert!(text.contains("kunato_rules_last_success_timestamp_seconds 1800000000"));
         assert!(text.contains("kunato_graphql_rejected_total 0"));
         assert!(text.contains("kunato_request_body_rejected_total 0"));
         assert!(text.contains("kunato_upload_rejected_total 0"));

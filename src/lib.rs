@@ -37,6 +37,7 @@ pub mod sandbox;
 pub mod signing;
 pub mod snapshot;
 pub mod telemetry;
+pub mod tls_roots;
 pub mod trust;
 pub mod upgrade;
 mod upload;

@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic check for Kunato managed rule-set updates
+Documentation=https://github.com/hiroeorz/kunato
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+RandomizedDelaySec=2m
+Persistent=true
+Unit=kunato-rules-update.service
+
+[Install]
+WantedBy=timers.target

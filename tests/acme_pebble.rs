@@ -216,7 +216,7 @@ async fn pebble_server_manages_certificates() {
 
     let first = wait_for_tls(addr, roots.clone()).await;
     assert_eq!(metrics.acme_issued.load(Ordering::Relaxed), 1);
-    wait_for_file(&cache_dir.join("cert.pem")).await;
+    wait_for_file(&cache_dir.join("certs").join("cert.pem")).await;
     quic_round_trip(SocketAddr::from(([127, 0, 0, 1], QUIC_PORT)), roots.clone()).await;
 
     let renewed = wait_for_renewed_tls(addr, roots, &first[0]).await;
@@ -297,6 +297,7 @@ async fn pebble_service_reuses_cache() {
         allowed_origins: Vec::new(),
         profile: None,
         key_type: kunato::config::AcmeKeyType::P384,
+        cert_share_mode: false,
     };
 
     // First run: bind a real server so Pebble can validate the challenge.
@@ -327,9 +328,9 @@ async fn pebble_service_reuses_cache() {
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
     let _ = service.into_driver().await;
-    wait_for_file(&cache_dir.join("cert.pem")).await;
-    wait_for_file(&cache_dir.join("account.key")).await;
-    wait_for_file(&cache_dir.join("cert.meta.json")).await;
+    wait_for_file(&cache_dir.join("certs").join("cert.pem")).await;
+    wait_for_file(&cache_dir.join("account").join("account.key")).await;
+    wait_for_file(&cache_dir.join("certs").join("cert.meta.json")).await;
 
     let restarted_metrics = Arc::new(Metrics::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
