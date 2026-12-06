@@ -25,6 +25,12 @@ jobs:
             exit 1
           fi
 
+      - name: Test the signing gate
+        run: python3 scripts/test_release_signing.py
+
+      - name: Test the installer safety
+        run: python3 scripts/test_installer_safety.py
+
   build:
     needs: check-version
     strategy:
@@ -75,6 +81,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -89,6 +97,11 @@ jobs:
           cd dist
           sha256sum ./*.tar.gz | sed 's|  \./|  |' > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Attest the release checksums
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/SHA256SUMS
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           files: |

@@ -138,7 +138,16 @@ deletion). The black-box suite runs
 against the exact `dist/rules.yaml` that is signed, and
 `scripts/check-rules-policy.py` rejects an enabled ALLOW category and every
 rule-level ALLOW; a disabled ALLOW category needs a reviewed entry in
-`.github/rules-policy-allowlist`. Signing happens only after those gates pass.
+`.github/rules-policy-allowlist`. The policy gate also rejects a file whose
+line model the runtime parser does not share: only LF/CRLF and ASCII
+indentation are accepted, so a Unicode line separator, Unicode whitespace, or a
+bare carriage return cannot move a category across the scan. Signing happens
+only after those gates pass.
+
+`scripts/check-rules-config-unchanged.py` requires every line outside the
+categories block of `rules.example.yaml` to stay byte-identical to `HEAD`. The
+agent may author rules, but a runtime setting such as `sandbox: { mode: off }`
+or `protection.enabled: false` must not ride along with a signed rule set.
 
 The environment has no protection rules so the scheduled run stays unattended.
 The compensating controls are: repository write access, required review for
@@ -185,11 +194,21 @@ failure when keys are configured):
    ```sh
    scripts/sign-release.sh vX.Y.Z
    ```
-   The manual equivalent, in a scratch directory:
+   The Release workflow attests `SHA256SUMS` with GitHub build provenance
+   (`actions/attest-build-provenance`). The signer runs
+   `gh attestation verify SHA256SUMS --repo <owner>/<repo>` and refuses to sign
+   when the checksum file was not produced by this repository's release
+   workflow; it also validates the file's shape (64-digit digests and
+   `kunato-vX.Y.Z-<target>-unknown-linux-musl.tar.gz` names) before minisign
+   sees it. `--allow-unattested` exists only for a historical release that
+   predates the attestation, and still applies the shape checks.
+   The manual equivalent, in a scratch directory, must run the same
+   verification:
    ```sh
    dir=$(mktemp -d)
    git show vX.Y.Z:scripts/install.sh >"$dir/install.sh"
    gh release download vX.Y.Z --pattern SHA256SUMS --dir "$dir"
+   gh attestation verify "$dir/SHA256SUMS" --repo hiroeorz/kunato
    scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/install.sh"
    scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/SHA256SUMS"
    gh release upload vX.Y.Z "$dir/install.sh.minisig" "$dir/SHA256SUMS.minisig"

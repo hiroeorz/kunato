@@ -215,8 +215,8 @@ rule-set updates.
   `certs/{cert.pem,cert.meta.json}` so a remote console never reads
   `account.key`. When `host` is set, `rules_update` defaults to the project
   rules URL and checksum and is enabled; a missing default rules file starts
-  empty until the first download.
-  first download.
+  empty until the first download, while an existing but empty or blank managed
+  file is rejected (a blank `overrides_file` is allowed).
 - Categories carry a `phase` (`request` by default, or `response`). Response-phase
   rules match upstream status, response headers, and the response body prefix
   (`limits.max_response_body_bytes`); `status`, `response_headers`, and the
@@ -481,7 +481,10 @@ that holds the release key:
 ./scripts/sign-release.sh vX.Y.Z
 ```
 
-This uploads `install.sh.minisig` and `SHA256SUMS.minisig`. They are mandatory:
+This uploads `install.sh.minisig` and `SHA256SUMS.minisig`. The command verifies
+the release workflow's build provenance for `SHA256SUMS` with
+`gh attestation verify` and refuses to sign an unattested checksum file;
+`--allow-unattested` is only for a historical release. They are mandatory:
 `kunato upgrade` verifies both before running the installer as root, and a
 release without them fails with `release download request returned 404`.
 Confirm the release assets include both signatures before announcing the release

@@ -265,6 +265,33 @@ stop_service_if_present() {
     fi
 }
 
+# Normalize one service-owned tree. `chown -h` changes a symlink itself instead
+# of its target; `chmod` follows a final symlink, so it runs through an inline
+# guard that skips an entry which changed type after find's test. `-execdir`
+# executes each batch in the file's directory, so the parent path is not
+# re-resolved from find's earlier traversal.
+normalize_tree() {
+    tree=$1
+    owner=$2
+    dir_mode=$3
+    file_mode=$4
+    find "$tree" -xdev -execdir chown -h "$owner" {} + 2>/dev/null || true
+    find "$tree" -xdev -type d \
+        -execdir sh -c 'mode=$1; shift; for path do [ -L "$path" ] || chmod "$mode" "$path"; done' sh "$dir_mode" {} + \
+        2>/dev/null || true
+    find "$tree" -xdev -type f \
+        -execdir sh -c 'mode=$1; shift; for path do [ -L "$path" ] || chmod "$mode" "$path"; done' sh "$file_mode" {} + \
+        2>/dev/null || true
+}
+
+# Chown-only normalization for a tree whose file modes are already specific
+# (ACME certificate and key material).
+normalize_owner() {
+    tree=$1
+    owner=$2
+    find "$tree" -xdev -execdir chown -h "$owner" {} + 2>/dev/null || true
+}
+
 show_banner() {
     [ "$NO_BANNER" -eq 0 ] || return 0
     [ -z "${KUNATO_NO_BANNER:-}" ] || return 0
@@ -433,9 +460,16 @@ run_initial_update_rules() {
 
 initialize_configuration() {
     ensure_users
+    # Normalization follows service-writable paths. Stop the services before
+    # the first root mutation: while they run, a compromised service can swap a
+    # directory for a symlink between the check and the chown/chmod that
+    # follows it. `main` starts them again after the configuration validates.
+    stop_service_if_present
+    for check_dir in "$STATE_DIR" "$RULES_DIR" "$ACME_DIR" "$ACME_DIR/account" "$ACME_DIR/certs" "$CONSOLE_DIR"; do
+        [ ! -L "$check_dir" ] || die "$check_dir must not be a symbolic link"
+    done
     install -d -m 0750 -o root -g kunato-config "$CONFIG_DIR"
     copy_tls_material
-    [ ! -L "$STATE_DIR" ] || die "$STATE_DIR must not be a symbolic link"
     install -d -m 0755 -o root -g root "$STATE_DIR"
     install -d -m 0750 -o kunato-updater -g kunato-rules "$RULES_DIR"
     install -d -m 0750 -o kunato -g kunato-certs "$ACME_DIR"
@@ -528,9 +562,7 @@ initialize_configuration() {
 
     if [ "$had_rules" -eq 0 ] || [ ! -f "$RULES_FILE.update-state" ]; then
         [ ! -L "$RULES_DIR" ] || die "$RULES_DIR must not be a symbolic link"
-        find "$RULES_DIR" -xdev -exec chown -h kunato-updater:kunato-rules {} + 2>/dev/null || true
-        find "$RULES_DIR" -xdev -type d -exec chmod 0750 {} + 2>/dev/null || true
-        find "$RULES_DIR" -xdev -type f -exec chmod 0640 {} + 2>/dev/null || true
+        normalize_tree "$RULES_DIR" kunato-updater:kunato-rules 0750 0640
         log "downloading the managed rule set"
         if run_initial_update_rules; then
             :
@@ -553,28 +585,21 @@ initialize_configuration() {
     fi
     # `init`, `--allow-empty-rules`, and any root fallback `update-rules` run
     # as root; normalize each separated state subtree to its dedicated service
-    # user without following symlinks, so a compromised service cannot redirect
-    # a later `sudo kunato upgrade`.
-    for check_dir in "$STATE_DIR" "$RULES_DIR" "$ACME_DIR" "$ACME_DIR/account" "$ACME_DIR/certs" "$CONSOLE_DIR"; do
-        [ ! -L "$check_dir" ] || die "$check_dir must not be a symbolic link"
-    done
+    # user without following a final symlink. The services stay stopped until
+    # `main` restarts them after validation. A local process running as a
+    # service user outside systemd is the remaining window, so a full fix still
+    # needs descriptor-relative fchownat/fchmod.
     chown root:root "$STATE_DIR"
     chmod 0755 "$STATE_DIR"
-    find "$RULES_DIR" -xdev -exec chown -h kunato-updater:kunato-rules {} + 2>/dev/null || true
-    find "$RULES_DIR" -xdev -type d -exec chmod 0750 {} + 2>/dev/null || true
-    find "$RULES_DIR" -xdev -type f -exec chmod 0640 {} + 2>/dev/null || true
+    normalize_tree "$RULES_DIR" kunato-updater:kunato-rules 0750 0640
 
     chown kunato:kunato-certs "$ACME_DIR"
     chmod 0750 "$ACME_DIR"
-    find "$ACME_DIR/account" -xdev -exec chown -h kunato:kunato {} + 2>/dev/null || true
-    find "$ACME_DIR/account" -xdev -type d -exec chmod 0700 {} + 2>/dev/null || true
-    find "$ACME_DIR/account" -xdev -type f -exec chmod 0600 {} + 2>/dev/null || true
-    find "$ACME_DIR/certs" -xdev -exec chown -h kunato:kunato-certs {} + 2>/dev/null || true
-    chmod 2750 "$ACME_DIR/certs"
+    normalize_tree "$ACME_DIR/account" kunato:kunato 0700 0600
+    normalize_owner "$ACME_DIR/certs" kunato:kunato-certs
+    [ ! -L "$ACME_DIR/certs" ] && chmod 2750 "$ACME_DIR/certs" || true
 
-    find "$CONSOLE_DIR" -xdev -exec chown -h kunato-console:kunato-console {} + 2>/dev/null || true
-    find "$CONSOLE_DIR" -xdev -type d -exec chmod 0700 {} + 2>/dev/null || true
-    find "$CONSOLE_DIR" -xdev -type f -exec chmod 0600 {} + 2>/dev/null || true
+    normalize_tree "$CONSOLE_DIR" kunato-console:kunato-console 0700 0600
 
     "$BIN_PATH" validate --config "$CONFIG_PATH"
 }
