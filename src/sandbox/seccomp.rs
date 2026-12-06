@@ -42,6 +42,13 @@ const NATIVE_ARCH: u32 = 0xc000_00b7;
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+#[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+// `libc` omits `SYS_kexec_file_load` on `aarch64-unknown-linux-musl`; Linux's
+// asm-generic syscall table assigns it number 294.
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+
 /// Bitmask of all Linux `CLONE_NEW*` namespace creation flags:
 /// `NEWTIME | NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET`.
 const CLONE_NAMESPACE_FLAGS: u32 = 0x7e02_0080;
@@ -302,7 +309,6 @@ fn allowed_syscalls(profile: SyscallProfile) -> Vec<i64> {
         libc::SYS_geteuid,
         libc::SYS_getgid,
         libc::SYS_getegid,
-        libc::SYS_getrlimit,
         libc::SYS_prlimit64,
         libc::SYS_rt_sigaction,
         libc::SYS_rt_sigprocmask,
@@ -323,6 +329,9 @@ fn allowed_syscalls(profile: SyscallProfile) -> Vec<i64> {
         libc::SYS_ppoll,
         libc::SYS_pselect6,
     ]);
+
+    #[cfg(any(target_arch = "x86_64", target_env = "musl"))]
+    calls.push(libc::SYS_getrlimit);
 
     #[cfg(target_arch = "x86_64")]
     calls.extend([
@@ -345,7 +354,6 @@ fn allowed_syscalls(profile: SyscallProfile) -> Vec<i64> {
     if profile.fs_write {
         calls.extend([
             libc::SYS_unlinkat,
-            libc::SYS_renameat,
             libc::SYS_renameat2,
             libc::SYS_fsync,
             libc::SYS_fdatasync,
@@ -355,6 +363,8 @@ fn allowed_syscalls(profile: SyscallProfile) -> Vec<i64> {
             libc::SYS_mkdirat,
             libc::SYS_flock,
         ]);
+        #[cfg(any(target_arch = "x86_64", target_env = "musl"))]
+        calls.push(libc::SYS_renameat);
         #[cfg(target_arch = "x86_64")]
         calls.extend([
             libc::SYS_unlink,
@@ -454,7 +464,7 @@ fn denied_syscalls(profile: SyscallProfile) -> Vec<i64> {
         libc::SYS_finit_module,
         libc::SYS_delete_module,
         libc::SYS_kexec_load,
-        libc::SYS_kexec_file_load,
+        SYS_KEXEC_FILE_LOAD,
         libc::SYS_reboot,
         // System & memory administration, unused watchers.
         libc::SYS_swapon,
@@ -787,6 +797,7 @@ mod tests {
             for nr in [
                 libc::SYS_execve,
                 libc::SYS_execveat,
+                SYS_KEXEC_FILE_LOAD,
                 libc::SYS_landlock_create_ruleset,
                 libc::SYS_landlock_add_rule,
                 libc::SYS_landlock_restrict_self,
