@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "kunato"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "aws-lc-rs",
  "brotli",
