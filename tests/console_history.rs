@@ -1259,3 +1259,87 @@ fn a_server_selected_range_rejects_an_invalid_span_before_reading() {
         assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
 }
+
+#[test]
+fn pre_v032_retired_rule_operations_in_sqlite_read_and_rollup_cleanly() {
+    use kunato::console::measurements::{AdditionalMeasurements, Operation, OperationalState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = config(&temp, early);
+    let mut store = Store::open(config.clone()).unwrap();
+    let make_additional = |requests: u64, at: u64| {
+        let mut additional = AdditionalMeasurements::measured();
+        additional.completed_requests = requests;
+        additional.operations.insert(Operation::ReloadSuccess, 1);
+        additional.state = Some(OperationalState {
+            generation: "a".into(),
+            observed_at_ms: at,
+            operation_totals: [(Operation::ReloadSuccess, 1)].into_iter().collect(),
+            last_operations: [(Operation::ReloadSuccess, at)].into_iter().collect(),
+            ..Default::default()
+        });
+        Box::new(additional)
+    };
+    let mut first = minute(BASE, 5, RejectionReason::Rule, 1);
+    first.additional = Some(make_additional(5, BASE));
+    store.write_batch(&batch("a", 1, vec![first])).unwrap();
+    drain(&mut store, early());
+
+    // Leave a second minute uncompacted so both `metric_buckets` and
+    // `history_buckets` carry retired v0.31.0 operation keys on reopen.
+    let mut second = minute(BASE + 5 * MINUTE_MS, 7, RejectionReason::Rule, 0);
+    second.revision = 2;
+    second.additional = Some(make_additional(7, BASE + 5 * MINUTE_MS));
+    store.write_batch(&batch("a", 2, vec![second])).unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(config.directory.join("history.sqlite3")).unwrap();
+    for table in ["metric_buckets", "history_buckets"] {
+        let raw: String = connection
+            .query_row(&format!("SELECT payload FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for key in [
+            "rules_applied",
+            "rules_unchanged",
+            "rules_failure",
+            "rules_incompatible",
+            "rules_signature_failure",
+            "rules_check_started",
+        ] {
+            payload["additional"]["operations"][key] = 1.into();
+            payload["additional"]["state"]["operation_totals"][key] = 4.into();
+            payload["additional"]["state"]["last_operations"][key] = BASE.into();
+        }
+        connection
+            .execute(
+                &format!("UPDATE {table} SET payload = ?1"),
+                [serde_json::to_string(&payload).unwrap()],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let mut store = Store::open(config).unwrap();
+    let page = store.history(&query(BASE, BASE + 5 * MINUTE_MS)).unwrap();
+    assert_eq!(page.buckets.len(), 1);
+    let loaded = page.buckets[0].additional.as_ref().unwrap();
+    assert_eq!(loaded.operations.len(), 1);
+    assert_eq!(loaded.operations[&Operation::ReloadSuccess], 1);
+
+    // Compacting the dirty `metric_buckets` row and coarsening both legacy
+    // five-minute buckets into an hourly bucket must succeed without failing
+    // the persistence worker.
+    drain(&mut store, now());
+    let updated = store.history(&query(BASE, BASE + HOUR_MS)).unwrap();
+    assert_eq!(updated.buckets.len(), 1);
+    assert_eq!(
+        updated.buckets[0].counters[&CountMetric::Requests].total(),
+        Some(12)
+    );
+    let merged = updated.buckets[0].additional.as_ref().unwrap();
+    assert_eq!(merged.operations.len(), 1);
+    assert_eq!(merged.operations[&Operation::ReloadSuccess], 2);
+}

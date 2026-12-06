@@ -321,6 +321,76 @@ pub enum Operation {
     CertificateFailure,
 }
 
+const ACTIVE_OPERATIONS: &[&str] = &[
+    "reload_success",
+    "reload_failure",
+    "certificate_issued",
+    "certificate_cached",
+    "certificate_failure",
+];
+
+fn deserialize_operation_map<'de, D>(deserializer: D) -> Result<BTreeMap<Operation, u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OperationMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OperationMapVisitor {
+        type Value = BTreeMap<Operation, u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of operation names to unsigned integer counts")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            let mut seen = 0usize;
+            while let Some(key) = access.next_key::<String>()? {
+                seen += 1;
+                if seen > 11 {
+                    return Err(serde::de::Error::custom("too many operation entries"));
+                }
+                let value = access.next_value::<u64>()?;
+                match key.as_str() {
+                    "reload_success" => {
+                        map.insert(Operation::ReloadSuccess, value);
+                    }
+                    "reload_failure" => {
+                        map.insert(Operation::ReloadFailure, value);
+                    }
+                    "certificate_issued" => {
+                        map.insert(Operation::CertificateIssued, value);
+                    }
+                    "certificate_cached" => {
+                        map.insert(Operation::CertificateCached, value);
+                    }
+                    "certificate_failure" => {
+                        map.insert(Operation::CertificateFailure, value);
+                    }
+                    // Retired in v0.32.0 when managed rule updates moved out of
+                    // the proxy process; ignore them on read so pre-v0.32.0
+                    // `history.sqlite3` and `edr-state.json` remain readable.
+                    "rules_applied"
+                    | "rules_unchanged"
+                    | "rules_failure"
+                    | "rules_incompatible"
+                    | "rules_signature_failure"
+                    | "rules_check_started" => {}
+                    other => {
+                        return Err(serde::de::Error::unknown_variant(other, ACTIVE_OPERATIONS));
+                    }
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(OperationMapVisitor)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationalState {
@@ -337,7 +407,9 @@ pub struct OperationalState {
     pub certificate_expires_at_ms: Option<u64>,
     pub certificate_last_success_ms: Option<u64>,
     pub rules_last_success_ms: Option<u64>,
+    #[serde(deserialize_with = "deserialize_operation_map")]
     pub operation_totals: BTreeMap<Operation, u64>,
+    #[serde(deserialize_with = "deserialize_operation_map")]
     pub last_operations: BTreeMap<Operation, u64>,
 }
 
@@ -457,6 +529,7 @@ pub struct AdditionalMeasurements {
     pub unique_sources: DistinctSketch,
     pub unique_paths: DistinctSketch,
     pub unique_credentials: DistinctSketch,
+    #[serde(deserialize_with = "deserialize_operation_map")]
     pub operations: BTreeMap<Operation, u64>,
     pub state: Option<OperationalState>,
     pub missed_updates: Option<u64>,
@@ -1110,5 +1183,47 @@ mod tests {
         assert_eq!(parsed.version, 2);
         assert_eq!(parsed.auth_successes, 0);
         assert!(parsed.auth_success_sources.entries.is_empty());
+    }
+
+    #[test]
+    fn retired_rule_operations_are_skipped_while_unknown_keys_fail() {
+        let mut additional = AdditionalMeasurements::measured();
+        additional.operations.insert(Operation::ReloadSuccess, 2);
+        additional.state = Some(OperationalState {
+            generation: "gen-1".to_owned(),
+            observed_at_ms: 1_700_000_000_000,
+            operation_totals: BTreeMap::from([(Operation::ReloadSuccess, 2)]),
+            last_operations: BTreeMap::from([(Operation::ReloadSuccess, 1_700_000_000_000)]),
+            ..OperationalState::default()
+        });
+        let mut value = serde_json::to_value(&additional).expect("encode");
+        let retired = [
+            "rules_applied",
+            "rules_unchanged",
+            "rules_failure",
+            "rules_incompatible",
+            "rules_signature_failure",
+            "rules_check_started",
+        ];
+        for key in retired {
+            value["operations"][key] = 3.into();
+            value["state"]["operation_totals"][key] = 9.into();
+            value["state"]["last_operations"][key] = 1_700_000_000_000u64.into();
+        }
+        let parsed: AdditionalMeasurements = serde_json::from_value(value.clone()).expect("decode");
+        parsed.validate().expect("valid after dropping retired");
+        assert_eq!(parsed.operations.len(), 1);
+        assert_eq!(parsed.operations[&Operation::ReloadSuccess], 2);
+        let state = parsed.state.as_ref().expect("state");
+        assert_eq!(state.operation_totals.len(), 1);
+        assert_eq!(state.last_operations.len(), 1);
+
+        let mut bad_type = value.clone();
+        bad_type["operations"]["rules_applied"] = "not-a-number".into();
+        assert!(serde_json::from_value::<AdditionalMeasurements>(bad_type).is_err());
+
+        let mut unknown = value;
+        unknown["operations"]["unexpected_operation"] = 1.into();
+        assert!(serde_json::from_value::<AdditionalMeasurements>(unknown).is_err());
     }
 }
