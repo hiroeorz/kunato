@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::request_view::without_matrix_params;
+
 /// Default lifetime of an override when the caller does not pass one.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(10 * 60);
 /// Longest lifetime an override may be set for.
@@ -209,17 +211,6 @@ impl AdminFunction {
         self.paths.iter().any(|path| path.is_match(form))
             && !self.exclude.iter().any(|exclude| exclude.is_match(form))
     }
-}
-
-/// Remove servlet matrix parameters (`;name=value`) from every path segment.
-/// The bytes are not decoded: callers pass a form that is already decoded and
-/// normalized, and the upstream container strips the parameter from the same
-/// routing view.
-fn without_matrix_params(path: &str) -> String {
-    path.split('/')
-        .map(|segment| segment.split(';').next().unwrap_or(segment))
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// Compiled `admin_access` configuration. A disabled policy (or one without
@@ -692,6 +683,15 @@ mod tests {
         assert!(admin.matches(&path_forms("/wp-admin/../wp-admin/users.php")));
         assert!(!admin.matches(&path_forms("/public")));
         assert!(!admin.matches(&path_forms("/blog/wp-admin")));
+    }
+
+    #[test]
+    fn matrix_parameters_are_stripped_before_dot_segment_resolution() {
+        let admin = function("generic-admin", &[r"^/admin(?:/|$)"]);
+        for path in ["/x/..;/admin", "/x/..;jsessionid=abc/admin", "/admin"] {
+            assert!(admin.matches(&path_forms(path)), "{path}");
+        }
+        assert!(!admin.matches(&path_forms("/public")));
     }
 
     #[test]

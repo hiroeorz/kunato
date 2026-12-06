@@ -38,6 +38,17 @@ from pathlib import Path
 
 ALLOWED_ACTIONS = {"BLOCK", "ALLOW", "LOG"}
 
+# Characters that Python's ``str.splitlines()`` or ``str.strip()`` treat as a
+# line break or whitespace while the runtime parser (src/yaml, LF/CRLF and
+# ASCII space only) treats them as content. A single such character moves a
+# category entry across the scanner's line model, so the gate rejects the file
+# instead of guessing which lines belong to the categories block.
+NONCANONICAL_WHITESPACE = frozenset(
+    "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029\u00a0\u1680"
+    + "".join(chr(code_point) for code_point in range(0x2000, 0x200B))
+    + "\u202f\u205f\u3000"
+)
+
 # Positive structural allowlist over the `categories:` block. The gate accepts
 # exactly the canonical block style the managed rule set is generated in and
 # rejects every other line shape instead of skipping it. The config parser is
@@ -114,9 +125,27 @@ def reject_shape(path: Path, number: int, stripped: str) -> None:
     )
 
 
+def canonical_text(path: Path) -> str:
+    """Read a rule file only when its line model matches the runtime parser."""
+    data = path.read_bytes()
+    for index, byte in enumerate(data):
+        if byte == 0x0D and not (index + 1 < len(data) and data[index + 1] == 0x0A):
+            raise ValueError(
+                f"{path}: bare carriage return; only LF and CRLF line endings are accepted"
+            )
+    text = data.decode("utf-8")
+    for character in text:
+        if character in NONCANONICAL_WHITESPACE:
+            raise ValueError(
+                f"{path}: U+{ord(character):04X} is a Unicode line break or "
+                "whitespace; the gate accepts only LF/CRLF and ASCII indentation"
+            )
+    return text.replace("\r\n", "\n")
+
+
 def parse(path: Path) -> list[Category]:
     """Read the categories block through the structural allowlist."""
-    text = path.read_text(encoding="utf-8")
+    text = canonical_text(path)
     reject_continuations(path, text)
     categories: list[Category] = []
     current_category: Category | None = None

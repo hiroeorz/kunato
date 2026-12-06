@@ -396,7 +396,7 @@ decoys:
 | `geoip` | embedded DB-IP Lite | Country database and admission policy. See the GeoIP table below. |
 | `content_routes` | `[]` | Routes whose request body is authored content, not parameters. Body-targeting rules are skipped; every other check remains. |
 | `categories` | `[]` | Inline rule categories. External sources are evaluated around this list; see rule precedence. |
-| `rules_file` | `/var/lib/kunato/rules.yaml` when `host` is set; otherwise none | Managed categories-only rule file. A missing default file starts empty until the updater creates it. |
+| `rules_file` | `/var/lib/kunato/rules.yaml` when `host` is set; otherwise none | Managed categories-only rule file. A missing default file starts empty until the updater creates it; an existing but empty or blank managed file is rejected so a truncated set cannot silently disable the rules. A blank `overrides_file` is allowed. |
 | `overrides_file` | none | Categories-only local exceptions and `disabled_rules`, evaluated before every other source. The file must exist when configured. |
 | `rules_update` | enabled with project URLs when `host` is set; disabled when omitted without `host` | Daily managed-rule refresh. See the rule update table below. |
 | `timeouts` | see below | Listener, upstream, and tunnel timeouts. |

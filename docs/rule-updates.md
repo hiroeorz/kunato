@@ -165,6 +165,13 @@ the gate makes it safe by keeping it inside the released format.
 | Network, checksum, size, or invalid rules | untouched | previous rules | `kunato_rules_update_failure_total` |
 | Local rules file edited into an invalid state | replaced by the editor | previous rules (reload refused) | `kunato_reload_failure_total` |
 
+A `304` counts only when the request carried `If-None-Match`/`If-Modified-Since`
+and the installed file was written by a verified update (the state records its
+signature timestamp). An unsolicited `304`, or one over a missing, empty, or
+never-verified file, is a failure: the validators are cleared and the next
+attempt downloads the body instead of leaving a fresh install on the unsigned
+starter set.
+
 Alerting follows directly from the split:
 
 - `increase(kunato_rules_update_incompatible_total[1h]) > 0` — an install is

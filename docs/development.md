@@ -115,12 +115,22 @@ configuration, and enables the service. Key options:
 | `--acme-staging`          | Use the Let's Encrypt staging directory (for testing).                   |
 | `--allowed-host HOST`     | Add a Host name or IP literal to `allowed_hosts`; repeatable.            |
 | `--rules-url URL`         | Managed rule set URL (see Managed Rules and Automatic Updates).          |
-| `--no-start`              | Install and validate without enabling or starting the service.            |
+| `--no-start`              | Install and validate without enabling or starting the service (a running service is stopped for the state normalization). |
 | `--no-banner`             | Do not print the banner after a successful install.                       |
 | `--allow-empty-rules`     | Start even when the initial rules download fails (blocks nothing).        |
 | `--yes`                   | Never prompt; fail instead of asking.                                    |
 | `--uninstall`             | Stop and remove the service and binary.                                  |
 | `--purge`                 | With `--uninstall`, also remove `/etc/kunato` and `/var/lib/kunato`.      |
+
+During install and upgrade the installer stops `kunato`, `kunato-console`, and
+the rules updater before it touches state directories, checks every managed
+directory for a symlink before `install -d` creates it, and normalizes ownership
+and modes with `find -execdir`, `chown -h`, and a symlink guard around `chmod`.
+That keeps a service-writable directory from redirecting a root ownership or
+mode change; a process running as a service account outside systemd remains the
+residual window, which needs descriptor-relative `fchownat`/`fchmod`. If the
+configuration fails validation after the stop, the services stay stopped rather
+than running from a tree that was not normalized.
 
 TLS material passed with `--tls-cert`/`--tls-key` is copied to `/etc/kunato/tls/`
 so the service user can read it. Re-copy it and restart the service when the
@@ -830,9 +840,11 @@ request inspection reservation covers eight times the buffered body, so the
 decoded forms stay inside the documented process-wide budget. Bodies are
 decompressed first when
 `Content-Encoding` is `gzip`, `deflate`, `br`, or `zstd`: all gzip members and
-all concatenated zstd frames are decoded, repeated `Content-Encoding` fields are
-combined in order, and stacked encodings are decoded in reverse order (up to
-three layers).
+up to 256 concatenated zstd frames are decoded, repeated `Content-Encoding`
+fields are combined in order, and stacked encodings are decoded in reverse
+order (up to three layers). A zstd body with more frames than that is rejected
+as malformed instead of spending a decoder setup per frame, and reaching the
+output limit exactly at a frame boundary reports truncation.
 When a body rule exists, a body whose declared encoding cannot be decoded
 completely within `max_body_bytes` is rejected instead of forwarded: an
 over-limit decoded body returns `413`, an unsupported or over-layered encoding
@@ -898,8 +910,8 @@ Response-phase rules may combine request conditions (`path`, `method`, `source_i
 ones, so a rule can require a path and a response body signature. `status`, `response_headers`, and
 the `response_body` target are rejected in request-phase categories. Response
 bodies with `Content-Encoding: gzip`, `deflate`, `br`, or `zstd` are decompressed
-for matching (all gzip members and concatenated zstd frames, stacked encodings
-in reverse order up to three layers), and only the first
+for matching (all gzip members and up to 256 concatenated zstd frames, stacked
+encodings in reverse order up to three layers), and only the first
 `limits.max_response_body_bytes` are inspected (the
 decoded output is bounded by the same limit). Unknown or deeper encodings are
 inspected as received and counted in `kunato_response_decode_skipped_total`; a
@@ -1598,8 +1610,8 @@ limits:
     max_entries: 4096
 ```
 
-Archive inspection is CPU-bound, so multipart upload inspection runs on Tokio's
-blocking pool rather than on an async worker. The inspected body is shared as
+Archive inspection is CPU-bound, so multipart and raw (non-multipart) upload
+inspection run on Tokio's blocking pool rather than on an async worker. The inspected body is shared as
 `Bytes` (a reference-counted handle, not a copy), a semaphore sized to the
 available parallelism bounds concurrent jobs (1..=32), and the request task
 waits asynchronously for a permit. A blocking task that cannot be joined is
@@ -3296,6 +3308,10 @@ not a DATA frame and declares more than `max_header_bytes`; this covers
 non-minimal HEADERS encodings and non-HEADERS types because the pinned `h3`
 release enforces the field-section limit only after it has buffered a complete
 frame. DATA frames are streamed and their declared length is not materialised.
+Client-initiated unidirectional streams are classified from their stream-type
+varint: control-stream frames above the same limit are rejected before h3
+buffers the payload, while QPACK encoder and decoder streams (raw instruction
+streams) pass through unchanged.
 Both connection-close paths (idle watchdog and
 listener shutdown) are bounded by a short deadline, so a peer that never reads
 the server control stream cannot keep a connection slot past `connection_idle`. QUIC active migration is disabled: client identity,

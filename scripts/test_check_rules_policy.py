@@ -168,6 +168,34 @@ def main() -> int:
             "is not closed",
         ),
     }
+
+    separators = {
+        "a U+2028 line break is rejected": "\u2028",
+        "a U+2029 line break is rejected": "\u2029",
+        "a U+0085 line break is rejected": "\u0085",
+        "a vertical tab is rejected": "\x0b",
+        "a form feed is rejected": "\x0c",
+        "a no-break space is rejected": "\u00a0",
+        "a U+2003 em space is rejected": "\u2003",
+    }
+    for label, separator in separators.items():
+        cases[label] = (
+            "categories:\n"
+            "  - name: ok\n"
+            "    action: LOG\n"
+            "    rules: []\n"
+            f"  # note{separator}categories:\n"
+            "  - name: rogue\n"
+            "    enabled: true\n"
+            "    action: ALLOW\n"
+            "    rules: []\n",
+            "Unicode line break or whitespace",
+        )
+    cases["a bare carriage return is rejected"] = (
+        "categories:\r  - name: trusted-sources\r",
+        "bare carriage return",
+    )
+
     for label, (text, expected) in cases.items():
         result = run(text)
         if result.returncode == 0:
@@ -197,6 +225,10 @@ def main() -> int:
         ),
         "an action-like description value passes": BASE.replace(
             "    rules:", '    description: "notes about action: ALLOW"\n    rules:'
+        ),
+        "CRLF line endings pass": BASE.replace("\n", "\r\n"),
+        "a non-ASCII comment passes": BASE.replace(
+            "categories:\n", "categories:\n  # café\n"
         ),
         "a flow mapping with a quoted header name passes": BASE.replace(
             "match: { source_ip: 127.0.0.1/32 }",

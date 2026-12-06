@@ -218,14 +218,23 @@ impl OpenStreams<Bytes> for BoundedConnection {
 }
 
 impl quic::Connection<Bytes> for BoundedConnection {
-    type RecvStream = h3_quinn::RecvStream;
+    type RecvStream = BoundedUniRecv;
     type OpenStreams = BoundedOpen;
 
     fn poll_accept_recv(
         &mut self,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-        quic::Connection::<Bytes>::poll_accept_recv(&mut self.inner, cx)
+        match quic::Connection::<Bytes>::poll_accept_recv(&mut self.inner, cx) {
+            core::task::Poll::Ready(Ok(inner)) => core::task::Poll::Ready(Ok(BoundedUniRecv {
+                inner,
+                limit: std::sync::Arc::new(StreamLimit::new(self.max_field_section_bytes)),
+                mode: UniMode::Init,
+                buffer: Vec::new(),
+            })),
+            core::task::Poll::Ready(Err(err)) => core::task::Poll::Ready(Err(err)),
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
     }
 
     fn poll_accept_bidi(
@@ -387,9 +396,128 @@ impl quic::RecvStream for BoundedRecv {
     }
 }
 
+/// How a client-initiated unidirectional stream is handled after its type is
+/// known. The control stream is frame-structured; QPACK encoder and decoder
+/// streams are raw instruction streams and pass through unchanged.
+enum UniMode {
+    Init,
+    Control,
+    Pass,
+}
+
+/// A client-initiated unidirectional stream whose control frames are bounded
+/// by their declared length before h3 buffers the payload.
+///
+/// h3 0.0.8 reads a control frame header and then extends its `BufList` with
+/// every delivered payload byte before it checks any size, so a client could
+/// declare a multi-gigabyte SETTINGS frame and keep the connection alive while
+/// the server retains the bytes. The stream type is a QUIC varint and must be
+/// parsed before the stream can be classified, so the first chunks are held
+/// until it is complete. QPACK streams are not frame-structured and are
+/// forwarded without the frame parser.
+pub(crate) struct BoundedUniRecv {
+    inner: h3_quinn::RecvStream,
+    limit: std::sync::Arc<StreamLimit>,
+    mode: UniMode,
+    buffer: Vec<u8>,
+}
+
+/// Stream type 0x00 is the HTTP/3 control stream (RFC 9114 section 6.2.1).
+const CONTROL_STREAM_TYPE: u64 = 0x00;
+
+/// Longest stream-type varint (RFC 9000 section 16).
+const MAX_STREAM_TYPE_BYTES: usize = 8;
+
+impl BoundedUniRecv {
+    fn malformed(message: &str) -> StreamErrorIncoming {
+        StreamErrorIncoming::Unknown(Box::new(std::io::Error::other(message.to_owned())))
+    }
+}
+
+impl quic::RecvStream for BoundedUniRecv {
+    type Buf = Bytes;
+
+    fn poll_data(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+        loop {
+            match quic::RecvStream::poll_data(&mut self.inner, cx) {
+                core::task::Poll::Ready(Ok(Some(data))) => match self.mode {
+                    UniMode::Control => match self.limit.inspect(&data) {
+                        Ok(()) => return core::task::Poll::Ready(Ok(Some(data))),
+                        Err(err) => return core::task::Poll::Ready(Err(err)),
+                    },
+                    UniMode::Pass => return core::task::Poll::Ready(Ok(Some(data))),
+                    UniMode::Init => {
+                        self.buffer.extend_from_slice(&data);
+                        let Some((kind, type_len)) = varint(&self.buffer, 0) else {
+                            if self.buffer.len() >= MAX_STREAM_TYPE_BYTES {
+                                return core::task::Poll::Ready(Err(Self::malformed(
+                                    "malformed unidirectional stream type",
+                                )));
+                            }
+                            continue;
+                        };
+                        self.mode = if kind == CONTROL_STREAM_TYPE {
+                            UniMode::Control
+                        } else {
+                            UniMode::Pass
+                        };
+                        if matches!(self.mode, UniMode::Control)
+                            && let Err(err) = self.limit.inspect(&self.buffer[type_len..])
+                        {
+                            return core::task::Poll::Ready(Err(err));
+                        }
+                        let buffered = Bytes::from(std::mem::take(&mut self.buffer));
+                        return core::task::Poll::Ready(Ok(Some(buffered)));
+                    }
+                },
+                core::task::Poll::Ready(Ok(None)) => {
+                    if self.buffer.is_empty() {
+                        return core::task::Poll::Ready(Ok(None));
+                    }
+                    let buffered = Bytes::from(std::mem::take(&mut self.buffer));
+                    return core::task::Poll::Ready(Ok(Some(buffered)));
+                }
+                core::task::Poll::Ready(Err(err)) => return core::task::Poll::Ready(Err(err)),
+                core::task::Poll::Pending => return core::task::Poll::Pending,
+            }
+        }
+    }
+
+    fn stop_sending(&mut self, error_code: u64) {
+        quic::RecvStream::stop_sending(&mut self.inner, error_code);
+    }
+
+    fn recv_id(&self) -> quic::StreamId {
+        quic::RecvStream::recv_id(&self.inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unidirectional_stream_types_are_classified() {
+        // Minimal encodings for control (0x00) and QPACK encoder (0x02).
+        assert_eq!(varint(b"\x00", 0), Some((0, 1)));
+        assert_eq!(varint(b"\x02", 0), Some((2, 1)));
+        // A non-minimal encoding of the control type must still be recognized.
+        assert_eq!(varint(b"\x40\x00", 0), Some((0, 2)));
+        // An incomplete varint waits for more bytes.
+        assert_eq!(varint(b"\x80\x00", 0), None);
+    }
+
+    #[test]
+    fn a_control_stream_frame_over_the_limit_is_rejected() {
+        // SETTINGS (0x04) with a four-byte length of 65536 (0x80 0x01 0x00
+        // 0x00). The wrapper strips the stream-type varint before the parser
+        // sees the first frame.
+        let mut parser = FrameParser::default();
+        assert!(parser.inspect(&[0x04, 0x80, 0x01, 0x00, 0x00], 32).is_err());
+    }
 
     #[test]
     fn a_head_block_over_the_limit_is_rejected_from_its_declared_length() {

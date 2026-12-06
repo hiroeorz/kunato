@@ -31,6 +31,7 @@ struct Route {
     headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
     etag: Option<String>,
+    force_not_modified: bool,
 }
 
 impl Route {
@@ -40,6 +41,17 @@ impl Route {
             headers: Vec::new(),
             body: body.into(),
             etag: None,
+            force_not_modified: false,
+        }
+    }
+
+    fn not_modified() -> Self {
+        Self {
+            status: StatusCode::OK,
+            headers: Vec::new(),
+            body: Vec::new(),
+            etag: None,
+            force_not_modified: true,
         }
     }
 
@@ -52,6 +64,7 @@ impl Route {
             )],
             body: Vec::new(),
             etag: None,
+            force_not_modified: false,
         }
     }
 }
@@ -86,13 +99,14 @@ async fn spawn_server_on(host: &str, routes: HashMap<String, Route>) -> SocketAd
                             *response.status_mut() = StatusCode::NOT_FOUND;
                             return Ok::<_, Infallible>(response);
                         };
-                        let not_modified = route.etag.as_deref().is_some_and(|etag| {
-                            request
-                                .headers()
-                                .get(IF_NONE_MATCH)
-                                .and_then(|value| value.to_str().ok())
-                                == Some(etag)
-                        });
+                        let not_modified = route.force_not_modified
+                            || route.etag.as_deref().is_some_and(|etag| {
+                                request
+                                    .headers()
+                                    .get(IF_NONE_MATCH)
+                                    .and_then(|value| value.to_str().ok())
+                                    == Some(etag)
+                            });
                         if not_modified {
                             let mut response = Response::new(Full::new(Bytes::new()));
                             *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -247,7 +261,11 @@ async fn handles_not_modified_responses() {
     let (settings, rules_file, main) = update_settings(dir.path(), addr.port(), 1024 * 1024);
     let state_file = rules_update::state_path(&rules_file);
     std::fs::write(&rules_file, RULES).expect("installed rules");
-    std::fs::write(&state_file, "last_success=1\netag=\"v1\"\n").expect("state");
+    std::fs::write(
+        &state_file,
+        "last_success=1\netag=\"v1\"\nsignature_timestamp=1\n",
+    )
+    .expect("state");
 
     let outcome = rules_update::update_once(&main, &settings, &rules_file, &state_file)
         .await
@@ -261,6 +279,49 @@ async fn handles_not_modified_responses() {
     let state = std::fs::read_to_string(&state_file).expect("state written");
     assert!(!state.contains("last_success=1\n"));
     assert!(state.contains("etag=\"v1\""));
+}
+
+/// A 304 to an unconditional GET is not evidence that the installed file is
+/// current, so it must not count as a successful check.
+#[tokio::test]
+async fn an_unsolicited_304_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut routes = HashMap::new();
+    routes.insert("/rules.yaml".to_owned(), Route::not_modified());
+    let addr = spawn_server(routes).await;
+    let (settings, rules_file, main) = update_settings(dir.path(), addr.port(), 1024 * 1024);
+    let state_file = rules_update::state_path(&rules_file);
+    std::fs::write(&rules_file, RULES).expect("installed rules");
+
+    let error = rules_update::update_once(&main, &settings, &rules_file, &state_file)
+        .await
+        .expect_err("an unsolicited 304 must fail");
+    assert!(
+        error.to_string().contains("unconditional"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A validated 304 over a non-empty but never-verified file (the unsigned
+/// starter set) must refetch instead of blessing it.
+#[tokio::test]
+async fn not_modified_with_an_unsigned_starter_file_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut routes = rules_routes(RULES.as_bytes());
+    routes.get_mut("/rules.yaml").expect("route").etag = Some("\"v1\"".to_owned());
+    let addr = spawn_server(routes).await;
+    let (settings, rules_file, main) = update_settings(dir.path(), addr.port(), 1024 * 1024);
+    let state_file = rules_update::state_path(&rules_file);
+    std::fs::write(&rules_file, "categories: []\n").expect("starter file");
+    std::fs::write(&state_file, "last_success=1\netag=\"v1\"\n").expect("state");
+
+    let error = rules_update::update_once(&main, &settings, &rules_file, &state_file)
+        .await
+        .expect_err("an unverified file must be refetched");
+    assert!(
+        error.to_string().contains("unverified"),
+        "unexpected error: {error}"
+    );
 }
 
 /// A 304 must not bless a crash-truncated or deleted rules file: the
@@ -280,7 +341,10 @@ async fn not_modified_with_a_missing_rules_file_forces_a_refetch() {
         .await
         .expect_err("a missing rules file must fail despite the 304");
 
-    assert!(error.to_string().contains("missing or empty"), "{error}");
+    assert!(
+        error.to_string().contains("missing, empty, or unverified"),
+        "{error}"
+    );
     // The state kept its schedule but lost the validators, so the next
     // attempt performs a fresh fetch and repairs the installation.
     let state = std::fs::read_to_string(&state_file).expect("state kept");

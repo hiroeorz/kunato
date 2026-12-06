@@ -8769,6 +8769,62 @@ async fn upload_expansion_does_not_block_the_async_runtime() {
 }
 
 #[tokio::test]
+async fn raw_upload_expansion_does_not_block_the_async_runtime() {
+    let upstream = spawn_upstream(StatusCode::OK, "ok").await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits:\n  upload_expansion:\n    max_bytes: 1073741824\n    max_total_bytes: 1073741824\n    max_entries: 4096\ncategories: []\n"
+    );
+    let running = start_kunato(&yaml).await;
+    let archive = zip_bomb(64, 256 * 1024);
+    let address = running.addr;
+    let upload = tokio::spawn(async move {
+        send_bytes(
+            address,
+            Method::POST,
+            "/upload.zip",
+            archive,
+            &[("content-type", "application/zip")],
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while running
+            .metrics
+            .upload_inspection_active
+            .load(Ordering::Relaxed)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("raw upload inspection must reach the blocking pool");
+
+    let started = Instant::now();
+    let (status, _) = tokio::time::timeout(
+        Duration::from_millis(250),
+        send(address, Method::GET, "/", ""),
+    )
+    .await
+    .expect("the async runtime must stay responsive during expansion");
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_millis(250));
+
+    let (status, _) = upload.await.expect("upload task");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        running
+            .metrics
+            .upload_inspection_active
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn form_checks_cover_chunked_and_lengthless_http2_bodies() {
     let upstream = spawn_upstream(StatusCode::OK, "ok").await;
     let running = start_kunato(&format!("listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits: {{ form: {{ max_headers_per_part: 2 }} }}\ncategories: []\n")).await;

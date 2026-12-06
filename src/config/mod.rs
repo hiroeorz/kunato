@@ -3404,9 +3404,9 @@ impl PreparedSpec {
         let overrides_file = self.spec.overrides_file.clone();
         let rules = match candidate {
             Some(text) => yaml::from_str(text)?,
-            None => load_rules_spec(&rules_file)?,
+            None => load_rules_spec(&rules_file, false)?,
         };
-        let overrides = load_rules_spec(&overrides_file)?;
+        let overrides = load_rules_spec(&overrides_file, true)?;
         let sources = RulesSources {
             overrides,
             rules,
@@ -3625,7 +3625,7 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn load_rules_spec(path: &Option<PathBuf>) -> Result<RulesFileSpec, Error> {
+fn load_rules_spec(path: &Option<PathBuf>, allow_empty: bool) -> Result<RulesFileSpec, Error> {
     let Some(path) = path else {
         return Ok(RulesFileSpec::default());
     };
@@ -3643,7 +3643,17 @@ fn load_rules_spec(path: &Option<PathBuf>) -> Result<RulesFileSpec, Error> {
         Err(error) => return Err(error),
     };
     if text.trim().is_empty() {
-        return Ok(RulesFileSpec::default());
+        // A blank managed rule set is indistinguishable from a disabled WAF.
+        // An explicitly configured overrides file may legitimately be empty,
+        // so only that caller opts in; the managed set fails closed, and a
+        // reload keeps the previous snapshot.
+        if allow_empty {
+            return Ok(RulesFileSpec::default());
+        }
+        return Err(Error::Message(format!(
+            "`{}` is empty; refusing an empty managed rule set",
+            path.display()
+        )));
     }
     yaml::from_str(&text).map_err(|source| Error::RulesParse {
         path: path.clone(),
@@ -6314,6 +6324,34 @@ mod tests {
 
     fn parse_with(base: &str, rest: &str) -> Result<CompiledConfig, Error> {
         parse(&format!("{base}{rest}"))
+    }
+
+    #[test]
+    fn an_empty_managed_rule_file_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("kunato-empty-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let empty_rules = dir.join("rules.yaml");
+        std::fs::write(&empty_rules, "").expect("empty rules file");
+        let config_path = dir.join("kunato.yaml");
+        std::fs::write(
+            &config_path,
+            format!("{BASE}rules_file: {}\n", empty_rules.display()),
+        )
+        .expect("config file");
+        let error = load(&config_path).expect_err("an empty managed rule set must fail");
+        assert!(error.to_string().contains("empty"), "{error}");
+
+        let empty_overrides = dir.join("overrides.yaml");
+        std::fs::write(&empty_overrides, "\n").expect("empty overrides file");
+        let config_path = dir.join("kunato-overrides.yaml");
+        std::fs::write(
+            &config_path,
+            format!("{BASE}overrides_file: {}\n", empty_overrides.display()),
+        )
+        .expect("config file");
+        load(&config_path).expect("an empty overrides file is valid");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

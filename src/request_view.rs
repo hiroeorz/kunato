@@ -158,6 +158,16 @@ fn same_authority(left: &Authority, right: &Authority) -> bool {
     }
 }
 
+/// Remove servlet matrix parameters (`;name=value`) from every path segment.
+/// The bytes are not decoded: callers pass a form that is already decoded and
+/// normalized.
+pub(crate) fn without_matrix_params(path: &str) -> String {
+    path.split('/')
+        .map(|segment| segment.split(';').next().unwrap_or(segment))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Percent-decoded variants of a path plus its normalized form, so rules see
 /// the same path an upstream server that merges slashes and resolves dot
 /// segments would route on.
@@ -183,6 +193,32 @@ pub(crate) fn path_forms(path: &str) -> Vec<Cow<'_, str>> {
         normalized.push(candidate);
     }
     forms.extend(normalized.into_iter().map(Cow::Owned));
+    // A servlet container strips matrix parameters before it resolves dot
+    // segments, so `/x/..;/admin` reaches `/admin`. Derive that routed form
+    // for every consumer; the gate and the rules must see the path the origin
+    // serves, not the form the client sent.
+    let mut stripped = Vec::new();
+    for form in &forms {
+        if !form.contains(';') {
+            continue;
+        }
+        let without = without_matrix_params(form);
+        if without == form.as_ref() {
+            continue;
+        }
+        let Some(candidate) = normalize_path(&without) else {
+            continue;
+        };
+        if forms.iter().any(|existing| existing.as_ref() == candidate)
+            || stripped
+                .iter()
+                .any(|existing: &String| existing == &candidate)
+        {
+            continue;
+        }
+        stripped.push(candidate);
+    }
+    forms.extend(stripped.into_iter().map(Cow::Owned));
     forms
 }
 
@@ -256,6 +292,17 @@ mod tests {
     use http::{HeaderMap, HeaderValue, Method, Uri};
 
     use super::*;
+
+    #[test]
+    fn matrix_parameters_are_removed_before_dot_segments() {
+        for path in ["/x/..;/admin", "/x/..;jsessionid=abc/admin"] {
+            let forms = path_forms(path);
+            assert!(
+                forms.iter().any(|form| form == "/admin"),
+                "{path}: {forms:?}"
+            );
+        }
+    }
 
     fn view<'a>(uri: &'a Uri, headers: &'a HeaderMap, body: &'a [u8]) -> RequestView<'a> {
         RequestView::new(

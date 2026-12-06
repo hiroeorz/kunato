@@ -136,43 +136,72 @@ async fn update_candidate(
     let installed_signature_timestamp = state.signature_timestamp;
     let client = build_client_with_roots(roots)?;
     let fetched = fetch(&client, url, settings.max_bytes, &state, "rules update").await?;
-    let Fetched::Body {
-        bytes,
-        etag,
-        last_modified,
-    } = fetched
-    else {
-        // A 304 answer is only meaningful while the installed file still
-        // holds what the validators describe. Accepting the shortcut for a
-        // missing or empty file would leave a crash-truncated install with
-        // no rules forever on channels that never change, so the validators
-        // are cleared to force a fresh fetch on the next attempt.
-        let installed = std::fs::metadata(rules_file).is_ok_and(|meta| meta.len() > 0);
-        let next = if installed {
-            UpdateState {
-                last_success: Some(unix_now()),
-                next_due: Some(next_due(settings)),
-                ..state
+    let (bytes, etag, last_modified) = match fetched {
+        Fetched::Body {
+            bytes,
+            etag,
+            last_modified,
+        } => (bytes, etag, last_modified),
+        Fetched::NotModified { conditional } => {
+            if !conditional {
+                // A 304 to an unconditional GET says nothing about the
+                // installed file. Clear the validators so the next attempt
+                // fetches a body, and fail this update rather than record a
+                // successful check.
+                warn!(
+                    path = %rules_file.display(),
+                    "unsolicited 304 Not Modified; validators cleared"
+                );
+                write_state(
+                    &UpdateState {
+                        etag: None,
+                        last_modified: None,
+                        ..state
+                    },
+                    state_file,
+                );
+                return Err(Error::Message(format!(
+                    "`{}` received a 304 Not Modified for an unconditional request",
+                    rules_file.display()
+                )));
             }
-        } else {
-            warn!(
-                path = %rules_file.display(),
-                "rules file is missing or empty despite an unmodified response; validators cleared"
-            );
-            UpdateState {
-                etag: None,
-                last_modified: None,
-                ..state
+            // A 304 answer is only meaningful while the installed file still
+            // holds what the validators describe and a trusted update has
+            // recorded its signature timestamp. Accepting the shortcut for a
+            // missing, empty, or never-verified file would leave a fresh or
+            // crash-truncated install on the unsigned starter set forever on
+            // channels that never change, so the validators are cleared to
+            // force a fresh fetch on the next attempt.
+            let present = std::fs::metadata(rules_file).is_ok_and(|meta| meta.len() > 0);
+            let verified =
+                crate::trust::RULES_KEYS.is_empty() || state.signature_timestamp.is_some();
+            let installed = present && verified;
+            let next = if installed {
+                UpdateState {
+                    last_success: Some(unix_now()),
+                    next_due: Some(next_due(settings)),
+                    ..state
+                }
+            } else {
+                warn!(
+                    path = %rules_file.display(),
+                    "rules file is missing, empty, or not verified despite an unmodified response; validators cleared"
+                );
+                UpdateState {
+                    etag: None,
+                    last_modified: None,
+                    ..state
+                }
+            };
+            write_state(&next, state_file);
+            if !installed {
+                return Err(Error::Message(format!(
+                    "`{}` is missing, empty, or unverified while the update server reports the rules as unmodified",
+                    rules_file.display()
+                )));
             }
-        };
-        write_state(&next, state_file);
-        if !installed {
-            return Err(Error::Message(format!(
-                "`{}` is missing or empty while the update server reports the rules as unmodified",
-                rules_file.display()
-            )));
+            return Ok(false);
         }
-        return Ok(false);
     };
 
     let expected = fetch_checksum(&client, checksum_url).await?;
@@ -275,7 +304,12 @@ enum Fetched {
         etag: Option<String>,
         last_modified: Option<String>,
     },
-    NotModified,
+    NotModified {
+        /// Whether the request actually carried `If-None-Match` or
+        /// `If-Modified-Since`. A 304 without a validator is not evidence
+        /// that the installed file is current.
+        conditional: bool,
+    },
 }
 
 async fn fetch(
@@ -289,15 +323,18 @@ async fn fetch(
     let mut cross_host_redirects = 0usize;
     for _ in 0..=MAX_REDIRECTS {
         let mut builder = Request::builder().method(Method::GET).uri(current.clone());
+        let mut conditional = false;
         if let Some(etag) = &state.etag
             && let Ok(value) = HeaderValue::from_str(etag)
         {
             builder = builder.header(IF_NONE_MATCH, value);
+            conditional = true;
         }
         if let Some(last_modified) = &state.last_modified
             && let Ok(value) = HeaderValue::from_str(last_modified)
         {
             builder = builder.header(IF_MODIFIED_SINCE, value);
+            conditional = true;
         }
         let request = builder
             .body(Full::new(Bytes::new()))
@@ -324,7 +361,7 @@ async fn fetch(
                     last_modified,
                 });
             }
-            StatusCode::NOT_MODIFIED => return Ok(Fetched::NotModified),
+            StatusCode::NOT_MODIFIED => return Ok(Fetched::NotModified { conditional }),
             status if status.is_redirection() => {
                 let Some(location) = header_string(response.headers(), LOCATION) else {
                     return Err(Error::Message(format!(
@@ -625,7 +662,7 @@ pub async fn fetch_release_asset(url: &str, max_bytes: usize) -> Result<Vec<u8>,
     .await?
     {
         Fetched::Body { bytes, .. } => Ok(bytes),
-        Fetched::NotModified => Err(Error::Message(
+        Fetched::NotModified { .. } => Err(Error::Message(
             "release download was unexpectedly not modified".to_owned(),
         )),
     }

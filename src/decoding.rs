@@ -7,6 +7,10 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use ruzstd::decoding::StreamingDecoder as ZstdDecoder;
 
 const DECODE_BUFFER_BYTES: usize = 8 * 1024;
+
+/// Maximum concatenated zstd frames inspected in one body. A legitimate
+/// stream uses one or a few frames; a flood is rejected as malformed.
+const MAX_ZSTD_FRAMES: usize = 256;
 /// Largest zstd frame window accepted for inspection. Frames that declare a
 /// larger window fall back to raw inspection so decode state stays bounded.
 const MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
@@ -441,10 +445,18 @@ fn content_type_params(content_type: &str, target: &str) -> Vec<String> {
 fn decode_zstd_all(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
     let mut output: Vec<u8> = Vec::new();
     let mut remaining = input;
+    let mut frames = 0usize;
     loop {
         if remaining.is_empty() {
             return (output, ReadStatus::Complete);
         }
+        if frames >= MAX_ZSTD_FRAMES {
+            // A body made of thousands of tiny frames is not a normal
+            // streaming encoding; refuse it instead of spending a decoder
+            // setup per frame.
+            return (output, ReadStatus::Malformed);
+        }
+        let before = remaining.len();
         let Ok(mut decoder) =
             ZstdDecoder::new_with_max_window_size(remaining, MAX_ZSTD_WINDOW_BYTES)
         else {
@@ -459,6 +471,10 @@ fn decode_zstd_all(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
             ReadStatus::Complete => {}
         }
         remaining = decoder.into_inner();
+        if remaining.len() >= before {
+            return (output, ReadStatus::Malformed);
+        }
+        frames += 1;
     }
 }
 
@@ -1161,6 +1177,18 @@ enum ReadStatus {
 }
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, ReadStatus) {
+    if limit == 0 {
+        // A zero-length room means the output budget is exhausted. Probe one
+        // byte so a caller that continues with a larger input (concatenated
+        // frames) sees `Truncated` instead of `Complete` and cannot loop on
+        // an unread frame.
+        let mut probe = [0u8; 1];
+        return match reader.read(&mut probe) {
+            Ok(0) => (Vec::new(), ReadStatus::Complete),
+            Ok(_) => (Vec::new(), ReadStatus::Truncated),
+            Err(_) => (Vec::new(), ReadStatus::Malformed),
+        };
+    }
     let mut output = Vec::new();
     let mut buffer = [0u8; DECODE_BUFFER_BYTES];
     while output.len() < limit {
@@ -2191,6 +2219,34 @@ mod tests {
         .expect("decoded");
         assert_eq!(decoded.body, payload);
         assert!(!decoded.truncated);
+    }
+
+    #[test]
+    fn zstd_frame_flood_is_rejected() {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+        let encoded: Vec<u8> = std::iter::repeat_n(frame, 10_000).flatten().collect();
+        assert!(
+            decode_content_encoding(
+                &encoded,
+                &headers(CONTENT_ENCODING, "zstd"),
+                8 * 1024 * 1024
+            )
+            .is_none(),
+            "a frame flood must be rejected"
+        );
+    }
+
+    #[test]
+    fn zstd_output_limit_at_a_frame_boundary_is_truncated() {
+        let mut encoded = zstd(&vec![b'a'; 1024]);
+        encoded.extend_from_slice(&zstd(b"secret"));
+        let decoded = decode_content_encoding(&encoded, &headers(CONTENT_ENCODING, "zstd"), 1024)
+            .expect("decoded");
+        assert_eq!(decoded.body.len(), 1024);
+        assert!(
+            decoded.truncated,
+            "an exact-limit frame must not report a complete decode while another frame remains"
+        );
     }
 
     #[test]

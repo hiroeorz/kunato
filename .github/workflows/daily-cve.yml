@@ -188,8 +188,14 @@ jobs:
       - name: Check the rules policy
         run: python3 scripts/check-rules-policy.py rules.example.yaml dist/rules.yaml
 
+      - name: Check the non-categories configuration
+        run: python3 scripts/check-rules-config-unchanged.py rules.example.yaml
+
       - name: Test the rules policy gate
         run: python3 scripts/test_check_rules_policy.py
+
+      - name: Test the rules config gate
+        run: python3 scripts/test_check_rules_config_unchanged.py
 
       - name: Test the black-box gate
         run: python3 scripts/test_blackbox_gate.py
@@ -298,8 +304,14 @@ jobs:
       - name: Check the rules policy
         run: python3 scripts/check-rules-policy.py rules.example.yaml dist/rules.yaml
 
+      - name: Check the non-categories configuration
+        run: python3 scripts/check-rules-config-unchanged.py rules.example.yaml
+
       - name: Test the rules policy gate
         run: python3 scripts/test_check_rules_policy.py
+
+      - name: Test the rules config gate
+        run: python3 scripts/test_check_rules_config_unchanged.py
 
       - name: Verify the corpus is append-only
         run: |

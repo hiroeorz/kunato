@@ -3463,33 +3463,73 @@ async fn process_inner(
             return Err(HttpError::new(rejection.status(), rejection.message()));
         }
     }
-    if inspect_raw_body
-        && let Some(rejection) = crate::upload::inspect_raw(
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            inspected_body.as_ref(),
-            config.limits.upload_inspection,
-            config.limits.upload_expansion,
-        )
-    {
-        crate::observations::reject(crate::console::model::RejectionReason::Upload);
-        context
-            .metrics
-            .upload_rejected
-            .fetch_add(1, Ordering::Relaxed);
-        debug!(
-            client = %source.client_ip, peer = %source.peer,
-            path = %crate::decoy::log_path(parts.uri.path()),
-            filename = %rejection.filename,
-            declared = rejection.declared.as_deref().unwrap_or("-"),
-            kind = rejection.kind.as_str(),
-            "request body content rejected"
-        );
-        return Err(HttpError::new(
-            StatusCode::FORBIDDEN,
-            "request body carries executable content",
-        ));
+    if inspect_raw_body {
+        // The raw path expands gzip and ZIP archives exactly like the
+        // multipart path, so it needs the same blocking-pool handoff and
+        // upload semaphore. Running it on the async task let one request stall
+        // every other connection while the archive expanded.
+        let permit = match Arc::clone(&context.upload_slots).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!("upload inspection semaphore is closed");
+                return Err(HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upload inspection unavailable",
+                ));
+            }
+        };
+        let raw_method = parts.method.clone();
+        let raw_uri = parts.uri.clone();
+        let raw_headers = parts.headers.clone();
+        let raw_body = inspected_body.clone();
+        let metrics = Arc::clone(&context.metrics);
+        let mode = config.limits.upload_inspection;
+        let expansion = config.limits.upload_expansion;
+        let rejection = match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            metrics
+                .upload_inspection_active
+                .fetch_add(1, Ordering::Relaxed);
+            let _active = UploadInspectionActive(metrics);
+            crate::upload::inspect_raw(
+                &raw_method,
+                &raw_uri,
+                &raw_headers,
+                raw_body.as_ref(),
+                mode,
+                expansion,
+            )
+        })
+        .await
+        {
+            Ok(rejection) => rejection,
+            Err(error) => {
+                warn!(error = %error, "raw upload inspection task failed");
+                return Err(HttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "upload inspection failed",
+                ));
+            }
+        };
+        if let Some(rejection) = rejection {
+            crate::observations::reject(crate::console::model::RejectionReason::Upload);
+            context
+                .metrics
+                .upload_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(
+                client = %source.client_ip, peer = %source.peer,
+                path = %crate::decoy::log_path(parts.uri.path()),
+                filename = %rejection.filename,
+                declared = rejection.declared.as_deref().unwrap_or("-"),
+                kind = rejection.kind.as_str(),
+                "request body content rejected"
+            );
+            return Err(HttpError::new(
+                StatusCode::FORBIDDEN,
+                "request body carries executable content",
+            ));
+        }
     }
     if graphql_path
         && let Some(violation) = crate::graphql::inspect(
