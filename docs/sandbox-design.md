@@ -123,8 +123,10 @@ confinement layers applied in-process with zero added crate dependencies:
    - `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`
    - Create exact missing writable directories (`prepare_write_dirs`) and refresh
      canonical paths across both stages.
-   - Verify thread count == 1 (`assert_single_thread`, checking `/proc/self/task`
-     with `/proc/self/status` `Threads:` fallback; fails closed in `require` mode).
+   - Pre-open `/proc/self/status` (`ThreadCountProbe`) and verify thread count == 1
+     (falling back to `/proc/self/task` if `/proc/self/status` cannot be opened;
+     fails closed in `require` mode). The descriptor stays on `Stage1Guard` so
+     `/proc` does not need to be added to Landlock.
    - Install **Landlock Layer 1** (`handled_access_fs` for the running ABI;
      `handled_access_net = 0`, `scoped = 0` so Layer 2 can apply exact port
      sets without widening Layer 1).
@@ -138,7 +140,9 @@ confinement layers applied in-process with zero added crate dependencies:
    - Drop capabilities (`PR_CAP_AMBIENT_CLEAR_ALL` + `SYS_capset` v3 + `SYS_capget`
      zero verification for non-root; drops `CAP_NET_BIND_SERVICE` only when
      `geteuid() == 0` with a warning).
-   - Re-verify thread count == 1 (`assert_single_thread`).
+   - Re-verify thread count == 1 by rewinding and re-reading the pre-opened
+     `/proc/self/status` descriptor, then immediately close it before Stage 2
+     Landlock and seccomp.
    - Stack **Landlock Layer 2** (narrower runtime FS rights + ABI 4 TCP
      `BIND_TCP`/`CONNECT_TCP` rules + ABI 6 `ABSTRACT_UNIX_SOCKET | SIGNAL`).
    - Call `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)`.

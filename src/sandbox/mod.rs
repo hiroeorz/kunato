@@ -168,11 +168,24 @@ impl SandboxReport {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct Stage1Landlock {
+    abi: u32,
+    thread_probe: policy::ThreadCountProbe,
+}
+
 /// Token proving Stage 1 has completed. Consumed by [`Stage1Guard::lock_stage2`]
 /// right before creating the Tokio runtime.
 pub struct Stage1Guard {
     plan: SandboxPlan,
-    landlock_abi: Option<u32>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    stage1_landlock: Option<Stage1Landlock>,
     warnings: Vec<String>,
 }
 
@@ -183,7 +196,11 @@ impl SandboxPlan {
         if mode == SandboxMode::Off {
             return Ok(Stage1Guard {
                 plan: self,
-                landlock_abi: None,
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                stage1_landlock: None,
                 warnings: vec!["in-process sandbox disabled by configuration".to_owned()],
             });
         }
@@ -195,11 +212,12 @@ impl SandboxPlan {
         {
             set_no_new_privs()?;
             let mut warnings = Vec::new();
-            let landlock_abi = match landlock::abi() {
+            let stage1_landlock = match landlock::abi() {
                 Ok(abi) => {
                     self.stage1.prepare_write_dirs()?;
                     self.stage2.refresh_canonical_existing()?;
-                    policy::assert_single_thread(mode)?;
+                    let mut thread_probe = policy::ThreadCountProbe::open();
+                    thread_probe.assert_single_thread_before_landlock(mode)?;
                     let handled = landlock::handled_fs_rights(abi);
                     let spec = landlock::RulesetSpec {
                         paths: self.stage1.to_landlock_rules(handled)?,
@@ -209,7 +227,10 @@ impl SandboxPlan {
                         enforce_scope: false,
                     };
                     match landlock::apply(&spec, abi) {
-                        Ok(applied) => Some(applied.abi),
+                        Ok(applied) => Some(Stage1Landlock {
+                            abi: applied.abi,
+                            thread_probe,
+                        }),
                         Err(SandboxError::Unsupported(message)) => {
                             warnings.push(format!("landlock stage1 unavailable: {message}"));
                             None
@@ -225,7 +246,7 @@ impl SandboxPlan {
             };
             Ok(Stage1Guard {
                 plan: self,
-                landlock_abi,
+                stage1_landlock,
                 warnings,
             })
         }
@@ -241,7 +262,6 @@ impl SandboxPlan {
             }
             Ok(Stage1Guard {
                 plan: self,
-                landlock_abi: None,
                 warnings: vec![message],
             })
         }
@@ -255,7 +275,11 @@ impl Stage1Guard {
     pub fn lock_stage2(self) -> Result<(SandboxReport, ActiveSandbox), SandboxError> {
         let Self {
             plan,
-            landlock_abi: stage1_abi,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            stage1_landlock,
             mut warnings,
         } = self;
         let mode = plan.spec.mode;
@@ -292,8 +316,15 @@ impl Stage1Guard {
             let mut final_abi = None;
             let mut landlock_net = false;
             let mut landlock_scope = false;
-            if let Some(abi) = stage1_abi {
-                policy::assert_single_thread(mode)?;
+            if let Some(Stage1Landlock {
+                abi,
+                mut thread_probe,
+            }) = stage1_landlock
+            {
+                thread_probe.assert_single_thread_locked(mode)?;
+                // Close `/proc/self/status` before Stage 2 Landlock and seccomp
+                // so no `/proc` descriptor survives into the runtime.
+                drop(thread_probe);
                 let handled = landlock::handled_fs_rights(abi);
                 let spec = landlock::RulesetSpec {
                     paths: plan.stage2.to_landlock_rules(handled)?,

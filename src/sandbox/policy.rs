@@ -21,6 +21,11 @@ use super::seccomp::SyscallProfile;
 
 const MAX_PATH_ENTRIES: usize = 128;
 const MAX_PORT_ENTRIES: usize = 64;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
 
 /// Which Kunato command is being confined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,51 +948,133 @@ fn canonical_existing(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(canonical)
 }
 
-/// Count threads in `/proc/self/task` (falling back to `/proc/self/status`).
-/// Errors fail closed in `SandboxMode::Require`.
-pub(crate) fn assert_single_thread(mode: SandboxMode) -> Result<(), SandboxError> {
-    match current_thread_count() {
-        Ok(1) => Ok(()),
-        Ok(count) => Err(SandboxError::Setup(format!(
-            "refusing to install Landlock with {count} existing threads; apply the sandbox before creating the runtime"
-        ))),
-        Err(reason) if mode == SandboxMode::Require => Err(SandboxError::Setup(format!(
-            "cannot verify single-thread invariant in `require` mode: {reason}"
-        ))),
-        Err(reason) => {
-            tracing::warn!(
-                error = %reason,
-                "cannot verify the thread count before Landlock; /proc is unavailable"
-            );
-            Ok(())
+/// Pre-opened `/proc/self/status` handle captured before Stage 1 Landlock so
+/// Stage 2 can re-verify the single-thread invariant without exposing `/proc`
+/// inside the Landlock ruleset.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) struct ThreadCountProbe {
+    status_file: Result<std::fs::File, String>,
+    warned: bool,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl ThreadCountProbe {
+    pub(crate) fn open() -> Self {
+        let status_file = std::fs::File::open("/proc/self/status")
+            .map_err(|err| format!("/proc/self/status: {err}"));
+        Self {
+            status_file,
+            warned: false,
+        }
+    }
+
+    /// Verify `Threads == 1` before Stage 1 Landlock is installed, falling back
+    /// to counting `/proc/self/task` if `/proc/self/status` could not be opened.
+    pub(crate) fn assert_single_thread_before_landlock(
+        &mut self,
+        mode: SandboxMode,
+    ) -> Result<(), SandboxError> {
+        let count = match self.status_file {
+            Ok(ref mut file) => read_threads_from_status_file(file),
+            Err(ref status_err) => {
+                count_proc_self_task().map_err(|dir_err| format!("{dir_err}; {status_err}"))
+            }
+        };
+        self.check_count(count, mode)
+    }
+
+    /// Re-verify `Threads == 1` after Stage 1 Landlock is already active by
+    /// rewinding and reading the pre-opened `/proc/self/status` descriptor.
+    pub(crate) fn assert_single_thread_locked(
+        &mut self,
+        mode: SandboxMode,
+    ) -> Result<(), SandboxError> {
+        let count = match self.status_file {
+            Ok(ref mut file) => read_threads_from_status_file(file),
+            Err(ref status_err) => Err(status_err.clone()),
+        };
+        self.check_count(count, mode)
+    }
+
+    fn check_count(
+        &mut self,
+        count: Result<usize, String>,
+        mode: SandboxMode,
+    ) -> Result<(), SandboxError> {
+        match count {
+            Ok(1) => Ok(()),
+            Ok(threads) => Err(SandboxError::Setup(format!(
+                "refusing to install Landlock with {threads} existing threads; apply the sandbox before creating the runtime"
+            ))),
+            Err(reason) if mode == SandboxMode::Require => Err(SandboxError::Setup(format!(
+                "cannot verify single-thread invariant in `require` mode: {reason}"
+            ))),
+            Err(reason) => {
+                if !self.warned {
+                    self.warned = true;
+                    tracing::warn!(
+                        error = %reason,
+                        "cannot verify the thread count before Landlock; /proc is unavailable"
+                    );
+                }
+                Ok(())
+            }
         }
     }
 }
 
-fn current_thread_count() -> Result<usize, String> {
-    match std::fs::read_dir("/proc/self/task") {
-        Ok(entries) => {
-            let mut count = 0usize;
-            for entry in entries {
-                entry.map_err(|err| format!("/proc/self/task entry error: {err}"))?;
-                count += 1;
-            }
-            Ok(count)
-        }
-        Err(dir_err) => {
-            let status = std::fs::read_to_string("/proc/self/status")
-                .map_err(|status_err| format!("{dir_err}; /proc/self/status: {status_err}"))?;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("Threads:") {
-                    return rest
-                        .trim()
-                        .parse::<usize>()
-                        .map_err(|parse_err| format!("invalid Threads line: {parse_err}"));
-                }
-            }
-            Err(format!("{dir_err}; /proc/self/status lacks Threads:"))
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_threads_from_status_file(file: &mut std::fs::File) -> Result<usize, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| format!("/proc/self/status seek error: {err}"))?;
+    let mut status = String::new();
+    file.by_ref()
+        .take(MAX_PROC_STATUS_BYTES)
+        .read_to_string(&mut status)
+        .map_err(|err| format!("/proc/self/status: {err}"))?;
+    parse_proc_status_threads(&status)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn count_proc_self_task() -> Result<usize, String> {
+    let entries =
+        std::fs::read_dir("/proc/self/task").map_err(|err| format!("/proc/self/task: {err}"))?;
+    let mut count = 0usize;
+    for entry in entries {
+        entry.map_err(|err| format!("/proc/self/task entry error: {err}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn parse_proc_status_threads(status: &str) -> Result<usize, String> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|parse_err| format!("invalid Threads line: {parse_err}"));
         }
     }
+    Err("/proc/self/status lacks Threads:".to_owned())
 }
 
 #[cfg(test)]
@@ -1305,5 +1392,45 @@ mod tests {
         assert!(plan.connect_tcp_ports.contains(&443));
         assert!(plan.connect_tcp_ports.contains(&8443));
         assert!(plan.connect_tcp_ports.contains(&53));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn parse_proc_status_threads_handles_valid_and_invalid_inputs() {
+        assert_eq!(
+            parse_proc_status_threads("Name:\tkunato\nThreads:\t1\nSigQ:\t0/100\n").unwrap(),
+            1
+        );
+        assert_eq!(parse_proc_status_threads("Threads:   4\n").unwrap(), 4);
+        assert!(parse_proc_status_threads("Name:\tkunato\n").is_err());
+        assert!(parse_proc_status_threads("Threads:\tnot-a-number\n").is_err());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn thread_count_probe_fails_closed_in_require_and_warns_once_in_auto() {
+        let mut probe = ThreadCountProbe {
+            status_file: Err("/proc/self/status: synthetic error".to_owned()),
+            warned: false,
+        };
+        let err = probe
+            .assert_single_thread_locked(SandboxMode::Require)
+            .expect_err("require mode must fail closed when /proc is unavailable");
+        assert!(err.to_string().contains("synthetic error"));
+        assert!(!probe.warned);
+
+        probe
+            .assert_single_thread_locked(SandboxMode::Auto)
+            .expect("auto mode warns and continues");
+        assert!(probe.warned);
+        probe
+            .assert_single_thread_locked(SandboxMode::Auto)
+            .expect("auto mode stays non-fatal on second check");
     }
 }

@@ -19,8 +19,10 @@ fn main() {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         match mode.as_str() {
-            "proxy-denylist" => run_proxy_two_stage_enforcement("denylist"),
-            "proxy-allowlist" => run_proxy_two_stage_enforcement("allowlist"),
+            "proxy-denylist" => run_proxy_two_stage_enforcement("auto", "denylist"),
+            "proxy-allowlist" => run_proxy_two_stage_enforcement("auto", "allowlist"),
+            "proxy-require" => run_proxy_two_stage_enforcement("require", "auto"),
+            "stage2-rejects-extra-thread" => run_stage2_rejects_extra_thread(),
             "console-allowlist" => run_console_two_stage_enforcement(),
             other => panic!("unknown KUNATO_SANDBOX_CHILD mode: {other}"),
         }
@@ -145,6 +147,15 @@ fn binary_starts_with_sandbox_omitted_and_reports_active_when_supported() {
             "landlock_abi must report `none` rather than `0` when unavailable:\n{}",
             observed.join("\n")
         );
+        if std::path::Path::new("/proc/self/status").is_file() {
+            assert!(
+                !observed
+                    .iter()
+                    .any(|line| line.contains("cannot verify the thread count")),
+                "stage2 thread-count verification must not warn when /proc/self/status is readable at startup:\n{}",
+                observed.join("\n")
+            );
+        }
     } else {
         assert!(
             observed
@@ -292,7 +303,13 @@ fn edr_subcommand_runs_inside_offline_sandbox() {
 ))]
 fn child_process_enforces_two_stage_landlock_and_seccomp() {
     let exe = std::env::current_exe().expect("current_exe");
-    for child_mode in ["proxy-denylist", "proxy-allowlist", "console-allowlist"] {
+    for child_mode in [
+        "proxy-denylist",
+        "proxy-allowlist",
+        "proxy-require",
+        "stage2-rejects-extra-thread",
+        "console-allowlist",
+    ] {
         // Parent owns the tempdir so cleanup runs unconfined after the child exits.
         let dir = tempfile::tempdir().expect("tempdir");
         let output = Command::new(&exe)
@@ -314,13 +331,20 @@ fn child_process_enforces_two_stage_landlock_and_seccomp() {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn run_proxy_two_stage_enforcement(seccomp_mode: &str) {
+fn run_proxy_two_stage_enforcement(sandbox_mode: &str, seccomp_mode: &str) {
     use std::ffi::CString;
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::symlink;
 
     use kunato::config::PreparedSpec;
     use kunato::sandbox::SandboxPlan;
+
+    let initial_probe = SandboxProbe::detect();
+    if sandbox_mode == "require"
+        && (initial_probe.landlock_abi.is_none() || !initial_probe.seccomp_available)
+    {
+        return;
+    }
 
     let allowed_upstream = TcpListener::bind("127.0.0.1:0").expect("bind allowed");
     let allowed_port = allowed_upstream.local_addr().expect("addr").port();
@@ -354,7 +378,7 @@ fn run_proxy_two_stage_enforcement(seccomp_mode: &str) {
             "listen: 127.0.0.1:0\n\
              upstream: http://127.0.0.1:{allowed_port}\n\
              rules_file: {}\n\
-             sandbox: {{ mode: auto, network: auto, seccomp: {seccomp_mode} }}\n\
+             sandbox: {{ mode: {sandbox_mode}, network: auto, seccomp: {seccomp_mode} }}\n\
              tls: {{ cert_file: {}, key_file: {} }}\n\
              admin: {{ enabled: false }}\n\
              console: {{ enabled: false }}\n\
@@ -388,6 +412,14 @@ fn run_proxy_two_stage_enforcement(seccomp_mode: &str) {
                 .raw_os_error(),
             Some(libc::EACCES)
         );
+        // `/proc` stays outside the Landlock ruleset in Stage 1; Stage 2 uses
+        // the descriptor pre-opened before Stage 1.
+        assert_eq!(
+            std::fs::File::open("/proc/self/status")
+                .expect_err("stage1 must deny opening /proc/self/status")
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
         assert_eq!(
             std::fs::File::open(&escape_link)
                 .expect_err("stage1 must deny symlink escape")
@@ -407,10 +439,16 @@ fn run_proxy_two_stage_enforcement(seccomp_mode: &str) {
 
     if probe.landlock_abi.is_some() {
         assert!(report.landlock_abi.is_some(), "expected Landlock active");
-        // Stage 2 removes the manual TLS private key completely.
+        // Stage 2 removes the manual TLS private key completely and keeps `/proc` denied.
         assert_eq!(
             std::fs::File::open(&key)
                 .expect_err("stage2 must deny manual TLS key after init")
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            std::fs::File::open("/proc/self/status")
+                .expect_err("stage2 must deny opening /proc/self/status")
                 .raw_os_error(),
             Some(libc::EACCES)
         );
@@ -610,6 +648,70 @@ fn run_proxy_two_stage_enforcement(seccomp_mode: &str) {
             .expect("async connect allowed port");
         drop(stream);
     });
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_stage2_rejects_extra_thread() {
+    use kunato::config::PreparedSpec;
+    use kunato::sandbox::SandboxPlan;
+
+    let probe = SandboxProbe::detect();
+    if probe.landlock_abi.is_none() || !probe.seccomp_available {
+        return;
+    }
+
+    let root = std::path::PathBuf::from(
+        std::env::var_os("KUNATO_SANDBOX_TEST_DIR").expect("KUNATO_SANDBOX_TEST_DIR"),
+    );
+    let cfg = root.join("kunato.yaml");
+    std::fs::write(
+        &cfg,
+        "listen: 127.0.0.1:0\n\
+         upstream: http://127.0.0.1:1\n\
+         sandbox: { mode: require, network: auto, seccomp: auto }\n\
+         admin: { enabled: false }\n\
+         console: { enabled: false }\n\
+         rules_update: { enabled: false }\n\
+         categories: []\n",
+    )
+    .expect("write cfg");
+
+    let prepared = PreparedSpec::read(&cfg).expect("read prepared");
+    let inputs = prepared.sandbox_inputs().expect("inputs");
+    let plan = SandboxPlan::for_proxy(&inputs).expect("proxy plan");
+    let stage1 = plan.enter_stage1().expect("enter stage1");
+
+    // Confirm Stage 1 Landlock already blocks reopening `/proc/self/status`.
+    assert_eq!(
+        std::fs::File::open("/proc/self/status")
+            .expect_err("stage1 must deny opening /proc/self/status")
+            .raw_os_error(),
+        Some(libc::EACCES)
+    );
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        ready_tx.send(()).expect("signal ready");
+        let _ = stop_rx.recv();
+    });
+    ready_rx.recv().expect("wait for helper thread");
+
+    let result = stage1.lock_stage2();
+    let _ = stop_tx.send(());
+    handle.join().expect("join helper thread");
+
+    let err = match result {
+        Ok(_) => panic!("stage2 must reject locking while a second thread exists"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("2 existing threads"),
+        "unexpected stage2 error: {err}"
+    );
 }
 
 #[cfg(all(

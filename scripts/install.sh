@@ -414,6 +414,23 @@ install_release() {
     fi
 }
 
+run_initial_update_rules() {
+    if command -v setpriv >/dev/null 2>&1; then
+        if (cd / && setpriv --reuid=kunato-updater --regid=kunato-rules --init-groups -- test -r "$CONFIG_PATH"); then
+            (cd / && setpriv --reuid=kunato-updater --regid=kunato-rules --init-groups -- "$BIN_PATH" update-rules --config "$CONFIG_PATH")
+            return
+        fi
+        log "warning: $CONFIG_PATH is not readable by kunato-updater; running initial update-rules as root (adjust group ownership to kunato-config for kunato-rules-update.timer)"
+    elif command -v runuser >/dev/null 2>&1; then
+        if (cd / && runuser -u kunato-updater -- test -r "$CONFIG_PATH"); then
+            (cd / && runuser -u kunato-updater -- "$BIN_PATH" update-rules --config "$CONFIG_PATH")
+            return
+        fi
+        log "warning: $CONFIG_PATH is not readable by kunato-updater; running initial update-rules as root (adjust group ownership to kunato-config for kunato-rules-update.timer)"
+    fi
+    "$BIN_PATH" update-rules --config "$CONFIG_PATH"
+}
+
 initialize_configuration() {
     ensure_users
     install -d -m 0750 -o root -g kunato-config "$CONFIG_DIR"
@@ -433,6 +450,13 @@ initialize_configuration() {
 
     if [ -f "$CONFIG_PATH" ]; then
         log "keeping the existing configuration at $CONFIG_PATH"
+        if [ ! -L "$CONFIG_PATH" ]; then
+            cfg_group=$(stat -c '%G' "$CONFIG_PATH" 2>/dev/null || true)
+            if [ "$cfg_group" = "kunato" ]; then
+                log "updating group ownership of $CONFIG_PATH to kunato-config"
+                chgrp -h kunato-config "$CONFIG_PATH"
+            fi
+        fi
     else
         if [ -z "$UPSTREAM" ]; then
             if [ "$ASSUME_YES" -eq 1 ] || [ ! -r /dev/tty ]; then
@@ -460,7 +484,7 @@ initialize_configuration() {
         fi
 
         log "writing $CONFIG_PATH"
-        install -d -m 0750 -o root -g kunato "$CONFIG_DIR"
+        install -d -m 0750 -o root -g kunato-config "$CONFIG_DIR"
         set -- --upstream "$UPSTREAM" --listen "$LISTEN" --rules-url "$RULES_URL" --output "$CONFIG_PATH"
         if [ -n "$TLS_CERT" ]; then
             set -- "$@" --cert-file "$TLS_DIR/cert.pem" --key-file "$TLS_DIR/key.pem"
@@ -503,8 +527,12 @@ initialize_configuration() {
     fi
 
     if [ "$had_rules" -eq 0 ] || [ ! -f "$RULES_FILE.update-state" ]; then
+        [ ! -L "$RULES_DIR" ] || die "$RULES_DIR must not be a symbolic link"
+        find "$RULES_DIR" -xdev -exec chown -h kunato-updater:kunato-rules {} + 2>/dev/null || true
+        find "$RULES_DIR" -xdev -type d -exec chmod 0750 {} + 2>/dev/null || true
+        find "$RULES_DIR" -xdev -type f -exec chmod 0640 {} + 2>/dev/null || true
         log "downloading the managed rule set"
-        if "$BIN_PATH" update-rules --config "$CONFIG_PATH"; then
+        if run_initial_update_rules; then
             :
         elif [ "$ALLOW_EMPTY_RULES" -eq 1 ]; then
             log "warning: initial rules download failed; starting with an empty rule set per --allow-empty-rules"
@@ -523,9 +551,10 @@ initialize_configuration() {
             die "the initial rules download failed; fix the network or --rules-url and re-run the installer (kunato update-rules --config $CONFIG_PATH retries it; --allow-empty-rules starts without rules anyway)"
         fi
     fi
-    # `init` and initial `update-rules` run as root; hand each separated state
-    # subtree to its dedicated service user without following symlinks, so a
-    # compromised service cannot redirect a later `sudo kunato upgrade`.
+    # `init`, `--allow-empty-rules`, and any root fallback `update-rules` run
+    # as root; normalize each separated state subtree to its dedicated service
+    # user without following symlinks, so a compromised service cannot redirect
+    # a later `sudo kunato upgrade`.
     for check_dir in "$STATE_DIR" "$RULES_DIR" "$ACME_DIR" "$ACME_DIR/account" "$ACME_DIR/certs" "$CONSOLE_DIR"; do
         [ ! -L "$check_dir" ] || die "$check_dir must not be a symbolic link"
     done
