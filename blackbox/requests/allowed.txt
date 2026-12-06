@@ -1128,3 +1128,11 @@ POST /api/v1/orders header="Content-Type: application/x-www-form-urlencoded" bod
 GET /datastore/image?image=scan-001.nii.gz
 GET /index.php?option=com_content&language=en-GB
 POST /ui/Login header="Content-Type: application/x-www-form-urlencoded" body="jato.pageSession=plain-state-token"
+
+# --- Residual DVWA/Shannon follow-up near-miss guards ---
+# Normal search terms that mention SQL function names without a comparison.
+GET /search?q=left+alignment+guide
+GET /search?q=regexp+cheatsheet
+# A relative template include and a non-script upload path.
+POST /render body="include=templates/card.html"
+GET /files?path=uploads/report.pdf

@@ -1013,12 +1013,12 @@ categories:
       - name: brace-expansion-command
         match: { regex: '(?i)(;|\||&&|\|\||&\s+|\$\(|`)\s*\{\s*(cat|ls|id|whoami|uname|sleep|ping|echo|touch|base64|bash|sh|nc|ncat|netcat|curl|wget)\s*,', in: [query, body] }
       - name: shell-and-binaries
-        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|sleep|ping|env|pwd|nc)|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell(\.exe)?|pwsh)', in: [query, body] }
+        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell(\.exe)?|pwsh)', in: [query, body] }
       # A bare tool name in a path is usually content, not execution: article
       # slugs such as /admin/posts/powershell-tpm/edit and /posts/powershell
       # must reach the upstream. The path target keeps only executable shapes.
       - name: shell-binary-path
-        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|sleep|ping|env|pwd|nc)|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell\.exe|pwsh\.exe)', in: [path] }
+        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell\.exe|pwsh\.exe)', in: [path] }
       # Bash reverse shells use the /dev/tcp pseudo-device (HestiaCP
       # CVE-2026-111627 cron entries and countless others); the shape has no
       # legitimate request-side use.
@@ -1054,11 +1054,11 @@ categories:
       # Blind inference reads one character or bit at a time; the predicate
       # wraps ASCII/SUBSTR/MID/ORD and compares the result.
       - name: blind-inference-functions
-        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b)', in: [query, body, cookies] }
-      # The same inference without a function call: a LIKE prefix test in a
-      # boolean context, with a quoted or hex literal.
+        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid|left|right)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b)', in: [query, body, cookies] }
+      # The same inference without a function call: a LIKE, REGEXP, or RLIKE
+      # test in a boolean context, with a quoted or hex literal.
       - name: blind-inference-like
-        match: { regex: '(?i)\b(and|or)\s+[a-z_][a-z0-9_.]*\s+like\s+(0x[0-9a-f]+|[\x27"])', in: [query, body, cookies] }
+        match: { regex: '(?i)\b(and|or)\s+[a-z_][a-z0-9_.]*\s+(like|regexp|rlike)\s+(0x[0-9a-f]+|[\x27"])', in: [query, body, cookies] }
       # Executable comments /*!...*/ hide the keyword that follows them from
       # word-boundary and adjacency patterns.
       - name: mysql-executable-comments
@@ -1264,18 +1264,24 @@ categories:
   # URL, a protocol-relative URL, or a UNC host. Per-host allowlisting cannot
   # be expressed as a request pattern, so every remote include is treated as
   # hostile; sites that legitimately include from a fixed host need an
-  # override.
+  # override. Browsers normalize backslashes to slashes in special schemes, so
+  # `https:\host` and `https:\\host` are remote URLs too.
   - name: remote-file-inclusion
     action: BLOCK
     rules:
       - name: remote-url-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(https?|ftps?|sftp|tftp|smb|nfs|gopher|dict)://', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(https?|ftps?|sftp|tftp|smb|nfs|gopher|dict):[\\/]{1,2}', in: [query, body] }
       - name: protocol-relative-include-parameter
         match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?[\\/]{2}', in: [query, body] }
-      # The data:// wrapper is a remote-code channel when `allow_url_include`
-      # is on; it has no legitimate use in an include-style parameter.
+      # The data: and data:// wrappers are a remote-code channel when
+      # `allow_url_include` is on; they have no legitimate use in an
+      # include-style parameter.
       - name: data-wrapper-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?data://', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?data:(?://)?', in: [query, body] }
+      # An include that names a script under an upload directory is the second
+      # leg of a webshell chain; the first leg is blocked by the upload check.
+      - name: include-of-uploaded-script
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jspx?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
 
   # XML external entity payloads.
   - name: xxe
