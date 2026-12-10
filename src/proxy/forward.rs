@@ -3,7 +3,9 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use http::header::{CONNECTION, CONTENT_TYPE, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue};
+use http::header::{
+    CONNECTION, CONTENT_TYPE, COOKIE, EXPECT, HOST, HeaderMap, HeaderName, HeaderValue,
+};
 use http::{Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
 use tracing::debug;
@@ -125,6 +127,10 @@ pub async fn forward_request(
     *request.uri_mut() = uri;
     *request.version_mut() = Version::HTTP_11;
     copy_forward_headers(&parts.headers, request.headers_mut());
+    // The body is already framed and read, so the client is past the point a
+    // `100-continue` handshake would serve. Forwarding the expectation would
+    // ask the origin for an interim response nobody waits for; drop it.
+    request.headers_mut().remove(EXPECT);
     coalesce_cookie_headers(request.headers_mut())?;
     if let Some(host) = parts.headers.get(HOST).cloned() {
         request.headers_mut().insert(HOST, host);

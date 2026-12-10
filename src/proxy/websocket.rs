@@ -223,6 +223,9 @@ pub(crate) async fn forward_handshake(
 
 fn copy_handshake_headers(source: &HeaderMap, target: &mut HeaderMap) {
     forward::copy_forward_headers(source, target);
+    // The upgrade request has no body, so a satisfied `100-continue`
+    // expectation must not reach the origin (CVE-2026-147420).
+    target.remove(http::header::EXPECT);
     target.remove("sec-websocket-extensions");
     target.insert(CONNECTION, HeaderValue::from_static("upgrade"));
     target.insert(UPGRADE, HeaderValue::from_static("websocket"));

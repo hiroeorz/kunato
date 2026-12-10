@@ -5945,3 +5945,41 @@ POST /vulnerabilities/csp/ header="Content-Type: application/x-www-form-urlencod
 GET /vulnerabilities/sqli_blind/?id=99+OR+%28user_id%3D2+AND+LEFT%28password%2C32%29%3D0x6539396131386334323863623338643566323630383533363738393232653033%29
 GET /vulnerabilities/sqli_blind/?id=1+AND+password+REGEXP+0x5e61
 POST /vulnerabilities/sqli/ header="Content-Type: application/x-www-form-urlencoded" body="id=1+AND+password+REGEXP+0x61&Submit=Submit"
+
+# --- CVE-2026-142748 ("NemesIIS", ASP.NET on .NET Framework, 9.8, KEV): the
+#     VB.NET code generator writes the request path into an #ExternalSource
+#     string literal unescaped, so curly quotes, U+2028, the WinSxS
+#     aspnet_webadmin target, /.../ traversal, and cookieless-token smuggling
+#     are what the single unauthenticated GET carries. ---
+GET /x/%E2%80%9Ctest%E2%80%9D/a.aspx
+GET /x/%E2%80%9D,1)%E2%80%A8%23If/a.aspx
+GET /x/%u201d,1/a.aspx
+GET /a/Windows/WinSxS/x86_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4.0.15806.0_none_ef6ed2fb18694515/default.aspx
+GET /.../.../a.aspx
+GET /(X(A))/:%E2%80%9D,1)%E2%80%A8%23If/a.aspx
+GET /(X(A))/abc%E2%80%9D,1%29%23If/a.aspx
+GET /(S(abc))/.../x/default.aspx
+GET /..?x%5C..%5C..%5Cy
+GET /product/..%5C..%5Cdefault.aspx
+
+# --- CVE-2026-145705 ("IIS2Bleed", http.sys, 7.5, KEV): the disclosure probe
+#     reads web.config through its 8.3 short name (blocked by the existing
+#     windows-short-names rule) and then probes a multipart byte range whose
+#     first range is open-ended and unsatisfiable. ---
+GET /WEB~1.CON
+GET /site/WEB~1.CONFIG
+GET /download header="Range: bytes=1234-,0-"
+GET /download header="Range: bytes=1234-, 5678-"
+
+# --- CVE-2024-36401 (OSGeo GeoServer, 9.8, KEV): OGC request parameters reach
+#     commons-jxpath as XPath expressions, so a property name carrying exec()
+#     or a java.lang reference executes code. ---
+GET /geoserver/wfs?service=WFS&version=1.0.0&request=GetPropertyValue&typeName=sf:archsites&valueReference=exec(java.lang.Runtime.getRuntime(),'id')
+GET /geoserver/wfs?service=WFS&request=GetFeature&typeName=sf:archsites&valueReference=java.lang.Runtime.getRuntime().exec('id')
+GET /geoserver/wms?service=WMS&request=GetMap&layers=sf:archsites&cql_filter=1%3D1%20and%20exec%20(java.lang.Runtime.getRuntime())
+
+# --- CVE-2026-133637 (Apache Struts, 8.8): a Bean Validation message that
+#     embeds the submitted value is evaluated as an OGNL/JSP-EL expression. ---
+GET /login.action?message=%24%7B%40java.lang.Runtime%40getRuntime%28%29%7D
+GET /login.action?message=%25%7B%23_memberAccess%7D
+GET /save.action header="Content-Type: application/x-www-form-urlencoded" body="name=${#a.getClass().forName('java.lang.Runtime')}"

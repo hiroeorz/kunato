@@ -5600,6 +5600,145 @@ async fn non_canonical_method_case_is_rejected() {
 }
 
 #[tokio::test]
+async fn host_userinfo_is_rejected_on_http1_and_http2() {
+    let upstream = spawn_upstream(StatusCode::OK, "hello").await;
+    let yaml = format!("listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n");
+    let running = start_kunato(&yaml).await;
+
+    // No `allowed_hosts` in this configuration, so the host policy is off and
+    // only the unconditional head check can reject the ambiguous authority.
+    for raw in [
+        "trusted.test@evil.test",
+        "trusted.test@evil.test:8443",
+        "[::1]@evil.test",
+    ] {
+        let status = send_raw_request(
+            running.addr,
+            &format!("GET / HTTP/1.1\r\nHost: {raw}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "Host `{raw}` must be rejected"
+        );
+    }
+
+    let (status, body) =
+        send_h2c_request(running.addr, "trusted.test@evil.test", None, "/userinfo").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        !body.contains("hello"),
+        "the upstream must not answer a userinfo authority: {body}"
+    );
+
+    let (status, body) = send(running.addr, Method::GET, "/", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "hello");
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn overlong_method_is_rejected() {
+    let upstream = spawn_upstream(StatusCode::OK, "hello").await;
+    let yaml = format!("listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n");
+    let running = start_kunato(&yaml).await;
+
+    let method = "X".repeat(33);
+    let status = send_raw_request(
+        running.addr,
+        &format!("{method} / HTTP/1.1\r\nHost: kunato.test\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Registered extension methods stay well inside the bound.
+    for method in ["MKCALENDAR", "BASELINE-CONTROL"] {
+        let status = send_raw_request(
+            running.addr,
+            &format!("{method} / HTTP/1.1\r\nHost: kunato.test\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "`{method}` must be forwarded");
+    }
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn continue_expectation_is_not_forwarded() {
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<http::HeaderMap>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind recording upstream");
+    let upstream = listener.local_addr().expect("upstream address");
+    let recorded = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded = std::sync::Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let recorded = std::sync::Arc::clone(&recorded);
+                    async move {
+                        recorded
+                            .lock()
+                            .expect("recorded headers")
+                            .push(request.headers().clone());
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello"))))
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    let yaml = format!("listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n");
+    let running = start_kunato(&yaml).await;
+
+    let (status, _) = send_bytes(
+        running.addr,
+        Method::POST,
+        "/upload",
+        b"payload".to_vec(),
+        &[("expect", "100-continue")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_bytes(
+        running.addr,
+        Method::POST,
+        "/upload",
+        b"payload".to_vec(),
+        &[("expect", "something-else")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::EXPECTATION_FAILED);
+
+    {
+        let headers = seen.lock().expect("recorded headers");
+        assert_eq!(
+            headers.len(),
+            1,
+            "only the accepted request must be forwarded"
+        );
+        assert!(
+            !headers[0].contains_key("expect"),
+            "the expectation must not reach the upstream: {:?}",
+            headers[0]
+        );
+    }
+
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn connect_requests_are_rejected_before_the_body_is_forwarded() {
     let upstream = spawn_upstream(StatusCode::OK, "hello").await;
     let running = start_kunato(&format!(

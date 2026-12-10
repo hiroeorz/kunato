@@ -1136,3 +1136,20 @@ GET /search?q=regexp+cheatsheet
 # A relative template include and a non-script upload path.
 POST /render body="include=templates/card.html"
 GET /files?path=uploads/report.pdf
+
+# --- Near-miss guards for the 2026-12-10 signatures ---
+# A real ASP.NET cookieless session token with no smuggling continuation.
+GET /(S(abc123))/default.aspx
+GET /(X(A))/dashboard
+# An ordinary multi-range request closes its first range.
+GET /download header="Range: bytes=0-499,500-999"
+# A normal WinSxS-free static path.
+GET /static/img/logo.gif
+# A legitimate OGC GetPropertyValue without an expression.
+GET /geoserver/wfs?service=WFS&version=1.0.0&request=GetPropertyValue&typeName=sf:archsites&valueReference=the_geom
+GET /geoserver/wfs?service=WFS&version=1.0.0&request=GetFeature&typeName=sf:archsites&outputFormat=application/json
+# A colon after a mismatched bracket is not a cookieless token, and a bare
+# search term that names exec() reads no Java class.
+GET /blog/post:1
+GET /search?q=exec+in+bash
+GET /search?q=how+to+run+exec+in+bash

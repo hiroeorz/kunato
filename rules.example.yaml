@@ -2282,6 +2282,69 @@ categories:
       - name: rails-method-override-non-ascii
         match: { regex: '(?i)(^|[&?])_method=(?:[^&\s]*%(?:[89a-f][0-9a-f])|[^&\s]*[^\x20-\x7e]|[a-z0-9_-]{20,})', in: [query, body] }
 
+  # Signatures for the 2026-12-06..2026-12-10 vulnerability intake. The window
+  # is short because the preceding review covered 2026-11-21..12-05.
+  - name: cve-2026-12-10-signatures
+    action: BLOCK
+    rules:
+      # CVE-2026-142748 ("NemesIIS", ASP.NET on .NET Framework, KEV): the VB.NET
+      # code generator writes a virtual path into an `#ExternalSource("...")`
+      # string literal without escaping it. A path segment holding a curly quote
+      # (U+201C/U+201D), the fullwidth quotation mark (U+FF02), or a Unicode
+      # line/paragraph separator (U+2028/U+2029) closes the literal and injects
+      # code that ASP.NET then compiles. None of those characters is legal in a
+      # URI path (RFC 3986 requires percent-encoding), so their presence is an
+      # attack, whether it arrives percent-encoded (decoded by the rule engine),
+      # as raw UTF-8, or in the IIS `%uXXXX` spelling that only IIS decodes.
+      - name: aspnet-vb-literal-breakout-character
+        match: { regex: '(?i)(\x{201c}|\x{201d}|\x{201e}|\x{2028}|\x{2029}|\x{ff02}|%u201[cd]|%u202[89]|%uff02)', in: [path] }
+      # CVE-2026-142748: the rewritten path ends in the in-box
+      # `.../WinSxS/<arch>_netfx4-aspnet_webadmin_<ver>_none_<hash>/default.aspx`
+      # file. No client ever addresses a WinSxS assembly directory over HTTP.
+      - name: aspnet-winsxs-webadmin-path
+        match: { regex: '(?i)winsxs[\\/][^\\/]{0,160}aspnet_webadmin', in: [path] }
+      # CVE-2026-142748: `LegacyNormalizePath` collapses three or more dots into
+      # `..`, so `/.../` is a traversal segment the pre-fix path checks never
+      # saw. A legitimate path does not contain a run of three dots.
+      - name: legacy-three-dot-traversal
+        match: { regex: '/\.{3,}(/|\\|%|$)', in: [path] }
+      # CVE-2026-142748: `aspnet_filter.dll` strips a cookieless token
+      # `/(X(...))/` or `/(S(...))/` from the front of the path and fails to
+      # rewind its saved query when a traversal follows, turning query text into
+      # path text. A bare token is a normal cookieless session; only the
+      # smuggling continuation after it is matched.
+      - name: aspnet-cookieless-token-smuggling
+        match: { regex: '(?i)^/\((x|s|f|a|c|d)\([^)]{0,128}\)\)/(?::|\.{3,}|[^ ]{0,160}(?:\.\.\?|\\\.\.))', in: [path] }
+      # CVE-2026-142748: the traversal gadget needs literal backslash segments
+      # (`\..\`) or a `..?` split, which a URL-encoded request cannot express
+      # because `%5C` and `%3F` decode to the same bytes the gadget uses.
+      - name: backslash-traversal
+        match: { regex: '(?i)(\.\.\?|\\\.\.\\)', in: [path, query] }
+      # CVE-2026-145705 ("IIS2Bleed", http.sys, KEV): http.sys leaks web.config
+      # and its machineKey, which enables a ViewState deserialization RCE. The
+      # disclosure probe requests the 8.3 short name (`/WEB~1.CON`), which the
+      # `windows-short-names` rule in cve-2013-signatures already blocks.
+      # CVE-2026-145705: the trigger is a byte-range request whose first range is
+      # open-ended and unsatisfiable followed by a second open-ended range
+      # (`bytes=<size>-,<n>-`). Two open-ended ranges are abnormal; a normal
+      # multi-range request closes its first range.
+      - name: iis-multipart-open-range-probe
+        match: { headers: { Range: '(?i)^bytes=\d+-,\s*\d+-' } }
+      # CVE-2024-36401 (OSGeo GeoServer, KEV): OGC request parameters are
+      # evaluated as XPath by commons-jxpath, which executes Java code. The
+      # published shapes put `exec(...)` or a `java.lang.*` reference into
+      # `typeName`/`valueReference`/filter values of WFS, WMS, and WPS requests.
+      - name: geoserver-ogc-expression-injection
+        match:
+          path: '(?i)^/geoserver/(?:[^/]+/)?(wfs|wms|wps|csw|wmts)(/|$)'
+          regex: '(?i)(\bexec\s*\(|java\.lang\.(runtime|processbuilder|system)\b|getruntime\s*\(|class\.forname\s*\(|getclass\s*\(\s*\)\s*\.\s*forname|scriptengine)'
+          in: [query, body]
+      # CVE-2026-133637 (Apache Struts): a Bean Validation message that embeds
+      # the submitted value is evaluated as an OGNL/JSP-EL expression. The
+      # payload has to spell the expression `${...}` or `%{...}` in a parameter,
+      # which `struts-expression-injection` in cve-2019-signatures already
+      # blocks.
+
   # Response inspection runs after the upstream response arrives. Response
   # bodies are inspected up to limits.max_response_body_bytes; gzip, deflate,
   # br, and zstd bodies are decompressed for matching first. When the limit is

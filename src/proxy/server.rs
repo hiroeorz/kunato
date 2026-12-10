@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap,
-    HeaderValue, TRANSFER_ENCODING, UPGRADE,
+    CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST,
+    HeaderMap, HeaderValue, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{Request, Response, StatusCode};
 use hyper::body::{Body, Frame, Incoming};
@@ -51,6 +51,12 @@ const RAW_503: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Longest HTTP method Kunato forwards. Registered methods top out at
+/// `BASELINE-CONTROL` (16 bytes) and vendor extension methods at roughly the
+/// same size, so 32 bytes leaves room without admitting a method an origin
+/// might store in a fixed buffer or splice back into a request line.
+const MAX_METHOD_BYTES: usize = 32;
 
 /// Process-wide budget for buffers held by body inspection. A request or
 /// response reserves a worst-case share before it starts buffering, so a burst
@@ -2151,6 +2157,18 @@ pub(crate) fn request_head_error(
             "non-canonical HTTP method",
         ));
     }
+    // A method is a short token, but HTTP/2 and HTTP/3 carry it as a
+    // pseudo-header the origin has to re-materialize. Origins that size a
+    // buffer from it, or that re-parse it as part of the request line, break
+    // on lengths no real method reaches: mod_http2 before 2.4.72
+    // dereferenced a NULL pointer when `:method` was longer than
+    // `LimitRequestLine` (CVE-2026-138782). Bound it before forwarding.
+    if parts.method.as_str().len() > MAX_METHOD_BYTES {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "HTTP method is too long",
+        ));
+    }
     // A reverse proxy does not implement tunnels. Forwarding CONNECT (and its
     // declared content) would let a non-consuming origin parse the bytes as a
     // second request, so refuse the method before any body is read.
@@ -2229,6 +2247,34 @@ pub(crate) fn request_head_error(
             "duplicate Host header",
         ));
     }
+    // RFC 9110 removed userinfo from the Host field, and RFC 9114 forbids it
+    // in `:authority` for http and https. The `http` crate keeps userinfo in
+    // the authority string while `host()` strips it, so `trusted.test@evil.test`
+    // is two different hosts depending on the reader: the allowlist, the rule
+    // engine, and `X-Forwarded-Host` see one value while an origin that builds
+    // a URL from the raw authority, or that converts between `:authority` and
+    // `Host`, sees the other (Netty CVE-2026-147430 and CVE-2026-147431).
+    // Rejecting it keeps every reader on the same origin.
+    if parts
+        .headers
+        .get(HOST)
+        .is_some_and(|host| host.as_bytes().contains(&b'@'))
+    {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "Host header carries userinfo",
+        ));
+    }
+    if parts
+        .uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "request authority carries userinfo",
+        ));
+    }
     if parts.headers.get_all(CONTENT_LENGTH).iter().count() > 1 {
         return Some(HttpError::new(
             StatusCode::BAD_REQUEST,
@@ -2271,6 +2317,25 @@ pub(crate) fn request_head_error(
         return Some(HttpError::new(
             StatusCode::BAD_REQUEST,
             "ambiguous request framing",
+        ));
+    }
+    // Kunato frames the request itself, so a `100-continue` expectation is
+    // already satisfied and forwarding it would make the origin answer an
+    // interim response the client is not waiting for. Origin parsers get this
+    // wrong: Netty's aggregator rejected the request and then left the
+    // declared body unread in the decoder's buffer, which the next request on
+    // the connection could absorb (CVE-2026-147420). Only the one expectation
+    // HTTP/1.1 defines is accepted, and `forward_request` drops it.
+    let mut expectations = parts.headers.get_all(EXPECT).iter();
+    if let Some(expectation) = expectations.next()
+        && (!expectation
+            .to_str()
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+            || expectations.next().is_some())
+    {
+        return Some(HttpError::new(
+            StatusCode::EXPECTATION_FAILED,
+            "unsupported Expect header",
         ));
     }
     if let Some(encoding) = parts.headers.get(TRANSFER_ENCODING)
@@ -4128,6 +4193,86 @@ categories: []
                 "{target} must pass head validation"
             );
         }
+    }
+
+    #[test]
+    fn host_userinfo_is_rejected_on_every_carrier() {
+        let config = head_config();
+        for host in ["trusted.test@evil.test", "trusted.test@evil.test:8443"] {
+            let mut parts = head_parts(http::Method::GET, "/");
+            parts
+                .headers
+                .insert(HOST, HeaderValue::from_str(host).expect("host"));
+            let err = request_head_error(&config, &parts)
+                .unwrap_or_else(|| panic!("Host `{host}` must be rejected"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+
+        // The `http` crate reports `evil.test` as the host of this authority,
+        // so the absolute-form/`Host` agreement check passes on its own.
+        let mut parts = head_parts(http::Method::GET, "http://trusted.test@evil.test/");
+        parts
+            .headers
+            .insert(HOST, HeaderValue::from_static("evil.test"));
+        let err = request_head_error(&config, &parts).expect("userinfo authority must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let mut parts = head_parts(http::Method::GET, "/");
+        parts
+            .headers
+            .insert(HOST, HeaderValue::from_static("example.test"));
+        assert!(request_head_error(&config, &parts).is_none());
+    }
+
+    #[test]
+    fn overlong_method_is_rejected() {
+        let config = head_config();
+        for length in [MAX_METHOD_BYTES, MAX_METHOD_BYTES + 1] {
+            let name = vec![b'X'; length];
+            let method = http::Method::from_bytes(&name).expect("custom method");
+            let parts = head_parts(method, "/");
+            let result = request_head_error(&config, &parts);
+            if length > MAX_METHOD_BYTES {
+                let err = result.expect("an overlong method must be rejected");
+                assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            } else {
+                assert!(result.is_none(), "a {length}-byte method must pass");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_continue_expectation_is_accepted() {
+        let config = head_config();
+        for (value, accepted) in [
+            ("100-continue", true),
+            ("100-Continue", true),
+            (" 100-continue ", true),
+            ("100-continue, 100-continue", false),
+            ("something-else", false),
+        ] {
+            let mut parts = head_parts(http::Method::POST, "/");
+            parts
+                .headers
+                .insert(EXPECT, HeaderValue::from_str(value).expect("expect"));
+            let result = request_head_error(&config, &parts);
+            if accepted {
+                assert!(result.is_none(), "`{value}` must be accepted");
+            } else {
+                let err = result.unwrap_or_else(|| panic!("`{value}` must be rejected"));
+                assert_eq!(err.status, StatusCode::EXPECTATION_FAILED);
+            }
+        }
+
+        let mut parts = head_parts(http::Method::POST, "/");
+        parts
+            .headers
+            .append(EXPECT, HeaderValue::from_static("100-continue"));
+        parts
+            .headers
+            .append(EXPECT, HeaderValue::from_static("100-continue"));
+        let err = request_head_error(&config, &parts).expect("duplicate Expect must be rejected");
+        assert_eq!(err.status, StatusCode::EXPECTATION_FAILED);
     }
 
     #[test]

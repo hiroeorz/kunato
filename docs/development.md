@@ -960,6 +960,28 @@ evaluation. Chunked trailer fields are dropped in both
 directions: they are never inspected, so they are not forwarded either (HTTP/2
 and HTTP/3 would otherwise replay them past the header limits and the rules).
 
+Three further head checks bound what an origin has to re-materialize:
+
+- A `Host` field or absolute-form/`:authority` carrying userinfo (`@`) is
+  rejected with `400`. RFC 9110 removed userinfo from `Host` and RFC 9114
+  forbids it in `:authority`, but the `http` crate keeps it in the authority
+  string while `host()` strips it, so `trusted.test@evil.test` is two different
+  hosts to different readers. An origin that builds a URL from the raw
+  authority, or that converts `:authority` to `Host`, can reach a different
+  origin than the allowlist, the rules, and `X-Forwarded-Host` saw (Netty
+  CVE-2026-147430 and CVE-2026-147431). The check runs without `allowed_hosts`.
+- A method longer than 32 bytes is rejected with `400`. Registered methods top
+  out at `BASELINE-CONTROL` (16 bytes), and an origin that sizes a buffer from
+  `:method` or splices it back into a request line breaks on lengths no client
+  sends (mod_http2 before 2.4.72 dereferenced a NULL pointer when `:method`
+  exceeded `LimitRequestLine`, CVE-2026-138782).
+- An `Expect` value other than a single `100-continue` is rejected with `417`.
+  Kunato has already framed the body, so the expectation is satisfied and is
+  removed before forwarding; forwarding it would ask the origin for an interim
+  response nobody waits for, and origin parsers that reject the request without
+  consuming the declared body leave those bytes for the next request
+  (CVE-2026-147420).
+
 | Field under `limits.form` | Default | Valid range |
 | --- | --- | --- |
 | `enabled` | `true` | boolean |
