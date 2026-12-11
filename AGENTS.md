@@ -108,6 +108,7 @@ docs/
   decoy-phase3-coupling.md # Detailed design for Phase 3 Asymmetric Defense Coupling (Gravity, Sequence, Admin Lock)
   decoy-phase4-steering.md # Detailed design for Phase 4 Semantic Steering, polymorphic multi-axis trail, and high-CoT artifacts
   decoy-phase5-telemetry.md # Detailed design and verification for Phase 5 AI Adaptivity Telemetry & Console/EDR Integration
+  decoy-phase6-shadow-mcp.md # Detailed design for Phase 6 Shadow Reality & Mirage MCP server
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status
@@ -375,14 +376,27 @@ rule-set updates.
   `docs/development.md`, "Experimental decoys", `docs/decoy-design.md`,
   `docs/decoy-phase1-stealth.md`, `docs/decoy-phase2-phantom.md`,
   `docs/decoy-phase3-coupling.md`, `docs/decoy-phase4-steering.md`, and
-  `docs/decoy-phase5-telemetry.md` for the token protocol, adaptivity telemetry,
-  and limits. Phase 5 adds fixed-memory (`MAX_DECOY_SESSIONS = 128`, top 32
+  `docs/decoy-phase5-telemetry.md`, and `docs/decoy-phase6-shadow-mcp.md` for
+  the token protocol, adaptivity telemetry, Mirage MCP, Shadow Reality, and
+  limits. Phase 5 adds fixed-memory (`MAX_DECOY_SESSIONS = 128`, top 32
   exported per snapshot) adaptivity session tracking (`AdaptivityTier`:
   `blind`/`scripted`/`adaptive`), Prometheus
   `kunato_decoy_adaptivity_total{tier}`, v4 `AdditionalMeasurements.decoy_activity`,
   SQLite schema v5 `decoy_sessions` (`<= 2,048` rows / `<= 2 MiB`, 30d
   retention), read-only `GET /api/v1/deception`, Console Active Deception
   Timeline UI, and the 5th LOG-only EDR detector (`adaptive_recon_session`).
+  Phase 6 adds a stateless zero-execution Mirage MCP (JSON-RPC 2.0) server at
+  `<sink-parent>/mcp` (default enabled; 404-ghost discovery for
+  `/.well-known/mcp.json`, `agent-card.json`, `/llms.txt`, and root `/mcp` so
+  real origin MCP services stay intact; `kunato_decoy_mcp_total{kind}`) plus
+  default-enabled Shadow Reality (`decoys.shadow.enabled: true`,
+  `kunato_decoy_shadow_total{stage}`) isolating confirmed CORS-immune engaged
+  attackers and cross-IP decoy-credential holders on `admin_access` routes into
+  a stateless HMAC-masked (`ksh1_`) mirror admin flow (`login -> mfa ->
+  dashboard -> pocket shell / mirror SQL`) while clean visitors keep reaching
+  the real admin interface, with zero upstream traffic, zero `Set-Cookie`, zero
+  OS/DB execution, and strict protection for `protection.allowlist`, `mode:
+  detection`, and manual `--client` open overrides.
 - `protection.behavior` enables per-source behavioral detection over upstream
   responses: enumeration (`404` ratio and distinct paths), authentication
   failures (`401`/`403` on login/token/session/MFA/SSO paths), scraping, and

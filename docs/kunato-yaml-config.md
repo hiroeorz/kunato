@@ -367,6 +367,17 @@ decoys:
     high_cot_artifacts: true
     milestones: true
     deterrence: true
+  mcp:
+    enabled: true
+    discovery: true
+    ghost_root: true
+    expose_root: false
+  shadow:
+    enabled: true
+    require_cors_immune: true
+    intercept_open_admin: true
+    console: true
+    sql: true
   issuance: { per_minute: 120, burst: 24, per_source_per_minute: 20, per_source_burst: 8 }
   verification: { per_second: 256, burst: 256 }
   observation: { body: true }
@@ -724,6 +735,15 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.steering.high_cot_artifacts` | `true` | Interleave technical artifacts across trail hops. |
 | `decoys.steering.milestones` | `true` | Emit intermediate milestones. |
 | `decoys.steering.deterrence` | `true` | Attach audit/SIEM discrepancy metadata. |
+| `decoys.mcp.enabled` | `true` | Enable the stateless Mirage MCP (JSON-RPC 2.0) server on `<sink-parent>/mcp`. |
+| `decoys.mcp.discovery` | `true` | Synthesize `/.well-known/mcp.json`, `/.well-known/agent-card.json`, and `/llms.txt` when the upstream returns 404. |
+| `decoys.mcp.ghost_root` | `true` | Answer `/mcp` locally when the upstream returns 404 (never overrides a real origin `/mcp` server). |
+| `decoys.mcp.expose_root` | `false` | Own `/mcp` directly before forwarding instead of waiting for an upstream 404. |
+| `decoys.shadow.enabled` | `true` | Enable Shadow Reality parallel mirror admin world for confirmed attackers and decoy-credential holders (clean visitors reach the real admin). |
+| `decoys.shadow.require_cors_immune` | `true` | Require CORS-immune active engagement (`CredentialReuse`, `PhantomOracle`, or `MirageMcp`) before Shadow capture. |
+| `decoys.shadow.intercept_open_admin` | `true` | Intercept qualified attackers on `admin_access` routes even when `admin_access.default` is `open` (never overrides allowlist or manual `--client` open). |
+| `decoys.shadow.console` | `true` | Enable the stateless pocket diagnostics shell inside Shadow Reality (zero OS execution). |
+| `decoys.shadow.sql` | `true` | Enable the stateless mirror SQL inspector inside Shadow Reality (zero database execution). |
 | `decoys.issuance.per_minute` | `120` | Global token refill rate. |
 | `decoys.issuance.burst` | `24` | Global token bucket. |
 | `decoys.issuance.per_source_per_minute` | `20` | Source token refill rate. |

@@ -437,6 +437,18 @@
           (families.length ? " (" + families.join(", ") + ")" : "")
       );
     }
+    if ((session.mcp_calls || 0) > 0) {
+      stages.push(
+        number(session.mcp_calls) +
+          " MCP" +
+          ((session.mcp_exploits || 0) > 0
+            ? " (" + number(session.mcp_exploits) + " exploit)"
+            : "")
+      );
+    }
+    if ((session.shadow_turns || 0) > 0) {
+      stages.push(plural(session.shadow_turns, "shadow turn", "shadow turns"));
+    }
     var coupling = [];
     if ((session.gravity_throttled || 0) > 0) {
       coupling.push("gravity " + number(session.gravity_throttled));
@@ -602,6 +614,8 @@
       ["Blind", number(summary.blind || 0)],
       ["Phantom probes", number(summary.phantom_probes || 0)],
       ["Semantic gates", number(summary.semantic_gates_passed || 0)],
+      ["MCP calls", number(summary.mcp_calls || 0)],
+      ["Shadow turns", number(summary.shadow_turns || 0)],
       ["/admin locks", number(summary.admin_locked_sessions || 0)],
       ["Origin pivots", number(summary.origin_pivot_sessions || 0)],
     ];

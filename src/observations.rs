@@ -1034,6 +1034,15 @@ impl Observations {
         });
     }
 
+    /// Record a Shadow Reality capture at an administrative route as an origin
+    /// pivot so Console timelines and EDR `adaptive_recon_session` remain aware
+    /// that an engaged actor attempted to reach real admin paths.
+    pub(crate) fn record_decoy_shadow_capture(&self, client: std::net::IpAddr) {
+        let now = self.now_ms();
+        let partition = self.additional.next_partition();
+        self.record_origin_pivot_if_engaged(now, partition, client);
+    }
+
     pub(crate) fn record_origin_pivot_if_engaged(
         &self,
         at: u64,

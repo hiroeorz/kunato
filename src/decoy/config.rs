@@ -542,6 +542,101 @@ impl Steering {
     }
 }
 
+/// Stateless Mirage MCP server (Model Context Protocol JSON-RPC 2.0) and
+/// agentic discovery lures (`/.well-known/mcp.json`, `agent-card.json`,
+/// `/llms.txt`). Root `/mcp` and discovery documents activate only on `404`
+/// unless `expose_root` is opted in, so real origin MCP services stay intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mcp {
+    pub enabled: bool,
+    pub discovery: bool,
+    pub ghost_root: bool,
+    pub expose_root: bool,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            discovery: true,
+            ghost_root: true,
+            expose_root: false,
+        }
+    }
+}
+
+impl Mcp {
+    pub fn summary(self) -> String {
+        if !self.enabled {
+            return "off".to_owned();
+        }
+        let mut features = Vec::with_capacity(3);
+        if self.discovery {
+            features.push("discovery");
+        }
+        if self.expose_root {
+            features.push("root");
+        } else if self.ghost_root {
+            features.push("ghost-root");
+        }
+        if features.is_empty() {
+            "owned".to_owned()
+        } else {
+            format!("owned({})", features.join(","))
+        }
+    }
+}
+
+/// Parallel mirror-realm administration surface (Mechanism D: Shadow Reality)
+/// reserved strictly for confirmed non-allowlisted attackers who have already
+/// engaged decoys. Never runs OS commands, SQL engines, or upstream requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shadow {
+    pub enabled: bool,
+    pub require_cors_immune: bool,
+    pub intercept_open_admin: bool,
+    pub console: bool,
+    pub sql: bool,
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            require_cors_immune: true,
+            intercept_open_admin: true,
+            console: true,
+            sql: true,
+        }
+    }
+}
+
+impl Shadow {
+    pub fn summary(self) -> String {
+        if !self.enabled {
+            return "off".to_owned();
+        }
+        let mut parts = Vec::with_capacity(4);
+        if self.require_cors_immune {
+            parts.push("cors-immune");
+        } else {
+            parts.push("engaged");
+        }
+        if self.intercept_open_admin {
+            parts.push("intercept-open");
+        }
+        if self.console {
+            parts.push("console");
+        }
+        if self.sql {
+            parts.push("sql");
+        }
+        parts.join(",")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathSpec {
@@ -593,6 +688,8 @@ pub struct Spec {
     pub phantom: Phantom,
     pub coupling: Coupling,
     pub steering: Steering,
+    pub mcp: Mcp,
+    pub shadow: Shadow,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -626,6 +723,8 @@ impl Default for Spec {
             phantom: Phantom::default(),
             coupling: Coupling::default(),
             steering: Steering::default(),
+            mcp: Mcp::default(),
+            shadow: Shadow::default(),
             issuance: Issuance::default(),
             verification: Verification::default(),
             observation: Observation::default(),
@@ -649,6 +748,10 @@ pub struct Site {
     pub beacon: String,
     /// Restore-trail prefix, or empty when the trail is disabled.
     pub trail: String,
+    /// Owned Mirage MCP endpoint (`<sink-parent>/mcp`), or empty when MCP is disabled.
+    pub mcp: String,
+    /// Owned Shadow Reality prefix (`<sink-parent>/shadow`), or empty when Shadow is disabled.
+    pub shadow: String,
     /// Concrete scenario world resolved for Phase 4 semantic steering.
     pub world: World,
     pub backstory: Backstory,
@@ -681,6 +784,14 @@ impl Site {
     pub fn beacon_url(&self) -> String {
         format!("{}{}", self.origin, self.beacon)
     }
+
+    pub fn mcp_url(&self) -> String {
+        format!("{}{}", self.origin, self.mcp)
+    }
+
+    pub fn shadow_url(&self) -> String {
+        format!("{}{}", self.origin, self.shadow)
+    }
 }
 
 #[derive(Debug)]
@@ -702,6 +813,8 @@ pub struct Policy {
     pub phantom: Phantom,
     pub coupling: Coupling,
     pub steering: Steering,
+    pub mcp: Mcp,
+    pub shadow: Shadow,
     pub issuance: Issuance,
     pub verification: Verification,
     pub observation: Observation,
@@ -926,6 +1039,31 @@ impl Policy {
                     error("restore trail prefix collides with a configured route");
                 }
             }
+            let mcp_path = lure::sibling(&site.sink, "mcp");
+            if spec.mcp.enabled
+                && (!valid_path(&mcp_path)
+                    || mcp_path == site.sink
+                    || traps.contains_key(&mcp_path)
+                    || [&docs, &export, &webhook, &beacon, &trail_prefix]
+                        .iter()
+                        .any(|route| route.as_str() == mcp_path))
+            {
+                error("mcp endpoint collides with a configured route");
+            }
+            let shadow_prefix = lure::sibling(&site.sink, "shadow");
+            if spec.shadow.enabled {
+                let nested = format!("{shadow_prefix}/");
+                if !valid_path(&shadow_prefix)
+                    || shadow_prefix == site.sink
+                    || traps.contains_key(&shadow_prefix)
+                    || traps.keys().any(|path| path.starts_with(&nested))
+                    || [&docs, &export, &webhook, &beacon, &trail_prefix, &mcp_path]
+                        .iter()
+                        .any(|route| route.as_str() == shadow_prefix)
+                {
+                    error("shadow reality prefix collides with a configured route");
+                }
+            }
             let backstory = Backstory::new(&site.name, id, &token_prefix);
             let world = World::resolve(spec.steering.world, id);
             let compiled = Site {
@@ -942,6 +1080,16 @@ impl Policy {
                 beacon,
                 trail: if spec.trail.enabled {
                     trail_prefix
+                } else {
+                    String::new()
+                },
+                mcp: if spec.mcp.enabled {
+                    mcp_path
+                } else {
+                    String::new()
+                },
+                shadow: if spec.shadow.enabled {
+                    shadow_prefix
                 } else {
                     String::new()
                 },
@@ -1024,6 +1172,8 @@ impl Policy {
             phantom: spec.phantom,
             coupling: spec.coupling,
             steering: spec.steering,
+            mcp: spec.mcp,
+            shadow: spec.shadow,
             issuance: spec.issuance,
             verification: spec.verification,
             observation: spec.observation,

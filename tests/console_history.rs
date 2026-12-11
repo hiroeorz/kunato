@@ -318,6 +318,9 @@ fn version_four_migration_preserves_prior_tables_and_adds_sessions() {
         gravity_throttled: 1,
         admin_locked: true,
         origin_pivot_hits: 0,
+        mcp_calls: 0,
+        mcp_exploits: 0,
+        shadow_turns: 0,
         subsec_intervals: 0,
         paced_intervals: 11,
     });

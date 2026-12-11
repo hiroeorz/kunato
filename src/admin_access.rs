@@ -243,6 +243,45 @@ impl AdminAccess {
         self.functions.iter().find(|function| function.name == name)
     }
 
+    /// Return the first configured administrative function covering `path_forms`.
+    pub fn matched_function<'a>(&'a self, path_forms: &[Cow<'_, str>]) -> Option<&'a str> {
+        if !self.enabled {
+            return None;
+        }
+        self.functions
+            .iter()
+            .find(|function| function.matches(path_forms))
+            .map(|function| function.name.as_str())
+    }
+
+    /// Return whether `client` holds an explicit per-client manual `open`
+    /// override (`--client <ip>`) covering every matching function for `path_forms`.
+    pub fn has_client_open_override(
+        &self,
+        state: &AdminAccessState,
+        client: IpAddr,
+        path_forms: &[Cow<'_, str>],
+        now: Instant,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mut matched_any = false;
+        for function in &self.functions {
+            if !function.matches(path_forms) {
+                continue;
+            }
+            matched_any = true;
+            if !matches!(
+                state.state_with_meta(client, &function.name, now),
+                Some((AccessState::Open, _, true))
+            ) {
+                return false;
+            }
+        }
+        matched_any
+    }
+
     /// Resolve the effective state for every matching function using manual
     /// overrides and the configured default only (no automatic decoy locks).
     pub fn decide<'a>(

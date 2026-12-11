@@ -24,6 +24,8 @@ fn test_site(world: World) -> Site {
         webhook: "/api/v1/storage/hook".to_owned(),
         beacon: "/uploads/tmp/0011223344556677".to_owned(),
         trail: "/api/v1/storage/restore".to_owned(),
+        mcp: "/api/v1/storage/mcp".to_owned(),
+        shadow: "/api/v1/storage/shadow".to_owned(),
         world,
         backstory,
         traps: BTreeMap::new(),

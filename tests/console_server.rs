@@ -1243,6 +1243,9 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
             gravity_throttled: 3,
             admin_locked: true,
             origin_pivot_hits: 1,
+            mcp_calls: 0,
+            mcp_exploits: 0,
+            shadow_turns: 0,
             subsec_intervals: 1,
             paced_intervals: 22,
         };
@@ -1269,6 +1272,9 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
             gravity_throttled: 0,
             admin_locked: false,
             origin_pivot_hits: 0,
+            mcp_calls: 0,
+            mcp_exploits: 0,
+            shadow_turns: 0,
             subsec_intervals: 0,
             paced_intervals: 1,
         };

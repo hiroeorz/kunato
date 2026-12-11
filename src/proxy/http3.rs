@@ -352,10 +352,38 @@ async fn handle_request(
             server::rejected(source, &err, accepts_html)
         } else if let Some(response) = server::maintenance_response(&context, &parts) {
             response
+        } else if let Some(target) = crate::decoy::match_shadow_route(
+            &parts,
+            &config,
+            source,
+            &context.protection_state(),
+            &context.admin_access_state(),
+        ) {
+            handle_local_decoy_h3(
+                &context,
+                &config,
+                source,
+                &mut parts,
+                &mut recv,
+                target,
+                accepts_html,
+            )
+            .await
         } else if let Some(response) =
             server::admin_access_response(&context, &config, source, &parts)
         {
             response
+        } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
+            handle_local_decoy_h3(
+                &context,
+                &config,
+                source,
+                &mut parts,
+                &mut recv,
+                target,
+                accepts_html,
+            )
+            .await
         } else if let Some(response) = server::decoy_head(&context, &config, source, &mut parts) {
             recv.stop_sending(Code::H3_NO_ERROR);
             response
@@ -391,6 +419,65 @@ async fn handle_request(
     {
         debug!(client = %peer, error = %err, "failed to send HTTP/3 response");
     }
+}
+
+async fn handle_local_decoy_h3(
+    context: &Context,
+    config: &CompiledConfig,
+    source: crate::client_ip::ClientSource,
+    parts: &mut http::request::Parts,
+    recv: &mut RequestStream<BoundedRecv, Bytes>,
+    target: crate::decoy::LocalBodyTarget,
+    accepts_html: bool,
+) -> Response<ProxyBody> {
+    let limit = target.max_body_bytes();
+    let bytes = if target.reads_body(&parts.method) {
+        let Some(_guard) = context.inspection_budget().reserve_for_key(
+            crate::protection::tracking_key(source.client_ip, &config.protection),
+            limit.saturating_add(1),
+        ) else {
+            context.record_overloaded();
+            recv.stop_sending(Code::H3_NO_ERROR);
+            return server::rejected(source, &server::inspection_capacity_error(), accepts_html);
+        };
+        let deadline = tokio::time::Instant::now() + config.timeouts.body_read;
+        let mut buf = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, recv.recv_data()).await {
+                Err(_) => {
+                    recv.stop_sending(Code::H3_NO_ERROR);
+                    return server::rejected(
+                        source,
+                        &HttpError::new(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
+                        accepts_html,
+                    );
+                }
+                Ok(Err(_)) => {
+                    recv.stop_sending(Code::H3_NO_ERROR);
+                    return server::rejected(
+                        source,
+                        &HttpError::new(StatusCode::BAD_REQUEST, "malformed request body"),
+                        accepts_html,
+                    );
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(mut chunk))) => {
+                    let data = chunk.copy_to_bytes(chunk.remaining());
+                    let remaining = limit.saturating_add(1).saturating_sub(buf.len());
+                    let take = data.len().min(remaining);
+                    buf.extend_from_slice(&data[..take]);
+                    if buf.len() > limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Bytes::from(buf)
+    } else {
+        Bytes::new()
+    };
+    recv.stop_sending(Code::H3_NO_ERROR);
+    server::finish_local_decoy_body(context, config, source, parts, &bytes, target, false)
 }
 
 /// A streaming body over the receive half of an HTTP/3 request stream, used

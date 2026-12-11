@@ -1520,8 +1520,18 @@ async fn handle_request_inner(
         Err(err)
     } else if let Some(response) = maintenance_response(&context, &parts) {
         Ok(response)
+    } else if let Some(target) = crate::decoy::match_shadow_route(
+        &parts,
+        &config,
+        source,
+        &context.protection,
+        &context.admin_access,
+    ) {
+        handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
     } else if let Some(response) = admin_access_response(&context, &config, source, &parts) {
         Ok(response)
+    } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
+        handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
     } else if let Some(response) = decoy_head(&context, &config, source, &mut parts) {
         Ok(response)
     } else if let Some(err) = decoy_gravity_error(&context, &config, source, &parts) {
@@ -1592,6 +1602,104 @@ pub(crate) fn request_inspection(
         guard.attach_decoy(observation.reclaimer());
     }
     Some(guard)
+}
+
+pub(crate) fn finish_local_decoy_body(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &mut http::request::Parts,
+    body: &[u8],
+    target: crate::decoy::LocalBodyTarget,
+    close_h1: bool,
+) -> Response<ProxyBody> {
+    let outcome = crate::decoy::dispatch_local_body(
+        target,
+        parts,
+        body,
+        config,
+        source,
+        &context.metrics,
+        &context.protection,
+    );
+    if let Some(event) = outcome.engagement {
+        apply_decoy_coupling(context, config, source, event);
+    }
+    let mut response = outcome.response;
+    drop(parts.extensions.remove::<crate::decoy::Observation>());
+    if close_h1
+        && matches!(
+            parts.version,
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        )
+    {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+async fn handle_local_decoy_http(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &mut http::request::Parts,
+    mut body: Incoming,
+    target: crate::decoy::LocalBodyTarget,
+) -> Result<Response<ProxyBody>, HttpError> {
+    let limit = target.max_body_bytes();
+    let (bytes, close_h1) = if target.reads_body(&parts.method) {
+        let Some(_guard) = context.inspection.reserve_for_key(
+            tracking_key(source.client_ip, &config.protection),
+            limit.saturating_add(1),
+        ) else {
+            context.record_overloaded();
+            return Err(inspection_capacity_error());
+        };
+        let deadline = tokio::time::Instant::now() + config.timeouts.body_read;
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        loop {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Err(_) => {
+                    return Err(HttpError::new(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "request body read timed out",
+                    ));
+                }
+                Ok(None) => break,
+                Ok(Some(Err(_))) => {
+                    return Err(HttpError::new(
+                        StatusCode::BAD_REQUEST,
+                        "malformed request body",
+                    ));
+                }
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        let remaining = limit.saturating_add(1).saturating_sub(buf.len());
+                        let take = data.len().min(remaining);
+                        buf.extend_from_slice(&data[..take]);
+                        if buf.len() > limit {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (Bytes::from(buf), truncated)
+    } else {
+        let has_unread = parts.headers.contains_key(TRANSFER_ENCODING)
+            || parts
+                .headers
+                .get(CONTENT_LENGTH)
+                .is_some_and(|length| length.as_bytes() != b"0");
+        (Bytes::new(), has_unread)
+    };
+    Ok(finish_local_decoy_body(
+        context, config, source, parts, &bytes, target, close_h1,
+    ))
 }
 
 pub(crate) fn decoy_head(
@@ -3116,10 +3224,39 @@ async fn process_inner(
         if let Some(error) = admission_error(context, source, &parts, config) {
             return Err(error);
         }
-        if let Some(response) = maintenance_response(context, &parts)
-            .or_else(|| admin_access_response(context, config, source, &parts))
-        {
+        if let Some(response) = maintenance_response(context, &parts) {
             return Ok(response);
+        }
+        if let Some(target) = crate::decoy::match_shadow_route(
+            &parts,
+            config,
+            source,
+            &context.protection,
+            &context.admin_access,
+        ) {
+            return Ok(finish_local_decoy_body(
+                context,
+                config,
+                source,
+                &mut parts,
+                payload.prefix.as_ref(),
+                target,
+                payload.truncated,
+            ));
+        }
+        if let Some(response) = admin_access_response(context, config, source, &parts) {
+            return Ok(response);
+        }
+        if let Some(target) = crate::decoy::match_mcp_owned(&parts, config) {
+            return Ok(finish_local_decoy_body(
+                context,
+                config,
+                source,
+                &mut parts,
+                payload.prefix.as_ref(),
+                target,
+                payload.truncated,
+            ));
         }
         if let Some(response) = decoy_head(context, config, source, &mut parts) {
             return Ok(response);
@@ -3840,6 +3977,7 @@ async fn process_inner(
         let response = forward::block_response(&blocked.response, accepts_html);
         if let Some(ghost) = crate::decoy::ghost(
             &parts,
+            payload.prefix.as_ref(),
             config,
             source,
             &context.metrics,
@@ -3847,7 +3985,10 @@ async fn process_inner(
             response.status(),
             true,
         ) {
-            return Ok(ghost);
+            if let Some(event) = ghost.engagement {
+                apply_decoy_coupling(context, config, source, event);
+            }
+            return Ok(ghost.response);
         }
         return Ok(response);
     }
@@ -4019,6 +4160,7 @@ async fn process_inner(
         if !crate::decoy::is_local(&response)
             && let Some(ghost) = crate::decoy::ghost(
                 &parts,
+                payload.prefix.as_ref(),
                 config,
                 source,
                 &context.metrics,
@@ -4027,7 +4169,10 @@ async fn process_inner(
                 false,
             )
         {
-            return Ok(ghost);
+            if let Some(event) = ghost.engagement {
+                apply_decoy_coupling(context, config, source, event);
+            }
+            return Ok(ghost.response);
         }
         let (parts, body) = response.into_parts();
         return Ok(Response::from_parts(
@@ -4061,6 +4206,7 @@ async fn process_inner(
     if !crate::decoy::is_local(&response)
         && let Some(ghost) = crate::decoy::ghost(
             &parts,
+            payload.prefix.as_ref(),
             config,
             source,
             &context.metrics,
@@ -4069,7 +4215,10 @@ async fn process_inner(
             rule_generated,
         )
     {
-        return Ok(ghost);
+        if let Some(event) = ghost.engagement {
+            apply_decoy_coupling(context, config, source, event);
+        }
+        return Ok(ghost.response);
     }
     Ok(response)
 }

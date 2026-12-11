@@ -1,0 +1,94 @@
+# Phase 6 Detailed Design: Shadow Reality & Mirage MCP
+
+Date: 2026-12-11
+
+Status: Implemented and verified
+
+Parent roadmap: [Next-generation anti-AI decoy and labyrinth architecture](decoy-next-generation.md) (Mechanism D: Shadow Reality + Agentic MCP Deception)
+
+Related documents:
+- [Experimental decoy design](decoy-design.md)
+- [Phase 1 detailed design: Surgical stealth upgrade](decoy-phase1-stealth.md)
+- [Phase 2 detailed design: Phantom vulnerabilities (Mirage Oracle)](decoy-phase2-phantom.md)
+- [Phase 3 detailed design: Asymmetric defense coupling](decoy-phase3-coupling.md)
+- [Phase 4 detailed design: Semantic steering, polymorphic multi-axis trail, and high-CoT artifacts](decoy-phase4-steering.md)
+- [Phase 5 detailed design: AI adaptivity telemetry, console, and EDR](decoy-phase5-telemetry.md)
+
+---
+
+## 1. Objective and Scope
+
+Phases 1 through 5 established Kunato's stateless anti-AI deception foundation: stealthy native credentials, `MIRAGE` sinks, four Phantom Mirage Oracles, Asymmetric Defense Coupling (`gravity`, `sequence`, `lock_admin_access`), polymorphic multi-axis trails, and quantitative adaptivity telemetry in Console and EDR.
+
+Phase 6 extends this layer into two high-leverage frontiers:
+
+1. **Mirage MCP Server (`src/decoy/mcp.rs`) — Agentic Front Door**:
+   - Autonomous AI agents increasingly begin reconnaissance by probing agent-native surfaces: `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and `/mcp` (Model Context Protocol over JSON-RPC 2.0).
+   - Kunato embeds a pure-Rust, stateless, zero-execution Mirage MCP server at each decoy site's owned `<sink-parent>/mcp` path, plus safe 404-ghost synthesis for discovery documents and root `/mcp` (never hijacking a real origin MCP server or `llms.txt` that returns non-404).
+   - Exposes five backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`) and internal resources that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, and Restore Trail.
+
+2. **Shadow Reality (`src/decoy/shadow.rs`) — Parallel Mirror Realm for Confirmed Attackers**:
+   - Implements Mechanism D from [decoy-next-generation.md](decoy-next-generation.md#L512-L518).
+   - When a **confirmed non-allowlisted attacker** (a source with active CORS-immune decoy engagement such as verified credential reuse, Phantom Oracle probing, or Mirage MCP JSON-RPC calls, and no manual `--client` open override) pivots to administrative routes covered by `admin_access` (e.g., `/wp-admin`, `/admin`, `/actuator`), Kunato isolates them from the real upstream and transitions them seamlessly into a local **mirror administrative world**.
+   - Progresses through four completely stateless stages authenticated by an HMAC-SHA256 + XOR-masked pocket state token (carried via `X-Shadow-Token`, `Authorization: Bearer`, or HTML hidden form field — never `Set-Cookie`):
+     1. Mirror admin login (HTML and JSON dual-mode)
+     2. Mirror MFA / recovery challenge
+     3. Mirror operational dashboard (backstory-consistent)
+     4. Pocket virtual diagnostics shell (`ls`, `pwd`, `cd`, `cat`, `env`, `id`, `uname`, `ps`, `echo >`, `touch`, `sudo`, `curl`, ...) and mirror SQL inspector (`SHOW TABLES`, `SELECT`, read-only write refusal) — with **zero OS command execution, zero database execution, zero server-side per-session storage, and zero upstream packets**.
+
+---
+
+## 2. Non-Negotiable Safety Boundaries
+
+1. **Zero code or database execution**: Both `mcp.rs` and `shadow.rs` perform bounded pure-Rust parsing (`<= 8 KiB` body) and deterministic rendering. No subprocess, template evaluator, or SQL engine is ever invoked.
+2. **Zero upstream hijacking for benign origins**:
+   - `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and root `/mcp` (under default `expose_root: false`, `ghost_root: true`) activate **only when the real upstream (or a rule) returns `404`**. If a real application serves its own MCP server or `llms.txt`, Kunato forwards it untouched.
+   - `<sink-parent>/mcp` and `<sink-parent>/shadow/*` live under the explicitly decoy-owned sink prefix and never touch the upstream.
+3. **Strict qualification boundary for Shadow Reality**:
+   - Never activates for `protection.allowlist` sources.
+   - Never activates for sources holding a manual `kunato admin-access open --client <ip>` override.
+   - Never activates under `mode: detection` (logs observational intent only).
+   - Defaults to `require_cors_immune: true`, ensuring ambient browser navigation, `<img>`, or cross-origin `<form>` requests cannot place a shared NAT IP into Shadow Reality.
+4. **Zero `Set-Cookie`, zero reflected XSS, zero socket-holding sleeps**:
+   - Shadow HTML responses carry strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`) and escape all rendered output.
+   - `decoy::finalize()` continues stripping `Set-Cookie` and `Access-Control-*`.
+   - `GET` to MCP SSE returns an immediate bounded response or `405` without holding open sockets.
+5. **Zero raw attacker payload retention in telemetry**:
+   - Prometheus counters, `DecoySession`, SQLite `decoy_sessions`, and Console UI store only fixed low-cardinality enum labels and integer counts (`mcp_calls`, `shadow_turns`) — never command strings, SQL queries, or JSON-RPC arguments.
+
+---
+
+## 3. Configuration Schema (`decoys.mcp` and `decoys.shadow`)
+
+```yaml
+decoys:
+  mcp:
+    enabled: true        # Enable Mirage MCP server on <sink-parent>/mcp
+    discovery: true      # Synthesize /.well-known/mcp.json, agent-card.json, /llms.txt on 404
+    ghost_root: true     # Answer POST/GET /mcp on upstream 404 (never overrides real /mcp)
+    expose_root: false   # When true, own /mcp directly before forwarding
+  shadow:
+    enabled: true              # Enabled by default: isolates confirmed attackers or decoy-credential holders
+    require_cors_immune: true  # Require CORS-immune signal (credential, phantom, or MCP)
+    intercept_open_admin: true # Isolate qualified attackers even when admin_access.default is open
+    console: true              # Enable stateless pocket diagnostics shell
+    sql: true                  # Enable stateless mirror SQL inspector
+```
+
+Both `decoys.mcp` and `decoys.shadow` default to enabled whenever `decoys` is enabled (consistent with `phantom`, `coupling`, and `steering` in the `host`-seeded default policy). Clean visitors without decoy credentials or active decoy engagement continue reaching the real administrative interface normally; confirmed attackers (including sources rotating IPs while presenting a Kunato-issued decoy token/JWT at an admin route) enter Shadow Reality seamlessly.
+
+---
+
+## 4. Telemetry, Coupling, and Console Integration
+
+- **Engagement signals**:
+  - `EngagementSignal::MirageMcp` (CORS-immune on `POST` JSON-RPC calls) feeds Phase 3 Asymmetric Defense Coupling (`gravity`, `sequence`, optional `lock_admin_access`) and marks the source `cors_immune_engaged` inside the existing per-source `DecoyCouplingEntry` (zero new maps).
+  - `EngagementSignal::ShadowReality` refreshes active engagement while keeping the attacker absorbed inside the mirror world.
+- **Prometheus (`src/decoy/metrics.rs`)**:
+  - `kunato_decoy_mcp_total{kind="discovery|initialize|tools-list|resources|tool-call|tool-exploit"}`
+  - `kunato_decoy_shadow_total{stage="capture|login|mfa|dashboard|console|sql"}`
+- **Adaptivity telemetry (`src/decoy/telemetry.rs`)**:
+  - Backward-compatible optional counters on `DecoySession`: `mcp_calls: u32`, `shadow_turns: u32` (`#[serde(default, skip_serializing_if = "is_zero_u32")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
+  - Promotion to `AdaptivityTier::Adaptive` when `mcp_calls >= 2`, any MCP exploit probe occurs, or `shadow_turns >= 1`.
+- **Console UI (`ui/console-web/app.js`)**:
+  - Surfaces MCP calls and Shadow Reality turns in Active Deception Timeline cards.

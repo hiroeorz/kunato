@@ -283,12 +283,14 @@ impl ProtectionState {
         let state = match entry.decoy_coupling.as_mut() {
             Some(existing) if existing.engaged_until > now => {
                 existing.engaged_until = existing.engaged_until.max(expires);
+                existing.cors_immune |= cors_immune;
                 existing
             }
             _ => {
                 update.newly_engaged = true;
                 entry.decoy_coupling.insert(DecoyCouplingEntry {
                     engaged_until: expires,
+                    cors_immune,
                     gravity_tokens: coupling.gravity.burst,
                     gravity_last_refill: now,
                     gravity_log_at: None,
@@ -318,6 +320,30 @@ impl ProtectionState {
             update.log_admin_lock = true;
         }
         update
+    }
+
+    /// Return whether `ip` holds an active decoy engagement qualifying for
+    /// Shadow Reality isolation. Allowlisted sources and expired engagements
+    /// always return `false`.
+    pub(crate) fn is_shadow_qualified(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        require_cors_immune: bool,
+    ) -> bool {
+        if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
+            return false;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get(&key) else {
+            return false;
+        };
+        let Some(state) = entry.decoy_coupling.as_ref() else {
+            return false;
+        };
+        state.engaged_until > now && (!require_cors_immune || state.cors_immune)
     }
 
     /// Check the origin-only Asymmetric Gravity token bucket for an engaged
@@ -1434,6 +1460,7 @@ struct Entry {
 
 struct DecoyCouplingEntry {
     engaged_until: Instant,
+    cors_immune: bool,
     gravity_tokens: f64,
     gravity_last_refill: Instant,
     gravity_log_at: Option<Instant>,

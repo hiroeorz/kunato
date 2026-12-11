@@ -220,6 +220,9 @@ mod tests {
             gravity_throttled: 2,
             admin_locked: true,
             origin_pivot_hits: 1,
+            mcp_calls: 0,
+            mcp_exploits: 0,
+            shadow_turns: 0,
             subsec_intervals: 0,
             paced_intervals: 11,
         }

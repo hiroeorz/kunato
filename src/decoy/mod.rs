@@ -2,11 +2,13 @@
 
 pub mod config;
 pub mod lure;
+mod mcp;
 pub mod metrics;
 mod phantom;
 mod response;
 mod runtime;
 mod scan;
+mod shadow;
 mod steering;
 pub mod telemetry;
 #[cfg(test)]
@@ -51,6 +53,10 @@ pub(crate) enum EngagementSignal {
     CredentialReuse,
     /// Stateless Phantom Mirage Oracle triggered on `Route::Sink` or `Export`.
     PhantomOracle,
+    /// Stateless Mirage MCP JSON-RPC call (`POST <site.mcp>` or ghost `/mcp`).
+    MirageMcp,
+    /// Interaction inside the Shadow Reality parallel admin world.
+    ShadowReality,
 }
 
 impl EngagementSignal {
@@ -60,14 +66,19 @@ impl EngagementSignal {
             Self::TrailProgression => "trail",
             Self::CredentialReuse => "credential",
             Self::PhantomOracle => "phantom",
+            Self::MirageMcp => "mcp",
+            Self::ShadowReality => "shadow",
         }
     }
 
     /// True when the signal requires a custom auth header (`Authorization` or
-    /// `X-Api-Key`) on a decoy-owned API route and therefore cannot be induced
-    /// cross-origin by an `<img>` or `<form>`.
+    /// `X-Api-Key`), JSON-RPC `POST`, or Shadow token on a decoy-owned route
+    /// and therefore cannot be induced cross-origin by an `<img>` or `<form>`.
     pub(crate) fn is_cors_immune(self) -> bool {
-        matches!(self, Self::CredentialReuse | Self::PhantomOracle)
+        matches!(
+            self,
+            Self::CredentialReuse | Self::PhantomOracle | Self::MirageMcp | Self::ShadowReality
+        )
     }
 }
 
@@ -82,6 +93,34 @@ pub(crate) struct DispatchOutcome {
     pub engagement: Option<EngagementEvent>,
 }
 
+/// Owned or captured decoy target whose POST handler inspects a small bounded
+/// local body (`<= 8 KiB` for Mirage MCP, `<= 4 KiB` for Shadow Reality)
+/// without ever forwarding to the upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalBodyTarget {
+    Mcp {
+        site_index: usize,
+    },
+    Shadow {
+        site_index: usize,
+        route: shadow::ShadowRoute,
+    },
+}
+
+impl LocalBodyTarget {
+    pub(crate) fn max_body_bytes(self) -> usize {
+        match self {
+            Self::Mcp { .. } => mcp::MAX_MCP_BODY_BYTES,
+            Self::Shadow { .. } => shadow::MAX_SHADOW_BODY_BYTES,
+        }
+    }
+
+    pub(crate) fn reads_body(self, method: &Method) -> bool {
+        let _ = self;
+        *method == Method::POST
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Sink,
@@ -91,11 +130,15 @@ enum Route {
     Export,
     Webhook,
     Beacon,
+    ShadowHidden,
 }
 
 impl Route {
     fn is_api(self) -> bool {
-        matches!(self, Self::Sink | Self::Docs | Self::Export | Self::Webhook)
+        matches!(
+            self,
+            Self::Sink | Self::Docs | Self::Export | Self::Webhook | Self::ShadowHidden
+        )
     }
 }
 
@@ -447,6 +490,10 @@ pub(crate) fn dispatch(
             Some((Route::Webhook, None))
         } else if policy.ladder && form.as_ref() == site.beacon {
             Some((Route::Beacon, None))
+        } else if policy.shadow.enabled
+            && shadow::match_owned_route(policy, site, form.as_ref()).is_some()
+        {
+            Some((Route::ShadowHidden, None))
         } else if let Some((path, template)) = site.traps.get_key_value(form.as_ref()) {
             Some((Route::Trap(*template), Some(path.as_str())))
         } else if site.disabled_paths.contains(form.as_ref()) {
@@ -540,6 +587,7 @@ pub(crate) fn dispatch(
         Route::Webhook => &site.webhook,
         Route::Beacon => &site.beacon,
         Route::Sink => &site.sink,
+        Route::ShadowHidden => &site.shadow,
     };
     let (result, signal) = match kind {
         Route::Trap(template) => {
@@ -1102,6 +1150,10 @@ pub(crate) fn dispatch(
                 None,
             )
         }
+        Route::ShadowHidden => (
+            fallback_response(policy, &metrics, StatusCode::NOT_FOUND, head, false),
+            None,
+        ),
         Route::Beacon => {
             bump(&metrics.decoys.scatter[4]);
             bump(&metrics.decoys.responses[0]);
@@ -1996,32 +2048,412 @@ pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
     response::is_local(response)
 }
 
-/// Replace a 404 that would otherwise be served with a local lure. Confident
-/// families are already owned before rule evaluation; this hook covers
-/// ambiguous shapes, discovery documents, and any family route that reached a
-/// 404 anyway. The request body is never read here.
+/// Match a Shadow Reality route (either an owned `<site.shadow>/*` route or an
+/// `admin_access` path intercepted for a confirmed non-allowlisted attacker).
+///
+/// Strictly enforces safety boundaries: never triggers for `protection.allowlist`,
+/// never triggers under `mode: detection`, never overrides an explicit manual
+/// `--client` `admin_access open`, and defaults to requiring CORS-immune decoy
+/// engagement (`CredentialReuse`, `PhantomOracle`, or `MirageMcp`).
+pub(crate) fn match_shadow_route(
+    parts: &Parts,
+    config: &CompiledConfig,
+    source: ClientSource,
+    protection: &ProtectionState,
+    admin_access: &crate::admin_access::AdminAccessState,
+) -> Option<LocalBodyTarget> {
+    if !active(config)
+        || !config.decoys.shadow.enabled
+        || !config.mode().is_blocking()
+        || parts.headers.contains_key("upgrade")
+        || exempt(source.client_ip, &config.protection)
+    {
+        return None;
+    }
+    let policy = &config.decoys;
+    let site_index = policy.site_index(&parts.headers)?;
+    let site = &policy.sites[site_index];
+    let forms = crate::request_view::path_forms(parts.uri.path());
+
+    for form in &forms {
+        if let Some(route) = shadow::match_owned_route(policy, site, form.as_ref()) {
+            let qualified = protection.is_shadow_qualified(
+                source.client_ip,
+                &config.protection,
+                policy.shadow.require_cors_immune,
+            ) || shadow::has_valid_token(parts, &[], policy, site)
+                || presented_decoy_credential(parts, policy, site);
+            if qualified {
+                return Some(LocalBodyTarget::Shadow { site_index, route });
+            }
+            return None;
+        }
+    }
+
+    if !config.admin_access.enabled {
+        return None;
+    }
+    config.admin_access.matched_function(&forms)?;
+    let qualified = protection.is_shadow_qualified(
+        source.client_ip,
+        &config.protection,
+        policy.shadow.require_cors_immune,
+    ) || shadow::has_valid_token(parts, &[], policy, site)
+        || presented_decoy_credential(parts, policy, site);
+    if !qualified {
+        return None;
+    }
+    config.admin_access.matched_function(&forms)?;
+    let now = std::time::Instant::now();
+    let normalized = crate::protection::normalize_ip(source.client_ip);
+    if config
+        .admin_access
+        .has_client_open_override(admin_access, normalized, &forms, now)
+    {
+        return None;
+    }
+    if policy.shadow.intercept_open_admin {
+        return Some(LocalBodyTarget::Shadow {
+            site_index,
+            route: shadow::ShadowRoute::Capture,
+        });
+    }
+    let decoy_key = (policy.coupling.enabled && policy.coupling.lock_admin_access.enabled)
+        .then(|| crate::protection::tracking_key(source.client_ip, &config.protection));
+    match config
+        .admin_access
+        .decide_with_decoy(admin_access, normalized, decoy_key, &forms, now)
+    {
+        crate::admin_access::Decision::Denied(_)
+        | crate::admin_access::Decision::DeniedByDecoy(_) => Some(LocalBodyTarget::Shadow {
+            site_index,
+            route: shadow::ShadowRoute::Capture,
+        }),
+        _ => None,
+    }
+}
+
+/// Return whether `parts` carries a verified Kunato-issued decoy credential
+/// (masked API key, Phantom staging grant, or standing HS256 JWT) in a
+/// CORS-immune authentication header (`Authorization: Bearer` or `X-Api-Key`).
+/// Allows immediate cross-IP Shadow Reality capture when an attacker rotates
+/// IPs and presents stolen decoy credentials at an administrative route.
+fn presented_decoy_credential(parts: &Parts, policy: &config::Policy, site: &config::Site) -> bool {
+    let mut candidates: [&[u8]; 2] = [&[], &[]];
+    let mut count = 0usize;
+    if let Some(auth) = parts
+        .headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+    {
+        candidates[count] = bearer.trim().as_bytes();
+        count += 1;
+    }
+    if let Some(api_key) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        candidates[count] = api_key.trim().as_bytes();
+        count += 1;
+    }
+    let Some(key) = policy.runtime.key() else {
+        return false;
+    };
+    let now = policy.runtime.elapsed();
+    for raw in candidates.into_iter().take(count) {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.len() == site.token_len()
+            && let Ok(parsed) = token::Parsed::parse(raw, site.token_prefix.as_bytes())
+            && policy.runtime.verification_quota()
+            && key.verify_purpose(&parsed, site.id, now).is_ok()
+        {
+            return true;
+        }
+        if raw.starts_with(b"eyJ")
+            && raw.len() <= token::JWT_MAX_BYTES
+            && policy.runtime.verification_quota()
+            && policy.runtime.verify_jwt(raw, site.id).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match an owned Mirage MCP route (`<site.mcp>`, plus `/mcp` when
+/// `decoys.mcp.expose_root: true`).
+pub(crate) fn match_mcp_owned(parts: &Parts, config: &CompiledConfig) -> Option<LocalBodyTarget> {
+    if !active(config) || !config.decoys.mcp.enabled || parts.headers.contains_key("upgrade") {
+        return None;
+    }
+    let policy = &config.decoys;
+    let site_index = policy.site_index(&parts.headers)?;
+    let site = &policy.sites[site_index];
+    let forms = crate::request_view::path_forms(parts.uri.path());
+    if forms
+        .iter()
+        .any(|form| mcp::is_owned_path(policy, site, form.as_ref()))
+    {
+        Some(LocalBodyTarget::Mcp { site_index })
+    } else {
+        None
+    }
+}
+
+/// Dispatch a bounded local POST/GET Mirage MCP or Shadow Reality request.
+pub(crate) fn dispatch_local_body(
+    target: LocalBodyTarget,
+    parts: &Parts,
+    body: &[u8],
+    config: &CompiledConfig,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+) -> DispatchOutcome {
+    let policy = &config.decoys;
+    let head = parts.method == Method::HEAD;
+    if exempt(source.client_ip, &config.protection) {
+        return DispatchOutcome {
+            response: fallback_response(policy, metrics, StatusCode::NOT_FOUND, head, true),
+            engagement: None,
+        };
+    }
+    match target {
+        LocalBodyTarget::Mcp { site_index } => {
+            dispatch_mcp_inner(site_index, parts, body, config, source, metrics, protection)
+        }
+        LocalBodyTarget::Shadow { site_index, route } => {
+            let site = &policy.sites[site_index];
+            let minted =
+                issue_token(policy, site, source, protection, &config.protection, head).ok();
+            let result =
+                shadow::handle_request(route, parts, body, policy, site, minted.as_deref());
+            bump(&metrics.decoys.shadow[result.stage.metric_index()]);
+            bump(&metrics.decoys.responses[1]);
+            record_telemetry(
+                policy,
+                site,
+                source,
+                metrics,
+                telemetry::DecoyEventKind::Shadow,
+            );
+            if matches!(route, shadow::ShadowRoute::Capture) {
+                metrics
+                    .observations
+                    .record_decoy_shadow_capture(source.client_ip);
+            }
+            if policy.runtime.log_quota(0) {
+                tracing::info!(
+                    site = %site.name,
+                    stage = result.stage.label(),
+                    method = %parts.method,
+                    path = %log_path(parts.uri.path()),
+                    status = result.response.status().as_u16(),
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    "decoy shadow reality turn"
+                );
+            } else {
+                bump(&metrics.decoys.suppressed[0]);
+            }
+            DispatchOutcome {
+                response: result.response,
+                engagement: Some(EngagementEvent {
+                    signal: EngagementSignal::ShadowReality,
+                    site_index,
+                }),
+            }
+        }
+    }
+}
+
+fn dispatch_mcp_inner(
+    site_index: usize,
+    parts: &Parts,
+    body: &[u8],
+    config: &CompiledConfig,
+    source: ClientSource,
+    metrics: &Metrics,
+    protection: &ProtectionState,
+) -> DispatchOutcome {
+    let policy = &config.decoys;
+    let site = &policy.sites[site_index];
+    let head = parts.method == Method::HEAD;
+    let needs_mint = parts.method == Method::POST
+        && (body.windows(14).any(|w| w == b"resources/read")
+            || body.windows(10).any(|w| w == b"tools/call"));
+    let minted_token = if needs_mint {
+        issue_token(policy, site, source, protection, &config.protection, head).ok()
+    } else {
+        None
+    };
+    let minted_jwt = if minted_token.is_some() {
+        issue_jwt(policy, site, metrics)
+    } else {
+        None
+    };
+    let minted_phantom = if needs_mint && body.windows(20).any(|w| w == b"rotate_staging_token") {
+        issue_token_purpose(
+            policy,
+            site,
+            source,
+            protection,
+            &config.protection,
+            head,
+            token::TokenPurpose::Phantom,
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let result = mcp::handle_request(
+        parts,
+        body,
+        policy,
+        site,
+        minted_token.as_deref(),
+        minted_jwt.as_deref(),
+        minted_phantom.as_deref(),
+    );
+    if result.minted_staging
+        && let Some(token) = minted_phantom.as_deref()
+        && !head
+    {
+        record_issue(
+            policy,
+            site,
+            source,
+            metrics,
+            &IssueRecord {
+                template: "mirage-mcp",
+                path: &site.mcp,
+                token,
+                jwt: None,
+            },
+        );
+    }
+    bump(&metrics.decoys.mcp[result.kind.metric_index()]);
+    bump(&metrics.decoys.responses[1]);
+    record_telemetry(
+        policy,
+        site,
+        source,
+        metrics,
+        telemetry::DecoyEventKind::Mcp {
+            exploit: result.kind.is_exploit(),
+        },
+    );
+    if policy.runtime.log_quota(0) {
+        tracing::info!(
+            site = %site.name,
+            kind = result.kind.label(),
+            method = %parts.method,
+            path = %log_path(parts.uri.path()),
+            status = result.response.status().as_u16(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            "decoy mirage mcp handled"
+        );
+    } else {
+        bump(&metrics.decoys.suppressed[0]);
+    }
+    let engagement = result.cors_immune_engagement.then_some(EngagementEvent {
+        signal: EngagementSignal::MirageMcp,
+        site_index,
+    });
+    DispatchOutcome {
+        response: result.response,
+        engagement,
+    }
+}
+
+/// Replace a 404 that would otherwise be served with a local lure, agentic
+/// discovery document, or root Mirage MCP response. Confident families and
+/// `<site.mcp>` are already owned before rule evaluation; this hook covers
+/// ambiguous shapes, discovery documents (`robots.txt`, `sitemap.xml`,
+/// `security.txt`, `/.well-known/mcp.json`, `agent-card.json`, `/llms.txt`),
+/// and root `/mcp` only when the real origin returned `404`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ghost(
     parts: &http::request::Parts,
+    request_body: &[u8],
     config: &CompiledConfig,
     source: ClientSource,
     metrics: &Metrics,
     protection: &ProtectionState,
     status: StatusCode,
     rule_generated: bool,
-) -> Option<Response<ProxyBody>> {
-    if !active(config) || status != StatusCode::NOT_FOUND {
+) -> Option<DispatchOutcome> {
+    if !active(config) || status != StatusCode::NOT_FOUND || parts.headers.contains_key("upgrade") {
         return None;
     }
-    if !matches!(parts.method, Method::GET | Method::HEAD) || parts.headers.contains_key("upgrade")
-    {
-        return None;
-    }
-    let (site, _fallback) = config.decoys.resolve(&parts.headers)?;
+    let site_index = config.decoys.site_index(&parts.headers)?;
+    let site = &config.decoys.sites[site_index];
     if exempt(source.client_ip, &config.protection) {
         return None;
     }
     let path = parts.uri.path();
     let forms = crate::request_view::path_forms(path);
+
+    // Root `/mcp` ghost takeover activates only on upstream 404 (never overriding
+    // a real origin MCP server or a WAF rule block).
+    if !rule_generated
+        && forms
+            .iter()
+            .any(|form| mcp::is_ghost_root_path(&config.decoys, site, form.as_ref()))
+    {
+        return Some(dispatch_mcp_inner(
+            site_index,
+            parts,
+            request_body,
+            config,
+            source,
+            metrics,
+            protection,
+        ));
+    }
+
+    if !matches!(parts.method, Method::GET | Method::HEAD) {
+        return None;
+    }
+
+    if config.decoys.mcp.enabled
+        && config.decoys.mcp.discovery
+        && let Some(kind) = forms
+            .iter()
+            .find_map(|form| mcp::discovery_kind(form.as_ref()))
+    {
+        let head = parts.method == Method::HEAD;
+        bump(&metrics.decoys.mcp[metrics::MCP_DISCOVERY]);
+        bump(&metrics.decoys.scatter[2]);
+        bump(&metrics.decoys.responses[0]);
+        record_telemetry(
+            &config.decoys,
+            site,
+            source,
+            metrics,
+            telemetry::DecoyEventKind::Lure {
+                template: kind.as_str(),
+            },
+        );
+        let mut response = mcp::render_discovery(kind, &config.decoys, site, head);
+        if matches!(
+            parts.version,
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        ) {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        return Some(DispatchOutcome {
+            response,
+            engagement: None,
+        });
+    }
     let discovery = if config.decoys.discovery.robots
         && forms.iter().any(|form| form.as_ref() == "/robots.txt")
     {
@@ -2148,7 +2580,10 @@ pub(crate) fn ghost(
             http::HeaderValue::from_static("close"),
         );
     }
-    Some(response)
+    Some(DispatchOutcome {
+        response,
+        engagement: None,
+    })
 }
 
 pub(crate) fn active(config: &CompiledConfig) -> bool {
@@ -2164,6 +2599,8 @@ pub(crate) fn exempt(source: std::net::IpAddr, protection: &Protection) -> bool 
 
 fn contains_token_marker(value: &str) -> bool {
     value.contains("kdt1")
+        || value.contains("ksh1_")
+        || value.contains("mcp_")
         || value.contains("eyJ")
         || token::PREFIXES.iter().any(|prefix| value.contains(prefix))
         || has_masked_token_shape(value)

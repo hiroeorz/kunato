@@ -2785,6 +2785,18 @@ impl CompiledConfig {
                     site.name, site.origin, site.trail, self.decoys.trail.landing
                 ));
             }
+            if self.decoys.mcp.enabled {
+                routes.push(format!(
+                    "decoy site={} origin={} path={} template=mirage-mcp",
+                    site.name, site.origin, site.mcp
+                ));
+            }
+            if self.decoys.shadow.enabled {
+                routes.push(format!(
+                    "decoy site={} origin={} path={}/* template=shadow-reality",
+                    site.name, site.origin, site.shadow
+                ));
+            }
         }
         routes
     }
@@ -2808,13 +2820,15 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} steering={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} steering={} mcp={} shadow={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             self.decoys.on_reuse.as_str(),
             self.decoys.camouflage.mode.as_str(),
             self.decoys.phantom.summary(),
             self.decoys.coupling.summary(),
             self.decoys.steering.summary(),
+            self.decoys.mcp.summary(),
+            self.decoys.shadow.summary(),
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,
@@ -2888,6 +2902,18 @@ impl CompiledConfig {
         {
             warnings.push(
                 "decoys: steering trail features (high_cot_artifacts, milestones, deterrence) are inactive while decoys.trail.enabled is false"
+                    .to_owned(),
+            );
+        }
+        if self.decoys.shadow.enabled && !self.decoys.coupling.enabled {
+            warnings.push(
+                "decoys: shadow reality is enabled but decoys.coupling is disabled; active engagement tracking is inactive so shadow capture will not trigger"
+                    .to_owned(),
+            );
+        }
+        if self.decoys.shadow.enabled && !self.admin_access.enabled {
+            warnings.push(
+                "decoys: shadow reality is enabled but admin_access is disabled; administrative routes will not be intercepted into the mirror realm"
                     .to_owned(),
             );
         }
@@ -6433,6 +6459,8 @@ mod tests {
         assert!(config.decoys.phantom.enabled);
         assert!(config.decoys.coupling.enabled);
         assert!(config.decoys.steering.enabled);
+        assert!(config.decoys.mcp.enabled);
+        assert!(config.decoys.shadow.enabled);
     }
 
     #[test]

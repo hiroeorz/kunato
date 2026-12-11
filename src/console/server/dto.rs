@@ -336,6 +336,8 @@ pub fn deception(
     let mut gravity_throttled = 0u64;
     let mut admin_locked_sessions = 0u64;
     let mut origin_pivot_sessions = 0u64;
+    let mut mcp_calls = 0u64;
+    let mut shadow_turns = 0u64;
 
     let mut sessions = Vec::with_capacity(page.records.len());
     for session in &page.records {
@@ -357,6 +359,8 @@ pub fn deception(
         if session.origin_pivot_hits > 0 {
             origin_pivot_sessions = origin_pivot_sessions.saturating_add(1);
         }
+        mcp_calls = mcp_calls.saturating_add(u64::from(session.mcp_calls));
+        shadow_turns = shadow_turns.saturating_add(u64::from(session.shadow_turns));
         let country = geoip
             .lookup(session.client)
             .map(|code| code.as_str().to_owned());
@@ -384,6 +388,9 @@ pub fn deception(
             "gravity_throttled": session.gravity_throttled,
             "admin_locked": session.admin_locked,
             "origin_pivot_hits": session.origin_pivot_hits,
+            "mcp_calls": session.mcp_calls,
+            "mcp_exploits": session.mcp_exploits,
+            "shadow_turns": session.shadow_turns,
             "subsec_intervals": session.subsec_intervals,
             "paced_intervals": session.paced_intervals,
         }));
@@ -409,6 +416,8 @@ pub fn deception(
             "gravity_throttled": gravity_throttled,
             "admin_locked_sessions": admin_locked_sessions,
             "origin_pivot_sessions": origin_pivot_sessions,
+            "mcp_calls": mcp_calls,
+            "shadow_turns": shadow_turns,
         },
         "sessions": sessions,
     }))

@@ -2627,6 +2627,8 @@ decoys:
     high_cot_artifacts: true
     milestones: true
     deterrence: true
+  mcp: {enabled: true, discovery: true, ghost_root: true, expose_root: false}
+  shadow: {enabled: true, require_cors_immune: true, intercept_open_admin: true, console: true, sql: true}
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
   ghost: {upstream_404: true, rule_404: true}
@@ -2721,6 +2723,15 @@ The table below describes the defaults.
 | `steering.high_cot_artifacts` | `true` | Interleave four deterministic infrastructure artifacts (Nginx, IAM policy, GraphQL SDL, PostgreSQL RLS migration) across trail hops |
 | `steering.milestones` | `true` | Emit verifiable intermediate milestones on non-deviated hops (4, 9, 15 for `landing >= 20`) interlocking with Phase 2 Phantom Oracles and Phase 3 `lock_admin_access` |
 | `steering.deterrence` | `true` | Attach realistic SIEM/audit discrepancy metadata on deviated leaves (`hop >= 4`) and late-stage active hops (`hop >= 12` / conclusion) |
+| `mcp.enabled` | `true` | Enable Phase 6 stateless Mirage MCP JSON-RPC 2.0 server at `<sink-parent>/mcp` (`<= 8 KiB` POST body, zero code execution) |
+| `mcp.discovery` | `true` | Synthesize `/.well-known/mcp.json`, `/.well-known/agent-card.json`, and `/llms.txt` on 404 (never replaces real upstream files) |
+| `mcp.ghost_root` | `true` | Answer root `/mcp` with Mirage MCP only when the upstream returns `404` |
+| `mcp.expose_root` | `false` | Own root `/mcp` directly before forwarding |
+| `shadow.enabled` | `true` | Enable Phase 6 Shadow Reality mirror admin realm (`<sink-parent>/shadow/*` plus `admin_access` capture for confirmed engaged attackers or requests presenting decoy credentials; clean visitors reach the real admin; never triggers under `mode: detection`, allowlist, or manual `--client` open) |
+| `shadow.require_cors_immune` | `true` | Require CORS-immune engagement (`CredentialReuse`, `PhantomOracle`, or `MirageMcp`) before Shadow capture |
+| `shadow.intercept_open_admin` | `true` | Isolate qualified attackers on `admin_access` routes even when `admin_access.default` is `open` |
+| `shadow.console` | `true` | Enable the stateless pocket diagnostics shell inside Shadow Reality (zero OS execution; up to 2 virtual written filenames carried in the signed `ksh1_` token) |
+| `shadow.sql` | `true` | Enable the stateless read-only mirror SQL inspector inside Shadow Reality (zero DB execution) |
 | `issuance.per_minute` | `120` | Global refill rate, 1..6000 tokens/minute, shared across sites |
 | `issuance.burst` | `24` | Global bucket capacity, 1..100 |
 | `issuance.per_source_per_minute` | `20` | Source refill rate, 1..600/minute, no greater than global |
@@ -2996,7 +3007,8 @@ and each effective route so an operator can see that the feature is active.
 Prometheus exposes `kunato_decoy_responses_total`, `tokens_issued_total`,
 `reuse_total`, `blocked_total`, `detected_total`, `occurrence_blocked_total`,
 `mirage_total{route}`, `phantom_total{kind}`, `coupling_total{action}`,
-`steering_total{kind}`, `adaptivity_total{tier}`, `limited_total`,
+`steering_total{kind}`, `mcp_total{kind}`, `shadow_total{stage}`,
+`adaptivity_total{tier}`, `limited_total`,
 `scan_incomplete_total`, `invalid_tokens_total`, `token_errors_total`,
 `logs_suppressed_total`, `scatter_total{kind}`, `trail_total{kind}`,
 `last_issued_timestamp_seconds`, and `last_reuse_timestamp_seconds`, all with

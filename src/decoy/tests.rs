@@ -31,7 +31,9 @@ fn config_defaults_presets_overrides_and_diagnostics_are_bounded() {
         "text/html; charset=utf-8"
     );
     assert!(config.decoys.observation.body);
-    assert_eq!(config.decoy_routes().len(), 18);
+    assert!(config.decoys.mcp.enabled);
+    assert!(config.decoys.shadow.enabled);
+    assert_eq!(config.decoy_routes().len(), 20);
     let text = format!(
         "{BASE}{DECOYS}      paths:\n        - {{path: /.env, template: spring-env}}\n        - {{path: /.env.local, template: dotenv}}\n"
     );
@@ -940,6 +942,93 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         assert!(
             rendered.contains(&format!("kunato_decoy_steering_total{{kind=\"{kind}\"}} 0")),
             "missing steering metric label: {kind}"
+        );
+    }
+}
+
+#[test]
+fn phase6_mcp_and_shadow_config_warnings_metrics_and_redaction() {
+    let base = compiled();
+    assert!(base.decoys.mcp.enabled);
+    assert!(base.decoys.mcp.discovery);
+    assert!(base.decoys.mcp.ghost_root);
+    assert!(!base.decoys.mcp.expose_root);
+    assert!(base.decoys.shadow.enabled);
+    assert!(base.decoys.shadow.require_cors_immune);
+    assert!(base.decoys.shadow.intercept_open_admin);
+    let summary = base.decoy_summary().expect("summary");
+    assert!(
+        summary.contains("mcp=owned(discovery,ghost-root)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("shadow=cors-immune,intercept-open,console,sql"),
+        "{summary}"
+    );
+
+    // Shadow warnings when coupling or admin_access is disabled.
+    let shadow_no_coupling = crate::config::parse(&format!(
+        "{BASE}{DECOYS}  coupling: {{enabled: false}}\n  shadow: {{enabled: true}}\n"
+    ))
+    .unwrap();
+    assert!(
+        shadow_no_coupling
+            .decoy_warnings()
+            .iter()
+            .any(|w| w.contains("decoys.coupling is disabled"))
+    );
+    let shadow_no_admin = crate::config::parse(&format!(
+        "{BASE}admin_access: {{enabled: false}}\n{DECOYS}  shadow: {{enabled: true}}\n"
+    ))
+    .unwrap();
+    assert!(
+        shadow_no_admin
+            .decoy_warnings()
+            .iter()
+            .any(|w| w.contains("admin_access is disabled"))
+    );
+    let shadow_off =
+        crate::config::parse(&format!("{BASE}{DECOYS}  shadow: {{enabled: false}}\n")).unwrap();
+    assert!(!shadow_off.decoys.shadow.enabled);
+    assert_eq!(shadow_off.decoy_routes().len(), 19);
+    assert!(
+        base.decoy_routes()
+            .iter()
+            .any(|line| line.contains("template=mirage-mcp"))
+    );
+    assert!(
+        base.decoy_routes()
+            .iter()
+            .any(|line| line.contains("template=shadow-reality"))
+    );
+    assert_eq!(base.decoy_routes().len(), 20);
+
+    // Log path redactor hides shadow tokens and MCP session identifiers.
+    assert_eq!(log_path("/path?st=ksh1_abcdef0123456789"), "[redacted]");
+    assert_eq!(log_path("/mcp/mcp_abcdef0123456789"), "[redacted]");
+    assert_eq!(log_path("/normal/path"), "/normal/path");
+
+    // Prometheus metrics expose all MCP and Shadow labels.
+    let metrics = crate::metrics::Metrics::new();
+    let mut rendered = String::new();
+    metrics.decoys.render(&mut rendered);
+    for kind in [
+        "discovery",
+        "initialize",
+        "tools-list",
+        "resources",
+        "tool-call",
+        "tool-exploit",
+    ] {
+        assert!(
+            rendered.contains(&format!("kunato_decoy_mcp_total{{kind=\"{kind}\"}} 0")),
+            "missing mcp metric label: {kind}"
+        );
+    }
+    for stage in ["capture", "login", "mfa", "dashboard", "console", "sql"] {
+        assert!(
+            rendered.contains(&format!("kunato_decoy_shadow_total{{stage=\"{stage}\"}} 0")),
+            "missing shadow metric label: {stage}"
         );
     }
 }

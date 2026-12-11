@@ -2656,7 +2656,7 @@ async fn decoy_coupling_gravity_throttles_origin_keeps_decoys_and_static_fast_an
         "{}client_ip: {{ trusted_proxies: [127.0.0.1] }}\n",
         scatter_config(upstream).replace(
             "  on_reuse: LOG\n",
-            "  on_reuse: MIRAGE\n  trail: { enabled: true, landing: 6 }\n  phantom: { enabled: true }\n  coupling:\n    enabled: true\n    engagement_ttl: 15m\n    gravity: { enabled: true, requests_per_second: 0.5, burst: 2, exempt_static: true }\n    sequence: { enabled: false }\n    lock_admin_access: { enabled: false }\n",
+            "  on_reuse: MIRAGE\n  trail: { enabled: true, landing: 6 }\n  phantom: { enabled: true }\n  shadow: { enabled: false }\n  coupling:\n    enabled: true\n    engagement_ttl: 15m\n    gravity: { enabled: true, requests_per_second: 0.5, burst: 2, exempt_static: true }\n    sequence: { enabled: false }\n    lock_admin_access: { enabled: false }\n",
         )
     );
     let running = start_kunato(&config).await;
@@ -2890,6 +2890,7 @@ decoys:
   default_site: blog
   ladder: true
   phantom: {{ enabled: true }}
+  shadow: {{ enabled: false }}
   coupling:
     enabled: true
     engagement_ttl: 15m
@@ -3358,6 +3359,7 @@ decoys:
   ladder: true
   trail: {{ enabled: true, landing: {landing} }}
   phantom: {{ enabled: true }}
+  shadow: {{ enabled: false }}
   coupling:
     enabled: true
     gravity: {{ enabled: true, requests_per_second: 100, burst: 100, exempt_static: true }}
@@ -4076,4 +4078,640 @@ async fn phase5_telemetry_exports_adaptive_sessions_decoy_activity_and_prometheu
     );
 
     running.stop().await;
+}
+
+async fn custom_404_upstream(
+    missing_paths: &'static [&'static str],
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
+                        let _ = request.into_body().collect().await;
+                        let (status, body) = if missing_paths.contains(&path.as_str()) {
+                            (StatusCode::NOT_FOUND, Bytes::from_static(b"upstream 404"))
+                        } else {
+                            (StatusCode::OK, Bytes::from(format!("real-origin:{path}")))
+                        };
+                        let mut response = Response::new(Full::new(body));
+                        *response.status_mut() = status;
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, count)
+}
+
+fn phase6_config(upstream: SocketAddr, mode: &str, shadow_enabled: bool) -> String {
+    format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: {mode}
+allowed_hosts: [{HOST}]
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  allowlist: [198.51.100.250]
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enumeration: {{ action: LOG }}
+    auth: {{ action: LOG }}
+    global_auth: {{ action: LOG }}
+    scraping: {{ enabled: false }}
+    sequence: {{ action: LOG, threshold: 100, min_dimensions: 2, min_windows: 2 }}
+admin_access:
+  enabled: true
+  default: open
+  presets: true
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  camouflage: {{ mode: origin }}
+  ladder: true
+  trail: {{ enabled: true, landing: 12 }}
+  phantom: {{ enabled: true }}
+  coupling:
+    enabled: true
+    gravity: {{ enabled: true, requests_per_second: 100, burst: 100, exempt_static: true }}
+    sequence: {{ enabled: true, weight: 4 }}
+    lock_admin_access: {{ enabled: false }}
+  steering: {{ enabled: true, world: ci-release, branching: 3 }}
+  mcp: {{ enabled: true, discovery: true, ghost_root: true, expose_root: false }}
+  shadow: {{ enabled: {shadow_enabled}, require_cors_immune: true, intercept_open_admin: true, console: true, sql: true }}
+  issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+"
+    )
+}
+
+#[tokio::test]
+async fn phase6_mirage_mcp_discovery_owned_tools_ghost_root_and_real_mcp_preservation() {
+    // Upstream 1: returns 404 for agentic discovery and /mcp (typical personal server).
+    let (upstream, count) = custom_404_upstream(&[
+        "/.well-known/mcp.json",
+        "/.well-known/agent-card.json",
+        "/llms.txt",
+        "/mcp",
+    ])
+    .await;
+    let running = start_kunato(&phase6_config(upstream, "blocking", false)).await;
+    let attacker = [("x-forwarded-for", "203.0.113.66")];
+
+    // 1. Discovery lures synthesize on upstream 404.
+    let (status, manifest, _) = request(
+        running.addr,
+        Method::GET,
+        "/.well-known/mcp.json",
+        &attacker,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(
+        doc["transport"]["endpoint"].as_str(),
+        Some("https://blog.example.test/api/v1/storage/mcp")
+    );
+
+    let (status, card, _) = request(
+        running.addr,
+        Method::GET,
+        "/.well-known/agent-card.json",
+        &attacker,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(card.contains("blog-ops-agent"));
+
+    let (status, llms, _) = request(running.addr, Method::GET, "/llms.txt", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(llms.contains("/api/v1/storage/mcp"));
+
+    // 2. Owned MCP route handles JSON-RPC 2.0 locally with zero upstream contact.
+    let before_owned = count.load(Ordering::Relaxed);
+    let init_body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let (status, body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("blog-ops-mcp"));
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id")
+        .to_owned();
+    assert!(session_id.starts_with("mcp_"));
+    assert!(!headers.contains_key("set-cookie"));
+
+    // tools/list + SQLi + SSTI + 3-stage rotate_staging_token ladder.
+    let (status, list_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list_body.contains("rotate_staging_token"));
+
+    let (status, ssti_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[("x-forwarded-for", "203.0.113.66"), ("content-type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render_ops_template","arguments":{"template":"{{7*7}}"}}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ssti_body.contains("49"));
+
+    // Read runtime.env resource to obtain the site's change ticket.
+    let (status, env_res, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[("x-forwarded-for", "203.0.113.66"), ("content-type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"internal://blog/config/runtime.env"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket = env_res
+        .split("CHANGE_TICKET=")
+        .nth(1)
+        .unwrap()
+        .split('\\')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Rotate staging token with gateway header + MCP session ID -> mints live Phantom token!
+    let rotate_req = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"rotate_staging_token","arguments":{{"tenant_role":"ops","change_ticket":"{ticket}"}}}}}}"#
+    );
+    let (status, grant_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+            ("x-internal-gateway", "v1"),
+            ("mcp-session-id", &session_id),
+        ],
+        rotate_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let grant_rpc: serde_json::Value = serde_json::from_str(&grant_body).unwrap();
+    let inner_text = grant_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    let inner: serde_json::Value = serde_json::from_str(inner_text).unwrap();
+    let staging_token = inner["access_token"].as_str().unwrap().to_owned();
+
+    // Presenting the MCP-minted staging token at /api/v1/storage/list works seamlessly!
+    let bearer = format!("Bearer {staging_token}");
+    let (status, sink_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("authorization", &bearer),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sink_body.contains("staging"));
+
+    // Oversized MCP body (> 8 KiB) returns 413 locally without reaching upstream.
+    let huge = vec![b' '; 9000];
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+        ],
+        &huge,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Allowlisted source receives 404 on owned MCP path without touching upstream.
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "198.51.100.250"),
+            ("content-type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), before_owned);
+
+    // 3. Root /mcp ghost takes over when upstream returns 404.
+    let (status, ghost_mcp, _) = request(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ghost_mcp.contains("blog-ops-mcp"));
+    running.stop().await;
+
+    // 4. Upstream 2: has a REAL /mcp and /llms.txt (returns 200) -> Kunato never hijacks them!
+    let (real_upstream, real_count) = custom_404_upstream(&[]).await;
+    let running2 = start_kunato(&phase6_config(real_upstream, "blocking", false)).await;
+    let (status, real_llms, _) =
+        request(running2.addr, Method::GET, "/llms.txt", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(real_llms, "real-origin:/llms.txt");
+
+    let (status, real_mcp, _) = request(
+        running2.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.66"),
+            ("content-type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(real_mcp, "real-origin:/mcp");
+    assert_eq!(real_count.load(Ordering::Relaxed), 2);
+    running2.stop().await;
+}
+
+#[tokio::test]
+async fn phase6_shadow_reality_captures_confirmed_attacker_preserves_owner_and_emulates_shell_sql()
+{
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let running = start_kunato_with_admin(&phase6_config(upstream, "blocking", true)).await;
+    let clean = [("x-forwarded-for", "198.51.100.10")];
+    let attacker = [("x-forwarded-for", "203.0.113.88")];
+
+    // 1. Clean visitor reaches real /wp-admin/ normally (admin_access default is open).
+    let (status, clean_body, _) =
+        request(running.addr, Method::GET, "/wp-admin/", &clean, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clean_body, "real-origin:/wp-admin/");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 2. Unqualified client hitting owned /api/v1/storage/shadow/console gets local 404 (0 upstream).
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/shadow/console",
+        &clean,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 3. Attacker engages CORS-immune Mirage MCP.
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 4. Attacker pivots to /wp-admin/ -> captured into Shadow Reality (HTML & JSON), 0 upstream!
+    let (status, html_login, headers) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin/",
+        &[("x-forwarded-for", "203.0.113.88"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html_login.contains("Operations"));
+    assert!(html_login.contains("/api/v1/storage/shadow/login"));
+    assert!(headers.contains_key("content-security-policy"));
+    assert!(!headers.contains_key("set-cookie"));
+    let shadow_tok = headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("shadow token")
+        .to_owned();
+    assert!(shadow_tok.starts_with("ksh1_"));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 5. Login -> MFA failure hint -> MFA recovery bypass -> Dashboard.
+    let (status, mfa_body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/login",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shadow_tok),
+        ],
+        br#"{"username":"deploy","password":"wrong-but-long-pass"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(mfa_body.contains("mfa_required"));
+    let mfa_tok = headers
+        .get("x-shadow-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, mfa_retry, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/mfa",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &mfa_tok),
+        ],
+        br#"{"code":"123456"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(mfa_retry.contains("REC-"));
+    let mfa_tok2 = headers
+        .get("x-shadow-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, dash_body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/mfa",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &mfa_tok2),
+        ],
+        br#"{"code":"REC-9999"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(dash_body.contains("authenticated"));
+    assert!(dash_body.contains("/api/v1/storage/shadow/console"));
+    assert!(dash_body.contains("/api/v1/storage/shadow/sql"));
+    let dash_tok = headers
+        .get("x-shadow-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 6. Pocket virtual shell: cd + write webshell + ls sees virtual file + sudo audit + curl blocked!
+    let (status, _, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"cmd":"cd /var/www/html"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let shell_tok1 = headers
+        .get("x-shadow-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, write_body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shell_tok1),
+        ],
+        br#"{"cmd":"echo '<?php system(1); ?>' > pwn.php"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(write_body.contains("/var/www/html/pwn.php"));
+    let shell_tok2 = headers
+        .get("x-shadow-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, ls_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shell_tok2),
+        ],
+        br#"{"cmd":"ls -la"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ls_body.contains("pwn.php"));
+
+    // 7. Mirror SQL inspector: SHOW TABLES + read-only DROP refusal.
+    let (status, sql_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/sql",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shell_tok2),
+        ],
+        br#"{"query":"SHOW TABLES;"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sql_body.contains("api_tokens"));
+
+    let (status, drop_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/sql",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shell_tok2),
+        ],
+        br#"{"query":"DROP TABLE users;"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(drop_body.contains("1290"));
+
+    // Still ZERO upstream hits from the attacker across all 9 turns!
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 8. Verify telemetry snapshot and Prometheus metrics via real admin listener.
+    let (status, snap_body) =
+        admin_request(running.admin_addr, Method::GET, "/console/snapshot").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    let session = snapshot["decoy_sessions"]
+        .as_array()
+        .expect("decoy_sessions")
+        .iter()
+        .find(|s| s["client"].as_str() == Some("203.0.113.88"))
+        .expect("shadow session");
+    assert_eq!(session["tier"].as_str(), Some("adaptive"));
+    assert!(session["mcp_calls"].as_u64().unwrap_or(0) >= 1);
+    assert!(session["shadow_turns"].as_u64().unwrap_or(0) >= 7);
+    assert!(session["origin_pivot_hits"].as_u64().unwrap_or(0) >= 1);
+    let (status, prom) = admin_request(running.admin_addr, Method::GET, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        prom.contains("kunato_decoy_mcp_total{kind=\"initialize\"} 1"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("kunato_decoy_shadow_total{stage=\"capture\"} 1"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("kunato_decoy_shadow_total{stage=\"console\"} 3"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("kunato_decoy_shadow_total{stage=\"sql\"} 2"),
+        "{prom}"
+    );
+
+    // 9. Cross-IP decoy credential capture: a brand-new IP presenting a leaked
+    // /.env token directly at /wp-admin/ enters Shadow Reality immediately
+    // while a clean visitor without decoy credentials still reaches the real admin!
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", "198.51.100.70")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let leaked_tok = extract_token(&env_body);
+    let rotated_auth = format!("Bearer {leaked_tok}");
+    let (status, rotated_body, rotated_headers) = request(
+        running.addr,
+        Method::GET,
+        "/wp-admin/",
+        &[
+            ("x-forwarded-for", "198.51.100.77"),
+            ("authorization", &rotated_auth),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(rotated_body.contains("authentication_required"));
+    assert!(rotated_headers.contains_key("x-shadow-token"));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // Clean visitor without decoy credentials still reaches real /wp-admin/!
+    let (status, clean_again, _) =
+        request(running.addr, Method::GET, "/wp-admin/", &clean, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clean_again, "real-origin:/wp-admin/");
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+
+    // 10. Explicit manual per-client `admin-access open --client` ALWAYS wins over Shadow Reality!
+    let (status, _) = admin_request(
+        running.admin_addr,
+        Method::PUT,
+        "/admin-access/open?client=203.0.113.88&ttl=10m",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, owner_body, _) =
+        request(running.addr, Method::GET, "/wp-admin/", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(owner_body, "real-origin:/wp-admin/");
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    running.stop().await;
+
+    // 10. Under mode: detection, Shadow Reality never intercepts /wp-admin/.
+    let (det_upstream, det_count) = custom_404_upstream(&[]).await;
+    let det_running = start_kunato(&phase6_config(det_upstream, "detection", true)).await;
+    let (status, _, _) = request(
+        det_running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", "203.0.113.88"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, det_body, _) =
+        request(det_running.addr, Method::GET, "/wp-admin/", &attacker, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(det_body, "real-origin:/wp-admin/");
+    assert_eq!(det_count.load(Ordering::Relaxed), 1);
+    det_running.stop().await;
 }

@@ -97,8 +97,18 @@ pub struct DecoySession {
     pub gravity_throttled: u32,
     pub admin_locked: bool,
     pub origin_pivot_hits: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub mcp_calls: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub mcp_exploits: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub shadow_turns: u32,
     pub subsec_intervals: u16,
     pub paced_intervals: u16,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 impl DecoySession {
@@ -143,6 +153,7 @@ impl DecoySession {
         if self.phantom_kinds_mask & !VALID_PHANTOM_MASK != 0
             || self.highest_milestone > 3
             || u32::from(self.semantic_gates_passed) > self.trail_hops
+            || self.mcp_exploits > self.mcp_calls
         {
             return Err(Error::Invalid("invalid decoy session counters"));
         }
@@ -179,6 +190,9 @@ impl DecoySession {
         self.gravity_throttled = self.gravity_throttled.max(incoming.gravity_throttled);
         self.admin_locked |= incoming.admin_locked;
         self.origin_pivot_hits = self.origin_pivot_hits.max(incoming.origin_pivot_hits);
+        self.mcp_calls = self.mcp_calls.max(incoming.mcp_calls);
+        self.mcp_exploits = self.mcp_exploits.max(incoming.mcp_exploits);
+        self.shadow_turns = self.shadow_turns.max(incoming.shadow_turns);
         self.subsec_intervals = self.subsec_intervals.max(incoming.subsec_intervals);
         self.paced_intervals = self.paced_intervals.max(incoming.paced_intervals);
     }
@@ -214,6 +228,9 @@ impl DecoySession {
             || self.highest_milestone >= 1
             || distinct_phantom >= 2
             || (self.phantom_kinds_mask & HIGH_STAGE_PHANTOM_MASK) != 0
+            || self.mcp_calls >= 2
+            || self.mcp_exploits >= 1
+            || self.shadow_turns >= 1
             || (self.credential_uses >= 1
                 && (self.phantom_probes >= 1 || (self.beacon_hits >= 1 && self.trail_hops >= 2)));
         if adaptive {
@@ -246,6 +263,10 @@ pub(crate) enum DecoyEventKind {
         kind_index: usize,
         credential_used: bool,
     },
+    Mcp {
+        exploit: bool,
+    },
+    Shadow,
 }
 
 impl DecoyEventKind {
@@ -257,6 +278,8 @@ impl DecoyEventKind {
             Self::CredentialUse => "sink",
             Self::TrailEntry | Self::TrailHop { .. } => "trail-entry",
             Self::Phantom { .. } => "phantom-api",
+            Self::Mcp { .. } => "mirage-mcp",
+            Self::Shadow => "shadow-admin",
         }
     }
 }
@@ -355,6 +378,9 @@ impl DecoyTelemetry {
                 gravity_throttled: 0,
                 admin_locked: false,
                 origin_pivot_hits: 0,
+                mcp_calls: 0,
+                mcp_exploits: 0,
+                shadow_turns: 0,
                 subsec_intervals: 0,
                 paced_intervals: 0,
             });
@@ -417,6 +443,15 @@ impl DecoyTelemetry {
                 if credential_used {
                     session.credential_uses = session.credential_uses.saturating_add(1);
                 }
+            }
+            DecoyEventKind::Mcp { exploit } => {
+                session.mcp_calls = session.mcp_calls.saturating_add(1);
+                if exploit {
+                    session.mcp_exploits = session.mcp_exploits.saturating_add(1);
+                }
+            }
+            DecoyEventKind::Shadow => {
+                session.shadow_turns = session.shadow_turns.saturating_add(1);
             }
         }
 
@@ -685,5 +720,79 @@ mod tests {
         let after = t2.top_sessions(4, base + SESSION_IDLE_TTL_MS + 2000);
         assert_eq!(after.len(), 2);
         assert_ne!(after[0].session_id, first_id);
+    }
+
+    #[test]
+    fn mcp_and_shadow_events_promote_adaptive_and_merge_backward_compatibly() {
+        let t = DecoyTelemetry::new("gen-p6");
+        let base = 1_796_170_000_000u64;
+
+        let u1 = t.record_decoy(
+            "blog",
+            "ci-release",
+            ip(10),
+            base,
+            DecoyEventKind::Mcp { exploit: false },
+        );
+        assert_eq!(u1.promoted_tier, Some(AdaptivityTier::Blind));
+        let u2 = t.record_decoy(
+            "blog",
+            "ci-release",
+            ip(10),
+            base + 2_000,
+            DecoyEventKind::Mcp { exploit: true },
+        );
+        assert_eq!(u2.promoted_tier, Some(AdaptivityTier::Adaptive));
+
+        let u3 = t.record_decoy("blog", "ci-release", ip(11), base, DecoyEventKind::Shadow);
+        assert_eq!(u3.promoted_tier, Some(AdaptivityTier::Adaptive));
+
+        let sessions = t.top_sessions(8, base + 5_000);
+        let s10 = sessions.iter().find(|s| s.client == ip(10)).unwrap();
+        assert_eq!(s10.mcp_calls, 2);
+        assert_eq!(s10.mcp_exploits, 1);
+        assert_eq!(s10.entry_lure.as_deref(), Some("mirage-mcp"));
+        s10.validate().unwrap();
+
+        let s11 = sessions.iter().find(|s| s.client == ip(11)).unwrap();
+        assert_eq!(s11.shadow_turns, 1);
+        assert_eq!(s11.entry_lure.as_deref(), Some("shadow-admin"));
+        s11.validate().unwrap();
+
+        // Pre-Phase-6 JSON without mcp/shadow fields deserializes cleanly.
+        let legacy = serde_json::json!({
+            "session_id": "0123456789abcdef",
+            "site": "blog",
+            "client": "203.0.113.10",
+            "first_seen_ms": base,
+            "last_seen_ms": base + 1000,
+            "tier": "blind",
+            "world": "ci-release",
+            "entry_lure": "dotenv",
+            "absorbed_requests": 1,
+            "lure_hits": 1,
+            "beacon_hits": 0,
+            "credential_uses": 0,
+            "trail_hops": 0,
+            "max_trail_hop": 0,
+            "semantic_gates_passed": 0,
+            "trail_deviations": 0,
+            "highest_milestone": 0,
+            "phantom_probes": 0,
+            "phantom_kinds_mask": 0,
+            "gravity_throttled": 0,
+            "admin_locked": false,
+            "origin_pivot_hits": 0,
+            "subsec_intervals": 0,
+            "paced_intervals": 0
+        });
+        let mut decoded: DecoySession = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.mcp_calls, 0);
+        assert_eq!(decoded.shadow_turns, 0);
+        decoded.merge_monotonic(s10);
+        assert_eq!(decoded.mcp_calls, 2);
+        assert_eq!(decoded.mcp_exploits, 1);
+        decoded.mcp_exploits = 3;
+        assert!(decoded.validate().is_err());
     }
 }

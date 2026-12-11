@@ -1355,6 +1355,8 @@ mod tests {
             traps: BTreeMap::new(),
             disabled_paths: BTreeSet::new(),
             trail: "/api/v1/storage/restore".to_owned(),
+            mcp: "/api/v1/storage/mcp".to_owned(),
+            shadow: "/api/v1/storage/shadow".to_owned(),
             world: crate::decoy::config::World::RestoreDrill,
         }
     }

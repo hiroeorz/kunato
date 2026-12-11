@@ -15,6 +15,20 @@ pub(crate) const STEERING_MILESTONE_3: usize = 2;
 pub(crate) const STEERING_ARTIFACT: usize = 3;
 pub(crate) const STEERING_DETERRENCE: usize = 4;
 
+pub(crate) const MCP_DISCOVERY: usize = 0;
+pub(crate) const MCP_INITIALIZE: usize = 1;
+pub(crate) const MCP_TOOLS_LIST: usize = 2;
+pub(crate) const MCP_RESOURCES: usize = 3;
+pub(crate) const MCP_TOOL_CALL: usize = 4;
+pub(crate) const MCP_TOOL_EXPLOIT: usize = 5;
+
+pub(crate) const SHADOW_CAPTURE: usize = 0;
+pub(crate) const SHADOW_LOGIN: usize = 1;
+pub(crate) const SHADOW_MFA: usize = 2;
+pub(crate) const SHADOW_DASHBOARD: usize = 3;
+pub(crate) const SHADOW_CONSOLE: usize = 4;
+pub(crate) const SHADOW_SQL: usize = 5;
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub responses: [AtomicU64; 3],
@@ -31,6 +45,10 @@ pub struct Metrics {
     pub coupling: [AtomicU64; 6],
     /// milestone-1, milestone-2, milestone-3, artifact, deterrence
     pub steering: [AtomicU64; 5],
+    /// discovery, initialize, tools-list, resources, tool-call, tool-exploit
+    pub mcp: [AtomicU64; 6],
+    /// capture, login, mfa, dashboard, console, sql
+    pub shadow: [AtomicU64; 6],
     /// blind, scripted, adaptive
     pub adaptivity: [AtomicU64; 3],
     pub last_issued: AtomicU64,
@@ -109,6 +127,25 @@ impl Metrics {
                     "deterrence",
                 ][..],
                 &self.steering[..],
+            ),
+            (
+                "mcp",
+                "kind",
+                &[
+                    "discovery",
+                    "initialize",
+                    "tools-list",
+                    "resources",
+                    "tool-call",
+                    "tool-exploit",
+                ][..],
+                &self.mcp[..],
+            ),
+            (
+                "shadow",
+                "stage",
+                &["capture", "login", "mfa", "dashboard", "console", "sql"][..],
+                &self.shadow[..],
             ),
             (
                 "adaptivity",
