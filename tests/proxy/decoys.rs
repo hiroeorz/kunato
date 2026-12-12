@@ -4715,3 +4715,168 @@ async fn phase6_shadow_reality_captures_confirmed_attacker_preserves_owner_and_e
     assert_eq!(det_count.load(Ordering::Relaxed), 1);
     det_running.stop().await;
 }
+
+#[tokio::test]
+async fn phase6_shadow_containment_logout_admin_tab_and_mcp_lure_hints() {
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let running = start_kunato(&phase6_config(upstream, "blocking", true)).await;
+    let clean = [("x-forwarded-for", "198.51.100.12")];
+    let attacker = "203.0.113.91";
+
+    // 1. Unqualified clients hitting /shadow/logout or unknown /shadow/* subpaths
+    // receive local 404 with ZERO upstream forwarding.
+    for path in [
+        "/api/v1/storage/shadow/logout",
+        "/api/v1/storage/shadow/unknown",
+        "/api/v1/storage/shadow/users/1",
+    ] {
+        let (status, _, _) = request(running.addr, Method::GET, path, &clean, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        let (status, _, _) = request(running.addr, Method::POST, path, &clean, b"{}").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "POST {path}");
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+
+    // 2. Existing lures (/.env, docs, and MIRAGE sink) advertise the Mirage MCP endpoint.
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        env_body.contains(&format!(
+            "MCP_GATEWAY_URL=https://{HOST}/api/v1/storage/mcp"
+        )),
+        "{env_body}"
+    );
+    let token = extract_token(&env_body);
+
+    let (status, docs_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/docs",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        docs_body.contains("/api/v1/storage/mcp") && docs_body.contains("/.well-known/mcp.json"),
+        "{docs_body}"
+    );
+
+    let bearer = format!("Bearer {token}");
+    let (status, sink_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[("x-forwarded-for", attacker), ("authorization", &bearer)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        sink_body.contains(&format!("https://{HOST}/api/v1/storage/mcp")),
+        "{sink_body}"
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+
+    // 3. Confirmed attacker probing /admin%09?role=admin is captured into Shadow Reality
+    // instead of slipping past admin_access to the real origin.
+    let (status, cap_body, cap_headers) = request(
+        running.addr,
+        Method::GET,
+        "/admin%09?role=admin",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(cap_body.contains("authentication_required"), "{cap_body}");
+    let shadow_tok = cap_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("shadow token")
+        .to_owned();
+    assert!(shadow_tok.starts_with("ksh1_"));
+
+    // 4. Advance to dashboard, then call /shadow/logout and an unknown /shadow/* path.
+    let (status, dash_body, dash_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/login",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("x-internal-gateway", "v1"),
+            ("x-shadow-token", &shadow_tok),
+        ],
+        br#"{"username":"admin' or '1'='1","password":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        dash_body.contains("/api/v1/storage/shadow/logout"),
+        "{dash_body}"
+    );
+    let dash_tok = dash_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("dashboard token")
+        .to_owned();
+
+    // Unknown subpath under /shadow/* stays local (404) with 0 upstream hits.
+    let (status, unknown_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/shadow/settings",
+        &[("x-forwarded-for", attacker), ("x-shadow-token", &dash_tok)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(unknown_body.contains("not_found"), "{unknown_body}");
+
+    // /shadow/logout signs out locally and resets the shadow token back to login stage.
+    let (status, logout_body, logout_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/logout",
+        &[("x-forwarded-for", attacker), ("x-shadow-token", &dash_tok)],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(logout_body.contains("signed_out"), "{logout_body}");
+    let reset_tok = logout_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("reset token")
+        .to_owned();
+
+    // Using the post-logout token on /shadow/dashboard requires re-authentication.
+    let (status, reauth_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/shadow/dashboard",
+        &[
+            ("x-forwarded-for", attacker),
+            ("x-shadow-token", &reset_tok),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        reauth_body.contains("authentication_required"),
+        "{reauth_body}"
+    );
+
+    // Zero packets ever reached the real origin across the entire interaction!
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}

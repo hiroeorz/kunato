@@ -2103,7 +2103,6 @@ pub(crate) fn match_shadow_route(
     if !qualified {
         return None;
     }
-    config.admin_access.matched_function(&forms)?;
     let now = std::time::Instant::now();
     let normalized = crate::protection::normalize_ip(source.client_ip);
     if config
@@ -2653,6 +2652,11 @@ pub(crate) fn render(
     let export_url = site.export_url();
     let webhook_url = site.webhook_url();
     let beacon_url = site.beacon_url();
+    let mcp_url = if site.mcp.is_empty() {
+        String::new()
+    } else {
+        site.mcp_url()
+    };
     let at = trail::http_date_now();
     lure::render(
         template,
@@ -2662,6 +2666,7 @@ pub(crate) fn render(
             export_url: &export_url,
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
+            mcp_url: &mcp_url,
             trail: &site.trail,
             at: &at,
             path,

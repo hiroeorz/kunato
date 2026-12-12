@@ -375,12 +375,14 @@ fn all_high_cot_artifacts_and_steered_lures_respect_size_and_content_bounds() {
         let export_url = normal_site.export_url();
         let webhook_url = normal_site.webhook_url();
         let beacon_url = normal_site.beacon_url();
+        let mcp_url = normal_site.mcp_url();
         let ctx = LureContext {
             origin: &normal_site.origin,
             api_url: &api_url,
             export_url: &export_url,
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
+            mcp_url: &mcp_url,
             trail: &normal_site.trail,
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: "/.env",

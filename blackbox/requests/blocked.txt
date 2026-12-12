@@ -5983,3 +5983,38 @@ GET /geoserver/wms?service=WMS&request=GetMap&layers=sf:archsites&cql_filter=1%3
 GET /login.action?message=%24%7B%40java.lang.Runtime%40getRuntime%28%29%7D
 GET /login.action?message=%25%7B%23_memberAccess%7D
 GET /save.action header="Content-Type: application/x-www-form-urlencoded" body="name=${#a.getClass().forName('java.lang.Runtime')}"
+
+# --- Shannon 2026-12-12 pentest follow-up: SVG SMIL event-handler XSS,
+#     query-parameter executable upload names, bare `..` / JSON `\u002e.`
+#     traversal, non-HTTP SSRF schemes to multi-label internal hosts, and
+#     encoded ASCII control characters in request paths. ---
+GET /search?q=%3Csvg%3E%3Cset%20attributeName%3Donmouseover%20to%3Dalert(1)%3E%3Crect%20width%3D100%20height%3D100%3E%3C/svg%3E
+GET /search?q=%3Csvg%3E%3Cset%20attributeName%3D%22onmouseover%22%20to%3D%22alert(1)%22%2F%3E%3C%2Fsvg%3E
+GET /search?q=%3Csvg%3E%3Canimate%20attributeName%3Donfocus%20to%3Dalert(1)%20dur%3D1s%3E%3C%2Fsvg%3E
+GET /search?q=%3Csvg%3E%3Cset%2FattributeName%3Donmouseover%2Fto%3Dalert(1)%3E%3C%2Fsvg%3E
+GET /search?q=%3Csvg%3E%3Cset%20to%3Dalert(1)%20attributeName%3Donload%3E%3C%2Fsvg%3E
+POST /api/comment header="Content-Type: application/json" body="{\"html\":\"<svg><animate attributeName=\\\"xlink:href\\\" to=\\\"data:text/plain,1\\\"/></svg>\"}"
+GET /profile header="Cookie: pref=%3Csvg%3E%3Cset%20attributeName%3Donmouseover%20to%3Dalert(1)%3E"
+GET /search header="X-Note: <svg><set attributeName=onmouseover to=alert(1)>"
+POST /upload?filename=shell.asp
+POST /upload?filename=sub%2fdir%2fx.asp
+POST /upload?filename=shell.php
+POST /upload?bucket=public&filename=shell.php.jpg
+PUT /api/files?filename=run.sh
+PATCH /api/files?filename=.htaccess
+POST /upload?filename*=UTF-8%27%27shell.rb
+GET /download?file=..
+GET /download?a=1&file=%2e.&b=2
+POST /download header="Content-Type: application/json" body="{\"file\":\"\\u002e.\"}"
+POST /download header="Content-Type: application/json" body="{\"path\":\"..\"}"
+POST /download header="Content-Type: application/x-www-form-urlencoded" body="filename=.."
+GET /fetch?url=http://example.com/&tag=gopher://blog.internal:6379/_INFO
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"gopher://redis.svc.cluster.local:6379/_INFO\"}"
+GET /fetch?tag=dict://cache.internal:11211/stat
+GET /fetch?tag=tftp://boot.internal/pxelinux.0
+GET /fetch?tag=gopher:/blog.internal:6379/_INFO
+GET /admin%09?role=admin
+GET /admin%2509?role=admin
+GET /wp-login.php%0b
+GET /api/v1/users%1f
+GET /admin%7f

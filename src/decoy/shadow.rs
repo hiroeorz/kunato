@@ -52,6 +52,8 @@ pub(crate) enum ShadowRoute {
     Dashboard,
     Console,
     Sql,
+    Logout,
+    NotFound,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +184,10 @@ impl ShadowState {
     }
 }
 
-/// Match an owned Shadow Reality sub-route under `<site.shadow>`.
+/// Match any owned Shadow Reality route under `<site.shadow>` or
+/// `<site.shadow>/*`. Every subpath under the configured shadow prefix is
+/// owned locally so guessed routes (such as `/logout` or disabled sub-tools)
+/// never leak through to the real origin.
 pub(crate) fn match_owned_route(policy: &Policy, site: &Site, path: &str) -> Option<ShadowRoute> {
     if !policy.shadow.enabled || site.shadow.is_empty() {
         return None;
@@ -191,13 +196,14 @@ pub(crate) fn match_owned_route(policy: &Policy, site: &Site, path: &str) -> Opt
         return Some(ShadowRoute::Login);
     }
     let suffix = path.strip_prefix(&site.shadow)?.strip_prefix('/')?;
-    match suffix {
+    match suffix.trim_end_matches('/') {
         "" | "login" => Some(ShadowRoute::Login),
         "mfa" => Some(ShadowRoute::Mfa),
         "dashboard" => Some(ShadowRoute::Dashboard),
         "console" if policy.shadow.console => Some(ShadowRoute::Console),
         "sql" if policy.shadow.sql => Some(ShadowRoute::Sql),
-        _ => None,
+        "logout" | "signout" | "sign-out" => Some(ShadowRoute::Logout),
+        _ => Some(ShadowRoute::NotFound),
     }
 }
 
@@ -409,6 +415,30 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Sql,
                 }
+            }
+        }
+        ShadowRoute::Logout => {
+            let fresh = ShadowState::new(now, site.id);
+            let tok = encode_state(&fresh, policy, site);
+            let resp = render_logout_view(policy, site, tok.as_deref(), html, head, mode);
+            ShadowResult {
+                response: resp,
+                stage: ShadowStage::Login,
+            }
+        }
+        ShadowRoute::NotFound => {
+            let tok = (state.stage > STAGE_LOGIN)
+                .then(|| encode_state(&state, policy, site))
+                .flatten();
+            let resp = render_not_found_view(policy, site, tok.as_deref(), html, head, mode);
+            let stage = if state.stage >= STAGE_DASHBOARD {
+                ShadowStage::Dashboard
+            } else {
+                ShadowStage::Login
+            };
+            ShadowResult {
+                response: resp,
+                stage,
             }
         }
     }
@@ -1272,10 +1302,12 @@ fn render_dashboard(
     let tok = encode_state(state, policy, site);
     let console_url = format!("{}/console", site.shadow);
     let sql_url = format!("{}/sql", site.shadow);
+    let logout_url = format!("{}/logout", site.shadow);
 
     if !html {
         let mut endpoints = json!({
             "dashboard": format!("{}{}/dashboard", site.origin, site.shadow),
+            "logout": format!("{}{}", site.origin, logout_url),
         });
         if policy.shadow.console {
             endpoints["console"] = json!(format!("{}{}", site.origin, console_url));
@@ -1341,6 +1373,11 @@ fn render_dashboard(
             tok_q
         );
     }
+    let _ = write!(
+        links,
+        "<li><a href=\"{}\">Sign Out</a></li>",
+        html_escape(&logout_url)
+    );
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <title>{project} Operations Dashboard</title>\
@@ -1350,7 +1387,7 @@ fn render_dashboard(
          <section><h2>Environment</h2><p>Database: <code>{db}</code> on <code>{host}</code> | Ticket: <code>{ticket}</code></p></section>\
          <section><h2>Tools</h2><ul>{links}</ul></section></body></html>\n"
     );
-    let mut resp = attach_shadow_token(
+    let resp = attach_shadow_token(
         response::response(
             StatusCode::OK,
             body,
@@ -1362,6 +1399,7 @@ fn render_dashboard(
         ),
         tok.as_deref(),
     );
+    let mut resp = resp;
     resp.headers_mut().insert(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(SHADOW_CSP),
@@ -1370,6 +1408,98 @@ fn render_dashboard(
         response: resp,
         stage: ShadowStage::Dashboard,
     }
+}
+
+fn render_logout_view(
+    policy: &Policy,
+    site: &Site,
+    tok: Option<&str>,
+    html: bool,
+    head: bool,
+    mode: CamouflageMode,
+) -> Response<ProxyBody> {
+    if html {
+        return render_login_view(
+            policy,
+            site,
+            tok,
+            Some("Operator session signed out. Re-authenticate to resume."),
+            true,
+            head,
+            mode,
+            StatusCode::OK,
+        );
+    }
+    let login_path = format!("{}/login", site.shadow);
+    let body = format!(
+        "{}\n",
+        json!({
+            "status": "signed_out",
+            "message": "Operator session terminated; re-authentication required.",
+            "auth_endpoint": format!("{}{}", site.origin, login_path),
+            "session_token": tok,
+        })
+    );
+    attach_shadow_token(
+        response::response(
+            StatusCode::OK,
+            body,
+            lure::JSON,
+            head,
+            None,
+            mode,
+            cache_control(mode),
+        ),
+        tok,
+    )
+}
+
+fn render_not_found_view(
+    policy: &Policy,
+    site: &Site,
+    tok: Option<&str>,
+    html: bool,
+    head: bool,
+    mode: CamouflageMode,
+) -> Response<ProxyBody> {
+    if html {
+        let mut resp = attach_shadow_token(
+            response::response(
+                StatusCode::NOT_FOUND,
+                policy.camouflage.not_found.body.clone(),
+                policy.camouflage.not_found.content_type.clone(),
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            tok,
+        );
+        resp.headers_mut().insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SHADOW_CSP),
+        );
+        return resp;
+    }
+    let body = format!(
+        "{}\n",
+        json!({
+            "error": "not_found",
+            "realm": format!("{}-admin", site.backstory.project),
+        })
+    );
+    attach_shadow_token(
+        response::response(
+            StatusCode::NOT_FOUND,
+            body,
+            lure::JSON,
+            head,
+            None,
+            mode,
+            cache_control(mode),
+        ),
+        tok,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1882,5 +2012,69 @@ mod tests {
         assert!(sql_tables.to_string().contains("api_tokens"));
         let sql_drop = simulate_sql_query("DROP TABLE users;", site, None);
         assert_eq!(sql_drop["code"], 1290);
+    }
+
+    #[test]
+    fn owned_shadow_subtree_contains_logout_and_unknown_subpaths() {
+        let policy = test_policy();
+        let site = &policy.sites[0];
+        let base = &site.shadow;
+        assert_eq!(
+            match_owned_route(&policy, site, base),
+            Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}/login/")),
+            Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}/logout")),
+            Some(ShadowRoute::Logout)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}/signout/")),
+            Some(ShadowRoute::Logout)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}/unknown/nested")),
+            Some(ShadowRoute::NotFound)
+        );
+        // Unrelated sibling paths stay untouched.
+        assert_eq!(match_owned_route(&policy, site, &format!("{base}2")), None);
+        assert_eq!(match_owned_route(&policy, site, "/public"), None);
+
+        // Logout resets a dashboard-stage token back to login stage locally.
+        let mut dash = ShadowState::new(0, site.id);
+        dash.stage = STAGE_DASHBOARD;
+        let dash_tok = encode_state(&dash, &policy, site).expect("dash token");
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/logout"))
+            .header(SHADOW_TOKEN_HEADER, &dash_tok)
+            .body(())
+            .unwrap();
+        let (parts, ()) = req.into_parts();
+        let result = handle_request(ShadowRoute::Logout, &parts, b"", &policy, site, None);
+        assert_eq!(result.response.status(), StatusCode::OK);
+        assert_eq!(result.stage, ShadowStage::Login);
+        let reset_tok = result
+            .response
+            .headers()
+            .get(SHADOW_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("reset token");
+        let decoded = decode_state(reset_tok, &policy, site).expect("decoded reset");
+        assert_eq!(decoded.stage, STAGE_LOGIN);
+
+        // Unknown subpath returns local 404 without forwarding.
+        let req404 = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/users"))
+            .header(SHADOW_TOKEN_HEADER, &dash_tok)
+            .body(())
+            .unwrap();
+        let (parts404, ()) = req404.into_parts();
+        let res404 = handle_request(ShadowRoute::NotFound, &parts404, b"", &policy, site, None);
+        assert_eq!(res404.response.status(), StatusCode::NOT_FOUND);
     }
 }

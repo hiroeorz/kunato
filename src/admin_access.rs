@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::request_view::without_matrix_params;
+use crate::request_view::without_segment_noise;
 
 /// Default lifetime of an override when the caller does not pass one.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(10 * 60);
@@ -191,19 +191,34 @@ impl AdminFunction {
     /// Kunato must not receive an administrative request through a form this
     /// function did not cover, so a single non-excluded matching form is enough
     /// to apply the effective open or close state. Servlet matrix parameters
-    /// (`/manager;jsessionid=...`) are removed before the match because the
-    /// container routes that form to the same handler as `/manager`; the same
-    /// stripped form is used for exclusions, so a public `/actuator;x/health`
-    /// stays public. An exclusion only applies to the form that matches it, so
-    /// a differently encoded form of a public path cannot hide an
-    /// administrative one.
+    /// (`/manager;jsessionid=...`) and segment-boundary control, space, or
+    /// trailing-dot padding (`/admin%09`, `/admin%20`, `/admin.`) are removed
+    /// before the match because routers and filesystems can strip them before
+    /// dispatch; the same stripped form is used for exclusions, so a public
+    /// `/actuator;x/health` stays public. An exclusion only applies to the form
+    /// that matches it, so a differently encoded form of a public path cannot
+    /// hide an administrative one.
     pub fn matches(&self, path_forms: &[Cow<'_, str>]) -> bool {
         path_forms.iter().any(|form| {
-            self.matches_form(form)
-                || (form.contains(';') && {
-                    let stripped = without_matrix_params(form);
-                    stripped != form.as_ref() && self.matches_form(&stripped)
-                })
+            if self.matches_form(form) {
+                return true;
+            }
+            if !has_segment_noise(form) {
+                return false;
+            }
+            let stripped = without_segment_noise(form);
+            if stripped != form.as_ref() {
+                if self.matches_form(&stripped) {
+                    return true;
+                }
+                if let Some(normalized) = crate::decoding::normalize_path(&stripped)
+                    && normalized != stripped
+                    && self.matches_form(&normalized)
+                {
+                    return true;
+                }
+            }
+            false
         })
     }
 
@@ -211,6 +226,12 @@ impl AdminFunction {
         self.paths.iter().any(|path| path.is_match(form))
             && !self.exclude.iter().any(|exclude| exclude.is_match(form))
     }
+}
+
+fn has_segment_noise(form: &str) -> bool {
+    form.bytes().any(|b| b == b';' || b <= 0x20 || b == 0x7f)
+        || form.ends_with('.')
+        || form.contains("./")
 }
 
 /// Compiled `admin_access` configuration. A disabled policy (or one without
@@ -753,6 +774,27 @@ mod tests {
         );
         assert!(actuator.matches(&path_forms("/actuator;x/env")));
         assert!(!actuator.matches(&path_forms("/actuator;x/health")));
+    }
+
+    #[test]
+    fn trailing_controls_spaces_and_dots_do_not_bypass_the_gate() {
+        let admin = function("generic-admin", &[r"(?i)^/admin(?:\.php)?(?:/|$)"]);
+        for path in [
+            "/admin%09",
+            "/admin%2509",
+            "/admin%20",
+            "/admin.",
+            "/admin%0b",
+            "/%09admin",
+            "/admin%09/users",
+            "/x/..%09/admin",
+            "/admin;jsessionid=1%09",
+        ] {
+            let forms = path_forms(path);
+            assert!(admin.matches(&forms), "{path}: {forms:?}");
+        }
+        assert!(!admin.matches(&path_forms("/admin%20guide")));
+        assert!(!admin.matches(&path_forms("/administrator-docs")));
     }
 
     #[test]

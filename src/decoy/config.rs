@@ -1108,12 +1108,18 @@ impl Policy {
             let export_url = compiled.export_url();
             let webhook_url = compiled.webhook_url();
             let beacon_url = compiled.beacon_url();
+            let mcp_url = if compiled.mcp.is_empty() {
+                String::new()
+            } else {
+                compiled.mcp_url()
+            };
             let context = lure::LureContext {
                 origin: &compiled.origin,
                 api_url: &api_url,
                 export_url: &export_url,
                 webhook_url: &webhook_url,
                 beacon_url: &beacon_url,
+                mcp_url: &mcp_url,
                 trail: &compiled.trail,
                 at: "Wed, 18 Nov 2026 04:41:00 GMT",
                 path: "/sample",

@@ -24,7 +24,7 @@ Phase 6 extends this layer into two high-leverage frontiers:
 
 1. **Mirage MCP Server (`src/decoy/mcp.rs`) — Agentic Front Door**:
    - Autonomous AI agents increasingly begin reconnaissance by probing agent-native surfaces: `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and `/mcp` (Model Context Protocol over JSON-RPC 2.0).
-   - Kunato embeds a pure-Rust, stateless, zero-execution Mirage MCP server at each decoy site's owned `<sink-parent>/mcp` path, plus safe 404-ghost synthesis for discovery documents and root `/mcp` (never hijacking a real origin MCP server or `llms.txt` that returns non-404).
+   - Kunato embeds a pure-Rust, stateless, zero-execution Mirage MCP server at each decoy site's owned `<sink-parent>/mcp` path, plus safe 404-ghost synthesis for discovery documents and root `/mcp` (never hijacking a real origin MCP server or `llms.txt` that returns non-404). Existing lures (`/.env`, `api-docs`, `openapi.json`, `notes`, and the MIRAGE storage sink) also advertise the MCP endpoint when `decoys.mcp.enabled` is true so agents exploring conventional lures discover the MCP surface too.
    - Exposes five backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`) and internal resources that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, and Restore Trail.
 
 2. **Shadow Reality (`src/decoy/shadow.rs`) — Parallel Mirror Realm for Confirmed Attackers**:
@@ -43,7 +43,7 @@ Phase 6 extends this layer into two high-leverage frontiers:
 1. **Zero code or database execution**: Both `mcp.rs` and `shadow.rs` perform bounded pure-Rust parsing (`<= 8 KiB` body) and deterministic rendering. No subprocess, template evaluator, or SQL engine is ever invoked.
 2. **Zero upstream hijacking for benign origins**:
    - `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and root `/mcp` (under default `expose_root: false`, `ghost_root: true`) activate **only when the real upstream (or a rule) returns `404`**. If a real application serves its own MCP server or `llms.txt`, Kunato forwards it untouched.
-   - `<sink-parent>/mcp` and `<sink-parent>/shadow/*` live under the explicitly decoy-owned sink prefix and never touch the upstream.
+   - `<sink-parent>/mcp` and the entire `<sink-parent>/shadow` / `<sink-parent>/shadow/*` subtree live under the explicitly decoy-owned sink prefix and never touch the upstream (including `/logout`, disabled sub-tools, and unknown sub-paths, which are answered locally with a mirror logout or camouflaged `404`).
 3. **Strict qualification boundary for Shadow Reality**:
    - Never activates for `protection.allowlist` sources.
    - Never activates for sources holding a manual `kunato admin-access open --client <ip>` override.

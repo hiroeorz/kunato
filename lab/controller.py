@@ -274,6 +274,12 @@ def validate_attacker_bind(host, gateways):
         f"(available: {available}); refusing to expose the lab elsewhere")
 
 
+def shannon_workspace_name(run_id):
+    """Format a run directory name as a lowercase Shannon workspace identifier."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(run_id).lower()).strip("-")
+    return f"pentest-{slug}" if slug else "pentest-lab"
+
+
 def manual_listen_port(config_path):
     match = re.search(r"(?m)^listen:\s*0\.0\.0\.0:(\d+)\s*$", Path(config_path).read_text())
     if not match:
@@ -2414,7 +2420,7 @@ def pentest(args):
         print(f"  source:     {LAB / 'fixtures/posture'}", flush=True)
         print("  shannon:    npx @keygraph/shannon@latest start "
               f"-u {target} -r {LAB / 'fixtures/posture'} "
-              f"-w pentest-{directory.name} --follow", flush=True)
+              f"-w {shannon_workspace_name(directory.name)} --follow", flush=True)
         print("  note:       the relay binds a Docker bridge gateway only; it is not "
               "reachable from the LAN, but any local container can reach it.", flush=True)
         print("  stop:       press Ctrl-C to collect receipts and write breach.md",

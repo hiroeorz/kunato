@@ -1173,6 +1173,11 @@ categories:
       # plain text such as `online=true` outside tags alone.
       - name: tag-event-handlers
         match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}\son[a-z]{4,}\s*=', in: [query, body, headers, cookies] }
+      # SMIL SVG animation elements (`<set>`, `<animate>`) assign DOM event
+      # handlers (`attributeName=onmouseover to=alert(1)`) or URL attributes
+      # without using an `on...=` attribute directly.
+      - name: svg-smil-event-handlers
+        match: { regex: '(?i)<\s*(set|animate|animatemotion|animatetransform)\b[^<>]{0,300}\battributename\s*=\s*[\x27"]?\s*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
       - name: javascript-uri
         match: { regex: '(?i)(javascript|vbscript)\s*:', in: [query, body, headers, cookies] }
       - name: data-html-uri
@@ -1245,6 +1250,11 @@ categories:
       # CVE-2026-133642) are not covered by dot-dot-slash.
       - name: slash-dot-dot-traversal
         match: { regex: '[/\\]\.\.(?:[/\\%]|;|$)', in: [path, query, body] }
+      # A bare parent-directory reference (`file=..`, `{"file":".."}`, or
+      # `{"file":"\u002e."}` after JSON unescaping) carries no slash separator
+      # and therefore slips past `dot-dot-slash` and `slash-dot-dot-traversal`.
+      - name: bare-dot-dot-parameter
+        match: { regex: '(?i)(^|[?&"\x27{\s,])(file|filename|filepath|file_path|path|fullpath|full_path|dir|directory|folder|doc|document|download|attachment|template|tpl|include|page|view|resource|asset)["\x27]?\s*[:=]\s*["\x27]?\.\.["\x27]?([&},;\s]|$)', in: [query, body] }
       # CVE-2021-3199 (ONLYOFFICE): the upload PoC body starts with
       # ENCRYPTED;/.. to escape the document working directory.
       - name: onlyoffice-encrypted-upload-traversal
@@ -1317,6 +1327,12 @@ categories:
         match: { regex: '(?i)//(127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
       - name: file-scheme
         match: { regex: '(?i)file://', in: [query, body, headers, cookies] }
+      # Legacy raw-TCP and port-probing URI schemes (`gopher://`, `dict://`,
+      # `tftp://`) are used for SSRF protocol smuggling against multi-label
+      # internal hostnames (`gopher://redis.internal:6379/_INFO`) that do not
+      # match `internal-addresses` or `single-label-host`.
+      - name: dangerous-non-http-schemes
+        match: { regex: '(?i)(^|[^a-z0-9+.-])(gopher|dict|tftp):[\\/]{1,2}', in: [query, body, headers, cookies] }
       # Application code commonly prepends http:// to a caller-supplied host,
       # so a bare internal host, IP, or scheme in a URL-like parameter is
       # already an SSRF attempt even though no scheme appears in the request.
@@ -1377,6 +1393,12 @@ categories:
         match: { regex: '(?i)%00', in: [path, query] }
       - name: crlf-injection
         match: { regex: '(?i)(%0d%0a|%0a%0d|%0d|%0a)', in: [path, query, headers] }
+      # Encoded ASCII control bytes other than NUL/CR/LF (`%09`, `%0b`, `%0c`,
+      # `%1f`, `%7f`, and double-encoded forms via decoded path inspection)
+      # have no legitimate use in a request path and are used to desynchronize
+      # path-based authorization (`/admin%09`).
+      - name: control-characters-in-path
+        match: { regex: '(?i)%(0[1-9bcef]|1[0-9a-f]|7f)', in: [path] }
       - name: double-encoded-characters
         match: { regex: '(?i)%25(2e|3c|3e|27|22|2f|5c)', in: [path, query] }
       - name: malformed-host-header
@@ -1450,6 +1472,11 @@ categories:
       # per-directory configuration through the request body.
       - name: server-config-filenames
         match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(htaccess|user\.ini)\b', in: [body] }
+      # Raw or zero-body write APIs often pass the uploaded filename in the
+      # query string (`POST /upload?filename=shell.php`) rather than inside a
+      # multipart Content-Disposition header.
+      - name: query-executable-filenames
+        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
       - name: traversal-in-filename
         match: { regex: '(?i)filename\s*=\s*"[^"]*(\.\.[/\\]|\.\.%2f|\.\.%5c)', in: [body] }
       # Executing a script stored in a file-upload directory is the second half

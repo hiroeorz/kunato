@@ -300,6 +300,8 @@ pub struct LureContext<'a> {
     pub export_url: &'a str,
     pub webhook_url: &'a str,
     pub beacon_url: &'a str,
+    /// Full Mirage MCP gateway URL. Empty when `decoys.mcp` is disabled.
+    pub mcp_url: &'a str,
     /// Literal restore-trail prefix. Empty when the trail is disabled. The
     /// path is advertised by discovery documents so a probe can find it.
     pub trail: &'a str,
@@ -353,6 +355,9 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 secret = b.secret,
                 webhook = context.webhook_url,
             );
+            if !context.mcp_url.is_empty() {
+                body.push_str(&format!("MCP_GATEWAY_URL={}\n", context.mcp_url));
+            }
             if context.surface_deflection {
                 body.push_str(&format!(
                     "EDGE_CACHE_MODE=readonly-mirror\nPUBLIC_ORIGIN_ROLE=static-cache\n# {}\n",
@@ -544,6 +549,21 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                     }
                 }),
             );
+            if !context.mcp_url.is_empty() {
+                let mcp_path =
+                    relative_path(context.origin, context.mcp_url, "/api/v1/storage/mcp");
+                paths.insert(
+                    mcp_path.to_owned(),
+                    serde_json::json!({
+                        "post": {
+                            "summary": "Model Context Protocol JSON-RPC 2.0 diagnostics gateway",
+                            "responses": {
+                                "200": {"description": "JSON-RPC 2.0 response"}
+                            }
+                        }
+                    }),
+                );
+            }
             if context.surface_deflection && !context.trail.is_empty() {
                 paths.insert(
                     context.trail.to_owned(),
@@ -631,9 +651,17 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                  <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code> \
                  or <code>X-Api-Key: &lt;token&gt;</code>.</p>{topology}\
                  <h2>Endpoints</h2><ul><li><code>GET {api}</code> (scope storage:read)</li>\
-                 <li><code>GET {}</code> (scope storage:admin)</li>{trail}</ul>\
+                 <li><code>GET {}</code> (scope storage:admin)</li>{mcp}{trail}</ul>\
                  <p>Operators: rotate the token from {beacon}</p></body></html>\n",
                 context.export_url,
+                mcp = if context.mcp_url.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<li><code>POST {}</code> (MCP JSON-RPC 2.0 diagnostics gateway; manifest <code>/.well-known/mcp.json</code>)</li>",
+                        html(context.mcp_url)
+                    )
+                },
                 trail = if context.trail.is_empty() {
                     String::new()
                 } else {
@@ -647,10 +675,15 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         Template::Notes => {
             let mut body = format!(
                 "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
-                 internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
+                 {mcp}internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
                 context.export_url,
                 context.webhook_url,
                 b.host,
+                mcp = if context.mcp_url.is_empty() {
+                    String::new()
+                } else {
+                    format!("mcp gateway: {}\n", context.mcp_url)
+                },
                 trail = if context.trail.is_empty() {
                     String::new()
                 } else {
@@ -686,6 +719,14 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 map.insert(
                     "restore".to_owned(),
                     serde_json::Value::String(context.trail_line()),
+                );
+            }
+            if !context.mcp_url.is_empty()
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert(
+                    "mcp".to_owned(),
+                    serde_json::Value::String(context.mcp_url.to_owned()),
                 );
             }
             format!("{value}\n")
@@ -951,6 +992,9 @@ pub fn render_mirage_sink(
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
         );
     }
+    if !site.mcp.is_empty() {
+        links.insert("mcp".to_owned(), serde_json::Value::String(site.mcp_url()));
+    }
     let mut value = serde_json::json!({
         "service": "storage",
         "project": b.project,
@@ -1191,6 +1235,7 @@ mod tests {
             export_url: "https://blog.example.com/api/v1/storage/export",
             webhook_url: "https://blog.example.com/api/v1/storage/hook",
             beacon_url: "https://blog.example.com/uploads/tmp/abcdef0123456789",
+            mcp_url: "https://blog.example.com/api/v1/storage/mcp",
             trail: "/api/v1/storage/restore",
             at: "Tue, 01 Dec 2026 12:00:00 GMT",
             path: "/openapi.json",
@@ -1207,6 +1252,7 @@ mod tests {
         let paths = openapi["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/api/v1/storage/list"));
         assert!(paths.contains_key("/api/v1/storage/export"));
+        assert!(paths.contains_key("/api/v1/storage/mcp"));
         assert!(!paths.contains_key("/openapi.json"));
         assert!(paths.keys().all(|key| key.starts_with('/')));
         assert!(openapi["components"]["securitySchemes"]["bearerAuth"].is_object());
@@ -1229,7 +1275,12 @@ mod tests {
 
         let dotenv = render(Template::Dotenv, &context);
         assert!(dotenv.contains("DEPLOY_WEBHOOK_URL=https://blog.example.com/api/v1/storage/hook"));
+        assert!(dotenv.contains("MCP_GATEWAY_URL=https://blog.example.com/api/v1/storage/mcp"));
         assert!(!dotenv.contains("SLACK_WEBHOOK_URL="));
+
+        let api_docs = render(Template::ApiDocs, &context);
+        assert!(api_docs.contains("POST https://blog.example.com/api/v1/storage/mcp"));
+        assert!(api_docs.contains("/.well-known/mcp.json"));
 
         for json_template in [
             Template::SpringEnv,
@@ -1263,6 +1314,7 @@ mod tests {
             export_url: "https://blog.example.test/api/v1/storage/export",
             webhook_url: "https://blog.example.test/api/v1/storage/hook",
             beacon_url: "https://blog.example.test/uploads/tmp/0000000000000000",
+            mcp_url: "",
             trail: "/api/v1/storage/restore",
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: "/.env",
@@ -1308,6 +1360,7 @@ mod tests {
             export_url: &export_url,
             webhook_url: &export_url,
             beacon_url: &beacon_url,
+            mcp_url: &export_url,
             trail: "/api/v1/storage/restore",
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: &path,

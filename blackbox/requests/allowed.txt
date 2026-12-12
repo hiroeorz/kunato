@@ -1153,3 +1153,25 @@ GET /geoserver/wfs?service=WFS&version=1.0.0&request=GetFeature&typeName=sf:arch
 GET /blog/post:1
 GET /search?q=exec+in+bash
 GET /search?q=how+to+run+exec+in+bash
+
+# --- Near-miss guards for the 2026-12-12 Shannon follow-up rules ---
+# Benign SVG SMIL animations targeting visual attributes (opacity, fill).
+POST /api/diagram header="Content-Type: application/json" body="{\"svg\":\"<svg><rect width=\\\"10\\\" height=\\\"10\\\"><animate attributeName=\\\"opacity\\\" from=\\\"0\\\" to=\\\"1\\\" dur=\\\"1s\\\"/></rect></svg>\"}"
+POST /api/diagram header="Content-Type: application/json" body="{\"svg\":\"<svg><circle r=\\\"5\\\"><set attributeName=\\\"fill\\\" to=\\\"blue\\\" begin=\\\"1s\\\"/></circle></svg>\"}"
+# Benign query-parameter upload filenames and GET downloads.
+POST /upload?filename=photo.jpg
+POST /upload?filename=report.pdf&next=/index.php
+POST /upload?filename=app.rbs
+GET /download?filename=index.php
+# Double dots inside ordinary filenames or search queries are not parent traversal.
+GET /download?file=readme..txt
+GET /download?file=v1..v2.tar.gz
+POST /download header="Content-Type: application/json" body="{\"file\":\"report...pdf\"}"
+GET /search?q=..
+# Plain prose mentioning gopher/dict without a scheme separator stays allowed.
+GET /search?q=what+is+the+gopher+protocol
+GET /fetch?url=https://gopher.example.com/&tag=dict+lookup
+POST /api/notes header="Content-Type: application/json" body="{\"note\":\"dict: glossary entry\"}"
+# Normal percent-encoded spaces and UTF-8 bytes in paths stay allowed.
+GET /docs/getting%20started
+GET /tags/%E6%97%A5%E6%9C%AC%E8%AA%9E

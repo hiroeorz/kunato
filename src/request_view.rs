@@ -168,6 +168,35 @@ pub(crate) fn without_matrix_params(path: &str) -> String {
         .join("/")
 }
 
+/// Remove servlet matrix parameters (`;name=value`) and segment-boundary
+/// control, whitespace, or trailing-dot padding that origin routers or
+/// Windows-style filesystems discard before dispatch (for example `/admin%09`,
+/// `/admin%20`, `/admin.`, or `/x/..%09/admin`). Dot segments (`.` and `..`)
+/// are preserved so dot-segment normalization still resolves traversal forms.
+pub(crate) fn without_segment_noise(path: &str) -> String {
+    path.split('/')
+        .map(strip_segment_noise)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn strip_segment_noise(segment: &str) -> &str {
+    let segment = segment.split(';').next().unwrap_or(segment);
+    let trimmed = segment
+        .trim_start_matches(|ch: char| ch.is_ascii_control())
+        .trim_end_matches(|ch: char| ch.is_ascii_control() || ch == ' ');
+    if trimmed == "." || trimmed == ".." {
+        return trimmed;
+    }
+    let stripped =
+        trimmed.trim_end_matches(|ch: char| ch.is_ascii_control() || ch == ' ' || ch == '.');
+    if stripped.is_empty() && !trimmed.is_empty() {
+        trimmed
+    } else {
+        stripped
+    }
+}
+
 /// Percent-decoded variants of a path plus its normalized form, so rules see
 /// the same path an upstream server that merges slashes and resolves dot
 /// segments would route on.
@@ -302,6 +331,21 @@ mod tests {
                 "{path}: {forms:?}"
             );
         }
+    }
+
+    #[test]
+    fn segment_noise_stripping_clears_matrix_controls_and_trailing_dots() {
+        assert_eq!(without_segment_noise("/admin\t"), "/admin");
+        assert_eq!(without_segment_noise("/admin "), "/admin");
+        assert_eq!(without_segment_noise("/admin."), "/admin");
+        assert_eq!(without_segment_noise("/admin . "), "/admin");
+        assert_eq!(
+            without_segment_noise("/\tadmin;x=1\t/panel"),
+            "/admin/panel"
+        );
+        assert_eq!(without_segment_noise("/x/..\t/admin"), "/x/../admin");
+        assert_eq!(without_segment_noise("/admin guide"), "/admin guide");
+        assert_eq!(without_segment_noise("/..."), "/...");
     }
 
     fn view<'a>(uri: &'a Uri, headers: &'a HeaderMap, body: &'a [u8]) -> RequestView<'a> {
