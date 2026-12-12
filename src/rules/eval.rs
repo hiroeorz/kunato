@@ -1239,6 +1239,61 @@ categories:
             bundled_rule("/p?url=http://localhost./").as_deref(),
             Some("single-label-host")
         );
+        assert_eq!(
+            bundled_rule("/fetch?url=http:%5C%5Clocalhost%5Cx").as_deref(),
+            Some("internal-addresses")
+        );
+        assert_eq!(
+            bundled_rule("/fetch?url=%5C%5Clocalhost%5Cx").as_deref(),
+            Some("protocol-relative-internal")
+        );
+        let mut json = HeaderMap::new();
+        json.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        for (body, expected) in [
+            (
+                br#"{"url":"127.0.0.\u002531"}"#.as_slice(),
+                "bare-internal-host-value",
+            ),
+            (
+                br#"{"url":"\u00256cocalhost"}"#.as_slice(),
+                "bare-internal-host-value",
+            ),
+            (
+                br#"{"url":"\u002566ile:/"}"#.as_slice(),
+                "bare-internal-scheme-value",
+            ),
+            (
+                br#"{"url":"\u002567opher:"}"#.as_slice(),
+                "bare-internal-scheme-value",
+            ),
+            (
+                br#"{"url":"0x7f000001"}"#.as_slice(),
+                "bare-encoded-address-value",
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/fetch", &json, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        for benign in [
+            br#"{"note":"localhost"}"#.as_slice(),
+            br#"{"text":"see url: localhost"}"#.as_slice(),
+            br#"{"next":"1767225600","target":123456789}"#.as_slice(),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/api/notes", &json, benign);
+            assert!(
+                outcome.blocked.is_none(),
+                "{} must keep passing",
+                String::from_utf8_lossy(benign)
+            );
+        }
         assert!(
             bundled_rule("/p?url=http://example.com/path").is_none(),
             "public URLs must keep passing"

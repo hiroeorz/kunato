@@ -1175,3 +1175,14 @@ POST /api/notes header="Content-Type: application/json" body="{\"note\":\"dict: 
 # Normal percent-encoded spaces and UTF-8 bytes in paths stay allowed.
 GET /docs/getting%20started
 GET /tags/%E6%97%A5%E6%9C%AC%E8%AA%9E
+
+# --- Near-miss guards for the 2026-12-12 rematch SSRF rules ---
+# Public JSON URLs, non-URL fields mentioning localhost, prose containing
+# `url: localhost`, and numeric JSON timestamps/cursors stay allowed.
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"https://example.com/localhost\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"localhost.example.com\"}"
+POST /api/notes header="Content-Type: application/json" body="{\"note\":\"localhost\"}"
+POST /api/notes header="Content-Type: application/json" body="{\"text\":\"see url: localhost for local dev\"}"
+POST /api/feed header="Content-Type: application/json" body="{\"next\":\"1767225600\",\"target\":123456789}"
+POST /api/releases header="Content-Type: application/json" body="{\"target\":\"10.2.3\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"https://api.example.com/v1/items\"}"

@@ -6018,3 +6018,30 @@ GET /admin%2509?role=admin
 GET /wp-login.php%0b
 GET /api/v1/users%1f
 GET /admin%7f
+
+# --- Shannon 2026-12-12 rematch follow-up: backslash/single-slash SSRF
+#     separators (`http:\\localhost\x`, `http:/127.0.0.1`, `\\localhost\x`,
+#     `file:\\etc\passwd`) and JSON-body bare internal host/scheme/encoded IP
+#     values including Unicode+percent double escapes (`\u0025`). ---
+GET /fetch?url=http:%5C%5Clocalhost%5Cx
+GET /fetch?url=http:%5Clocalhost%5Cadmin
+GET /fetch?url=http:/127.0.0.1/secret
+GET /fetch?url=https:%5C%5C10.0.0.1%5Capi
+GET /fetch?url=http:%5C%5C2130706433%5C
+GET /fetch?url=http:%5C%5C0x7f000001%5C
+GET /fetch?url=http:%5C%5C[::ffff:127.0.0.1]%5C
+GET /fetch?url=http:%5C%5C[64:ff9b::127.0.0.1]%5C
+GET /fetch?url=http:%5C%5Credis%5C
+GET /fetch?url=%5C%5Clocalhost%5Cx
+GET /fetch?url=%5C%5C127.0.0.1%5Cadmin
+GET /fetch?url=file:%5C%5Cetc%5Cpasswd
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"\\u002566ile:\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"\\u002566ile:/\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"\\u002567opher:\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"127.0.0.\\u002531\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"\\u00256cocalhost\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"0.0.0.\\u002530\"}"
+POST /fetch header="Content-Type: application/json" body="{\"host\":\"192.168.1.1:8080\"}"
+POST /fetch header="Content-Type: application/json" body="{\"endpoint\":\"[::1]:6379\"}"
+POST /fetch header="Content-Type: application/json" body="{\"url\":\"0x7f000001\"}"
+POST /fetch header="Content-Type: application/json" body="{\"callback\":\"2130706433\"}"

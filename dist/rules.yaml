@@ -1309,24 +1309,24 @@ categories:
       - name: metadata-endpoints
         match: { regex: '(?i)(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)', in: [query, body, headers, cookies] }
       - name: internal-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://(?:[^/?#@\s]{1,64}@)?(127\.[0-9]|localhost([/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(?:[^\\/?#@\s]{1,64}@)?(127\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
       - name: encoded-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://(2130706433|017700000001|0x7f0{5}1|0x7f\.0\.0\.1|0x7f\.1|0177\.0\.0\.1)([/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(2130706433|017700000001|0x7f0{5}1|0x7f\.0\.0\.1|0x7f\.1|0177\.0\.0\.1)([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: encoded-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: ipv6-mapped-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
       # CVE-2026-103980 (ideon): IPv6 transition addresses embed IPv4 targets
       # that destination checks miss. NAT64, 6to4, and Teredo literals in a
       # request-supplied URL have no legitimate request-side use.
       - name: ipv6-transition-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://\[(64:ff9b:1?:[0-9a-f:.]*|2002:[0-9a-f:.]*|2001:0:[0-9a-f:.]*)\]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}\[(64:ff9b:1?:[0-9a-f:.]*|2002:[0-9a-f:.]*|2001:0:[0-9a-f:.]*)\]', in: [query, body, headers, cookies] }
       - name: single-label-host
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)://(?:[^/?#@\s]{1,64}@)?[a-z0-9_-]+\.?([:/?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(?:[^\\/?#@\s]{1,64}@)?[a-z0-9_-]+\.?([\\:/?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: protocol-relative-internal
-        match: { regex: '(?i)//(127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)[\\/]{2}(127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
       - name: file-scheme
-        match: { regex: '(?i)file://', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)file:[\\/]{2}', in: [query, body, headers, cookies] }
       # Legacy raw-TCP and port-probing URI schemes (`gopher://`, `dict://`,
       # `tftp://`) are used for SSRF protocol smuggling against multi-label
       # internal hostnames (`gopher://redis.internal:6379/_INFO`) that do not
@@ -1334,14 +1334,14 @@ categories:
       - name: dangerous-non-http-schemes
         match: { regex: '(?i)(^|[^a-z0-9+.-])(gopher|dict|tftp):[\\/]{1,2}', in: [query, body, headers, cookies] }
       # Application code commonly prepends http:// to a caller-supplied host,
-      # so a bare internal host, IP, or scheme in a URL-like parameter is
-      # already an SSRF attempt even though no scheme appears in the request.
+      # so a bare internal host, IP, or scheme in a URL-like query, form, or
+      # JSON string parameter is already an SSRF attempt even without `://`.
       - name: bare-internal-host-value
-        match: { regex: '(?i)(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([:/?#&;\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27])(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([\\/:?#&;"\x27\s]|$)', in: [query, body] }
       - name: bare-internal-scheme-value
-        match: { regex: '(?i)(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=(file|gopher|dict|ftp|sftp|ldap):', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27])(file|gopher|dict|ftp|sftp|tftp|ldap|ldaps):', in: [query, body] }
       - name: bare-encoded-address-value
-        match: { regex: '(?i)(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([:/?#&;\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|link|img|image|host|hostname|dest|destination|fetch|proxy|endpoint|callback|webhook)["\x27]\s*:\s*["\x27])(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&;"\x27\s]|$)', in: [query, body] }
 
   # Ruby deserialization payloads: base64 Marshal blobs (BAh7 is the base64 of
   # the "\x04\x08" Marshal header), percent-encoded raw Marshal bytes, and the
