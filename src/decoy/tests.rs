@@ -106,7 +106,12 @@ fn origin_canonicalization_and_site_scope_match_only_valid_authorities() {
     );
     let config = crate::config::parse(&text).unwrap();
     assert_eq!(config.decoys.sites[0].origin, "https://example.test");
-    for host in ["example.test", "EXAMPLE.TEST.", "example.test:443"] {
+    for host in [
+        "example.test",
+        "EXAMPLE.TEST.",
+        "example.test:443",
+        "example.test:8443",
+    ] {
         let parts = http::Request::builder()
             .uri("/")
             .header("host", host)
@@ -114,9 +119,12 @@ fn origin_canonicalization_and_site_scope_match_only_valid_authorities() {
             .unwrap()
             .into_parts()
             .0;
-        assert!(config.decoys.site(&parts.headers).is_some());
+        assert!(
+            config.decoys.site(&parts.headers).is_some(),
+            "portless site must match {host}"
+        );
     }
-    for host in ["example.test:8443", "sub.example.test", "example.test.evil"] {
+    for host in ["sub.example.test", "example.test.evil"] {
         let parts = http::Request::builder()
             .uri("/")
             .header("host", host)
@@ -126,6 +134,66 @@ fn origin_canonicalization_and_site_scope_match_only_valid_authorities() {
             .0;
         assert!(config.decoys.site(&parts.headers).is_none());
     }
+    // Explicit non-443 port site only matches its declared port and beats portless sites on that port.
+    let multi = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  sites:\n    - name: apex\n      origin: https://example.test\n      sink: /_decoy/apex/list\n      presets: [dotenv]\n    - name: alt\n      origin: https://example.test:8443\n      sink: /_decoy/alt/list\n      presets: [dotenv]\n";
+    let multi_cfg = crate::config::parse(multi).unwrap();
+    let req_8443 = http::Request::builder()
+        .uri("/")
+        .header("host", "example.test:8443")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        multi_cfg.decoys.site(&req_8443.headers).unwrap().name,
+        "alt"
+    );
+    let req_8080 = http::Request::builder()
+        .uri("/")
+        .header("host", "example.test:8080")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        multi_cfg.decoys.site(&req_8080.headers).unwrap().name,
+        "apex"
+    );
+    // Validation hardening: reject root `/`, >16 aliases, `:443` alias dup, expose_root `/mcp` trap clash;
+    // single-segment sink nests MCP under `<sink>/mcp` when expose_root is false.
+    let single_seg = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  sites:\n    - name: s\n      origin: https://example.test\n      sink: /internal-api\n      presets: [dotenv]\n";
+    let single_cfg = crate::config::parse(single_seg).unwrap();
+    assert_eq!(single_cfg.decoys.sites[0].mcp, "/internal-api/mcp");
+
+    let root_sink = format!("{BASE}{}", DECOYS.replace("sink: /_decoy/api", "sink: /"));
+    assert!(crate::config::parse(&root_sink).is_err());
+
+    let root_trap = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  sites:\n    - name: s\n      origin: https://example.test\n      sink: /_decoy/api\n      paths: [{path: /, template: notes}]\n";
+    assert!(crate::config::parse(root_trap).is_err());
+
+    let dup_443_alias = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  sites:\n    - name: s\n      origin: https://example.test\n      aliases: [example.test:443]\n      sink: /_decoy/api\n      presets: [dotenv]\n";
+    assert!(crate::config::parse(dup_443_alias).is_err());
+
+    let expose_root_clash = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  mcp: { enabled: true, expose_root: true }\n  sites:\n    - name: s\n      origin: https://example.test\n      sink: /_decoy/api\n      paths: [{path: /mcp, template: notes}]\n";
+    assert!(crate::config::parse(expose_root_clash).is_err());
+
+    let aliases_17: String = (0..17)
+        .map(|i| format!("a{i}.example.test"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let too_many_aliases = format!(
+        "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test, \"*.example.test\"]\ndecoys:\n  enabled: true\n  sites:\n    - name: s\n      origin: https://example.test\n      aliases: [{aliases_17}]\n      sink: /_decoy/api\n      presets: [dotenv]\n"
+    );
+    assert!(crate::config::parse(&too_many_aliases).is_err());
+
+    // Alias with portless allowed_hosts: ["sub.example.test:443"] accepted via :443 fallback.
+    let alias_443_ok = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test:443, sub.example.test:443]\ndecoys:\n  enabled: true\n  sites:\n    - name: s\n      origin: https://example.test\n      aliases: [sub.example.test]\n      sink: /_decoy/api\n      presets: [dotenv]\n";
+    assert!(crate::config::parse(alias_443_ok).is_ok());
+
+    // ladder: false allows trap at derived export path and clears site.export.
+    let no_ladder = "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [example.test]\ndecoys:\n  enabled: true\n  ladder: false\n  sites:\n    - name: s\n      origin: https://example.test\n      sink: /api/docs\n      paths: [{path: /api/export, template: notes}]\n";
+    let no_ladder_cfg = crate::config::parse(no_ladder).unwrap();
+    assert!(no_ladder_cfg.decoys.sites[0].export.is_empty());
 }
 
 #[tokio::test]

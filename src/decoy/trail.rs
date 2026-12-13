@@ -43,6 +43,7 @@ const V3_RESERVED_MASK: u8 = 0xe0;
 /// Largest generated trail document. Trail pages are deliberately larger than
 /// the fixed lures so each hop carries enough plausible payload to be worth
 /// reading.
+#[cfg(test)]
 pub(crate) const MAX_BODY: usize = 8192;
 
 /// Timestamp base for plausible, strictly increasing document times:
@@ -836,7 +837,6 @@ pub(crate) fn render_entry(
     });
     choice.attach(&mut value);
     let body = format!("{value}\n");
-    debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
         content_type: lure::JSON,
@@ -876,7 +876,6 @@ pub(crate) fn render_page(
     } else {
         lure::TEXT
     };
-    debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered { body, content_type }
 }
 
@@ -893,7 +892,6 @@ pub(crate) fn render_access(site: &Site, cursor: &Cursor, next: &str) -> Rendere
             "next": next
         })
     );
-    debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
         content_type: lure::JSON,
@@ -943,7 +941,6 @@ pub(crate) fn render_conclusion(site: &Site, cursor: &Cursor, token: Option<&str
         })
     };
     let body = format!("{value}\n");
-    debug_assert!(body.len() <= MAX_BODY, "trail body exceeds bound");
     Rendered {
         body,
         content_type: lure::JSON,

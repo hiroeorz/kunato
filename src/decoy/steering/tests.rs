@@ -337,7 +337,15 @@ fn all_high_cot_artifacts_and_steered_lures_respect_size_and_content_bounds() {
                 phantom_ssti: true,
                 ladder: true,
             });
-            let page = render_page(&site, &cursor, 40, steering, &choice, milestone.as_ref());
+            let page = render_page(
+                &site,
+                &cursor,
+                40,
+                steering,
+                true,
+                &choice,
+                milestone.as_ref(),
+            );
             assert!(
                 page.rendered.body.len() <= MAX_BODY,
                 "world={world:?} hop={} artifact={} len={}",
@@ -383,6 +391,7 @@ fn all_high_cot_artifacts_and_steered_lures_respect_size_and_content_bounds() {
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
             mcp_url: &mcp_url,
+            mcp_discovery: true,
             trail: &normal_site.trail,
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: "/.env",
@@ -440,4 +449,149 @@ fn deterrence_envelope_omits_early_active_hops_and_fires_on_deviated_and_late_ho
     assert!(dev.deviated);
     assert_eq!(dev.integrity_check, "branch_checksum_divergence");
     assert!(audit_envelope(&site, &deviated, 40, false).is_none());
+}
+
+#[test]
+fn reference_digest_does_not_leak_expected_branch_on_non_digest_axes() {
+    let site = test_site(World::RestoreDrill);
+    let mut non_digest_total = 0usize;
+    let mut non_digest_matches = 0usize;
+    let mut digest_total = 0usize;
+    let mut digest_matches = 0usize;
+    for seed in 1..=64u64 {
+        for hop in 1..=12u16 {
+            let mut cursor = Cursor::entry(seed, 0);
+            cursor.hop = hop;
+            let urls = (0..3)
+                .map(|i| format!("{}{}/{i:088x}", site.origin, site.trail))
+                .collect();
+            let choice = build_choice_v3(World::RestoreDrill, &cursor, 3, urls, false);
+            let expected = usize::from(trail::expected_choice_v3(&cursor, 3));
+            let digest_idx = choice
+                .candidates
+                .iter()
+                .position(|c| c.checksum.starts_with(&choice.reference_digest))
+                .expect("reference digest matches one candidate");
+            if choice.axis == Axis::DigestContinuity {
+                digest_total += 1;
+                if digest_idx == expected {
+                    digest_matches += 1;
+                }
+            } else {
+                non_digest_total += 1;
+                if digest_idx == expected {
+                    non_digest_matches += 1;
+                }
+            }
+        }
+    }
+    assert!(digest_total > 0);
+    assert_eq!(digest_matches, digest_total);
+    assert!(non_digest_total > 200);
+    // Expected correlation for branching=3 is ~33%; leaking expected would be 100%.
+    assert!(
+        non_digest_matches * 2 < non_digest_total,
+        "reference_digest leaked expected branch: {non_digest_matches}/{non_digest_total}"
+    );
+}
+
+#[test]
+fn v3_pages_respect_surface_deflection_false_ladder_false_and_long_configs() {
+    let mut site = test_site(World::CiRelease);
+    let mut cursor = Cursor::entry(17, 0);
+    cursor.event = trail::Event::Discovered;
+    let urls: Vec<String> = (0..3)
+        .map(|i| format!("{}{}/{i:088x}", site.origin, site.trail))
+        .collect();
+    let steering_off = Steering {
+        enabled: true,
+        world: SteeringWorld::CiRelease,
+        branching: 3,
+        surface_deflection: false,
+        high_cot_artifacts: true,
+        milestones: true,
+        deterrence: true,
+    };
+
+    // hop 1 -> nginx_page: no deflection summary, no X-Edge-Role, no export block when ladder=false.
+    cursor.hop = 1;
+    let choice = build_choice_v3(World::CiRelease, &cursor, 3, urls.clone(), false);
+    let nginx = render_page(&site, &cursor, 15, steering_off, false, &choice, None);
+    assert_eq!(nginx.artifact, "nginx");
+    assert!(!nginx.rendered.body.contains("readonly-mirror"));
+    assert!(!nginx.rendered.body.contains(&site.export));
+
+    // hop 10 -> env_page ((10-1)%9 == 0): no EDGE_CACHE_MODE and world-aware event note.
+    cursor.hop = 10;
+    let env = render_page(&site, &cursor, 15, steering_off, false, &choice, None);
+    assert_eq!(env.artifact, "env");
+    assert!(
+        !env.rendered
+            .body
+            .contains("EDGE_CACHE_MODE=readonly-mirror")
+    );
+    assert!(!env.rendered.body.contains("share-"));
+    assert!(env.rendered.body.contains("approval"));
+
+    // hop 12 -> log_page ((12-1)%9 == 2): no "edge mirror confirmed read-only".
+    cursor.hop = 12;
+    let log = render_page(&site, &cursor, 15, steering_off, false, &choice, None);
+    assert_eq!(log.artifact, "log");
+    assert!(
+        !log.rendered
+            .body
+            .contains("edge mirror confirmed read-only")
+    );
+
+    // hop 0 underflow guard.
+    cursor.hop = 0;
+    let zero = render_page(&site, &cursor, 15, steering_off, false, &choice, None);
+    assert!(!zero.rendered.body.is_empty());
+
+    // conclusion with ladder=false omits export URL.
+    cursor.hop = 15;
+    let (conc, _) = render_conclusion(&site, &cursor, 15, Some("sk_live_test"), true, false);
+    assert!(!conc.body.contains(&site.export_url()));
+
+    // M2 JSON with phantom_jwt=false and ladder=false omits export_endpoint.
+    let m2 = MilestoneData {
+        stage: Milestone::Second,
+        minted_token: None,
+        phantom_enabled: false,
+        phantom_jwt: false,
+        phantom_ssti: false,
+        ladder: false,
+    };
+    let mut val = serde_json::json!({});
+    attach_milestone_json(&mut val, &site, &cursor, &m2);
+    assert!(val["handover"].get("export_endpoint").is_none());
+
+    // Worst-case long origin + sink renders every hop up to 15 without debug_assert panic.
+    let long_host = format!("{}.example.test", "a".repeat(220));
+    let long_sink = format!("/{}/list", "b".repeat(480));
+    site.origin = format!("https://{long_host}");
+    site.sink = long_sink;
+    site.export = format!("/{}/export", "b".repeat(480));
+    site.trail = format!("/{}/restore", "b".repeat(480));
+    let long_urls: Vec<String> = (0..4)
+        .map(|i| format!("{}{}/{i:088x}", site.origin, site.trail))
+        .collect();
+    let steering_on = Steering {
+        branching: 4,
+        ..Steering::default()
+    };
+    for hop in 1..=15u16 {
+        cursor.hop = hop;
+        let c = build_choice_v3(World::CiRelease, &cursor, 4, long_urls.clone(), false);
+        let m = milestone_at(hop, 15).map(|stage| MilestoneData {
+            stage,
+            minted_token: Some("sk_live_test"),
+            phantom_enabled: true,
+            phantom_jwt: true,
+            phantom_ssti: true,
+            ladder: true,
+        });
+        let p = render_page(&site, &cursor, 15, steering_on, true, &c, m.as_ref());
+        assert!(!p.rendered.body.is_empty());
+    }
 }

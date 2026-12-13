@@ -1,6 +1,6 @@
 #[cfg(test)]
 use aws_lc_rs::rand::SecureRandom;
-use aws_lc_rs::{digest, hmac, rand::SystemRandom};
+use aws_lc_rs::{constant_time, digest, hmac, rand::SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MASKED_BODY_LEN: usize = 43;
@@ -11,6 +11,8 @@ pub const JWT_MAX_BYTES: usize = 1024;
 /// rotates there, so a lure visitor never sees an `iat` equal to request time.
 pub const JWT_WINDOW_SECONDS: u64 = 86_400;
 const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
+const JWT_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+const MIN_VERIFY_TAG_BYTES: usize = 12;
 const JWT_SKEW_SECONDS: u64 = 60;
 const CRED_DOMAIN: &[u8] = b"kunato/decoy/cred/v2\0";
 const CRED_PAD_DOMAIN: &[u8] = b"kunato/decoy/cred-pad/v2\0";
@@ -302,14 +304,10 @@ impl Key {
     pub fn verify_tag(&self, message: &[u8], tag: &[u8]) -> bool {
         let expected = hmac::sign(&self.0, message);
         let expected = expected.as_ref();
-        if tag.len() > expected.len() {
+        if tag.len() < MIN_VERIFY_TAG_BYTES || tag.len() > expected.len() {
             return false;
         }
-        let mut difference = 0;
-        for (left, right) in expected[..tag.len()].iter().zip(tag) {
-            difference |= left ^ right;
-        }
-        difference == 0
+        constant_time::verify_slices_are_equal(&expected[..tag.len()], tag).is_ok()
     }
 
     fn mint_jwt_with_nonce(
@@ -349,15 +347,16 @@ impl Key {
         let header_b64 = parts.next().ok_or(Invalid::Syntax)?;
         let payload_b64 = parts.next().ok_or(Invalid::Syntax)?;
         let signature_b64 = parts.next().ok_or(Invalid::Syntax)?;
-        if parts.next().is_some() {
+        if parts.next().is_some()
+            || header_b64 != JWT_HEADER_B64
+            || payload_b64.is_empty()
+            || signature_b64.len() != 43
+        {
             return Err(Invalid::Syntax);
         }
-        let header_bytes = b64_decode(header_b64).ok_or(Invalid::Syntax)?;
-        let header: serde_json::Value =
-            serde_json::from_slice(&header_bytes).map_err(|_| Invalid::Syntax)?;
-        if header.get("alg").and_then(|value| value.as_str()) != Some("HS256") {
-            return Err(Invalid::Syntax);
-        }
+        let signature = b64_decode(signature_b64).ok_or(Invalid::Syntax)?;
+        let signing = format!("{header_b64}.{payload_b64}");
+        hmac::verify(&self.0, signing.as_bytes(), &signature).map_err(|_| Invalid::Mac)?;
         let payload_bytes = b64_decode(payload_b64).ok_or(Invalid::Syntax)?;
         let claims: serde_json::Value =
             serde_json::from_slice(&payload_bytes).map_err(|_| Invalid::Syntax)?;
@@ -375,9 +374,6 @@ impl Key {
         if claims.get("jti").and_then(|value| value.as_str()).is_none() {
             return Err(Invalid::Syntax);
         }
-        let signature = b64_decode(signature_b64).ok_or(Invalid::Syntax)?;
-        let signing = format!("{header_b64}.{payload_b64}");
-        hmac::verify(&self.0, signing.as_bytes(), &signature).map_err(|_| Invalid::Mac)?;
         if iat > now.saturating_add(JWT_SKEW_SECONDS)
             || exp <= now
             || exp <= iat
@@ -548,6 +544,20 @@ pub(super) fn b64(bytes: &[u8]) -> String {
 }
 
 pub(super) fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 4 == 1 {
+        return None;
+    }
+    b64_decode_inner(input, true)
+}
+
+/// Lenient unpadded base64url decoder for inspecting attacker-supplied third-party
+/// JWT header/payload segments in Phantom oracles. Never use for verifying
+/// Kunato-issued credentials, Shadow tokens, or MCP session tokens.
+pub(super) fn b64_decode_lenient(input: &str) -> Option<Vec<u8>> {
+    b64_decode_inner(input.trim_end_matches('='), false)
+}
+
+fn b64_decode_inner(input: &str, strict: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -568,6 +578,9 @@ pub(super) fn b64_decode(input: &str) -> Option<Vec<u8>> {
             buffer &= (1 << bits) - 1;
         }
     }
+    if strict && bits > 0 && buffer != 0 {
+        return None;
+    }
     Some(out)
 }
 
@@ -576,17 +589,33 @@ fn is_b64url(byte: u8) -> bool {
 }
 
 pub fn jwt_end(bytes: &[u8]) -> Option<usize> {
-    let first = bytes.iter().position(|byte| *byte == b'.')?;
-    let second = first + 1 + bytes[first + 1..].iter().position(|byte| *byte == b'.')?;
-    if first == 0 || second == first + 1 {
+    let max = bytes.len().min(JWT_MAX_BYTES);
+    let slice = &bytes[..max];
+    let mut first = 0;
+    while first < max && is_b64url(slice[first]) {
+        first += 1;
+    }
+    if first == 0 || first >= max || slice[first] != b'.' {
+        return None;
+    }
+    let mut second = first + 1;
+    while second < max && is_b64url(slice[second]) {
+        second += 1;
+    }
+    if second == first + 1 || second >= max || slice[second] != b'.' {
         return None;
     }
     let signature_start = second + 1;
-    let mut end = signature_start;
-    while end < bytes.len() && end - signature_start < 43 && is_b64url(bytes[end]) {
-        end += 1;
+    if signature_start + 43 > max {
+        return None;
     }
-    (end - signature_start == 43).then_some(end)
+    if !slice[signature_start..signature_start + 43]
+        .iter()
+        .all(|&byte| is_b64url(byte))
+    {
+        return None;
+    }
+    Some(signature_start + 43)
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -891,5 +920,96 @@ mod tests {
             super::super::log_path(&format!("/p/{phantom}")),
             "[redacted]"
         );
+    }
+
+    #[test]
+    fn verify_tag_rejects_empty_and_short_tags() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[55; 32]));
+        let full = key.sign(b"test-message");
+        assert!(!key.verify_tag(b"test-message", &[]));
+        assert!(!key.verify_tag(b"test-message", &full[..1]));
+        assert!(!key.verify_tag(b"test-message", &full[..11]));
+        assert!(key.verify_tag(b"test-message", &full[..12]));
+        assert!(key.verify_tag(b"test-message", &full[..16]));
+        assert!(key.verify_tag(b"test-message", &full));
+        let mut bad = full[..16].to_vec();
+        bad[15] ^= 0x01;
+        assert!(!key.verify_tag(b"test-message", &bad));
+    }
+
+    #[test]
+    fn b64_decode_rejects_non_canonical_lengths_and_trailing_bits() {
+        assert_eq!(b64(JWT_HEADER), JWT_HEADER_B64);
+        // len % 4 == 1 is never valid canonical base64url.
+        assert_eq!(b64_decode("A"), None);
+        assert_eq!(b64_decode(&format!("{}A", "A".repeat(96))), None);
+        assert_eq!(b64_decode(&format!("{}B", "A".repeat(32))), None);
+
+        // Mutating the low 2 ignored bits of the 43rd char of a minted JWT signature must fail.
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[71; 32]));
+        let site = site_id("blog", "https://example.test");
+        let raw = key
+            .mint_jwt_with_nonce(site, 1_000, 1_800, "blog.internal", [9; 16])
+            .unwrap();
+        let last_idx = raw.len() - 1;
+        let last = raw.as_bytes()[last_idx];
+        // Base64url alphabet maps every 4th char to 00 in low 2 bits; +1 flips bit 0.
+        const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let pos = ALPH.iter().position(|&b| b == last).unwrap();
+        assert_eq!(pos & 0b11, 0, "canonical 43rd char has zero low 2 bits");
+        for flip in 1..=3 {
+            let mut malleable = raw.clone().into_bytes();
+            malleable[last_idx] = ALPH[pos | flip];
+            assert_eq!(
+                key.verify_jwt(&malleable, site, 1_100),
+                Err(Invalid::Syntax),
+                "non-canonical trailing bits flip={flip} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_jwt_checks_mac_before_payload_json_and_scope() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[83; 32]));
+        let site = site_id("blog", "https://example.test");
+        // Forged JWT with valid Kunato header + mismatched aud must fail with Invalid::Mac, not Invalid::Scope.
+        let payload = b64(br#"{"aud":"wrong-site","iat":1000,"exp":2000,"jti":"abc"}"#);
+        let forged = format!("{JWT_HEADER_B64}.{payload}.{}", "A".repeat(43));
+        assert_eq!(
+            key.verify_jwt(forged.as_bytes(), site, 1_100),
+            Err(Invalid::Mac)
+        );
+        // Forged JWT with non-JSON payload also fails with Invalid::Mac before JSON parse.
+        let bad_payload = b64(b"not-json-at-all");
+        let forged_bad = format!("{JWT_HEADER_B64}.{bad_payload}.{}", "A".repeat(43));
+        assert_eq!(
+            key.verify_jwt(forged_bad.as_bytes(), site, 1_100),
+            Err(Invalid::Mac)
+        );
+    }
+
+    #[test]
+    fn jwt_end_rejects_non_b64url_delimiters_and_bounds_to_max_bytes() {
+        let key = Key(hmac::Key::new(hmac::HMAC_SHA256, &[91; 32]));
+        let site = site_id("blog", "https://example.test");
+        let jwt = key
+            .mint_jwt_with_nonce(site, 1_000, 1_800, "blog.internal", [4; 16])
+            .unwrap();
+        assert_eq!(jwt_end(jwt.as_bytes()), Some(jwt.len()));
+
+        // Leading eyJ followed by delimiters must NOT span across into the real JWT.
+        let prefixed = format!("eyJ&tok={jwt}");
+        assert_eq!(jwt_end(prefixed.as_bytes()), None);
+        let json_prefixed = format!(r#"eyJ","jwt":"{jwt}"#);
+        assert_eq!(jwt_end(json_prefixed.as_bytes()), None);
+
+        // Oversized span (> JWT_MAX_BYTES) must return None.
+        let oversized = format!(
+            "eyJ{}.{}.{}",
+            "a".repeat(600),
+            "b".repeat(500),
+            "A".repeat(43)
+        );
+        assert_eq!(jwt_end(oversized.as_bytes()), None);
     }
 }

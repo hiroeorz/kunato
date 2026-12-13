@@ -135,6 +135,7 @@ fn write_table(out: &mut impl Write, entry: &LogEntry, color: bool) -> io::Resul
             "detect" | "rate-limit" | "reject" => "\x1b[33m",
             "match" => "\x1b[32m",
             "behavior" | "edr" => "\x1b[35m",
+            "decoy" => "\x1b[36m",
             _ => "",
         };
         if !code.is_empty() {

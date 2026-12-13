@@ -54,6 +54,8 @@ struct State {
     metrics: Arc<Metrics>,
     protection: Arc<ProtectionState>,
     block: bool,
+    occurrence_is_block: bool,
+    occurrence_blocked: bool,
     reuse_action: ReuseAction,
     _inspection: Option<crate::proxy::server::InspectionGuard>,
 }
@@ -207,15 +209,31 @@ impl State {
             let candidate = &bytes[index..index + self.token_len];
             if let (Some((age, _)), _) = self.verify(candidate) {
                 self.evidence(candidate, age, location, false);
+                start = index + self.token_len;
+            } else {
+                start = index + 1;
             }
-            start = index + plen;
         }
         let mut start = 0;
+        let mut next_dot: Option<usize> = None;
         while start + 3 <= bytes.len() {
-            let Some(index) = bytes[start..].windows(3).position(|s| s == b"eyJ") else {
+            let Some(offset) = bytes[start..].windows(3).position(|s| s == b"eyJ") else {
                 break;
             };
-            let index = start + index;
+            let index = start + offset;
+            if next_dot.is_none_or(|dot| dot <= index) {
+                next_dot = bytes[index..]
+                    .iter()
+                    .position(|&byte| byte == b'.')
+                    .map(|dot| index + dot);
+            }
+            let Some(dot) = next_dot else {
+                break;
+            };
+            if dot - index >= token::JWT_MAX_BYTES {
+                start = dot.saturating_sub(token::JWT_MAX_BYTES - 1);
+                continue;
+            }
             let Some(end) = token::jwt_end(&bytes[index..]) else {
                 start = index + 3;
                 continue;
@@ -223,8 +241,10 @@ impl State {
             let candidate = &bytes[index..index + end];
             if let (Some(age), _) = self.verify_jwt(candidate) {
                 self.evidence(candidate, age, location, false);
+                start = index + end;
+            } else {
+                start = index + 3;
             }
-            start = index + end;
         }
     }
 
@@ -260,6 +280,7 @@ impl State {
             && self.remaining > 0
             && let Ok(path) = std::str::from_utf8(bytes)
             && let Some(normalized) = crate::decoding::normalize_path(path)
+            && normalized != path
         {
             self.raw(normalized.as_bytes(), location);
         }
@@ -320,6 +341,18 @@ impl Drop for State {
         let Some(evidence) = &self.evidence else {
             return;
         };
+        let blocked = if evidence.credential {
+            self.block
+        } else {
+            self.occurrence_blocked
+        };
+        let action = if evidence.credential {
+            self.reuse_action.as_str()
+        } else if self.occurrence_blocked || self.occurrence_is_block {
+            "BLOCK"
+        } else {
+            "LOG"
+        };
         self.metrics
             .observations
             .decoy_detail(crate::observations::DecoyDetail {
@@ -334,7 +367,7 @@ impl Drop for State {
                 lure: None,
                 template: None,
                 source: self.source,
-                blocked: self.block && evidence.credential,
+                blocked,
                 incomplete: self.incomplete != 0,
             });
         if !self.runtime.log_quota(1) || !self.protection.decoy_reuse_log(self.source_key) {
@@ -349,8 +382,8 @@ impl Drop for State {
             age_seconds=evidence.age,
             context=if evidence.credential {"credential"} else {"occurrence"},
             location=evidence.location,
-            action=if evidence.credential { self.reuse_action.as_str() } else { "LOG" },
-            enforced=self.block && evidence.credential,
+            action=action,
+            enforced=blocked,
             incomplete=self.incomplete!=0,
             "decoy credential returned"
         );
@@ -419,6 +452,8 @@ impl Observation {
             metrics,
             protection,
             block: policy.block_reuse,
+            occurrence_is_block: policy.on_occurrence == super::config::OccurrenceAction::Block,
+            occurrence_blocked: false,
             reuse_action: policy.on_reuse,
             _inspection: inspection,
         })))
@@ -461,10 +496,18 @@ impl Observation {
         let value = &value[first..last];
         state.remaining = state.remaining.saturating_sub(value.len());
         let raw = if bearer {
-            if value.len() < 7 || !value[..6].eq_ignore_ascii_case(b"Bearer") || value[6] != b' ' {
+            if value.len() < 7 || !value[..6].eq_ignore_ascii_case(b"Bearer") {
                 return (None, false);
             }
-            &value[7..]
+            let rest = &value[6..];
+            let ws = rest
+                .iter()
+                .position(|byte| !matches!(*byte, b' ' | b'\t'))
+                .unwrap_or(rest.len());
+            if ws == 0 || ws == rest.len() {
+                return (None, false);
+            }
+            &rest[ws..]
         } else {
             value
         };
@@ -499,6 +542,11 @@ impl Observation {
             .evidence
             .as_ref()
             .is_some_and(|evidence| !evidence.credential)
+    }
+
+    pub(crate) fn mark_occurrence_blocked(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.occurrence_blocked = true;
     }
 
     pub(crate) fn head(&self, parts: &Parts) {
@@ -571,38 +619,223 @@ impl Observation {
                 .unwrap_or("");
             let Ok(boundaries) = crate::decoding::multipart_boundaries(content_type) else {
                 state.incomplete(3);
+                state.text(prefix, "body");
                 return;
             };
+            let mut any_parsed = false;
             for boundary in boundaries {
-                let Some(parts) = crate::decoding::multipart_parts(prefix, &boundary) else {
+                let Some(parts) = crate::decoding::multipart_parts(bytes, &boundary) else {
                     state.incomplete(2);
                     continue;
                 };
+                any_parsed = true;
+                let mut part_budget = BODY_BYTES;
                 for part in parts {
-                    state.text(part.headers, "body");
-                    if !part.has_filename() {
-                        state.text(part.value, "body");
+                    if part_budget == 0 {
+                        state.incomplete(2);
+                        break;
+                    }
+                    let hdr_len = part.headers.len().min(part_budget);
+                    if hdr_len < part.headers.len() {
+                        state.incomplete(2);
+                    }
+                    state.text(&part.headers[..hdr_len], "body");
+                    part_budget = part_budget.saturating_sub(hdr_len);
+                    if !part.has_filename() && part_budget > 0 {
+                        let val_len = part.value.len().min(part_budget);
+                        if val_len < part.value.len() {
+                            state.incomplete(2);
+                        }
+                        state.text(&part.value[..val_len], "body");
+                        part_budget = part_budget.saturating_sub(val_len);
                     }
                 }
+            }
+            if !any_parsed {
+                state.text(prefix, "body");
             }
             return;
         }
         state.text(prefix, "body");
-        if state.remaining > 0
-            && headers
-                .get(CONTENT_TYPE)
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|s| {
-                    s.split(';')
-                        .next()
-                        .is_some_and(|s| s == "application/json" || s.ends_with("+json"))
-                })
-        {
-            if let Some(decoded) = crate::decoding::decode_body_format(prefix, headers) {
+        let is_json = headers
+            .get(CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|s| s == "application/json" || s == "text/json" || s.ends_with("+json"));
+        if is_json {
+            if state.remaining == 0 {
+                state.incomplete(0);
+            } else if let Some(decoded) = crate::decoding::decode_body_format(prefix, headers) {
                 state.text(&decoded[..decoded.len().min(BODY_BYTES)], "body");
             } else if prefix.contains(&b'\\') {
                 state.incomplete(3);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, HeaderValue, Request};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_config() -> crate::config::CompiledConfig {
+        crate::config::parse(
+            "listen: 127.0.0.1:0
+upstream: http://127.0.0.1:1
+allowed_hosts: [blog.example.com]
+decoys:
+  enabled: true
+  on_occurrence: BLOCK
+  sites:
+    - name: blog
+      origin: https://blog.example.com
+      sink: /api/v1/storage/list
+      token_prefix: aa_aa_
+      presets: [dotenv]
+",
+        )
+        .expect("config")
+    }
+
+    fn make_obs(cfg: &crate::config::CompiledConfig) -> (Observation, Arc<Metrics>) {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let source = ClientSource {
+            client_ip: ip,
+            peer: std::net::SocketAddr::new(ip, 12345),
+        };
+        let metrics = Arc::new(Metrics::new());
+        let protection = Arc::new(ProtectionState::new());
+        let obs = Observation::new(
+            &cfg.decoys,
+            &cfg.decoys.sites[0],
+            source,
+            ip,
+            Arc::clone(&metrics),
+            protection,
+            None,
+        );
+        (obs, metrics)
+    }
+
+    #[test]
+    fn eyj_prefix_and_overlapping_prefix_never_blind_detection_and_dotless_eyj_is_linear() {
+        let cfg = test_config();
+        let site = &cfg.decoys.sites[0];
+        let jwt = cfg
+            .decoys
+            .runtime
+            .mint_jwt_stable(site.id, token::JWT_WINDOW_SECONDS, &site.backstory.host)
+            .expect("jwt");
+        let tok = cfg
+            .decoys
+            .runtime
+            .mint_stable(&site.token_prefix, site.id, 3600)
+            .expect("token");
+
+        // Leading eyJ across query, cookie, and JSON body must never skip the real JWT.
+        for uri in [
+            format!("/search?x=eyJ&tok={jwt}"),
+            format!("/search?eyJfoo{jwt}"),
+        ] {
+            let (obs, _) = make_obs(&cfg);
+            let (parts, ()) = Request::builder().uri(&uri).body(()).unwrap().into_parts();
+            obs.head(&parts);
+            assert!(obs.occurrence_block(), "JWT missed in uri={uri}");
+        }
+
+        // Base64 JSON cookie before auth=<jwt> must not blind JWT detection.
+        let (obs, _) = make_obs(&cfg);
+        let (parts, ()) = Request::builder()
+            .uri("/api")
+            .header(
+                COOKIE,
+                format!("prefs=eyJ0aGVtZSI6ImRhcmsifQ==; auth={jwt}"),
+            )
+            .body(())
+            .unwrap()
+            .into_parts();
+        obs.head(&parts);
+        assert!(obs.occurrence_block(), "JWT missed in cookie after eyJ");
+
+        // Self-overlapping prefix `aa_aa_` right before real `aa_aa_<43>` must still verify.
+        let (obs, _) = make_obs(&cfg);
+        let (parts, ()) = Request::builder()
+            .uri(format!("/api?k=aa_aa_{tok}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        obs.head(&parts);
+        assert!(obs.occurrence_block(), "overlapping prefix skipped token");
+
+        // 32 KiB header of repeated "eyJ" with no dots completes linearly with zero matches.
+        let (obs, _) = make_obs(&cfg);
+        let huge = "eyJ".repeat(10_666);
+        let (parts, ()) = Request::builder()
+            .uri("/api")
+            .header("x-pad", huge)
+            .body(())
+            .unwrap()
+            .into_parts();
+        obs.head(&parts);
+        assert!(!obs.occurrence_block());
+    }
+
+    #[test]
+    fn multipart_over_8kib_mixed_case_json_and_multi_space_bearer_are_detected() {
+        let cfg = test_config();
+        let site = &cfg.decoys.sites[0];
+        let tok = cfg
+            .decoys
+            .runtime
+            .mint_stable(&site.token_prefix, site.id, 3600)
+            .expect("token");
+
+        // Multipart body > 8192 bytes with token in Part 1 must be detected.
+        let boundary = "----KunatoTestBoundary";
+        let pad = "x".repeat(9000);
+        let mp_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"api_key\"\r\n\r\n{tok}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n{pad}\r\n\
+             --{boundary}--\r\n"
+        );
+        assert!(mp_body.len() > BODY_BYTES);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}")).unwrap(),
+        );
+        let (obs, _) = make_obs(&cfg);
+        obs.body(mp_body.as_bytes(), &headers, true, false);
+        assert!(obs.occurrence_block(), "token missed in >8KiB multipart");
+
+        // Mixed-case / padded Content-Type JSON with \uXXXX escaped prefix must be detected.
+        let escaped_tok = format!("\\u0061{}", &tok[1..]);
+        let json_body = format!(r#"{{"token":"{escaped_tok}"}}"#);
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("Application/JSON ; charset=utf-8"),
+        );
+        let (obs, _) = make_obs(&cfg);
+        obs.body(json_body.as_bytes(), &json_headers, true, false);
+        assert!(
+            obs.occurrence_block(),
+            "escaped token missed with mixed-case JSON Content-Type"
+        );
+
+        // Multiple spaces after Bearer scheme are accepted by credential().
+        let (obs, _) = make_obs(&cfg);
+        let (parts, ()) = Request::builder()
+            .uri("/api/v1/storage/list")
+            .header(AUTHORIZATION, format!("BEARER   \t{tok}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (purpose, unavailable) = obs.credential(&parts);
+        assert!(!unavailable);
+        assert_eq!(purpose, Some(TokenPurpose::Credential));
     }
 }

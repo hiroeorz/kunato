@@ -281,14 +281,20 @@ impl ProtectionState {
         let expires = now + coupling.engagement_ttl;
         let mut update = DecoyCouplingUpdate::default();
         let state = match entry.decoy_coupling.as_mut() {
-            Some(existing) if existing.engaged_until > now => {
-                existing.engaged_until = existing.engaged_until.max(expires);
+            Some(existing)
+                if existing.engaged_until > now
+                    && now.saturating_duration_since(existing.engaged_at)
+                        < coupling.engagement_ttl =>
+            {
+                existing.engaged_at = now;
+                existing.engaged_until = expires;
                 existing.cors_immune |= cors_immune;
                 existing
             }
             _ => {
                 update.newly_engaged = true;
                 entry.decoy_coupling.insert(DecoyCouplingEntry {
+                    engaged_at: now,
                     engaged_until: expires,
                     cors_immune,
                     gravity_tokens: coupling.gravity.burst,
@@ -329,9 +335,13 @@ impl ProtectionState {
         &self,
         ip: IpAddr,
         config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
         require_cors_immune: bool,
     ) -> bool {
-        if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
+        if !config.enabled
+            || !coupling.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
             return false;
         }
         let now = Instant::now();
@@ -343,7 +353,9 @@ impl ProtectionState {
         let Some(state) = entry.decoy_coupling.as_ref() else {
             return false;
         };
-        state.engaged_until > now && (!require_cors_immune || state.cors_immune)
+        state.engaged_until > now
+            && now.saturating_duration_since(state.engaged_at) < coupling.engagement_ttl
+            && (!require_cors_immune || state.cors_immune)
     }
 
     /// Check the origin-only Asymmetric Gravity token bucket for an engaged
@@ -381,7 +393,9 @@ impl ProtectionState {
         let Some(state) = entry.decoy_coupling.as_mut() else {
             return GravityDecision::Allow;
         };
-        if state.engaged_until <= now {
+        if state.engaged_until <= now
+            || now.saturating_duration_since(state.engaged_at) >= coupling.engagement_ttl
+        {
             entry.decoy_coupling = None;
             return GravityDecision::Allow;
         }
@@ -1459,6 +1473,7 @@ struct Entry {
 }
 
 struct DecoyCouplingEntry {
+    engaged_at: Instant,
     engaged_until: Instant,
     cors_immune: bool,
     gravity_tokens: f64,

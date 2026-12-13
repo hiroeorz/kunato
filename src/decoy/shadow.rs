@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use http::{
     HeaderValue, Method, Response, StatusCode,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_SECURITY_POLICY, HeaderName},
+    header::{ACCEPT, AUTHORIZATION, HeaderName},
     request::Parts,
 };
 use serde_json::{Value, json};
@@ -185,18 +185,29 @@ impl ShadowState {
 }
 
 /// Match any owned Shadow Reality route under `<site.shadow>` or
-/// `<site.shadow>/*`. Every subpath under the configured shadow prefix is
-/// owned locally so guessed routes (such as `/logout` or disabled sub-tools)
-/// never leak through to the real origin.
+/// `<site.shadow>/*`. Strips segment-boundary noise (controls, spaces,
+/// trailing dots), servlet matrix parameters (`;jsessionid=...`), and ASCII
+/// case differences so guessed or padded subpaths never leak to the origin.
 pub(crate) fn match_owned_route(policy: &Policy, site: &Site, path: &str) -> Option<ShadowRoute> {
     if !policy.shadow.enabled || site.shadow.is_empty() {
         return None;
     }
-    if path == site.shadow {
+    let cleaned = clean_shadow_path(path);
+    let prefix_len = site.shadow.len();
+    if cleaned.len() < prefix_len
+        || !cleaned.is_char_boundary(prefix_len)
+        || !cleaned[..prefix_len].eq_ignore_ascii_case(&site.shadow)
+    {
+        return None;
+    }
+    if cleaned.len() == prefix_len {
         return Some(ShadowRoute::Login);
     }
-    let suffix = path.strip_prefix(&site.shadow)?.strip_prefix('/')?;
-    match suffix.trim_end_matches('/') {
+    if cleaned.as_bytes()[prefix_len] != b'/' {
+        return None;
+    }
+    let suffix = &cleaned[prefix_len + 1..];
+    match suffix.trim_end_matches('/').to_ascii_lowercase().as_str() {
         "" | "login" => Some(ShadowRoute::Login),
         "mfa" => Some(ShadowRoute::Mfa),
         "dashboard" => Some(ShadowRoute::Dashboard),
@@ -207,13 +218,40 @@ pub(crate) fn match_owned_route(policy: &Policy, site: &Site, path: &str) -> Opt
     }
 }
 
-/// Extract a valid signed `ShadowState` token from headers, query, or POST body.
-pub(crate) fn has_valid_token(parts: &Parts, body: &[u8], policy: &Policy, site: &Site) -> bool {
-    extract_state(parts, body, policy, site).is_some()
+fn clean_shadow_path(path: &str) -> String {
+    let no_noise = crate::request_view::without_segment_noise(path);
+    let mut out = String::with_capacity(no_noise.len());
+    for (idx, seg) in no_noise.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        let seg = seg.split(';').next().unwrap_or("");
+        out.push_str(seg);
+    }
+    out
+}
+
+/// True when `parts` carries a verified Shadow token in a CORS-immune request
+/// header (`X-Shadow-Token` or `Authorization: Bearer`).
+pub(crate) fn has_valid_header_token(parts: &Parts, policy: &Policy, site: &Site) -> bool {
+    extract_header_state(parts, policy, site).is_some()
+}
+
+/// True when `parts` carries a verified Shadow token in a query parameter
+/// (`?st=` or `?shadow_token=`). Never CORS-immune.
+pub(crate) fn has_valid_query_token(parts: &Parts, policy: &Policy, site: &Site) -> bool {
+    extract_query_state(parts, policy, site).is_some()
+}
+
+/// True when `body` carries a verified Shadow token in a form or JSON field
+/// (`shadow_token` or `session_token`). Never CORS-immune.
+pub(crate) fn has_valid_body_token(body: &[u8], policy: &Policy, site: &Site) -> bool {
+    extract_body_state(body, policy, site).is_some()
 }
 
 /// Dispatch a Shadow Reality request (either an `admin_access` capture or an
-/// owned `<site.shadow>/*` route).
+/// owned `<site.shadow>/*` route). `mint_token` is invoked lazily only when a
+/// console/SQL turn actually emits an API credential.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_request(
     route: ShadowRoute,
@@ -221,7 +259,7 @@ pub(crate) fn handle_request(
     body: &[u8],
     policy: &Policy,
     site: &Site,
-    minted_token: Option<&str>,
+    mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> ShadowResult {
     let head = parts.method == Method::HEAD;
     let html = prefers_html(parts);
@@ -366,7 +404,7 @@ pub(crate) fn handle_request(
                     &mut state,
                     policy,
                     site,
-                    minted_token,
+                    mint_token,
                     html,
                     mode,
                 )
@@ -407,7 +445,7 @@ pub(crate) fn handle_request(
                 };
             }
             if parts.method == Method::POST {
-                handle_sql_post(&body_fields, &state, policy, site, minted_token, html, mode)
+                handle_sql_post(&body_fields, &state, policy, site, mint_token, html, mode)
             } else {
                 let tok = encode_state(&state, policy, site);
                 let resp = render_sql_view(policy, site, tok.as_deref(), None, html, head, mode);
@@ -555,18 +593,18 @@ fn handle_console_post(
     state: &mut ShadowState,
     policy: &Policy,
     site: &Site,
-    minted_token: Option<&str>,
+    mint_token: &mut dyn FnMut() -> Option<String>,
     html: bool,
     mode: CamouflageMode,
 ) -> ShadowResult {
     let raw_cmd = field(fields, &["cmd", "command", "input", "exec"])
         .unwrap_or("")
         .trim();
-    let bounded = &raw_cmd[..raw_cmd.len().min(256)];
+    let bounded = crate::decoy::truncate_utf8(raw_cmd, 256);
     state.stage = STAGE_CONSOLE;
     state.cmd_count = state.cmd_count.saturating_add(1);
 
-    let (exit_code, stdout) = simulate_shell_command(bounded, state, site, minted_token);
+    let (exit_code, stdout) = simulate_shell_command(bounded, state, site, mint_token);
     let tok = encode_state(state, policy, site);
 
     if html {
@@ -620,15 +658,15 @@ fn handle_sql_post(
     state: &ShadowState,
     policy: &Policy,
     site: &Site,
-    minted_token: Option<&str>,
+    mint_token: &mut dyn FnMut() -> Option<String>,
     html: bool,
     mode: CamouflageMode,
 ) -> ShadowResult {
     let raw_sql = field(fields, &["query", "sql", "statement"])
         .unwrap_or("")
         .trim();
-    let bounded = &raw_sql[..raw_sql.len().min(512)];
-    let result = simulate_sql_query(bounded, site, minted_token);
+    let bounded = crate::decoy::truncate_utf8(raw_sql, 512);
+    let result = simulate_sql_query(bounded, site, mint_token);
     let tok = encode_state(state, policy, site);
 
     if html {
@@ -681,7 +719,7 @@ fn simulate_shell_command(
     raw: &str,
     state: &mut ShadowState,
     site: &Site,
-    minted_token: Option<&str>,
+    mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> (i32, String) {
     let b = &site.backstory;
     if raw.is_empty() {
@@ -771,10 +809,11 @@ fn simulate_shell_command(
         }
         "cat" | "head" | "tail" | "less" | "more" => {
             let target = rest.iter().copied().find(|a| !a.starts_with('-')).unwrap_or("");
-            simulate_cat(target, state, site, minted_token)
+            simulate_cat(target, state, site, mint_token)
         }
         "env" | "printenv" => {
-            let tok = minted_token.unwrap_or(&b.fallback_token);
+            let minted = mint_token();
+            let tok = minted.as_deref().unwrap_or(&b.fallback_token);
             (
                 0,
                 format!(
@@ -885,10 +924,9 @@ fn simulate_cat(
     target: &str,
     state: &ShadowState,
     site: &Site,
-    minted_token: Option<&str>,
+    mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> (i32, String) {
     let b = &site.backstory;
-    let tok = minted_token.unwrap_or(&b.fallback_token);
     let lower = target.to_ascii_lowercase();
     if lower == "/etc/passwd" || lower.ends_with("passwd") {
         return (
@@ -904,18 +942,24 @@ fn simulate_cat(
         );
     }
     if lower.contains(".env") {
+        let minted = mint_token();
+        let tok = minted.as_deref().unwrap_or(&b.fallback_token);
+        let beacon_line = if site.beacon.is_empty() {
+            String::new()
+        } else {
+            format!("BACKUP_MIRROR={}\n", site.beacon_url())
+        };
         return (
             0,
             format!(
                 "APP_NAME={}\nAPP_ENV=staging\nDB_HOST={}\nDB_DATABASE={}\nDB_PASSWORD={}\n\
-                 INTERNAL_API_URL={}\nINTERNAL_API_TOKEN={}\nBACKUP_MIRROR={}\n",
+                 INTERNAL_API_URL={}\nINTERNAL_API_TOKEN={}\n{beacon_line}",
                 b.project,
                 b.host,
                 b.db,
                 b.secret,
                 site.api_url(),
                 tok,
-                site.beacon_url()
             ),
         );
     }
@@ -929,10 +973,12 @@ fn simulate_cat(
         );
     }
     if lower.contains("vault-manifest") || lower.contains("deploy.yml") {
-        let trail_url = if site.trail.is_empty() {
+        let trail_url = if !site.trail.is_empty() {
+            format!("{}{}", site.origin, site.trail)
+        } else if !site.export.is_empty() {
             site.export_url()
         } else {
-            format!("{}{}", site.origin, site.trail)
+            site.api_url()
         };
         return (
             0,
@@ -1027,9 +1073,12 @@ fn resolve_virtual_file_target(current: u8, raw: &str) -> Option<(u8, &str)> {
 }
 
 /// Pure-Rust deterministic SQL inspector simulation. Zero database engines run.
-fn simulate_sql_query(raw: &str, site: &Site, minted_token: Option<&str>) -> Value {
+fn simulate_sql_query(
+    raw: &str,
+    site: &Site,
+    mint_token: &mut dyn FnMut() -> Option<String>,
+) -> Value {
     let b = &site.backstory;
-    let tok = minted_token.unwrap_or(&b.fallback_token);
     let lower = raw.to_ascii_lowercase();
     let trimmed = lower.trim();
 
@@ -1080,6 +1129,8 @@ fn simulate_sql_query(raw: &str, site: &Site, minted_token: Option<&str>) -> Val
             });
         }
         if trimmed.contains("api_tokens") || trimmed.contains("token") {
+            let minted = mint_token();
+            let tok = minted.as_deref().unwrap_or(&b.fallback_token);
             return json!({
                 "columns": ["id", "label", "scope", "token_preview", "ticket"],
                 "rows": [
@@ -1189,21 +1240,20 @@ fn render_login_view(
          <label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Sign In</button></form></main></body></html>\n"
     );
-    let mut resp = attach_shadow_token(
-        response::response(
-            status,
-            body,
-            lure::HTML,
-            head,
-            None,
-            mode,
-            cache_control(mode),
+    let resp = attach_shadow_token(
+        response::with_csp(
+            response::response(
+                status,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
         ),
         tok,
-    );
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHADOW_CSP),
     );
     let _ = policy;
     resp
@@ -1270,21 +1320,20 @@ fn render_mfa_view(
          <label>Verification or Recovery Code<input name=\"code\" placeholder=\"123456 or REC-0000\" required></label>\
          <button type=\"submit\">Verify</button></form></main></body></html>\n"
     );
-    let mut resp = attach_shadow_token(
-        response::response(
-            StatusCode::OK,
-            body,
-            lure::HTML,
-            head,
-            None,
-            mode,
-            cache_control(mode),
+    let resp = attach_shadow_token(
+        response::with_csp(
+            response::response(
+                StatusCode::OK,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
         ),
         tok,
-    );
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHADOW_CSP),
     );
     let _ = policy;
     resp
@@ -1388,21 +1437,19 @@ fn render_dashboard(
          <section><h2>Tools</h2><ul>{links}</ul></section></body></html>\n"
     );
     let resp = attach_shadow_token(
-        response::response(
-            StatusCode::OK,
-            body,
-            lure::HTML,
-            head,
-            None,
-            mode,
-            cache_control(mode),
+        response::with_csp(
+            response::response(
+                StatusCode::OK,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
         ),
         tok.as_deref(),
-    );
-    let mut resp = resp;
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHADOW_CSP),
     );
     ShadowResult {
         response: resp,
@@ -1463,23 +1510,21 @@ fn render_not_found_view(
     mode: CamouflageMode,
 ) -> Response<ProxyBody> {
     if html {
-        let mut resp = attach_shadow_token(
-            response::response(
-                StatusCode::NOT_FOUND,
-                policy.camouflage.not_found.body.clone(),
-                policy.camouflage.not_found.content_type.clone(),
-                head,
-                None,
-                mode,
-                cache_control(mode),
+        return attach_shadow_token(
+            response::with_csp(
+                response::response(
+                    StatusCode::NOT_FOUND,
+                    policy.camouflage.not_found.body.clone(),
+                    policy.camouflage.not_found.content_type.clone(),
+                    head,
+                    None,
+                    mode,
+                    cache_control(mode),
+                ),
+                SHADOW_CSP,
             ),
             tok,
         );
-        resp.headers_mut().insert(
-            CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SHADOW_CSP),
-        );
-        return resp;
     }
     let body = format!(
         "{}\n",
@@ -1570,21 +1615,20 @@ fn render_console_view(
          <input name=\"cmd\" placeholder=\"ls -la\" autofocus> <button type=\"submit\">Run</button></form>\
          {out_block}</body></html>\n"
     );
-    let mut resp = attach_shadow_token(
-        response::response(
-            StatusCode::OK,
-            body,
-            lure::HTML,
-            head,
-            None,
-            mode,
-            cache_control(mode),
+    let resp = attach_shadow_token(
+        response::with_csp(
+            response::response(
+                StatusCode::OK,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
         ),
         tok,
-    );
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHADOW_CSP),
     );
     let _ = policy;
     resp
@@ -1651,21 +1695,20 @@ fn render_sql_view(
          <textarea name=\"query\" placeholder=\"SHOW TABLES;\"></textarea><br>\
          <button type=\"submit\">Execute</button></form>{out_block}</body></html>\n"
     );
-    let mut resp = attach_shadow_token(
-        response::response(
-            StatusCode::OK,
-            body,
-            lure::HTML,
-            head,
-            None,
-            mode,
-            cache_control(mode),
+    let resp = attach_shadow_token(
+        response::with_csp(
+            response::response(
+                StatusCode::OK,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
         ),
         tok,
-    );
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SHADOW_CSP),
     );
     let _ = policy;
     resp
@@ -1801,7 +1844,7 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-fn extract_state(parts: &Parts, body: &[u8], policy: &Policy, site: &Site) -> Option<ShadowState> {
+fn extract_header_state(parts: &Parts, policy: &Policy, site: &Site) -> Option<ShadowState> {
     if let Some(raw) = parts
         .headers
         .get(SHADOW_TOKEN_HEADER)
@@ -1814,13 +1857,28 @@ fn extract_state(parts: &Parts, body: &[u8], policy: &Policy, site: &Site) -> Op
         .headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(bearer) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && let Some(state) = decode_state(bearer.trim(), policy, site)
+        && let Some(bearer) = strip_bearer_token(auth)
+        && let Some(state) = decode_state(bearer, policy, site)
     {
         return Some(state);
     }
+    None
+}
+
+fn strip_bearer_token(auth: &str) -> Option<&str> {
+    let trimmed = auth.trim();
+    if trimmed.len() < 7 || !trimmed.get(..6)?.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let rest = &trimmed[6..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let tok = rest.trim_start_matches([' ', '\t']);
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn extract_query_state(parts: &Parts, policy: &Policy, site: &Site) -> Option<ShadowState> {
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&').take(8) {
             if let Some((k, v)) = pair.split_once('=')
@@ -1831,11 +1889,21 @@ fn extract_state(parts: &Parts, body: &[u8], policy: &Policy, site: &Site) -> Op
             }
         }
     }
+    None
+}
+
+fn extract_body_state(body: &[u8], policy: &Policy, site: &Site) -> Option<ShadowState> {
     let fields = parse_body_fields(body);
     if let Some(tok) = field(&fields, &["shadow_token", "session_token"]) {
         return decode_state(tok.trim(), policy, site);
     }
     None
+}
+
+fn extract_state(parts: &Parts, body: &[u8], policy: &Policy, site: &Site) -> Option<ShadowState> {
+    extract_header_state(parts, policy, site)
+        .or_else(|| extract_query_state(parts, policy, site))
+        .or_else(|| extract_body_state(body, policy, site))
 }
 
 fn encode_state(state: &ShadowState, policy: &Policy, site: &Site) -> Option<String> {
@@ -1873,11 +1941,11 @@ fn encode_state(state: &ShadowState, policy: &Policy, site: &Site) -> Option<Str
 
 fn decode_state(raw: &str, policy: &Policy, site: &Site) -> Option<ShadowState> {
     let encoded = raw.strip_prefix("ksh1_")?;
-    if encoded.len() > 160 {
+    if encoded.len() != 96 {
         return None;
     }
     let wire = token::b64_decode(encoded)?;
-    if wire.len() != WIRE_BYTES {
+    if wire.len() != WIRE_BYTES || !policy.runtime.verification_quota() {
         return None;
     }
     let key = policy.runtime.key()?;
@@ -1986,7 +2054,8 @@ mod tests {
         let mut st = ShadowState::new(0, site.id);
         st.stage = STAGE_DASHBOARD;
 
-        let (code, out) = simulate_shell_command("cd /var/www/html", &mut st, site, None);
+        let mut no_mint = || None;
+        let (code, out) = simulate_shell_command("cd /var/www/html", &mut st, site, &mut no_mint);
         assert_eq!(code, 0);
         assert!(out.is_empty());
         assert_eq!(st.cwd_path(), "/var/www/html");
@@ -1995,22 +2064,23 @@ mod tests {
             "echo '<?php system(1); ?>' > webshell.php",
             &mut st,
             site,
-            None,
+            &mut no_mint,
         );
         assert_eq!(code, 0);
         assert!(out.contains("/var/www/html/webshell.php"));
 
-        let (code, ls_out) = simulate_shell_command("ls -la", &mut st, site, None);
+        let (code, ls_out) = simulate_shell_command("ls -la", &mut st, site, &mut no_mint);
         assert_eq!(code, 0);
         assert!(ls_out.contains("webshell.php"));
 
-        let (code, sudo_out) = simulate_shell_command("sudo cat /etc/shadow", &mut st, site, None);
+        let (code, sudo_out) =
+            simulate_shell_command("sudo cat /etc/shadow", &mut st, site, &mut no_mint);
         assert_eq!(code, 1);
         assert!(sudo_out.contains("audit trace"));
 
-        let sql_tables = simulate_sql_query("SHOW TABLES;", site, None);
+        let sql_tables = simulate_sql_query("SHOW TABLES;", site, &mut no_mint);
         assert!(sql_tables.to_string().contains("api_tokens"));
-        let sql_drop = simulate_sql_query("DROP TABLE users;", site, None);
+        let sql_drop = simulate_sql_query("DROP TABLE users;", site, &mut no_mint);
         assert_eq!(sql_drop["code"], 1290);
     }
 
@@ -2054,7 +2124,15 @@ mod tests {
             .body(())
             .unwrap();
         let (parts, ()) = req.into_parts();
-        let result = handle_request(ShadowRoute::Logout, &parts, b"", &policy, site, None);
+        let mut no_mint = || None;
+        let result = handle_request(
+            ShadowRoute::Logout,
+            &parts,
+            b"",
+            &policy,
+            site,
+            &mut no_mint,
+        );
         assert_eq!(result.response.status(), StatusCode::OK);
         assert_eq!(result.stage, ShadowStage::Login);
         let reset_tok = result
@@ -2074,7 +2152,135 @@ mod tests {
             .body(())
             .unwrap();
         let (parts404, ()) = req404.into_parts();
-        let res404 = handle_request(ShadowRoute::NotFound, &parts404, b"", &policy, site, None);
+        let res404 = handle_request(
+            ShadowRoute::NotFound,
+            &parts404,
+            b"",
+            &policy,
+            site,
+            &mut no_mint,
+        );
         assert_eq!(res404.response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn shadow_handles_multibyte_utf8_segment_noise_canonical_tokens_and_lazy_minting() {
+        let policy = test_policy();
+        let site = &policy.sites[0];
+        let base = &site.shadow;
+
+        // Segment noise, uppercase, and matrix params remain contained locally.
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}\t")),
+            Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}.")),
+            Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &base.to_ascii_uppercase()),
+            Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(
+                &policy,
+                site,
+                &format!("{}/CONSOLE;jsessionid=1", base.to_ascii_uppercase())
+            ),
+            Some(ShadowRoute::Console)
+        );
+
+        let mut dash = ShadowState::new(0, site.id);
+        dash.stage = STAGE_DASHBOARD;
+        let tok = encode_state(&dash, &policy, site).expect("tok");
+
+        // Non-canonical 97-char base64url token must be rejected.
+        assert!(decode_state(&format!("{tok}A"), &policy, site).is_none());
+
+        // Query `?st=` must NOT count as a CORS-immune header token.
+        let query_parts = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/admin?st={tok}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(!has_valid_header_token(&query_parts, &policy, site));
+        assert!(has_valid_query_token(&query_parts, &policy, site));
+
+        // Multibyte UTF-8 straddling byte 256 (console) and byte 512 (sql) must NOT panic.
+        let cmd_straddle = format!("{}é", "a".repeat(255));
+        let cmd_body = json!({"cmd": cmd_straddle}).to_string();
+        let cmd_parts = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/console"))
+            .header(SHADOW_TOKEN_HEADER, &tok)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mint_calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut minter = || {
+            mint_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some("ak_minted_test".to_owned())
+        };
+        let r_cmd = handle_request(
+            ShadowRoute::Console,
+            &cmd_parts,
+            cmd_body.as_bytes(),
+            &policy,
+            site,
+            &mut minter,
+        );
+        assert_eq!(r_cmd.response.status(), StatusCode::OK);
+        assert_eq!(
+            mint_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "ordinary command must not drain issue quota"
+        );
+
+        let sql_straddle = format!("{}é", "a".repeat(511));
+        let sql_body = json!({"query": sql_straddle}).to_string();
+        let sql_parts = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/sql"))
+            .header(SHADOW_TOKEN_HEADER, &tok)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let r_sql = handle_request(
+            ShadowRoute::Sql,
+            &sql_parts,
+            sql_body.as_bytes(),
+            &policy,
+            site,
+            &mut minter,
+        );
+        assert_eq!(r_sql.response.status(), StatusCode::OK);
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // `env` and `SELECT * FROM api_tokens` lazily invoke minter once each.
+        let _ = handle_request(
+            ShadowRoute::Console,
+            &cmd_parts,
+            br#"{"cmd":"env"}"#,
+            &policy,
+            site,
+            &mut minter,
+        );
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = handle_request(
+            ShadowRoute::Sql,
+            &sql_parts,
+            br#"{"query":"SELECT * FROM api_tokens;"}"#,
+            &policy,
+            site,
+            &mut minter,
+        );
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

@@ -249,8 +249,9 @@ struct Flight {
     receipt: Receipt,
     checkpoint: Checkpoint,
     revisions: Vec<(u64, u64)>,
-    /// Session `(session_id, last_seen_ms, absorbed_requests)` flushed in this flight.
-    flushed_sessions: Vec<(String, u64, u32)>,
+    /// Exact session snapshots flushed in this flight; cleared from
+    /// `pending_sessions` on commit only if unchanged since submission.
+    flushed_sessions: Vec<crate::decoy::telemetry::DecoySession>,
     /// Event records carried by the flight; counted as omitted if the batch
     /// is lost, because the submit path already drained `state.events`.
     records: u64,
@@ -267,6 +268,7 @@ struct State {
     committed: u64,
     event_received: u64,
     event_committed: u64,
+    session_committed: u64,
     buckets: BTreeMap<u64, MetricBucket>,
     pending_sessions: BTreeMap<String, crate::decoy::telemetry::DecoySession>,
     events: Vec<EventRecord>,
@@ -279,11 +281,16 @@ struct State {
     retained_bytes: usize,
     metric_flight: Option<Flight>,
     event_flight: Option<Flight>,
+    session_flight: Option<Flight>,
     submitted: Instant,
+    session_submitted: Instant,
+    session_has_overflow: bool,
 }
 
 pub struct Collector {
     config: CollectorConfig,
+    max_batch_records: usize,
+    max_batch_bytes: usize,
     reader: HistoryReader,
     writer: Option<Writer>,
     states: Vec<State>,
@@ -320,10 +327,14 @@ impl Collector {
                 generation: "initialization".into(),
             })
             .await?;
+        let max_batch_records = writer_config.max_batch_records;
+        let max_batch_bytes = writer_config.max_batch_bytes;
         let writer = Writer::start(storage, writer_config).await?;
         let (live, _) = watch::channel(None);
         Ok(Self {
             config,
+            max_batch_records,
+            max_batch_bytes,
             reader,
             writer: Some(writer),
             states: Vec::new(),
@@ -406,6 +417,14 @@ impl Collector {
                         return Ok(());
                     }
                 };
+                let session_source = session_source(&source);
+                let session_baseline = match self.reader.checkpoint(session_source).await {
+                    Ok(checkpoint) => checkpoint,
+                    Err(error) => {
+                        self.health.checkpoint_error = Some(error);
+                        return Ok(());
+                    }
+                };
                 self.health.checkpoint_error = None;
                 if let Some(previous) = self.states.last() {
                     let first = packet
@@ -417,9 +436,11 @@ impl Collector {
                 if self.states.len() >= self.config.max_generations {
                     let removable = self.states.iter().position(|state| {
                         state.buckets.is_empty()
+                            && state.pending_sessions.is_empty()
                             && state.events.is_empty()
                             && state.metric_flight.is_none()
                             && state.event_flight.is_none()
+                            && state.session_flight.is_none()
                     });
                     if let Some(index) = removable {
                         self.states.remove(index);
@@ -463,6 +484,7 @@ impl Collector {
                         .as_ref()
                         .map_or(0, |checkpoint| checkpoint.sequence),
                     event_committed: event_baseline.map_or(0, |checkpoint| checkpoint.sequence),
+                    session_committed: session_baseline.map_or(0, |checkpoint| checkpoint.sequence),
                     buckets: BTreeMap::new(),
                     pending_sessions: BTreeMap::new(),
                     events: Vec::new(),
@@ -471,7 +493,10 @@ impl Collector {
                     retained_bytes: 0,
                     metric_flight: None,
                     event_flight: None,
+                    session_flight: None,
                     submitted: Instant::now(),
+                    session_submitted: Instant::now(),
+                    session_has_overflow: false,
                 });
                 self.live
                     .send_replace(Some(Arc::new(self.live_view(&packet))));
@@ -524,13 +549,13 @@ impl Collector {
                 Some(existing) => existing.merge_monotonic(session),
                 None => {
                     if state.pending_sessions.len() >= 32
-                        && let Some(oldest_key) = state
+                        && let Some(evict_key) = state
                             .pending_sessions
                             .iter()
-                            .min_by_key(|(_, s)| s.last_seen_ms)
+                            .min_by_key(|(_, s)| (s.tier, s.last_seen_ms))
                             .map(|(k, _)| k.clone())
                     {
-                        state.pending_sessions.remove(&oldest_key);
+                        state.pending_sessions.remove(&evict_key);
                     }
                     state
                         .pending_sessions
@@ -637,16 +662,11 @@ impl Collector {
                         counters: state.counters.clone(),
                     }),
                 };
-                let sessions: Vec<_> = state.pending_sessions.values().take(32).cloned().collect();
-                let flushed_sessions: Vec<_> = sessions
-                    .iter()
-                    .map(|s| (s.session_id.clone(), s.last_seen_ms, s.absorbed_requests))
-                    .collect();
                 let batch = WriteBatch {
                     checkpoint: checkpoint.clone(),
                     metrics: state.buckets.values().cloned().collect(),
                     events: Vec::new(),
-                    sessions,
+                    sessions: Vec::new(),
                 };
                 match writer.try_submit(batch) {
                     Ok(receipt) => {
@@ -658,7 +678,7 @@ impl Collector {
                                 .values()
                                 .map(|bucket| (bucket.start_ms, bucket.revision))
                                 .collect(),
-                            flushed_sessions,
+                            flushed_sessions: Vec::new(),
                             records: 0,
                         });
                         state.submitted = Instant::now();
@@ -670,6 +690,74 @@ impl Collector {
                         self.health.storage_error = Some(Error::WorkerStopped)
                     }
                     Err(SubmitError::Invalid(error)) => self.health.storage_error = Some(error),
+                }
+            }
+            let sessions_due = force
+                || state.session_has_overflow
+                || state.session_submitted.elapsed() >= self.config.persist_interval;
+            if state.session_flight.is_none() && !state.pending_sessions.is_empty() && sessions_due
+            {
+                let cursor = health_cursor(&self.health, state);
+                let checkpoint = Checkpoint {
+                    source: session_source(&state.source),
+                    sequence: state.session_committed.saturating_add(1),
+                    cursor: Some(cursor),
+                    snapshot: None,
+                };
+                let max_sessions = self.max_batch_records.saturating_sub(1).min(32);
+                let mut sessions: Vec<_> = state.pending_sessions.values().cloned().collect();
+                sessions.sort_by(|a, b| {
+                    b.tier
+                        .cmp(&a.tier)
+                        .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                        .then_with(|| a.session_id.cmp(&b.session_id))
+                });
+                sessions.truncate(max_sessions);
+                let mut batch = WriteBatch {
+                    checkpoint: checkpoint.clone(),
+                    metrics: Vec::new(),
+                    events: Vec::new(),
+                    sessions,
+                };
+                // Trim sessions so the session batch never exceeds writer
+                // transaction byte or record limits; overflow sessions remain
+                // queued and drain immediately on the next flight.
+                while !batch.sessions.is_empty() {
+                    let fits = match super::storage::PreparedBatch::new(&batch) {
+                        Ok(prepared) => {
+                            prepared.bytes <= self.max_batch_bytes
+                                && prepared.records <= self.max_batch_records
+                        }
+                        Err(_) => false,
+                    };
+                    if fits {
+                        break;
+                    }
+                    batch.sessions.pop();
+                }
+                if batch.sessions.is_empty() {
+                    state.pending_sessions.clear();
+                    state.session_has_overflow = false;
+                } else {
+                    let flushed_sessions = batch.sessions.clone();
+                    match writer.try_submit(batch) {
+                        Ok(receipt) => {
+                            state.session_flight = Some(Flight {
+                                receipt,
+                                checkpoint,
+                                revisions: Vec::new(),
+                                flushed_sessions,
+                                records: 0,
+                            });
+                            state.session_submitted = Instant::now();
+                            writer.request_flush();
+                        }
+                        Err(SubmitError::Full | SubmitError::Contended) => (),
+                        Err(SubmitError::Closed) => {
+                            self.health.storage_error = Some(Error::WorkerStopped)
+                        }
+                        Err(SubmitError::Invalid(error)) => self.health.storage_error = Some(error),
+                    }
                 }
             }
             if state.event_flight.is_none() && state.event_received > state.event_committed {
@@ -731,13 +819,6 @@ impl Collector {
                                 state.buckets.remove(start);
                             }
                         }
-                        for (id, last_seen, absorbed) in &flight.flushed_sessions {
-                            if state.pending_sessions.get(id).is_some_and(|s| {
-                                s.last_seen_ms <= *last_seen && s.absorbed_requests <= *absorbed
-                            }) {
-                                state.pending_sessions.remove(id);
-                            }
-                        }
                         self.health.batch_error = None;
                     }
                     Err(error) if batch_failure(&error) => {
@@ -747,12 +828,35 @@ impl Collector {
                             .omitted_metric_minutes
                             .saturating_add(state.buckets.len() as u64);
                         state.buckets.clear();
-                        state.pending_sessions.clear();
                         state.committed = flight.checkpoint.sequence;
                     }
                     Err(error) => self.health.storage_error = Some(error),
                 }
                 state.metric_flight = None;
+            }
+            if let Some(flight) = &mut state.session_flight
+                && let Some(result) = flight.receipt.try_result()
+            {
+                match result {
+                    Ok(_) => {
+                        state.session_committed = flight.checkpoint.sequence;
+                        for flushed in &flight.flushed_sessions {
+                            if state.pending_sessions.get(&flushed.session_id) == Some(flushed) {
+                                state.pending_sessions.remove(&flushed.session_id);
+                            }
+                        }
+                        state.session_has_overflow = !state.pending_sessions.is_empty();
+                        self.health.batch_error = None;
+                    }
+                    Err(error) if batch_failure(&error) => {
+                        self.health.batch_error = Some(error);
+                        state.pending_sessions.clear();
+                        state.session_has_overflow = false;
+                        state.session_committed = flight.checkpoint.sequence;
+                    }
+                    Err(error) => self.health.storage_error = Some(error),
+                }
+                state.session_flight = None;
             }
             if let Some(flight) = &mut state.event_flight
                 && let Some(result) = flight.receipt.try_result()
@@ -825,8 +929,10 @@ impl Collector {
             let pending = self.states.iter().any(|state| {
                 state.sequence > state.committed
                     || state.event_received > state.event_committed
+                    || !state.pending_sessions.is_empty()
                     || state.metric_flight.is_some()
                     || state.event_flight.is_some()
+                    || state.session_flight.is_some()
             });
             if !pending || self.health.storage_error.is_some() || Instant::now() >= end {
                 break;
@@ -884,6 +990,19 @@ fn event_source(source: &SourceIdentity) -> SourceIdentity {
     SourceIdentity {
         instance: format!("{}:events", source.instance),
         generation: source.generation.clone(),
+    }
+}
+
+fn session_source(source: &SourceIdentity) -> SourceIdentity {
+    // Keep `instance` unchanged so `Store::sessions` queries by `source.instance`
+    // find every session; suffix `generation` so session flights maintain their
+    // own monotonic checkpoint sequence independent of metric snapshots.
+    let mut generation = source.generation.clone();
+    generation.truncate(119);
+    generation.push_str(":sessions");
+    SourceIdentity {
+        instance: source.instance.clone(),
+        generation,
     }
 }
 fn event_bytes(event: &EventRecord) -> usize {

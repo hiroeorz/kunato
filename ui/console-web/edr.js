@@ -581,19 +581,29 @@
             " UTC."
         );
       }
-      lines.push(
+      var deceptionContext =
         "Window deception context: " +
-          number(evidence.absorbed_requests) +
-          " absorbed, " +
-          number(evidence.phantom_probes) +
-          " Phantom probes (" +
-          number(evidence.phantom_adaptations) +
-          " adaptations), " +
-          number(evidence.semantic_gates_passed) +
-          " semantic gates, " +
-          number(evidence.milestones_reached) +
-          " milestones."
-      );
+        number(evidence.absorbed_requests) +
+        " absorbed, " +
+        number(evidence.phantom_probes) +
+        " Phantom probes (" +
+        number(evidence.phantom_adaptations) +
+        " adaptations), " +
+        number(evidence.semantic_gates_passed) +
+        " semantic gates, " +
+        number(evidence.milestones_reached) +
+        " milestones";
+      if ((evidence.mcp_calls || 0) > 0 || (evidence.shadow_turns || 0) > 0) {
+        deceptionContext +=
+          ", " +
+          number(evidence.mcp_calls) +
+          " MCP calls (" +
+          number(evidence.mcp_exploits) +
+          " exploits), " +
+          number(evidence.shadow_turns) +
+          " Shadow turns";
+      }
+      lines.push(deceptionContext + ".");
       if ((evidence.gravity_throttled || 0) > 0 || (evidence.admin_locks || 0) > 0) {
         lines.push(
           "Asymmetric coupling: " +

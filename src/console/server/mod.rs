@@ -674,7 +674,7 @@ async fn deception(request: Request<Incoming>, connection: &Connection) -> Respo
     let now_ms = system_time_ms();
     let until_ms = match optional_u64(&params, "until_ms") {
         Ok(Some(value)) => value,
-        Ok(None) => now_ms,
+        Ok(None) => now_ms.saturating_add(1),
         Err(message) => return bad_request(message),
     };
     let from_ms = match optional_u64(&params, "from_ms") {

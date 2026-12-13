@@ -770,27 +770,51 @@ impl Site {
     }
 
     pub fn docs_url(&self) -> String {
-        format!("{}{}", self.origin, self.docs)
+        if self.docs.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.docs)
+        }
     }
 
     pub fn export_url(&self) -> String {
-        format!("{}{}", self.origin, self.export)
+        if self.export.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.export)
+        }
     }
 
     pub fn webhook_url(&self) -> String {
-        format!("{}{}", self.origin, self.webhook)
+        if self.webhook.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.webhook)
+        }
     }
 
     pub fn beacon_url(&self) -> String {
-        format!("{}{}", self.origin, self.beacon)
+        if self.beacon.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.beacon)
+        }
     }
 
     pub fn mcp_url(&self) -> String {
-        format!("{}{}", self.origin, self.mcp)
+        if self.mcp.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.mcp)
+        }
     }
 
     pub fn shadow_url(&self) -> String {
-        format!("{}{}", self.origin, self.shadow)
+        if self.shadow.is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", self.origin, self.shadow)
+        }
     }
 }
 
@@ -948,8 +972,12 @@ impl Policy {
                 error("site origin must be accepted by allowed_hosts");
             }
             let mut compiled_authorities = vec![authority.clone()];
-            if !authorities.insert(authority.clone()) {
+            let norm_authority = (authority.0.clone(), authority.1.filter(|&p| p != 443));
+            if !authorities.insert(norm_authority) {
                 error("duplicate site authority");
+            }
+            if site.aliases.len() > 16 {
+                error("at most 16 site aliases are allowed");
             }
             for alias in site.aliases.iter().take(16) {
                 let Some(alias_authority) = crate::allowed_hosts::normalized_authority(alias)
@@ -957,10 +985,19 @@ impl Policy {
                     error("aliases must be exact host or host:port authorities");
                     continue;
                 };
-                if spec.enabled && allowed.is_some_and(|a| !a.matches(alias)) {
+                if spec.enabled
+                    && allowed.is_some_and(|a| {
+                        !a.matches(alias)
+                            && !(alias_authority.1.is_none() && a.matches(&format!("{alias}:443")))
+                    })
+                {
                     error("site alias must be accepted by allowed_hosts");
                 }
-                if !authorities.insert(alias_authority.clone()) {
+                let norm_alias = (
+                    alias_authority.0.clone(),
+                    alias_authority.1.filter(|&p| p != 443),
+                );
+                if !authorities.insert(norm_alias) {
                     error("duplicate site alias or authority");
                 }
                 compiled_authorities.push(alias_authority);
@@ -1016,16 +1053,38 @@ impl Policy {
             if traps.is_empty() || traps.len() > 32 || traps.contains_key(&site.sink) {
                 error("each site needs 1..32 traps disjoint from its sink");
             }
-            let docs = lure::sibling(&site.sink, "docs");
-            let export = lure::sibling(&site.sink, "export");
-            let webhook = lure::sibling(&site.sink, "hook");
-            let beacon = lure::beacon_path(id);
-            for path in [&docs, &export, &webhook, &beacon] {
-                if !valid_path(path) || path == &site.sink || traps.contains_key(path) {
-                    error("derived server route collides with a configured route");
+            let docs = if spec.ladder {
+                lure::sibling(&site.sink, "docs")
+            } else {
+                String::new()
+            };
+            let export = if spec.ladder {
+                lure::sibling(&site.sink, "export")
+            } else {
+                String::new()
+            };
+            let webhook = if spec.ladder {
+                lure::sibling(&site.sink, "hook")
+            } else {
+                String::new()
+            };
+            let beacon = if spec.ladder {
+                lure::beacon_path(id)
+            } else {
+                String::new()
+            };
+            if spec.ladder {
+                for path in [&docs, &export, &webhook, &beacon] {
+                    if !valid_path(path) || path == &site.sink || traps.contains_key(path) {
+                        error("derived server route collides with a configured route");
+                    }
                 }
             }
-            let trail_prefix = lure::sibling(&site.sink, "restore");
+            let trail_prefix = if spec.trail.enabled {
+                lure::sibling(&site.sink, "restore")
+            } else {
+                String::new()
+            };
             if spec.trail.enabled {
                 let nested = format!("{trail_prefix}/");
                 if !valid_path(&trail_prefix)
@@ -1034,23 +1093,44 @@ impl Policy {
                     || traps.keys().any(|path| path.starts_with(&nested))
                     || [&docs, &export, &webhook, &beacon]
                         .iter()
-                        .any(|route| route.as_str() == trail_prefix)
+                        .any(|route| !route.is_empty() && route.as_str() == trail_prefix)
                 {
                     error("restore trail prefix collides with a configured route");
                 }
             }
-            let mcp_path = lure::sibling(&site.sink, "mcp");
-            if spec.mcp.enabled
-                && (!valid_path(&mcp_path)
-                    || mcp_path == site.sink
-                    || traps.contains_key(&mcp_path)
-                    || [&docs, &export, &webhook, &beacon, &trail_prefix]
-                        .iter()
-                        .any(|route| route.as_str() == mcp_path))
-            {
-                error("mcp endpoint collides with a configured route");
+            let sibling_mcp = lure::sibling(&site.sink, "mcp");
+            let mcp_path = if !spec.mcp.enabled {
+                String::new()
+            } else if sibling_mcp == "/mcp" && !spec.mcp.expose_root {
+                // Never let a single-segment sink silently hijack root `/mcp`
+                // when `expose_root` is false; nest under `<sink>/mcp` instead.
+                format!("{}/mcp", site.sink)
+            } else {
+                sibling_mcp
+            };
+            if spec.mcp.enabled {
+                let mcp_routes: &[&str] = if spec.mcp.expose_root && mcp_path != "/mcp" {
+                    &[mcp_path.as_str(), "/mcp"]
+                } else {
+                    &[mcp_path.as_str()]
+                };
+                for route_path in mcp_routes {
+                    if !valid_path(route_path)
+                        || *route_path == site.sink
+                        || traps.contains_key(*route_path)
+                        || [&docs, &export, &webhook, &beacon, &trail_prefix]
+                            .iter()
+                            .any(|route| !route.is_empty() && route.as_str() == *route_path)
+                    {
+                        error("mcp endpoint collides with a configured route");
+                    }
+                }
             }
-            let shadow_prefix = lure::sibling(&site.sink, "shadow");
+            let shadow_prefix = if spec.shadow.enabled {
+                lure::sibling(&site.sink, "shadow")
+            } else {
+                String::new()
+            };
             if spec.shadow.enabled {
                 let nested = format!("{shadow_prefix}/");
                 if !valid_path(&shadow_prefix)
@@ -1059,7 +1139,7 @@ impl Policy {
                     || traps.keys().any(|path| path.starts_with(&nested))
                     || [&docs, &export, &webhook, &beacon, &trail_prefix, &mcp_path]
                         .iter()
-                        .any(|route| route.as_str() == shadow_prefix)
+                        .any(|route| !route.is_empty() && route.as_str() == shadow_prefix)
                 {
                     error("shadow reality prefix collides with a configured route");
                 }
@@ -1078,21 +1158,9 @@ impl Policy {
                 export,
                 webhook,
                 beacon,
-                trail: if spec.trail.enabled {
-                    trail_prefix
-                } else {
-                    String::new()
-                },
-                mcp: if spec.mcp.enabled {
-                    mcp_path
-                } else {
-                    String::new()
-                },
-                shadow: if spec.shadow.enabled {
-                    shadow_prefix
-                } else {
-                    String::new()
-                },
+                trail: trail_prefix,
+                mcp: mcp_path,
+                shadow: shadow_prefix,
                 world,
                 backstory,
                 traps,
@@ -1108,11 +1176,7 @@ impl Policy {
             let export_url = compiled.export_url();
             let webhook_url = compiled.webhook_url();
             let beacon_url = compiled.beacon_url();
-            let mcp_url = if compiled.mcp.is_empty() {
-                String::new()
-            } else {
-                compiled.mcp_url()
-            };
+            let mcp_url = compiled.mcp_url();
             let context = lure::LureContext {
                 origin: &compiled.origin,
                 api_url: &api_url,
@@ -1120,6 +1184,7 @@ impl Policy {
                 webhook_url: &webhook_url,
                 beacon_url: &beacon_url,
                 mcp_url: &mcp_url,
+                mcp_discovery: spec.mcp.enabled && spec.mcp.discovery,
                 trail: &compiled.trail,
                 at: "Wed, 18 Nov 2026 04:41:00 GMT",
                 path: "/sample",
@@ -1207,12 +1272,26 @@ impl Policy {
     fn resolve_index(&self, headers: &http::HeaderMap) -> Option<(usize, bool)> {
         let raw = headers.get(HOST)?.to_str().ok()?;
         let (host, port) = crate::allowed_hosts::normalized_authority(raw)?;
+        let effective_port = port.unwrap_or(443);
+        // Pass 1: exact explicit-port authority match.
         for (index, site) in self.sites.iter().enumerate() {
             if site
                 .authorities
                 .iter()
                 .any(|(authority_host, authority_port)| {
-                    authority_host == &host && authority_port.unwrap_or(443) == port.unwrap_or(443)
+                    authority_host == &host && *authority_port == Some(effective_port)
+                })
+            {
+                return Some((index, false));
+            }
+        }
+        // Pass 2: portless authority matches any request port (consistent with AllowedHosts).
+        for (index, site) in self.sites.iter().enumerate() {
+            if site
+                .authorities
+                .iter()
+                .any(|(authority_host, authority_port)| {
+                    authority_host == &host && authority_port.is_none()
                 })
             {
                 return Some((index, false));
@@ -1338,6 +1417,7 @@ fn valid_name(name: &str) -> bool {
 
 fn valid_path(path: &str) -> bool {
     path.starts_with('/')
+        && path.len() > 1
         && path.len() <= 512
         && !path.contains("//")
         && path

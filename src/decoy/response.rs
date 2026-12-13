@@ -1,7 +1,8 @@
 use http::{
     Response, StatusCode,
     header::{
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, LAST_MODIFIED,
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HeaderName,
+        HeaderValue, LAST_MODIFIED,
     },
 };
 
@@ -14,6 +15,7 @@ struct Local {
     length: usize,
     www_authenticate: Option<&'static str>,
     cache_control: Option<&'static str>,
+    csp: Option<&'static str>,
     validators: Option<(String, String)>,
     camouflage: CamouflageMode,
 }
@@ -84,11 +86,27 @@ fn build(
         length,
         www_authenticate,
         cache_control,
+        csp: None,
         validators,
         camouflage,
     });
     response.extensions_mut().insert(LocalResponse);
     finalize(&mut response);
+    response
+}
+
+/// Bind a mandatory `Content-Security-Policy` onto a local decoy response so
+/// `finalize()` re-applies it even after site-wide `response_headers` rules run.
+pub(super) fn with_csp(
+    mut response: Response<ProxyBody>,
+    csp: &'static str,
+) -> Response<ProxyBody> {
+    if let Some(local) = response.extensions_mut().get_mut::<Local>() {
+        local.csp = Some(csp);
+    }
+    response
+        .headers_mut()
+        .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
     response
 }
 
@@ -100,11 +118,13 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     let Some(local) = response.extensions().get::<Local>().cloned() else {
         return;
     };
+    let status = response.status();
     let headers = response.headers_mut();
     for name in [
         "etag",
         "last-modified",
         "age",
+        "cache-control",
         "content-encoding",
         "content-range",
         "accept-ranges",
@@ -146,6 +166,9 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     if let Some(cache_control) = local.cache_control {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     }
+    if let Some(csp) = local.csp {
+        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
+    }
     if let Some((etag, modified)) = &local.validators {
         for (name, value) in [
             (ETAG.as_str(), etag.as_str()),
@@ -156,7 +179,10 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
             }
         }
     }
-    if let Ok(length) = HeaderValue::from_str(&local.length.to_string()) {
+    // RFC 9110 §8.6 forbids Content-Length on 204 No Content and 1xx responses.
+    if status == StatusCode::NO_CONTENT || status.is_informational() {
+        headers.remove(CONTENT_LENGTH);
+    } else if let Ok(length) = HeaderValue::from_str(&local.length.to_string()) {
         headers.insert(CONTENT_LENGTH, length);
     }
 }

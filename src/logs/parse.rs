@@ -40,6 +40,16 @@ impl LogEntry {
         if let Some(event) = self.field("event") {
             return match event {
                 "protection.rate_limit" => "rate-limit",
+                "decoy.gravity" => {
+                    if self
+                        .field("enforced")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+                    {
+                        "detect"
+                    } else {
+                        "rate-limit"
+                    }
+                }
                 "protection.ban" => "ban",
                 "request.blocked" | "response.blocked" => "block",
                 "request.detected" | "response.detected" => "detect",
@@ -48,6 +58,24 @@ impl LogEntry {
                 "edr.finding" | "edr.report" => "edr",
                 _ => "service",
             };
+        }
+        if self.message.starts_with("decoy ") {
+            if self.message == "decoy nonce generation failed" {
+                return "service";
+            }
+            let unenforced = self
+                .field("enforced")
+                .is_some_and(|value| value.eq_ignore_ascii_case("false"));
+            if let Some(action) = self.action() {
+                if action.eq_ignore_ascii_case("BLOCK") {
+                    return if unenforced { "detect" } else { "block" };
+                }
+                return "decoy";
+            }
+            if unenforced {
+                return "detect";
+            }
+            return "decoy";
         }
         if self.field("signal").is_some() || self.message.starts_with("behavior") {
             return "behavior";
@@ -64,6 +92,7 @@ impl LogEntry {
         match self.action() {
             Some(action) if action.eq_ignore_ascii_case("BLOCK") => "block",
             Some(action) if action.eq_ignore_ascii_case("LOG") => "match",
+            Some(action) if action.eq_ignore_ascii_case("MIRAGE") => "decoy",
             _ if self.message == "request rejected" => "reject",
             _ if self.message.contains("rate limit") => "rate-limit",
             _ if self.message.contains("temporarily banned") => "ban",
@@ -570,5 +599,64 @@ mod tests {
         assert_eq!(entry.message, "Started Kunato WAF reverse proxy.");
         assert!(entry.fields.is_empty());
         assert_eq!(entry.event(), "service");
+    }
+
+    #[test]
+    fn classifies_decoy_gravity_mirage_lockdown_mcp_and_shadow_events() {
+        let gravity_enforced = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy gravity rate limit exceeded event=\"decoy.gravity\" client=203.0.113.9 status=429 enforced=true"
+        ));
+        assert_eq!(gravity_enforced.event(), "rate-limit");
+
+        let gravity_detected = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy gravity rate limit exceeded event=\"decoy.gravity\" client=203.0.113.9 enforced=false"
+        ));
+        assert_eq!(gravity_detected.event(), "detect");
+
+        let mirage = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy::scan: decoy credential returned site=blog action=\"MIRAGE\" enforced=false client=203.0.113.9"
+        ));
+        assert_eq!(mirage.action(), Some("MIRAGE"));
+        assert_eq!(mirage.event(), "decoy");
+
+        let passive_log = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy::scan: decoy credential returned site=blog action=\"LOG\" enforced=false client=203.0.113.9"
+        ));
+        assert_eq!(passive_log.event(), "decoy");
+
+        let mirage_blocked = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy::scan: decoy credential returned site=blog action=\"BLOCK\" enforced=true client=203.0.113.9"
+        ));
+        assert_eq!(mirage_blocked.event(), "block");
+
+        let block_detected = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy::scan: decoy credential returned site=blog action=\"BLOCK\" enforced=false client=203.0.113.9"
+        ));
+        assert_eq!(block_detected.event(), "detect");
+
+        let engagement = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy active engagement started signal=mirage-mcp client=203.0.113.9"
+        ));
+        assert_eq!(engagement.event(), "decoy");
+
+        let lockdown_active = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  WARN kunato::proxy::server: decoy admin access lockdown active signal=mirage-mcp client=203.0.113.9"
+        ));
+        assert_eq!(lockdown_active.event(), "decoy");
+
+        let lockdown_detected = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy admin access lockdown detected signal=mirage-mcp client=203.0.113.9 enforced=false"
+        ));
+        assert_eq!(lockdown_detected.event(), "detect");
+
+        let mcp = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy: decoy mirage mcp handled site=blog kind=tool-exploit client=203.0.113.9"
+        ));
+        assert_eq!(mcp.event(), "decoy");
+
+        let shadow = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy: decoy shadow reality turn site=blog stage=console client=203.0.113.9"
+        ));
+        assert_eq!(shadow.event(), "decoy");
     }
 }

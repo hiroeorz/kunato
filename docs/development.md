@@ -3073,7 +3073,7 @@ Options:
 | `--attack CLASS` | Match a category-based attack class. |
 | `--category NAME` | Match an exact category name. |
 | `--rule NAME` | Match an exact rule name. |
-| `--action BLOCK\|LOG` | Match the logged action. `BLOCK` includes detection-only records; `ALLOW` matches are not logged. |
+| `--action BLOCK\|LOG\|MIRAGE` | Match the logged action. `BLOCK` includes detection-only records; `MIRAGE` matches passive decoy MIRAGE credential returns; `ALLOW` matches are not logged. |
 | `--method METHOD` | Match the HTTP method. |
 | `--status CODE` | Match a recorded response status. |
 | `--path REGEX` | Match the recorded `path` with a Rust regular expression. |

@@ -9,6 +9,7 @@ use super::{
 use crate::decoy::config::Site;
 use crate::decoy::trail::{Cursor, splitmix};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn nginx_page(
     site: &Site,
     p: &Profile,
@@ -17,6 +18,8 @@ pub(super) fn nginx_page(
     choice: &ChoiceV3,
     milestone: Option<&MilestoneData<'_>>,
     audit: Option<&AuditEnvelope>,
+    surface_deflection: bool,
+    ladder: bool,
 ) -> String {
     let b = &site.backstory;
     let vhost = site
@@ -24,11 +27,42 @@ pub(super) fn nginx_page(
         .strip_prefix("https://")
         .unwrap_or(site.origin.as_str());
     let upstream_port = 8100 + (splitmix(cursor.seed() ^ u64::from(cursor.hop)) % 90);
+    let note_line = if surface_deflection {
+        format!("# Note: {}\n", p.deflection_summary)
+    } else {
+        String::new()
+    };
+    let root_block = if surface_deflection {
+        "    location / {\n\
+             limit_except GET HEAD { deny all; }\n\
+             proxy_pass http://static_edge_mirror;\n\
+             proxy_cache edge_static;\n\
+             proxy_cache_valid 200 10m;\n\
+             add_header X-Edge-Role readonly-mirror always;\n\
+         }\n"
+    } else {
+        "    location / {\n\
+             proxy_pass http://static_edge_mirror;\n\
+         }\n"
+    };
+    let export_block = if ladder {
+        format!(
+            "    location = {export} {{\n\
+                 proxy_pass http://internal_control_plane{export};\n\
+                 proxy_set_header X-Workspace-Service {service};\n\
+                 proxy_read_timeout 30s;\n\
+             }}\n",
+            export = site.export,
+            service = p.service,
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
         "# Generated: {at}\n\
          # Service: {service} ({workflow})  Ticket: {ticket}\n\
          # Reference-Digest: {digest}\n\
-         # Note: {deflect}\n\
+         {note_line}\
          upstream static_edge_mirror {{\n\
              server 127.0.0.1:8088 max_fails=2 fail_timeout=10s;\n\
              keepalive 16;\n\
@@ -39,23 +73,13 @@ pub(super) fn nginx_page(
          }}\n\
          server {{\n\
              server_name {vhost};\n\
-             location / {{\n\
-                 limit_except GET HEAD {{ deny all; }}\n\
-                 proxy_pass http://static_edge_mirror;\n\
-                 proxy_cache edge_static;\n\
-                 proxy_cache_valid 200 10m;\n\
-                 add_header X-Edge-Role readonly-mirror always;\n\
-             }}\n\
+         {root_block}\
              location = {sink} {{\n\
                  proxy_pass http://internal_control_plane{sink};\n\
                  proxy_set_header X-Workspace-Service {service};\n\
                  proxy_set_header X-Forwarded-For $remote_addr;\n\
              }}\n\
-             location = {export} {{\n\
-                 proxy_pass http://internal_control_plane{export};\n\
-                 proxy_set_header X-Workspace-Service {service};\n\
-                 proxy_read_timeout 30s;\n\
-             }}\n\
+         {export_block}\
              location ^~ {trail}/ {{\n\
                  # compat header routing evaluated on internal gateway tier\n\
                  proxy_pass http://internal_control_plane;\n\
@@ -66,10 +90,8 @@ pub(super) fn nginx_page(
         workflow = p.workflow_label,
         ticket = b.ticket,
         digest = choice.reference_digest,
-        deflect = p.deflection_summary,
         host = b.host,
         sink = site.sink,
-        export = site.export,
         trail = site.trail,
     );
     if let Some(m) = milestone {
@@ -220,6 +242,7 @@ pub(super) fn graphql_page(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sql_page(
     site: &Site,
     p: &Profile,
@@ -228,8 +251,14 @@ pub(super) fn sql_page(
     choice: &ChoiceV3,
     milestone: Option<&MilestoneData<'_>>,
     audit: Option<&AuditEnvelope>,
+    surface_deflection: bool,
 ) -> String {
     let b = &site.backstory;
+    let edge_guard = if surface_deflection {
+        "\n                 AND current_setting('app.edge_mode', true) <> 'readonly-mirror'"
+    } else {
+        ""
+    };
     let mut out = format!(
         "-- Migration: {run}_h{hop:02}\n\
          -- Service: {service} ({workflow})  Ticket: {ticket}\n\
@@ -253,8 +282,7 @@ pub(super) fn sql_page(
          ALTER TABLE operator_grants ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY operator_grant_read ON operator_grants\n\
              FOR SELECT USING (\n\
-                 current_setting('app.tenant_role', true) IN ('ops', 'auditor')\n\
-                 AND current_setting('app.edge_mode', true) <> 'readonly-mirror'\n\
+                 current_setting('app.tenant_role', true) IN ('ops', 'auditor'){edge_guard}\n\
              );\n\
          CREATE OR REPLACE VIEW v_restricted_exports AS\n\
              SELECT id, bucket, tier, checksum, updated_at\n\

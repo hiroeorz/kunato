@@ -400,6 +400,7 @@ pub(crate) fn build_choice_v3(
     let noise_region_win = (splitmix(seed ^ u64::from(hop) ^ 0x3005) % count as u64) as usize;
     let noise_key_win = (splitmix(seed ^ u64::from(hop) ^ 0x3006) % count as u64) as usize;
     let noise_quorum_win = (splitmix(seed ^ u64::from(hop) ^ 0x3007) % count as u64) as usize;
+    let noise_digest_win = (splitmix(seed ^ u64::from(hop) ^ 0x3008) % count as u64) as usize;
 
     let mut candidates = Vec::with_capacity(count);
     for (idx, url) in urls.into_iter().enumerate() {
@@ -503,7 +504,12 @@ pub(crate) fn build_choice_v3(
         });
     }
 
-    let reference_digest = candidates[expected].checksum[..8].to_owned();
+    let digest_win = if axis == Axis::DigestContinuity {
+        expected
+    } else {
+        noise_digest_win
+    };
+    let reference_digest = candidates[digest_win].checksum[..8].to_owned();
     let hint = axis_hint(axis);
 
     ChoiceV3 {

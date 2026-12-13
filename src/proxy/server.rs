@@ -2083,16 +2083,24 @@ pub(crate) fn admin_access_response(
         return None;
     }
     let forms = crate::request_view::path_forms(parts.uri.path());
-    let decoy_key = (crate::decoy::active(config)
+    let decoy_lock = (crate::decoy::active(config)
         && config.decoys.coupling.enabled
         && config.decoys.coupling.lock_admin_access.enabled
         && config.mode().is_blocking()
         && !crate::decoy::exempt(source.client_ip, &config.protection))
-    .then(|| tracking_key(source.client_ip, &config.protection));
+    .then(|| match config.decoys.coupling.lock_admin_access.scope {
+        crate::decoy::config::AdminLockScope::Global => crate::admin_access::DecoyLockCheck::Global,
+        crate::decoy::config::AdminLockScope::Source => {
+            crate::admin_access::DecoyLockCheck::Source(tracking_key(
+                source.client_ip,
+                &config.protection,
+            ))
+        }
+    });
     let decision = config.admin_access.decide_with_decoy(
         &context.admin_access,
         normalize_ip(source.client_ip),
-        decoy_key,
+        decoy_lock,
         &forms,
         std::time::Instant::now(),
     );
@@ -3326,7 +3334,16 @@ async fn process_inner(
         && crate::upload::wants_raw_inspection(&parts.method, &parts.uri, &parts.headers);
     let inspect_uploads = inspect_multipart || inspect_raw_body;
     let encoded = parts.headers.contains_key(CONTENT_ENCODING);
-    let decode_body = inspect_body || ((inspect_uploads || inspect_form || saml_body) && encoded);
+    let ghost_mcp = crate::decoy::is_ghost_mcp_candidate(&parts, config);
+    let decode_body = inspect_body
+        || ((inspect_uploads
+            || inspect_form
+            || saml_body
+            || (config.decoys.observation.body
+                && decoy_observation.is_some()
+                && !body_rules_exempt)
+            || ghost_mcp)
+            && encoded);
     if (decode_body || inspect_uploads || inspect_form)
         && !body.is_empty()
         && let Some(charset) = if encoded {
@@ -3365,6 +3382,7 @@ async fn process_inner(
     }
     let body_truncated;
     let mut body_was_decoded = false;
+    let mut body_decoded_available = !encoded;
     let mut inspected_body: Bytes = match if decode_body {
         crate::decoding::decode_body_for_inspection(
             body,
@@ -3375,6 +3393,9 @@ async fn process_inner(
         crate::decoding::DecodeOutcome::NotEncoded
     } {
         crate::decoding::DecodeOutcome::NotEncoded => {
+            if decode_body {
+                body_decoded_available = true;
+            }
             body_truncated = payload.truncated;
             payload.prefix.clone()
         }
@@ -3403,6 +3424,7 @@ async fn process_inner(
             }
             body_truncated = payload.truncated;
             body_was_decoded = true;
+            body_decoded_available = true;
             Bytes::from(decoded)
         }
         crate::decoding::DecodeOutcome::Unsupported => {
@@ -3816,7 +3838,7 @@ async fn process_inner(
         observation.body(
             inspected_body.as_ref(),
             &parts.headers,
-            !encoded || body_was_decoded,
+            body_decoded_available,
             body_truncated,
         );
     }
@@ -3825,15 +3847,16 @@ async fn process_inner(
         && let Some(observation) = &decoy_observation
         && observation.occurrence_block()
     {
+        observation.mark_occurrence_blocked();
         context
             .metrics
             .decoys
             .occurrence_blocked
             .fetch_add(1, Ordering::Relaxed);
         crate::observations::reject(crate::console::model::RejectionReason::Decoy);
-        return Ok(forward::error_response(
-            StatusCode::FORBIDDEN,
-            "decoy credential reuse",
+        return Ok(crate::decoy::occurrence_block_response(
+            &config.decoys,
+            parts.method == http::Method::HEAD,
         ));
     }
     drop(decoy_observation);
@@ -4022,6 +4045,17 @@ async fn process_inner(
     // buffer too unless a response rule inspects the request body, and shrink
     // the reservation to the buffers that actually stay alive across the
     // upstream exchange.
+    let ghost_body = if ghost_mcp {
+        let src = if body_was_decoded {
+            &inspected_body
+        } else {
+            &payload.prefix
+        };
+        let bound = src.len().min(crate::decoy::MAX_MCP_BODY_BYTES + 1);
+        src.slice(..bound)
+    } else {
+        Bytes::new()
+    };
     let keep_inspected_body =
         config.has_response_rules() && config.response_targets_request_body() && !body_rules_exempt;
     if !keep_inspected_body {
@@ -4152,28 +4186,37 @@ async fn process_inner(
         record_upstream_error(context, err);
     }
     let response = result?;
-    crate::observations::upstream_status(response.status().as_u16());
-    record_behavior(context, source, &parts, response.status(), config);
-    record_session_response(context, source, &parts, response.headers(), config);
+    let upstream_status_code = response.status();
 
     if !config.has_response_rules() && !php_profile {
         if !crate::decoy::is_local(&response)
             && let Some(ghost) = crate::decoy::ghost(
                 &parts,
-                payload.prefix.as_ref(),
+                ghost_body.as_ref(),
                 config,
                 source,
                 &context.metrics,
                 &context.protection,
-                response.status(),
+                upstream_status_code,
                 false,
             )
         {
+            // Ghost-root `/mcp` absorbs valid MCP turns locally without counting
+            // the origin's 404 as an `UpstreamNotFound` sequence dimension;
+            // non-MCP ghost lures still feed 404 enumeration but discard the
+            // unused upstream 404 response headers (`Set-Cookie`).
+            if !ghost_mcp {
+                crate::observations::upstream_status(upstream_status_code.as_u16());
+                record_behavior(context, source, &parts, upstream_status_code, config);
+            }
             if let Some(event) = ghost.engagement {
                 apply_decoy_coupling(context, config, source, event);
             }
             return Ok(ghost.response);
         }
+        crate::observations::upstream_status(upstream_status_code.as_u16());
+        record_behavior(context, source, &parts, upstream_status_code, config);
+        record_session_response(context, source, &parts, response.headers(), config);
         let (parts, body) = response.into_parts();
         return Ok(Response::from_parts(
             parts,
@@ -4206,7 +4249,7 @@ async fn process_inner(
     if !crate::decoy::is_local(&response)
         && let Some(ghost) = crate::decoy::ghost(
             &parts,
-            payload.prefix.as_ref(),
+            ghost_body.as_ref(),
             config,
             source,
             &context.metrics,
@@ -4215,11 +4258,18 @@ async fn process_inner(
             rule_generated,
         )
     {
+        if !(ghost_mcp && !rule_generated) {
+            crate::observations::upstream_status(upstream_status_code.as_u16());
+            record_behavior(context, source, &parts, upstream_status_code, config);
+        }
         if let Some(event) = ghost.engagement {
             apply_decoy_coupling(context, config, source, event);
         }
         return Ok(ghost.response);
     }
+    crate::observations::upstream_status(upstream_status_code.as_u16());
+    record_behavior(context, source, &parts, upstream_status_code, config);
+    record_session_response(context, source, &parts, response.headers(), config);
     Ok(response)
 }
 

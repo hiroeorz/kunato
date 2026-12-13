@@ -334,14 +334,14 @@ async fn handle_request(
     let (mut send, mut recv) = stream.split();
     let history = context.observations();
     let mut response = crate::observations::observe(history, async {
-        if image_request {
-            return crate::error_page::image_response();
-        }
         let resolved = server::resolve_source(&context, peer, &config, &parts);
         let source = resolved
             .as_ref()
             .copied()
             .unwrap_or_else(|_| ClientSource::direct(peer));
+        if image_request {
+            return crate::error_page::image_response();
+        }
         if let Err(err) = resolved {
             server::rejected(source, &err, accepts_html)
         } else if let Some(err) = server::admission_error(&context, source, &parts, &config) {

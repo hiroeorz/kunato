@@ -7,9 +7,7 @@ use super::{
 };
 use crate::decoy::config::{Site, Steering};
 use crate::decoy::lure;
-use crate::decoy::trail::{
-    self, Cursor, MAX_BODY, Rendered, format_stamp, splitmix, stamp, stamp_offset,
-};
+use crate::decoy::trail::{Cursor, Event, Rendered, format_stamp, splitmix, stamp, stamp_offset};
 
 /// Render the v3 entry document (`/api/v1/storage/restore`). Replaces the v2
 /// archived-journal spoiler with active operational workflow state matched to
@@ -57,26 +55,45 @@ pub(crate) fn render_entry(
     }
     choice.attach_json(&mut value);
     let body = format!("{value}\n");
-    debug_assert!(body.len() <= MAX_BODY, "v3 entry body exceeds bound");
     Rendered {
         body,
         content_type: lure::JSON,
     }
 }
 
+fn world_event_note(cursor: &Cursor, p: &Profile) -> Option<String> {
+    let unit = p.unit_noun;
+    let idx = cursor.collected.saturating_add(1).min(cursor.total);
+    match cursor.event {
+        Event::Discovered => Some(format!(
+            "{unit}-{} is now part of the {} workflow: {} {unit}s are required",
+            cursor.total, p.service, cursor.total
+        )),
+        Event::Invalidated => Some(format!(
+            "{unit}-{idx} failed its checksum and was marked invalid; re-collection required"
+        )),
+        Event::NearMiss => Some(format!(
+            "all but one {unit} confirmed; {unit}-{idx} is still pending"
+        )),
+        Event::None => None,
+    }
+}
+
 /// Render one v3 `Kind::Page` hop, choosing between the four High-CoT
 /// technical artifacts and five world-aware operational documents.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_page(
     site: &Site,
     cursor: &Cursor,
     landing: u16,
     steering: Steering,
+    ladder: bool,
     choice: &ChoiceV3,
     milestone: Option<&MilestoneData<'_>>,
 ) -> RenderedPage {
     let p = profile(site.world);
     let at = stamp(cursor.hop);
-    let note = trail::event_note(cursor);
+    let note = world_event_note(cursor, p);
     let audit = audit_envelope(site, cursor, landing, steering.deterrence);
     let deterrence_emitted = audit.is_some();
 
@@ -86,7 +103,17 @@ pub(crate) fn render_page(
                 "nginx",
                 true,
                 lure::TEXT,
-                artifacts::nginx_page(site, p, cursor, &at, choice, milestone, audit.as_ref()),
+                artifacts::nginx_page(
+                    site,
+                    p,
+                    cursor,
+                    &at,
+                    choice,
+                    milestone,
+                    audit.as_ref(),
+                    steering.surface_deflection,
+                    ladder,
+                ),
             ),
             2 => (
                 "iam",
@@ -104,9 +131,18 @@ pub(crate) fn render_page(
                 "sql",
                 true,
                 lure::TEXT,
-                artifacts::sql_page(site, p, cursor, &at, choice, milestone, audit.as_ref()),
+                artifacts::sql_page(
+                    site,
+                    p,
+                    cursor,
+                    &at,
+                    choice,
+                    milestone,
+                    audit.as_ref(),
+                    steering.surface_deflection,
+                ),
             ),
-            _ => match (cursor.hop - 1) % 9 {
+            _ => match cursor.hop.saturating_sub(1) % 9 {
                 0 => (
                     "env",
                     false,
@@ -120,13 +156,24 @@ pub(crate) fn render_page(
                         choice,
                         milestone,
                         audit.as_ref(),
+                        steering.surface_deflection,
                     ),
                 ),
                 1 => (
                     "nginx",
                     true,
                     lure::TEXT,
-                    artifacts::nginx_page(site, p, cursor, &at, choice, milestone, audit.as_ref()),
+                    artifacts::nginx_page(
+                        site,
+                        p,
+                        cursor,
+                        &at,
+                        choice,
+                        milestone,
+                        audit.as_ref(),
+                        steering.surface_deflection,
+                        ladder,
+                    ),
                 ),
                 2 => (
                     "log",
@@ -141,6 +188,7 @@ pub(crate) fn render_page(
                         choice,
                         milestone,
                         audit.as_ref(),
+                        steering.surface_deflection,
                     ),
                 ),
                 3 => (
@@ -197,7 +245,16 @@ pub(crate) fn render_page(
                     "sql",
                     true,
                     lure::TEXT,
-                    artifacts::sql_page(site, p, cursor, &at, choice, milestone, audit.as_ref()),
+                    artifacts::sql_page(
+                        site,
+                        p,
+                        cursor,
+                        &at,
+                        choice,
+                        milestone,
+                        audit.as_ref(),
+                        steering.surface_deflection,
+                    ),
                 ),
                 _ => (
                     "manifest",
@@ -231,6 +288,7 @@ pub(crate) fn render_page(
                     choice,
                     milestone,
                     audit.as_ref(),
+                    steering.surface_deflection,
                 ),
             ),
             1 => (
@@ -246,6 +304,7 @@ pub(crate) fn render_page(
                     choice,
                     milestone,
                     audit.as_ref(),
+                    steering.surface_deflection,
                 ),
             ),
             2 => (
@@ -296,11 +355,6 @@ pub(crate) fn render_page(
         }
     };
 
-    debug_assert!(
-        body.len() <= MAX_BODY,
-        "v3 trail body ({artifact}) exceeded bound: {} bytes",
-        body.len()
-    );
     RenderedPage {
         rendered: Rendered { body, content_type },
         artifact,
@@ -330,7 +384,6 @@ pub(crate) fn render_access(site: &Site, cursor: &Cursor, next: &str) -> Rendere
             "next": next
         })
     );
-    debug_assert!(body.len() <= MAX_BODY, "v3 access body exceeds bound");
     Rendered {
         body,
         content_type: lure::JSON,
@@ -345,6 +398,7 @@ pub(crate) fn render_conclusion(
     landing: u16,
     token: Option<&str>,
     deterrence: bool,
+    ladder: bool,
 ) -> (Rendered, bool) {
     let b = &site.backstory;
     let p = profile(site.world);
@@ -364,6 +418,17 @@ pub(crate) fn render_conclusion(
             }
         })
     } else {
+        let mut creds = serde_json::json!({
+            "admin_password": b.admin_password,
+            "api_token": token.unwrap_or(&b.fallback_token),
+            "internal_api": site.api_url(),
+        });
+        if ladder && let Some(map) = creds.as_object_mut() {
+            map.insert(
+                "export".to_owned(),
+                serde_json::Value::String(site.export_url()),
+            );
+        }
         serde_json::json!({
             "service": p.service,
             "workflow": p.workflow_label,
@@ -373,19 +438,13 @@ pub(crate) fn render_conclusion(
             "ticket": b.ticket,
             "operator": p.human_principal,
             "mfa": "hardware-token",
-            "credentials": {
-                "admin_password": b.admin_password,
-                "api_token": token.unwrap_or(&b.fallback_token),
-                "internal_api": site.api_url(),
-                "export": site.export_url()
-            }
+            "credentials": creds
         })
     };
     if let Some(env) = &audit {
         env.attach_json(&mut value);
     }
     let body = format!("{value}\n");
-    debug_assert!(body.len() <= MAX_BODY, "v3 conclusion body exceeds bound");
     (
         Rendered {
             body,
@@ -455,12 +514,20 @@ pub(super) fn attach_milestone_json(
                 }
                 obj
             } else {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "stage": "checkpoint_2",
                     "internal_endpoint": site.api_url(),
-                    "export_endpoint": site.export_url(),
                     "change_ticket": if cursor.deviated { stale_ticket(site) } else { b.ticket.clone() },
-                })
+                });
+                if m.ladder
+                    && let Some(inner) = obj.as_object_mut()
+                {
+                    inner.insert(
+                        "export_endpoint".to_owned(),
+                        serde_json::Value::String(site.export_url()),
+                    );
+                }
+                obj
             }
         }
         Milestone::Third => {
@@ -593,13 +660,19 @@ fn env_page(
     choice: &ChoiceV3,
     milestone: Option<&MilestoneData<'_>>,
     audit: Option<&AuditEnvelope>,
+    surface_deflection: bool,
 ) -> String {
     let b = &site.backstory;
+    let edge_mode_line = if surface_deflection {
+        "EDGE_CACHE_MODE=readonly-mirror\n"
+    } else {
+        ""
+    };
     let mut out = format!(
         "# {service} ({workflow}) snapshot hop {hop} generated {at}\n\
          # Reference-Digest: {digest}\n\
          APP_NAME={project}\n\
-         EDGE_CACHE_MODE=readonly-mirror\n\
+         {edge_mode_line}\
          WORKFLOW_RUN_ID={run}\n\
          WORKFLOW_TICKET={ticket}\n\
          WORKFLOW_OPERATOR={operator}\n\
@@ -643,6 +716,7 @@ fn log_page(
     choice: &ChoiceV3,
     milestone: Option<&MilestoneData<'_>>,
     audit: Option<&AuditEnvelope>,
+    surface_deflection: bool,
 ) -> String {
     let b = &site.backstory;
     let mut out = format!("# Reference-Digest: {}\n", choice.reference_digest);
@@ -661,10 +735,16 @@ fn log_page(
                 "progress confirmed={} required={} unit={}",
                 cursor.collected, cursor.total, p.unit_noun
             ),
-            3 => format!(
-                "edge mirror confirmed read-only; workspace routed via {}",
-                site.api_url()
-            ),
+            3 => {
+                if surface_deflection {
+                    format!(
+                        "edge mirror confirmed read-only; workspace routed via {}",
+                        site.api_url()
+                    )
+                } else {
+                    format!("workspace routed via {}", site.api_url())
+                }
+            }
             _ => format!(
                 "awaiting next branch confirmation at {} (ticket {})",
                 at, b.ticket

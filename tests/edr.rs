@@ -203,6 +203,9 @@ fn adaptive_recon_session_reports_high_on_pivot_and_medium_on_absorbed_and_missi
             activity.milestones_reached = 1;
             activity.gravity_throttled = 2;
             activity.admin_locks = 1;
+            activity.mcp_calls = 4;
+            activity.mcp_exploits = 2;
+            activity.shadow_turns = 3;
             activity
                 .adaptive_sources
                 .record("203.0.113.55", false, false);
@@ -238,6 +241,9 @@ fn adaptive_recon_session_reports_high_on_pivot_and_medium_on_absorbed_and_missi
         assert_eq!(ev.origin_pivots, 1);
         assert_eq!(ev.admin_locks, 1);
         assert_eq!(ev.gravity_throttled, 2);
+        assert_eq!(ev.mcp_calls, 4);
+        assert_eq!(ev.mcp_exploits, 2);
+        assert_eq!(ev.shadow_turns, 3);
     } else {
         panic!("expected AdaptiveReconSession evidence");
     }

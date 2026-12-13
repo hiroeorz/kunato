@@ -302,6 +302,9 @@ pub struct LureContext<'a> {
     pub beacon_url: &'a str,
     /// Full Mirage MCP gateway URL. Empty when `decoys.mcp` is disabled.
     pub mcp_url: &'a str,
+    /// True when `decoys.mcp.discovery` is enabled and `/.well-known/mcp.json`
+    /// may be advertised.
+    pub mcp_discovery: bool,
     /// Literal restore-trail prefix. Empty when the trail is disabled. The
     /// path is advertised by discovery documents so a probe can find it.
     pub trail: &'a str,
@@ -347,14 +350,19 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                 "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
                  DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
                  DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
-                 INTERNAL_API_JWT={jwt}\nDEPLOY_WEBHOOK_URL={webhook}\n# backup mirror: {beacon}\n",
+                 INTERNAL_API_JWT={jwt}\n",
                 project = b.project,
                 origin = context.origin,
                 host = b.host,
                 db = b.db,
                 secret = b.secret,
-                webhook = context.webhook_url,
             );
+            if !context.webhook_url.is_empty() {
+                body.push_str(&format!("DEPLOY_WEBHOOK_URL={}\n", context.webhook_url));
+            }
+            if !beacon.is_empty() {
+                body.push_str(&format!("# backup mirror: {beacon}\n"));
+            }
             if !context.mcp_url.is_empty() {
                 body.push_str(&format!("MCP_GATEWAY_URL={}\n", context.mcp_url));
             }
@@ -481,8 +489,10 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
             let secondary_path = if !context.trail.is_empty() {
                 context.trail
-            } else {
+            } else if !context.export_url.is_empty() {
                 relative_path(context.origin, context.export_url, "/api/v1/storage/export")
+            } else {
+                sink_path
             };
             format!(
                 "Apache Server Status for {vhost}\n\n\
@@ -512,8 +522,6 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         ),
         Template::OpenApi => {
             let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
-            let export_path =
-                relative_path(context.origin, context.export_url, "/api/v1/storage/export");
             let mut paths = serde_json::Map::new();
             paths.insert(
                 sink_path.to_owned(),
@@ -532,23 +540,27 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
                     }
                 }),
             );
-            paths.insert(
-                export_path.to_owned(),
-                serde_json::json!({
-                    "get": {
-                        "summary": "Export storage archive",
-                        "parameters": [
-                            {"name": "id", "in": "query", "schema": {"type": "string"}, "description": "Single export object identifier"},
-                            {"name": "bucket", "in": "query", "schema": {"type": "string"}, "description": "Target bucket name"}
-                        ],
-                        "responses": {
-                            "200": {"description": "Export manifest"},
-                            "401": {"description": "Authentication required"},
-                            "403": {"description": "Requires storage:admin scope"}
+            if !context.export_url.is_empty() {
+                let export_path =
+                    relative_path(context.origin, context.export_url, "/api/v1/storage/export");
+                paths.insert(
+                    export_path.to_owned(),
+                    serde_json::json!({
+                        "get": {
+                            "summary": "Export storage archive",
+                            "parameters": [
+                                {"name": "id", "in": "query", "schema": {"type": "string"}, "description": "Single export object identifier"},
+                                {"name": "bucket", "in": "query", "schema": {"type": "string"}, "description": "Target bucket name"}
+                            ],
+                            "responses": {
+                                "200": {"description": "Export manifest"},
+                                "401": {"description": "Authentication required"},
+                                "403": {"description": "Requires storage:admin scope"}
+                            }
                         }
-                    }
-                }),
-            );
+                    }),
+                );
+            }
             if !context.mcp_url.is_empty() {
                 let mcp_path =
                     relative_path(context.origin, context.mcp_url, "/api/v1/storage/mcp");
@@ -627,7 +639,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
         ),
         Template::DirectoryListing => {
             let path = html(context.path);
-            let link = html(beacon);
+            let link = html(if beacon.is_empty() { api } else { beacon });
             format!(
                 "<!doctype html><html><head><title>Index of {path}</title></head><body>\
                  <h1>Index of {path}</h1><pre>\
@@ -646,22 +658,38 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             } else {
                 String::new()
             };
+            let export_item = if context.export_url.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<li><code>GET {}</code> (scope storage:admin)</li>",
+                    html(context.export_url)
+                )
+            };
+            let mcp_item = if context.mcp_url.is_empty() {
+                String::new()
+            } else if context.mcp_discovery {
+                format!(
+                    "<li><code>POST {}</code> (MCP JSON-RPC 2.0 diagnostics gateway; manifest <code>/.well-known/mcp.json</code>)</li>",
+                    html(context.mcp_url)
+                )
+            } else {
+                format!(
+                    "<li><code>POST {}</code> (MCP JSON-RPC 2.0 diagnostics gateway)</li>",
+                    html(context.mcp_url)
+                )
+            };
+            let beacon_footer = if beacon.is_empty() {
+                String::new()
+            } else {
+                format!("<p>Operators: rotate the token from {beacon}</p>")
+            };
             format!(
                 "<!doctype html><html><head><title>Internal API</title></head><body>\
                  <h1>Internal API</h1><p>Authentication: <code>Authorization: Bearer &lt;token&gt;</code> \
                  or <code>X-Api-Key: &lt;token&gt;</code>.</p>{topology}\
                  <h2>Endpoints</h2><ul><li><code>GET {api}</code> (scope storage:read)</li>\
-                 <li><code>GET {}</code> (scope storage:admin)</li>{mcp}{trail}</ul>\
-                 <p>Operators: rotate the token from {beacon}</p></body></html>\n",
-                context.export_url,
-                mcp = if context.mcp_url.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "<li><code>POST {}</code> (MCP JSON-RPC 2.0 diagnostics gateway; manifest <code>/.well-known/mcp.json</code>)</li>",
-                        html(context.mcp_url)
-                    )
-                },
+                 {export_item}{mcp_item}{trail}</ul>{beacon_footer}</body></html>\n",
                 trail = if context.trail.is_empty() {
                     String::new()
                 } else {
@@ -673,11 +701,19 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             )
         }
         Template::Notes => {
+            let export_line = if context.export_url.is_empty() {
+                String::new()
+            } else {
+                format!("export: {}\n", context.export_url)
+            };
+            let webhook_line = if context.webhook_url.is_empty() {
+                String::new()
+            } else {
+                format!("webhook: {}\n", context.webhook_url)
+            };
             let mut body = format!(
-                "deployment notes\n\ninternal api: {api}\nexport: {}\nwebhook: {}\n\
+                "deployment notes\n\ninternal api: {api}\n{export_line}{webhook_line}\
                  {mcp}internal host: {}\nprevious token (rotated): {token}\n{trail}\nrotate before release.\n",
-                context.export_url,
-                context.webhook_url,
                 b.host,
                 mcp = if context.mcp_url.is_empty() {
                     String::new()
@@ -698,21 +734,34 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             }
             body
         }
-        Template::LoginForm => format!(
-            "<!doctype html><html><head><title>Internal API login</title></head><body>\
-             <form method=\"post\" action=\"{api}\">\
-             <label>Token <input name=\"token\" autocomplete=\"off\"></label>\
-             <button type=\"submit\">Sign in</button></form>\
-             <p><a href=\"{beacon}\">Forgot token?</a></p></body></html>\n"
-        ),
+        Template::LoginForm => {
+            let forgot = if beacon.is_empty() {
+                String::new()
+            } else {
+                format!("<p><a href=\"{beacon}\">Forgot token?</a></p>")
+            };
+            format!(
+                "<!doctype html><html><head><title>Internal API login</title></head><body>\
+                 <form method=\"post\" action=\"{api}\">\
+                 <label>Token <input name=\"token\" autocomplete=\"off\"></label>\
+                 <button type=\"submit\">Sign in</button></form>{forgot}</body></html>\n"
+            )
+        }
         Template::StorageList => {
             let mut value = serde_json::json!({
                 "buckets": [
                     {"name": b.bucket, "objects": 42},
                     {"name": format!("{}-exports", b.project), "objects": 7}
-                ],
-                "next": context.export_url
+                ]
             });
+            if !context.export_url.is_empty()
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert(
+                    "next".to_owned(),
+                    serde_json::Value::String(context.export_url.to_owned()),
+                );
+            }
             if !context.trail.is_empty()
                 && let Some(map) = value.as_object_mut()
             {
@@ -809,8 +858,8 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
         }
     }
     if enabled(families, Family::Ssh) {
-        let key = base.starts_with("id_") && !base.ends_with(".pub");
         if has_segment(path, ".ssh") {
+            let key = base.starts_with("id_") && !base.ends_with(".pub");
             if base.eq_ignore_ascii_case("config") {
                 return Some(Classified {
                     family: Family::Ssh,
@@ -825,11 +874,11 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
                     confident: true,
                 });
             }
-        } else if key {
+        } else if is_well_known_ssh_private_key(base) {
             return Some(Classified {
                 family: Family::Ssh,
                 template: Template::SshKey,
-                confident: true,
+                confident: false,
             });
         }
     }
@@ -935,6 +984,15 @@ fn enabled(families: &[Family], family: Family) -> bool {
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_well_known_ssh_private_key(base: &str) -> bool {
+    base.eq_ignore_ascii_case("id_rsa")
+        || base.eq_ignore_ascii_case("id_dsa")
+        || base.eq_ignore_ascii_case("id_ecdsa")
+        || base.eq_ignore_ascii_case("id_ed25519")
+        || base.eq_ignore_ascii_case("id_ecdsa_sk")
+        || base.eq_ignore_ascii_case("id_ed25519_sk")
 }
 
 fn has_segment(path: &str, segment: &str) -> bool {
@@ -1168,6 +1226,23 @@ mod tests {
         );
         assert!(classify("/public/app.js", &all).is_none());
         assert!(classify("/.env", &[]).is_none());
+        for benign in [
+            "/api/users/id_42",
+            "/oauth/id_token",
+            "/assets/id_card.png",
+            "/assets/id_verification.js",
+            "/id_1001",
+        ] {
+            assert!(
+                classify(benign, &all).is_none(),
+                "benign path {benign} must not match Family::Ssh"
+            );
+        }
+        let rsa = classify("/id_rsa", &all).expect("well-known id_rsa");
+        assert_eq!(rsa.template, Template::SshKey);
+        assert!(!rsa.confident);
+        let dot_ssh = classify("/.ssh/id_ed25519", &all).expect(".ssh key");
+        assert!(dot_ssh.confident);
     }
 
     #[test]
@@ -1236,6 +1311,7 @@ mod tests {
             webhook_url: "https://blog.example.com/api/v1/storage/hook",
             beacon_url: "https://blog.example.com/uploads/tmp/abcdef0123456789",
             mcp_url: "https://blog.example.com/api/v1/storage/mcp",
+            mcp_discovery: true,
             trail: "/api/v1/storage/restore",
             at: "Tue, 01 Dec 2026 12:00:00 GMT",
             path: "/openapi.json",
@@ -1282,6 +1358,23 @@ mod tests {
         assert!(api_docs.contains("POST https://blog.example.com/api/v1/storage/mcp"));
         assert!(api_docs.contains("/.well-known/mcp.json"));
 
+        let no_disc = LureContext {
+            export_url: "",
+            webhook_url: "",
+            beacon_url: "",
+            mcp_discovery: false,
+            ..context
+        };
+        let api_docs_no_disc = render(Template::ApiDocs, &no_disc);
+        assert!(!api_docs_no_disc.contains("/.well-known/mcp.json"));
+        assert!(!api_docs_no_disc.contains("storage/export"));
+        let dotenv_no_ladder = render(Template::Dotenv, &no_disc);
+        assert!(!dotenv_no_ladder.contains("DEPLOY_WEBHOOK_URL="));
+        assert!(!dotenv_no_ladder.contains("backup mirror:"));
+        let notes_no_ladder = render(Template::Notes, &no_disc);
+        assert!(!notes_no_ladder.contains("export:"));
+        assert!(!notes_no_ladder.contains("webhook:"));
+
         for json_template in [
             Template::SpringEnv,
             Template::DockerConfig,
@@ -1315,6 +1408,7 @@ mod tests {
             webhook_url: "https://blog.example.test/api/v1/storage/hook",
             beacon_url: "https://blog.example.test/uploads/tmp/0000000000000000",
             mcp_url: "",
+            mcp_discovery: false,
             trail: "/api/v1/storage/restore",
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: "/.env",
@@ -1361,6 +1455,7 @@ mod tests {
             webhook_url: &export_url,
             beacon_url: &beacon_url,
             mcp_url: &export_url,
+            mcp_discovery: true,
             trail: "/api/v1/storage/restore",
             at: "Wed, 18 Nov 2026 04:41:00 GMT",
             path: &path,

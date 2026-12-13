@@ -92,10 +92,10 @@ impl Filters {
         for value in &args.actions {
             let action = value.trim().to_ascii_uppercase();
             match action.as_str() {
-                "BLOCK" | "LOG" => filters.actions.push(action),
+                "BLOCK" | "LOG" | "MIRAGE" => filters.actions.push(action),
                 _ => {
                     return Err(Error::Message(format!(
-                        "invalid --action `{value}`: use BLOCK or LOG (ALLOW matches are not logged)"
+                        "invalid --action `{value}`: use BLOCK, LOG, or MIRAGE (ALLOW matches are not logged)"
                     )));
                 }
             }

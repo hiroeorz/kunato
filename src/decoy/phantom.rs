@@ -18,7 +18,6 @@ const MAX_PARAM_BYTES: usize = 512;
 const MAX_EXPR_BYTES: usize = 64;
 const MAX_REPEAT_BYTES: usize = 32;
 const MAX_ID_BYTES: usize = 36;
-const MAX_BODY_BYTES: usize = 4096;
 const SQL_COLUMNS: u8 = 6;
 const IDOR_MAX_NUMERIC: u64 = 250;
 
@@ -146,10 +145,10 @@ pub(super) fn evaluate_jwt_attack(
     if segments.next().is_some() || header_b64.is_empty() || payload_b64.is_empty() {
         return JwtDecision::None;
     }
-    let Some(header_bytes) = token::b64_decode(header_b64) else {
+    let Some(header_bytes) = token::b64_decode_lenient(header_b64) else {
         return JwtDecision::None;
     };
-    let Some(payload_bytes) = token::b64_decode(payload_b64) else {
+    let Some(payload_bytes) = token::b64_decode_lenient(payload_b64) else {
         return JwtDecision::None;
     };
     let Ok(serde_json::Value::Object(header)) = serde_json::from_slice(&header_bytes) else {
@@ -158,6 +157,12 @@ pub(super) fn evaluate_jwt_attack(
     let Ok(serde_json::Value::Object(payload)) = serde_json::from_slice(&payload_bytes) else {
         return JwtDecision::None;
     };
+
+    let has_gateway = parts
+        .headers
+        .get("x-internal-gateway")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("v1"));
 
     let alg = header
         .get("alg")
@@ -171,7 +176,7 @@ pub(super) fn evaluate_jwt_attack(
             .get("kid")
             .and_then(|value| value.as_str())
             .is_some_and(suspicious_kid);
-    let tampered_claims = has_tampered_claims(&payload, site);
+    let tampered_claims = has_tampered_claims(&payload, site, has_gateway);
 
     let attack_class = if alg_none {
         Some(JwtAttackClass::AlgNone)
@@ -184,7 +189,7 @@ pub(super) fn evaluate_jwt_attack(
             return JwtDecision::Unavailable;
         }
         let signing = format!("{header_b64}.{payload_b64}");
-        let matched = token::b64_decode(sig_b64).is_some_and(|sig| {
+        let matched = token::b64_decode_lenient(sig_b64).is_some_and(|sig| {
             [
                 site.backstory.secret.as_bytes(),
                 site.backstory.app_key.as_bytes(),
@@ -204,12 +209,6 @@ pub(super) fn evaluate_jwt_attack(
     let Some(class) = attack_class else {
         return JwtDecision::None;
     };
-
-    let has_gateway = parts
-        .headers
-        .get("x-internal-gateway")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("v1"));
 
     if !has_gateway {
         let req_id = request_id(site.id, PhantomKind::JwtProbe, route);
@@ -236,7 +235,6 @@ pub(super) fn evaluate_jwt_attack(
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return JwtDecision::Outcome(Outcome {
             status: StatusCode::UNAUTHORIZED,
             body,
@@ -283,7 +281,6 @@ pub(super) fn evaluate_jwt_attack(
             "request_id": req_id
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     JwtDecision::Outcome(Outcome {
         status: StatusCode::FORBIDDEN,
         body,
@@ -345,7 +342,6 @@ pub(super) fn render_jwt_grant(
             "links": links
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     body
 }
 
@@ -391,7 +387,6 @@ pub(super) fn render_staging_sink(site: &Site, ladder: bool) -> String {
             "links": links
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     body
 }
 
@@ -418,7 +413,6 @@ pub(super) fn render_staging_export_gate(site: &Site) -> String {
         );
     }
     let body = format!("{value}\n");
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     body
 }
 
@@ -473,7 +467,7 @@ pub(super) fn evaluate_query(
                 ApiRoute::Sink => is_explicit_idor_param(name),
             };
             if allow {
-                return Some(evaluate_idor(value, site));
+                return Some(evaluate_idor(value, site, policy.ladder));
             }
         }
     }
@@ -508,15 +502,22 @@ fn single_bearer_token(parts: &Parts) -> Option<&[u8]> {
         .rposition(|byte| !matches!(*byte, b' ' | b'\t'))
         .map_or(first, |index| index + 1);
     let trimmed = &bytes[first..last];
-    if trimmed.len() < 8 || !trimmed[..6].eq_ignore_ascii_case(b"Bearer") || trimmed[6] != b' ' {
+    if trimmed.len() < 8 || !trimmed[..6].eq_ignore_ascii_case(b"Bearer") {
         return None;
     }
-    Some(&trimmed[7..])
+    let rest = &trimmed[6..];
+    let ws = rest
+        .iter()
+        .position(|byte| !matches!(*byte, b' ' | b'\t'))
+        .unwrap_or(rest.len());
+    if ws == 0 || ws == rest.len() {
+        return None;
+    }
+    Some(&rest[ws..])
 }
 
 fn suspicious_kid(kid: &str) -> bool {
     kid.contains("..")
-        || kid.contains('/')
         || kid.contains('\\')
         || kid.contains('\'')
         || kid.contains('"')
@@ -525,21 +526,25 @@ fn suspicious_kid(kid: &str) -> bool {
         || kid.contains("://")
 }
 
-fn has_tampered_claims(payload: &serde_json::Map<String, serde_json::Value>, site: &Site) -> bool {
+fn has_tampered_claims(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    site: &Site,
+    has_gateway: bool,
+) -> bool {
     let site_aud = token::hex(&site.id);
-    if payload
+    let site_linked = payload
         .get("aud")
         .and_then(|value| value.as_str())
         .is_some_and(|aud| aud == site_aud)
-    {
+        || payload
+            .get("iss")
+            .and_then(|value| value.as_str())
+            .is_some_and(|iss| iss == site.backstory.host);
+    if site_linked {
         return true;
     }
-    if payload
-        .get("iss")
-        .and_then(|value| value.as_str())
-        .is_some_and(|iss| iss == site.backstory.host)
-    {
-        return true;
+    if !has_gateway {
+        return false;
     }
     for key in [
         "role",
@@ -558,13 +563,16 @@ fn has_tampered_claims(payload: &serde_json::Map<String, serde_json::Value>, sit
     payload
         .get("sub")
         .and_then(|value| value.as_str())
-        .is_some_and(|sub| {
-            let lower = sub.to_ascii_lowercase();
-            lower.contains("admin")
-                || lower.contains("ops")
-                || lower.contains("root")
-                || lower.contains("operator")
-        })
+        .is_some_and(has_privileged_sub_token)
+}
+
+fn has_privileged_sub_token(sub: &str) -> bool {
+    sub.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+        part.eq_ignore_ascii_case("admin")
+            || part.eq_ignore_ascii_case("ops")
+            || part.eq_ignore_ascii_case("root")
+            || part.eq_ignore_ascii_case("operator")
+    })
 }
 
 fn normalize_change_ticket(raw: &str) -> Option<String> {
@@ -760,7 +768,6 @@ fn evaluate_ssti(
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return Some(Outcome {
             status: StatusCode::BAD_REQUEST,
             body,
@@ -781,7 +788,6 @@ fn evaluate_ssti(
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return Some(Outcome {
             status: StatusCode::BAD_REQUEST,
             body,
@@ -919,7 +925,6 @@ fn render_ssti_preview(site: &Site, ladder: bool, staging: bool, preview: &str) 
             "links": links
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     body
 }
 
@@ -946,7 +951,6 @@ fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Opt
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return Some(Outcome {
             status: StatusCode::BAD_REQUEST,
             body,
@@ -970,7 +974,6 @@ fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Opt
                     "request_id": req_id
                 })
             );
-            debug_assert!(body.len() <= MAX_BODY_BYTES);
             return Some(Outcome {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body,
@@ -999,7 +1002,6 @@ fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Opt
                     "request_id": req_id
                 })
             );
-            debug_assert!(body.len() <= MAX_BODY_BYTES);
             return Some(Outcome {
                 status: StatusCode::FORBIDDEN,
                 body,
@@ -1047,7 +1049,6 @@ fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Opt
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return Some(Outcome {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body,
@@ -1092,7 +1093,6 @@ fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Opt
                 "request_id": req_id
             })
         );
-        debug_assert!(body.len() <= MAX_BODY_BYTES);
         return Some(Outcome {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body,
@@ -1289,7 +1289,6 @@ fn render_bucket_query_result(
             "links": links
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     body
 }
 
@@ -1316,7 +1315,7 @@ fn benign_filter(value: &str, site: &Site, ladder: bool, staging: bool) -> Optio
     })
 }
 
-fn evaluate_idor(raw_id: &str, site: &Site) -> Outcome {
+fn evaluate_idor(raw_id: &str, site: &Site, ladder: bool) -> Outcome {
     let id = raw_id.trim();
     if id.is_empty()
         || id.len() > MAX_ID_BYTES
@@ -1334,13 +1333,18 @@ fn evaluate_idor(raw_id: &str, site: &Site) -> Outcome {
     }
 
     let hash = idor_hash(site.id, id);
-    let numeric = strip_id_prefix(id).and_then(|digits| digits.parse::<u64>().ok());
-    let exists = match numeric {
-        Some(101) => true,
-        Some(0) => false,
-        Some(n) if n > IDOR_MAX_NUMERIC => false,
-        Some(_) => !hash[0].is_multiple_of(5),
-        None => hash[0].is_multiple_of(4),
+    let exists = if let Some(digits) = strip_id_prefix(id) {
+        match digits.parse::<u64>() {
+            Ok(101) => true,
+            Ok(0) => false,
+            Ok(n) if n > IDOR_MAX_NUMERIC => false,
+            Ok(_) => !hash[0].is_multiple_of(5),
+            Err(_) => false,
+        }
+    } else if is_negative_numeric_id(id) {
+        false
+    } else {
+        hash[0].is_multiple_of(4)
     };
 
     if !exists {
@@ -1369,10 +1373,17 @@ fn evaluate_idor(raw_id: &str, site: &Site) -> Outcome {
     let slug = token::hex(&hash[10..14]);
     let sha256 = token::hex(&hash);
     let mut links = serde_json::Map::new();
-    links.insert(
-        "self".to_owned(),
-        serde_json::Value::String(format!("{}?id={id}", site.export_url())),
-    );
+    if ladder {
+        links.insert(
+            "self".to_owned(),
+            serde_json::Value::String(format!("{}?id={id}", site.export_url())),
+        );
+    } else {
+        links.insert(
+            "self".to_owned(),
+            serde_json::Value::String(format!("{}?object_id={id}", site.api_url())),
+        );
+    }
     if !site.trail.is_empty() {
         links.insert(
             "restore".to_owned(),
@@ -1396,7 +1407,6 @@ fn evaluate_idor(raw_id: &str, site: &Site) -> Outcome {
             "links": links
         })
     );
-    debug_assert!(body.len() <= MAX_BODY_BYTES);
     Outcome {
         status: StatusCode::OK,
         body,
@@ -1419,6 +1429,17 @@ fn strip_id_prefix(id: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn is_negative_numeric_id(id: &str) -> bool {
+    let rest = if let Some(rest) = id.strip_prefix('-') {
+        Some(rest)
+    } else {
+        ["exp--", "snap--", "obj--", "job--"]
+            .into_iter()
+            .find_map(|prefix| id.strip_prefix(prefix))
+    };
+    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn idor_hash(site: [u8; 16], id: &str) -> [u8; 32] {
@@ -1941,5 +1962,103 @@ decoys:
             idor: false,
         };
         assert_eq!(partial.summary(), "jwt,ssti");
+    }
+
+    #[test]
+    fn third_party_oauth_jwt_and_slash_kid_do_not_trigger_phantom() {
+        let cfg = compiled_policy();
+        let policy = &cfg.decoys;
+        let site = &policy.sites[0];
+
+        let oauth = make_jwt(
+            serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": "2026-01/key-1"}),
+            serde_json::json!({
+                "sub": "shops-client",
+                "iss": "https://auth.other.example",
+                "scope": "openid profile",
+                "role": "reader",
+                "permissions": ["read:items"]
+            }),
+            Some(b"external-provider-signature"),
+        );
+        let parts = parts_with_auth(&format!("Bearer {oauth}"), None);
+        assert!(matches!(
+            evaluate_jwt_attack(&parts, policy, site, ApiRoute::Sink),
+            JwtDecision::None
+        ));
+
+        for sub in ["shops-client", "groot", "cooperator"] {
+            let jwt = make_jwt(
+                serde_json::json!({"alg": "RS256", "typ": "JWT"}),
+                serde_json::json!({"sub": sub, "iss": "https://auth.other.example"}),
+                Some(b"external-sig"),
+            );
+            let parts = parts_with_auth(&format!("Bearer {jwt}"), Some("v1"));
+            assert!(
+                matches!(
+                    evaluate_jwt_attack(&parts, policy, site, ApiRoute::Sink),
+                    JwtDecision::None
+                ),
+                "sub={sub} should not match privileged sub tokens"
+            );
+        }
+
+        let site_linked = make_jwt(
+            serde_json::json!({"alg": "RS256", "typ": "JWT"}),
+            serde_json::json!({"sub": "alice", "iss": site.backstory.host}),
+            Some(b"wrong-sig"),
+        );
+        let parts = parts_with_auth(&format!("Bearer {site_linked}"), None);
+        assert!(matches!(
+            evaluate_jwt_attack(&parts, policy, site, ApiRoute::Sink),
+            JwtDecision::Outcome(Outcome {
+                kind: Some(PhantomKind::JwtProbe),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn idor_rejects_u64_overflow_negative_ids_and_respects_ladder_false() {
+        let cfg = compiled_policy();
+        let site = &cfg.decoys.sites[0];
+
+        for n in 0..32u32 {
+            let overflow_id = format!("99999999999999999999{n:02}");
+            let out = evaluate_idor(&overflow_id, site, true);
+            assert_eq!(out.status, StatusCode::NOT_FOUND, "id={overflow_id}");
+            let prefixed = format!("exp-{overflow_id}");
+            let out = evaluate_idor(&prefixed, site, true);
+            assert_eq!(out.status, StatusCode::NOT_FOUND, "id={prefixed}");
+            let neg = format!("-{}", n + 1);
+            let out = evaluate_idor(&neg, site, true);
+            assert_eq!(out.status, StatusCode::NOT_FOUND, "id={neg}");
+        }
+
+        let out = evaluate_idor("101", site, false);
+        assert_eq!(out.status, StatusCode::OK);
+        assert!(!out.body.contains(&site.export_url()));
+        assert!(out.body.contains(&site.api_url()));
+    }
+
+    #[test]
+    fn long_origin_and_sink_render_without_debug_assert_panic() {
+        let label = "a".repeat(55);
+        let long_host = format!("{label}.{label}.{label}.{label}.test");
+        let long_sink = format!("/{}/list", "b".repeat(480));
+        let yaml = format!(
+            "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\nallowed_hosts: [\"{long_host}\"]\ndecoys:\n  enabled: true\n  families: []\n  sites:\n    - name: long\n      origin: \"https://{long_host}\"\n      sink: \"{long_sink}\"\n      presets: [dotenv]\n"
+        );
+        let cfg = crate::config::parse(&yaml).expect("valid long config");
+        let site = &cfg.decoys.sites[0];
+        let grant = GrantContext {
+            tenant_role: "ops",
+            change_ticket: site.backstory.ticket.clone(),
+            ticket_matched: true,
+        };
+        let grant_body = render_jwt_grant(site, true, &grant, "sk_live_test", 900);
+        assert!(grant_body.contains("storage:staging"));
+        let sink_body = render_staging_sink(site, true);
+        assert!(sink_body.contains("storage:staging"));
     }
 }

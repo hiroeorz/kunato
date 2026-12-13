@@ -542,8 +542,8 @@ impl Observations {
                 age_seconds: detail.age_seconds,
                 lure: detail
                     .lure
-                    .filter(|value| value.len() <= 2048)
-                    .map(str::to_owned),
+                    .map(|value| crate::decoy::log_path(value).into_owned())
+                    .filter(|value| crate::console::model::redacted_path(value).is_ok()),
                 template: detail
                     .template
                     .filter(|value| value.len() <= 64)
@@ -948,7 +948,7 @@ impl Observations {
             return;
         }
         let partition = self.additional.next_partition();
-        let client_str = client.to_string();
+        let client_str = crate::decoy::telemetry::normalize_client_ip(client).to_string();
         self.additional.decoy_activity(now, partition, |activity| {
             activity.absorbed_requests = activity.absorbed_requests.saturating_add(1);
             if let Some(tier) = update.promoted_tier {
@@ -993,6 +993,15 @@ impl Observations {
                         activity.phantom_adaptations =
                             activity.phantom_adaptations.saturating_add(1);
                     }
+                }
+                crate::decoy::telemetry::DecoyEventKind::Mcp { exploit } => {
+                    activity.mcp_calls = activity.mcp_calls.saturating_add(1);
+                    if exploit {
+                        activity.mcp_exploits = activity.mcp_exploits.saturating_add(1);
+                    }
+                }
+                crate::decoy::telemetry::DecoyEventKind::Shadow => {
+                    activity.shadow_turns = activity.shadow_turns.saturating_add(1);
                 }
                 _ => {}
             }
@@ -1052,7 +1061,7 @@ impl Observations {
         match self.decoy_sessions.record_origin_pivot(client, at) {
             Some(true) => {
                 if self.enabled {
-                    let key = client.to_string();
+                    let key = crate::decoy::telemetry::normalize_client_ip(client).to_string();
                     self.additional.decoy_activity(at, partition, |activity| {
                         activity.pivot_sources.record(&key, false, false);
                     });
@@ -2453,5 +2462,69 @@ mod tests {
         let snapshot = history.snapshot_at(1000, 1000, 0).unwrap();
         assert_eq!(snapshot.counters.aborted_requests, Some(1));
         assert_eq!(snapshot.buckets[0].outcomes.as_ref().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn decoy_detail_sanitizes_lure_and_phase6_activity_records_mcp_and_shadow() {
+        let history = history();
+        let source = crate::client_ip::ClientSource {
+            client_ip: "2001:db8:cafe:1::42".parse().unwrap(),
+            peer: "127.0.0.1:4444".parse().unwrap(),
+        };
+        history.decoy_detail(DecoyDetail {
+            site: "blog",
+            credential_id: "0123456789abcdef0123456789abcdef",
+            context: crate::console::model::DecoyContext::Issued,
+            age_seconds: None,
+            lure: Some("/.env/kdt1.secret_token_should_redact?q=1"),
+            template: Some("dotenv"),
+            source,
+            blocked: false,
+            incomplete: false,
+        });
+        let decoy_metrics = crate::decoy::metrics::Metrics::default();
+        history.record_decoy_activity(
+            "blog",
+            "ci-release",
+            source.client_ip,
+            crate::decoy::telemetry::DecoyEventKind::Mcp { exploit: true },
+            &decoy_metrics,
+        );
+        history.record_decoy_activity(
+            "blog",
+            "ci-release",
+            source.client_ip,
+            crate::decoy::telemetry::DecoyEventKind::Shadow,
+            &decoy_metrics,
+        );
+        // Gravity on an unknown IP must not mark additional_missed_updates.
+        history.record_decoy_gravity("203.0.113.99".parse().unwrap());
+        let snapshot = history.snapshot_at(1000, 1000, 0).unwrap();
+        assert_eq!(snapshot.additional_missed_updates.unwrap_or(0), 0);
+        let issued = snapshot
+            .events
+            .iter()
+            .find(|e| e.kind == crate::console::model::EventKind::Decoy)
+            .expect("sanitized Issued event must survive validation");
+        assert_eq!(
+            issued.decoy.as_ref().and_then(|d| d.lure.as_deref()),
+            Some("[redacted]")
+        );
+        let activity = snapshot
+            .buckets
+            .iter()
+            .filter_map(|b| b.additional.as_ref()?.decoy_activity.as_ref())
+            .next()
+            .expect("decoy_activity present");
+        assert_eq!(activity.mcp_calls, 1);
+        assert_eq!(activity.mcp_exploits, 1);
+        assert_eq!(activity.shadow_turns, 1);
+        assert!(
+            activity
+                .adaptive_sources
+                .entries
+                .iter()
+                .any(|entry| entry.key == "2001:db8:cafe:1::")
+        );
     }
 }

@@ -35,7 +35,14 @@ pub const DEFAULT_MAX_OVERRIDES: usize = 64;
 /// Bound on the number of per-source automatic decoy lockdowns held at once.
 /// Isolated from `admin_access.max_overrides` so decoy events can never exhaust
 /// manual operator override capacity.
-pub const MAX_DECOY_ADMIN_LOCKS: usize = 256;
+pub const MAX_DECOY_ADMIN_LOCKS: usize = 1024;
+
+/// Which automatic decoy lockdown bucket applies under the active config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoyLockCheck {
+    Source(IpAddr),
+    Global,
+}
 
 /// Effective access state of a matching administrative function.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -81,8 +88,8 @@ pub(crate) const DEFAULT_FUNCTIONS: &[AdminFunctionPreset] = &[
         name: "wordpress-admin",
         paths: &[
             r"(?i)(?:^|/)wp-admin(?:/|$)",
-            r"(?i)(?:^|/)wp-login\.php$",
-            r"(?i)(?:^|/)xmlrpc\.php$",
+            r"(?i)(?:^|/)wp-login\.php(?:/|$)",
+            r"(?i)(?:^|/)xmlrpc\.php(?:/|$)",
         ],
         exclude: &[
             r"(?i)(?:^|/)wp-admin/admin-ajax\.php$",
@@ -330,7 +337,7 @@ impl AdminAccess {
         &'a self,
         state: &AdminAccessState,
         client: IpAddr,
-        decoy_key: Option<IpAddr>,
+        decoy_lock: Option<DecoyLockCheck>,
         path_forms: &[Cow<'_, str>],
         now: Instant,
     ) -> Decision<'a> {
@@ -349,8 +356,8 @@ impl AdminAccess {
                 Some((AccessState::Open, _, true)) => {}
                 Some((AccessState::Close, _, _)) => return Decision::Denied(&function.name),
                 Some((AccessState::Open, manual_seq, false)) => {
-                    if decoy_key
-                        .and_then(|key| state.decoy_lock_for(key, now))
+                    if decoy_lock
+                        .and_then(|check| state.decoy_lock_for(check, now))
                         .is_some_and(|lock_seq| lock_seq > manual_seq)
                     {
                         return Decision::DeniedByDecoy(&function.name);
@@ -360,8 +367,8 @@ impl AdminAccess {
                     if self.default == AccessState::Close {
                         return Decision::Denied(&function.name);
                     }
-                    if decoy_key
-                        .and_then(|key| state.decoy_lock_for(key, now))
+                    if decoy_lock
+                        .and_then(|check| state.decoy_lock_for(check, now))
                         .is_some()
                     {
                         return Decision::DeniedByDecoy(&function.name);
@@ -490,6 +497,8 @@ impl AdminAccessState {
     ) -> Option<(AccessState, u64, bool)> {
         let overrides = self.lock();
         let mut best: Option<(u64, u8, AccessState, bool)> = None;
+        let mut best_client_open_seq: Option<u64> = None;
+        let mut best_close_seq: Option<u64> = None;
         for ((override_client, override_function), entry) in overrides.iter() {
             if entry.expires <= now {
                 continue;
@@ -503,30 +512,43 @@ impl AdminAccessState {
                 continue;
             }
             let client_scoped = override_client.is_some();
+            if client_scoped && entry.state == AccessState::Open {
+                best_client_open_seq = Some(
+                    best_client_open_seq.map_or(entry.sequence, |prior| prior.max(entry.sequence)),
+                );
+            }
+            if entry.state == AccessState::Close {
+                best_close_seq =
+                    Some(best_close_seq.map_or(entry.sequence, |prior| prior.max(entry.sequence)));
+            }
             let rank = u8::from(client_scoped) * 2 + u8::from(override_function.is_some());
             let candidate = (entry.sequence, rank, entry.state, client_scoped);
             if best.is_none_or(|current| (candidate.0, candidate.1) > (current.0, current.1)) {
                 best = Some(candidate);
             }
         }
-        best.map(|(seq, _, state, client_scoped)| (state, seq, client_scoped))
+        best.map(|(seq, _, state, best_client_scoped)| {
+            let client_scoped = state == AccessState::Open
+                && (best_client_scoped
+                    || best_client_open_seq.is_some_and(|open_seq| {
+                        best_close_seq.is_none_or(|close_seq| open_seq > close_seq)
+                    }));
+            (state, seq, client_scoped)
+        })
     }
 
-    fn decoy_lock_for(&self, key: IpAddr, now: Instant) -> Option<u64> {
+    fn decoy_lock_for(&self, check: DecoyLockCheck, now: Instant) -> Option<u64> {
         let table = self.lock_decoys();
-        let global = table
-            .global
-            .filter(|entry| entry.expires > now)
-            .map(|entry| entry.sequence);
-        let source = table
-            .sources
-            .get(&key)
-            .filter(|entry| entry.expires > now)
-            .map(|entry| entry.sequence);
-        match (global, source) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
+        match check {
+            DecoyLockCheck::Global => table
+                .global
+                .filter(|entry| entry.expires > now)
+                .map(|entry| entry.sequence),
+            DecoyLockCheck::Source(key) => table
+                .sources
+                .get(&key)
+                .filter(|entry| entry.expires > now)
+                .map(|entry| entry.sequence),
         }
     }
 
@@ -628,6 +650,23 @@ impl AdminAccessState {
         max_overrides: usize,
         now: Instant,
     ) -> Result<Duration, OverrideError> {
+        self.set_with_decoy_key(client, client, function, state, ttl, max_overrides, now)
+    }
+
+    /// Add or replace an override and return its lifetime, clearing any
+    /// matching source decoy lock keyed by `decoy_key` (e.g. masked IPv6 `/64`)
+    /// when opening access.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_with_decoy_key(
+        &self,
+        client: Option<IpAddr>,
+        decoy_key: Option<IpAddr>,
+        function: Option<&str>,
+        state: AccessState,
+        ttl: Duration,
+        max_overrides: usize,
+        now: Instant,
+    ) -> Result<Duration, OverrideError> {
         let expires = now.checked_add(ttl).ok_or(OverrideError::Overflow)?;
         let sequence = self
             .sequence
@@ -656,6 +695,9 @@ impl AdminAccessState {
                 decoys.global = None;
             } else if let Some(ip) = client {
                 decoys.sources.remove(&ip);
+                if let Some(key) = decoy_key {
+                    decoys.sources.remove(&key);
+                }
             }
         }
         Ok(ttl)
@@ -1281,14 +1323,26 @@ mod tests {
         assert!(state.set_decoy_lock(Some(attacker), Duration::from_secs(600), now));
         assert!(!state.set_decoy_lock(Some(attacker), Duration::from_secs(900), now));
         assert_eq!(
-            policy.decide_with_decoy(&state, attacker, Some(attacker), &wp, now),
+            policy.decide_with_decoy(
+                &state,
+                attacker,
+                Some(DecoyLockCheck::Source(attacker)),
+                &wp,
+                now
+            ),
             Decision::DeniedByDecoy("wordpress-admin")
         );
         assert_eq!(
-            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            policy.decide_with_decoy(
+                &state,
+                bystander,
+                Some(DecoyLockCheck::Source(bystander)),
+                &wp,
+                now
+            ),
             Decision::Allowed("wordpress-admin")
         );
-        // Case B: decoy_key = None (allowlist / disabled / detection mode) ignores decoy locks.
+        // Case B: decoy_lock = None (allowlist / disabled / detection mode) ignores decoy locks.
         assert_eq!(
             policy.decide_with_decoy(&state, attacker, None, &wp, now),
             Decision::Allowed("wordpress-admin")
@@ -1307,12 +1361,23 @@ mod tests {
             .expect("owner open");
         assert!(state.set_decoy_lock(None, Duration::from_secs(600), now));
         assert_eq!(
-            policy.decide_with_decoy(&state, owner, Some(owner), &wp, now),
+            policy.decide_with_decoy(&state, owner, Some(DecoyLockCheck::Global), &wp, now),
             Decision::Allowed("wordpress-admin")
         );
         assert_eq!(
-            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            policy.decide_with_decoy(&state, bystander, Some(DecoyLockCheck::Global), &wp, now),
             Decision::DeniedByDecoy("wordpress-admin")
+        );
+        // Switching scope to Source ignores the stale global lock immediately.
+        assert_eq!(
+            policy.decide_with_decoy(
+                &state,
+                bystander,
+                Some(DecoyLockCheck::Source(bystander)),
+                &wp,
+                now
+            ),
+            Decision::Allowed("wordpress-admin")
         );
 
         // Case K: explicit manual broad close STILL overrides earlier manual --client open.
@@ -1327,7 +1392,7 @@ mod tests {
             )
             .expect("manual broad close");
         assert_eq!(
-            policy.decide_with_decoy(&state, owner, Some(owner), &wp, now),
+            policy.decide_with_decoy(&state, owner, Some(DecoyLockCheck::Global), &wp, now),
             Decision::Denied("wordpress-admin")
         );
 
@@ -1343,13 +1408,13 @@ mod tests {
             )
             .expect("manual broad open");
         assert_eq!(
-            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            policy.decide_with_decoy(&state, bystander, Some(DecoyLockCheck::Global), &wp, now),
             Decision::Allowed("wordpress-admin")
         );
         // And a fresh global lock fired AFTER the broad open closes non-allowlisted clients again.
         assert!(state.set_decoy_lock(None, Duration::from_secs(600), now));
         assert_eq!(
-            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            policy.decide_with_decoy(&state, bystander, Some(DecoyLockCheck::Global), &wp, now),
             Decision::DeniedByDecoy("wordpress-admin")
         );
 
@@ -1365,7 +1430,7 @@ mod tests {
             )
             .expect("reopen bystander");
         assert_eq!(
-            policy.decide_with_decoy(&state, bystander, Some(bystander), &wp, now),
+            policy.decide_with_decoy(&state, bystander, Some(DecoyLockCheck::Global), &wp, now),
             Decision::Allowed("wordpress-admin")
         );
 
@@ -1398,8 +1463,120 @@ mod tests {
         // Expiry clears decoy locks cleanly.
         assert!(
             fresh
-                .list_decoy_locks(now + Duration::from_secs(1000))
+                .list_decoy_locks(now + Duration::from_secs(MAX_DECOY_ADMIN_LOCKS as u64 + 120))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn wp_login_and_xmlrpc_match_trailing_slash_and_path_info() {
+        let cfg = crate::config::parse("listen: 127.0.0.1:0\nupstream: http://127.0.0.1:1\n")
+            .expect("default config");
+        let policy = &cfg.admin_access;
+        for path in [
+            "/wp-login.php",
+            "/wp-login.php/",
+            "/wp-login.php/x",
+            "/blog/wp-login.php/extra",
+            "/xmlrpc.php",
+            "/xmlrpc.php/",
+            "/xmlrpc.php/x",
+        ] {
+            let forms = path_forms(path);
+            assert_eq!(
+                policy.matched_function(&forms),
+                Some("wordpress-admin"),
+                "expected wordpress-admin gate for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn broad_open_does_not_shadow_unexpired_per_client_open_and_ipv6_decoy_key_clears_lock() {
+        let policy = policy();
+        let state = AdminAccessState::new();
+        let now = Instant::now();
+        let owner = ip("198.51.100.7");
+        let wp = path_forms("/wp-admin");
+
+        state
+            .set(
+                Some(owner),
+                None,
+                AccessState::Open,
+                Duration::from_secs(3600),
+                8,
+                now,
+            )
+            .expect("client open");
+        state
+            .set(
+                None,
+                None,
+                AccessState::Open,
+                Duration::from_secs(600),
+                8,
+                now,
+            )
+            .expect("broad open");
+        assert!(policy.has_client_open_override(&state, owner, &wp, now));
+        assert!(state.set_decoy_lock(None, Duration::from_secs(1800), now));
+        assert_eq!(
+            policy.decide_with_decoy(&state, owner, Some(DecoyLockCheck::Global), &wp, now),
+            Decision::Allowed("wordpress-admin")
+        );
+
+        state
+            .set(
+                None,
+                None,
+                AccessState::Close,
+                Duration::from_secs(600),
+                8,
+                now,
+            )
+            .expect("broad close");
+        assert!(!policy.has_client_open_override(&state, owner, &wp, now));
+        assert_eq!(
+            policy.decide_with_decoy(&state, owner, Some(DecoyLockCheck::Global), &wp, now),
+            Decision::Denied("wordpress-admin")
+        );
+
+        let v6_state = AdminAccessState::new();
+        let v6_client = ip("2001:db8:1:2::1234");
+        let v6_prefix = ip("2001:db8:1:2::");
+        assert!(v6_state.set_decoy_lock(Some(v6_prefix), Duration::from_secs(1800), now));
+        assert_eq!(
+            policy.decide_with_decoy(
+                &v6_state,
+                v6_client,
+                Some(DecoyLockCheck::Source(v6_prefix)),
+                &wp,
+                now
+            ),
+            Decision::DeniedByDecoy("wordpress-admin")
+        );
+        v6_state
+            .set_with_decoy_key(
+                Some(v6_client),
+                Some(v6_prefix),
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                8,
+                now,
+            )
+            .expect("ipv6 client open");
+        let after_override = now + Duration::from_secs(120);
+        assert_eq!(
+            policy.decide_with_decoy(
+                &v6_state,
+                v6_client,
+                Some(DecoyLockCheck::Source(v6_prefix)),
+                &wp,
+                after_override
+            ),
+            Decision::Allowed("wordpress-admin")
         );
     }
 }

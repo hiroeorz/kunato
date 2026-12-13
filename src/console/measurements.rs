@@ -438,6 +438,10 @@ impl CountryCounts {
     }
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecoyActivity {
@@ -449,6 +453,12 @@ pub struct DecoyActivity {
     pub milestones_reached: u64,
     pub gravity_throttled: u64,
     pub admin_locks: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mcp_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mcp_exploits: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub shadow_turns: u64,
     pub adaptivity_blind: u64,
     pub adaptivity_scripted: u64,
     pub adaptivity_adaptive: u64,
@@ -468,6 +478,9 @@ impl DecoyActivity {
         self.milestones_reached = add(self.milestones_reached, other.milestones_reached)?;
         self.gravity_throttled = add(self.gravity_throttled, other.gravity_throttled)?;
         self.admin_locks = add(self.admin_locks, other.admin_locks)?;
+        self.mcp_calls = add(self.mcp_calls, other.mcp_calls)?;
+        self.mcp_exploits = add(self.mcp_exploits, other.mcp_exploits)?;
+        self.shadow_turns = add(self.shadow_turns, other.shadow_turns)?;
         self.adaptivity_blind = add(self.adaptivity_blind, other.adaptivity_blind)?;
         self.adaptivity_scripted = add(self.adaptivity_scripted, other.adaptivity_scripted)?;
         self.adaptivity_adaptive = add(self.adaptivity_adaptive, other.adaptivity_adaptive)?;
@@ -479,6 +492,7 @@ impl DecoyActivity {
     pub fn validate(&self) -> Result<(), Error> {
         if self.phantom_adaptations > self.phantom_probes
             || self.semantic_gates_passed > self.trail_hops
+            || self.mcp_exploits > self.mcp_calls
         {
             return Err(Error::Invalid("invalid decoy activity measurements"));
         }

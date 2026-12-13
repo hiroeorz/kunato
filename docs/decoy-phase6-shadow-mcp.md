@@ -42,8 +42,9 @@ Phase 6 extends this layer into two high-leverage frontiers:
 
 1. **Zero code or database execution**: Both `mcp.rs` and `shadow.rs` perform bounded pure-Rust parsing (`<= 8 KiB` body) and deterministic rendering. No subprocess, template evaluator, or SQL engine is ever invoked.
 2. **Zero upstream hijacking for benign origins**:
-   - `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and root `/mcp` (under default `expose_root: false`, `ghost_root: true`) activate **only when the real upstream (or a rule) returns `404`**. If a real application serves its own MCP server or `llms.txt`, Kunato forwards it untouched.
-   - `<sink-parent>/mcp` and the entire `<sink-parent>/shadow` / `<sink-parent>/shadow/*` subtree live under the explicitly decoy-owned sink prefix and never touch the upstream (including `/logout`, disabled sub-tools, and unknown sub-paths, which are answered locally with a mirror logout or camouflaged `404`).
+   - `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and root `/mcp` (under default `expose_root: false`, `ghost_root: true`) activate **only on `404`** (`ghost.rule_404` gates WAF-rule `404`s for discovery; root `/mcp` activates on upstream `404` only). If a real application serves its own MCP server or `llms.txt`, Kunato forwards it untouched.
+   - `<sink-parent>/mcp` (or `<sink>/mcp` for single-segment sinks when `expose_root: false`) and the entire `<sink-parent>/shadow` / `<sink-parent>/shadow/*` subtree live under the explicitly decoy-owned sink prefix and never touch the upstream (including `/logout`, disabled sub-tools, `Upgrade`-tagged requests, and unknown sub-paths, which are answered locally with a mirror logout or camouflaged `404`).
+   - `POST` calls to Mirage MCP require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise), so browser CORS-safelisted `text/plain` or `<form>` requests cannot trigger CORS-immune engagement.
 3. **Strict qualification boundary for Shadow Reality**:
    - Never activates for `protection.allowlist` sources.
    - Never activates for sources holding a manual `kunato admin-access open --client <ip>` override.
@@ -87,8 +88,8 @@ Both `decoys.mcp` and `decoys.shadow` default to enabled whenever `decoys` is en
 - **Prometheus (`src/decoy/metrics.rs`)**:
   - `kunato_decoy_mcp_total{kind="discovery|initialize|tools-list|resources|tool-call|tool-exploit"}`
   - `kunato_decoy_shadow_total{stage="capture|login|mfa|dashboard|console|sql"}`
-- **Adaptivity telemetry (`src/decoy/telemetry.rs`)**:
-  - Backward-compatible optional counters on `DecoySession`: `mcp_calls: u32`, `shadow_turns: u32` (`#[serde(default, skip_serializing_if = "is_zero_u32")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
+- **Adaptivity telemetry & EDR (`src/decoy/telemetry.rs`, `src/console/measurements.rs`, `src/edr.rs`)**:
+  - Backward-compatible optional counters on `DecoySession`, `DecoyActivity`, and `AdaptiveReconEvidence`: `mcp_calls`, `mcp_exploits`, `shadow_turns` (`#[serde(default, skip_serializing_if = "is_zero_...")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
   - Promotion to `AdaptivityTier::Adaptive` when `mcp_calls >= 2`, any MCP exploit probe occurs, or `shadow_turns >= 1`.
-- **Console UI (`ui/console-web/app.js`)**:
-  - Surfaces MCP calls and Shadow Reality turns in Active Deception Timeline cards.
+- **Console UI (`ui/console-web/app.js`, `ui/console-web/edr.js`)**:
+  - Surfaces MCP calls/exploits and Shadow Reality turns in Active Deception Timeline cards and EDR adaptive deception findings.

@@ -753,14 +753,14 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.observation.body` | `true` | Inspect at most an 8 KiB request body prefix. |
 | `decoys.sites` | generated from `host` | One generated `default` site when omitted; otherwise 1..16 sites. |
 | `decoys.sites[].name` | required | Unique 1..64 byte site name. |
-| `decoys.sites[].origin` | required | HTTPS origin without credentials, query, fragment, or non-root path. |
-| `decoys.sites[].sink` | required | Exact local fake-API path. |
-| `decoys.sites[].aliases` | `[]` | Additional exact authorities routed to the site. |
+| `decoys.sites[].origin` | required | HTTPS origin without credentials, query, fragment, or non-root path. Portless origins match any request port (matching `allowed_hosts`); explicit non-443 ports match that port only. |
+| `decoys.sites[].sink` | required | Exact non-root local fake-API path. |
+| `decoys.sites[].aliases` | `[]` | Up to 16 additional authorities routed to the site (same port-matching semantics as `origin`). |
 | `decoys.sites[].token_prefix` | derived | Optional 4..16 character credential prefix. |
 | `decoys.sites[].presets` | `[]`; generated site uses three | `dotenv`, `git-config`, `wordpress-backup`, `spring-env`. |
 | `decoys.sites[].disabled_paths` | `[]` | Preset paths to remove. |
 | `decoys.sites[].paths` | `[]` | Local entries that replace a preset at the same path. |
-| `decoys.sites[].paths[].path` | required | Exact absolute trap path. |
+| `decoys.sites[].paths[].path` | required | Exact non-root absolute trap path. |
 | `decoys.sites[].paths[].template` | required | Built-in lure template name (for example `dotenv`, `git-config`, `wp-config`, `spring-env`, or `notes`). |
 
 ## Categories and rules

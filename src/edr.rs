@@ -241,6 +241,12 @@ pub struct AdaptiveReconEvidence {
     pub milestones_reached: u64,
     pub gravity_throttled: u64,
     pub admin_locks: u64,
+    #[serde(default)]
+    pub mcp_calls: u64,
+    #[serde(default)]
+    pub mcp_exploits: u64,
+    #[serde(default)]
+    pub shadow_turns: u64,
     pub origin_pivots: u64,
     pub auth_failures: u64,
     pub active_buckets: u32,
@@ -529,6 +535,9 @@ struct DecoyBucketFields {
     milestones_reached: u64,
     gravity_throttled: u64,
     admin_locks: u64,
+    mcp_calls: u64,
+    mcp_exploits: u64,
+    shadow_turns: u64,
     adaptive_sources: Vec<(String, u64, u64)>,
     pivot_sources: Vec<(String, u64, u64)>,
     omitted: bool,
@@ -641,6 +650,9 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
             milestones_reached: activity.milestones_reached,
             gravity_throttled: activity.gravity_throttled,
             admin_locks: activity.admin_locks,
+            mcp_calls: activity.mcp_calls,
+            mcp_exploits: activity.mcp_exploits,
+            shadow_turns: activity.shadow_turns,
             adaptive_sources: ranking_entries(&activity.adaptive_sources),
             pivot_sources: ranking_entries(&activity.pivot_sources),
             omitted: activity.adaptive_sources.omitted_upper_bound != 0
@@ -744,6 +756,9 @@ struct WindowData {
     decoy_milestones: u64,
     decoy_gravity: u64,
     decoy_admin_locks: u64,
+    decoy_mcp_calls: u64,
+    decoy_mcp_exploits: u64,
+    decoy_shadow_turns: u64,
     auth_successes: u64,
     success_omitted: u64,
     status_401: u64,
@@ -777,6 +792,9 @@ impl WindowData {
             decoy_milestones: 0,
             decoy_gravity: 0,
             decoy_admin_locks: 0,
+            decoy_mcp_calls: 0,
+            decoy_mcp_exploits: 0,
+            decoy_shadow_turns: 0,
             auth_successes: 0,
             success_omitted: 0,
             status_401: 0,
@@ -892,6 +910,13 @@ impl WindowData {
         self.decoy_admin_locks = self
             .decoy_admin_locks
             .saturating_add(record.decoy.admin_locks);
+        self.decoy_mcp_calls = self.decoy_mcp_calls.saturating_add(record.decoy.mcp_calls);
+        self.decoy_mcp_exploits = self
+            .decoy_mcp_exploits
+            .saturating_add(record.decoy.mcp_exploits);
+        self.decoy_shadow_turns = self
+            .decoy_shadow_turns
+            .saturating_add(record.decoy.shadow_turns);
         for (source, count, _error) in record.decoy.adaptive_sources {
             let entry = self.adaptive_sources.entry(source).or_default();
             entry
@@ -984,6 +1009,9 @@ impl WindowData {
                     milestones_reached: self.decoy_milestones,
                     gravity_throttled: self.decoy_gravity,
                     admin_locks: self.decoy_admin_locks,
+                    mcp_calls: self.decoy_mcp_calls,
+                    mcp_exploits: self.decoy_mcp_exploits,
+                    shadow_turns: self.decoy_shadow_turns,
                     origin_pivots: series.pivot_hits,
                     auth_failures,
                     active_buckets,
@@ -1938,13 +1966,16 @@ pub fn render_table(report: &Report) -> String {
                 Evidence::AdaptiveReconSession(evidence) => {
                     let _ = writeln!(
                         output,
-                        "  adaptive_events={} absorbed={} phantom={} (adapt={}) gates={} milestones={} gravity={} admin_locks={} origin_pivots={} auth_failures={} active={} first={} last={}",
+                        "  adaptive_events={} absorbed={} phantom={} (adapt={}) gates={} milestones={} mcp={} (exploit={}) shadow={} gravity={} admin_locks={} origin_pivots={} auth_failures={} active={} first={} last={}",
                         evidence.adaptive_events,
                         evidence.absorbed_requests,
                         evidence.phantom_probes,
                         evidence.phantom_adaptations,
                         evidence.semantic_gates_passed,
                         evidence.milestones_reached,
+                        evidence.mcp_calls,
+                        evidence.mcp_exploits,
+                        evidence.shadow_turns,
                         evidence.gravity_throttled,
                         evidence.admin_locks,
                         evidence.origin_pivots,

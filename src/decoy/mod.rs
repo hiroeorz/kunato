@@ -16,6 +16,7 @@ mod tests;
 mod token;
 mod trail;
 
+pub(crate) use mcp::MAX_MCP_BODY_BYTES;
 pub(crate) use response::finalize;
 pub use runtime::Runtime;
 pub(crate) use runtime::{Bucket, QuotaPolicy};
@@ -104,6 +105,15 @@ pub(crate) enum LocalBodyTarget {
     Shadow {
         site_index: usize,
         route: shadow::ShadowRoute,
+        /// When true, `dispatch_local_body` must verify a valid Shadow token
+        /// inside the bounded POST body before serving the Shadow form,
+        /// otherwise returning a camouflaged local 404.
+        require_body_token: bool,
+        /// True only when the source already holds CORS-immune engagement or
+        /// presented a CORS-immune header (`X-Shadow-Token`, `Authorization`,
+        /// or `X-Api-Key`), preventing cross-origin `<img>`/`<form>` CSRF from
+        /// escalating a benign IP into CORS-immune coupling or Shadow capture.
+        cors_immune: bool,
     },
 }
 
@@ -263,6 +273,7 @@ fn record_issue(
             .observations
             .count(minute, crate::observations::Count::DecoyIssued);
     }
+    let safe_path = log_path(path);
     metrics
         .observations
         .decoy_detail(crate::observations::DecoyDetail {
@@ -270,7 +281,7 @@ fn record_issue(
             credential_id: &token::id(token.as_bytes()),
             context: crate::console::model::DecoyContext::Issued,
             age_seconds: None,
-            lure: Some(path),
+            lure: Some(safe_path.as_ref()),
             template: Some(template),
             source,
             blocked: false,
@@ -278,10 +289,67 @@ fn record_issue(
         });
     let jwt_id = jwt.map_or_else(|| "-".to_owned(), |value| token::id(value.as_bytes()));
     if policy.runtime.log_quota(0) {
-        tracing::info!(site=%site.name,template=template,path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),jwt_id=%jwt_id,lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
+        tracing::info!(site=%site.name,template=template,path=%safe_path,client=%source.client_ip,peer=%source.peer,token_id=%token::id(token.as_bytes()),jwt_id=%jwt_id,lifetime_seconds=policy.token_ttl.as_secs(),"decoy credential issued");
     } else {
         bump(&metrics.decoys.suppressed[0]);
     }
+}
+
+/// Truncate `s` to at most `max` bytes on a valid UTF-8 character boundary
+/// (MSRV Rust 1.89 compatible; avoids Rust 1.91's `str::floor_char_boundary`).
+pub(crate) fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// True when browser Fetch Metadata headers indicate a cross-site subresource
+/// request (for example `<img src=...>`), which must not activate passive GET
+/// engagement signals (`Beacon`, `TrailProgression`) on a victim IP.
+fn is_cross_site_subresource(parts: &Parts) -> bool {
+    let cross_site = parts
+        .headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"));
+    let subresource_dest = parts
+        .headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let d = v.trim();
+            d.eq_ignore_ascii_case("image")
+                || d.eq_ignore_ascii_case("style")
+                || d.eq_ignore_ascii_case("script")
+                || d.eq_ignore_ascii_case("font")
+                || d.eq_ignore_ascii_case("media")
+                || d.eq_ignore_ascii_case("audio")
+                || d.eq_ignore_ascii_case("video")
+        });
+    cross_site || subresource_dest
+}
+
+/// Construct a finalized, neutral `403 Forbidden` response for enforced
+/// `on_occurrence: BLOCK` rejections without disclosing decoy status or
+/// leaking `Set-Cookie`/`Access-Control-*` headers.
+pub(crate) fn occurrence_block_response(
+    policy: &config::Policy,
+    head: bool,
+) -> Response<ProxyBody> {
+    response::response(
+        StatusCode::FORBIDDEN,
+        "forbidden\n".to_owned(),
+        lure::TEXT,
+        head,
+        None,
+        policy.camouflage.mode,
+        Some("no-store"),
+    )
 }
 
 fn api_cache_control(mode: CamouflageMode, status: StatusCode) -> Option<&'static str> {
@@ -474,29 +542,36 @@ pub(crate) fn dispatch(
             &config.protection,
             head,
         );
+        let signal = (!is_cross_site_subresource(parts))
+            .then_some(signal)
+            .flatten();
         return Some(engaged(response, signal));
     }
+    let path_disabled = forms
+        .iter()
+        .any(|form| site.disabled_paths.contains(form.as_ref()));
     let mut route = None;
     let mut trap_path = None;
     let mut ambiguous = false;
     for form in &forms {
         let found: Option<(Route, Option<&str>)> = if form.as_ref() == site.sink {
             Some((Route::Sink, None))
-        } else if policy.ladder && form.as_ref() == site.docs {
+        } else if policy.ladder && !site.docs.is_empty() && form.as_ref() == site.docs {
             Some((Route::Docs, None))
-        } else if policy.ladder && form.as_ref() == site.export {
+        } else if policy.ladder && !site.export.is_empty() && form.as_ref() == site.export {
             Some((Route::Export, None))
-        } else if policy.ladder && form.as_ref() == site.webhook {
+        } else if policy.ladder && !site.webhook.is_empty() && form.as_ref() == site.webhook {
             Some((Route::Webhook, None))
-        } else if policy.ladder && form.as_ref() == site.beacon {
+        } else if policy.ladder && !site.beacon.is_empty() && form.as_ref() == site.beacon {
             Some((Route::Beacon, None))
-        } else if policy.shadow.enabled
-            && shadow::match_owned_route(policy, site, form.as_ref()).is_some()
+        } else if (policy.shadow.enabled
+            && shadow::match_owned_route(policy, site, form.as_ref()).is_some())
+            || mcp::is_owned_path(policy, site, form.as_ref())
         {
             Some((Route::ShadowHidden, None))
         } else if let Some((path, template)) = site.traps.get_key_value(form.as_ref()) {
             Some((Route::Trap(*template), Some(path.as_str())))
-        } else if site.disabled_paths.contains(form.as_ref()) {
+        } else if path_disabled {
             None
         } else {
             lure::classify(form.as_ref(), &policy.families)
@@ -504,11 +579,22 @@ pub(crate) fn dispatch(
                 .map(|classified| (Route::Family(classified.template), None))
         };
         if let Some((kind, path)) = found {
-            if route.is_some_and(|prior| prior != kind || trap_path != path) {
-                ambiguous = true;
+            match (route, kind) {
+                // Non-canonical paths like `//.env` match Family on the raw form
+                // and Trap on the normalized form; prefer the explicit Trap.
+                (Some(Route::Family(ft)), Route::Trap(tt)) if ft == tt => {
+                    route = Some(kind);
+                    trap_path = path;
+                }
+                (Some(Route::Trap(tt)), Route::Family(ft)) if ft == tt => {}
+                (Some(prior), _) if prior != kind || trap_path != path => {
+                    ambiguous = true;
+                }
+                _ => {
+                    route = Some(kind);
+                    trap_path = path;
+                }
             }
-            route = Some(kind);
-            trap_path = path;
         }
     }
     drop(forms);
@@ -648,14 +734,7 @@ pub(crate) fn dispatch(
                     template: template.name(),
                 },
             );
-            let body = render(
-                template,
-                site,
-                policy.steering.enabled && policy.steering.surface_deflection,
-                Some(&token),
-                jwt.as_deref(),
-                path,
-            );
+            let body = render(template, policy, site, Some(&token), jwt.as_deref(), path);
             (
                 lure_response(policy, site, template, body, head, false),
                 None,
@@ -708,8 +787,8 @@ pub(crate) fn dispatch(
             );
             let body = render(
                 template,
+                policy,
                 site,
-                policy.steering.enabled && policy.steering.surface_deflection,
                 token.as_deref(),
                 jwt.as_deref(),
                 path,
@@ -941,6 +1020,7 @@ pub(crate) fn dispatch(
                         Some(EngagementSignal::CredentialReuse),
                     )
                 } else if policy.on_reuse == ReuseAction::Block {
+                    bump(&metrics.decoys.detected);
                     bump(&metrics.decoys.responses[1]);
                     record_telemetry(
                         policy,
@@ -951,20 +1031,13 @@ pub(crate) fn dispatch(
                     );
                     (
                         response::response(
-                            StatusCode::OK,
-                            render(
-                                Template::StorageList,
-                                site,
-                                policy.steering.enabled && policy.steering.surface_deflection,
-                                None,
-                                None,
-                                path,
-                            ),
-                            Template::StorageList.content_type(),
+                            StatusCode::UNAUTHORIZED,
+                            "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                            lure::JSON,
                             head,
-                            None,
+                            Some("Bearer realm=\"internal-api\""),
                             mode,
-                            api_cache_control(mode, StatusCode::OK),
+                            api_cache_control(mode, StatusCode::UNAUTHORIZED),
                         ),
                         Some(EngagementSignal::CredentialReuse),
                     )
@@ -1059,14 +1132,7 @@ pub(crate) fn dispatch(
                         (
                             response::response(
                                 StatusCode::OK,
-                                render(
-                                    Template::StorageList,
-                                    site,
-                                    policy.steering.enabled && policy.steering.surface_deflection,
-                                    None,
-                                    None,
-                                    path,
-                                ),
+                                render(Template::StorageList, policy, site, None, None, path),
                                 Template::StorageList.content_type(),
                                 head,
                                 None,
@@ -1105,14 +1171,7 @@ pub(crate) fn dispatch(
             (
                 response::response(
                     StatusCode::OK,
-                    render(
-                        Template::ApiDocs,
-                        site,
-                        policy.steering.enabled && policy.steering.surface_deflection,
-                        None,
-                        None,
-                        path,
-                    ),
+                    render(Template::ApiDocs, policy, site, None, None, path),
                     Template::ApiDocs.content_type(),
                     head,
                     None,
@@ -1133,14 +1192,7 @@ pub(crate) fn dispatch(
             (
                 response::response(
                     StatusCode::OK,
-                    render(
-                        Template::WebhookOk,
-                        site,
-                        policy.steering.enabled && policy.steering.surface_deflection,
-                        None,
-                        None,
-                        path,
-                    ),
+                    render(Template::WebhookOk, policy, site, None, None, path),
                     Template::WebhookOk.content_type(),
                     head,
                     None,
@@ -1169,17 +1221,11 @@ pub(crate) fn dispatch(
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
-            let body = render(
-                Template::Notes,
-                site,
-                policy.steering.enabled && policy.steering.surface_deflection,
-                None,
-                None,
-                path,
-            );
+            let body = render(Template::Notes, policy, site, None, None, path);
+            let signal = (!is_cross_site_subresource(parts)).then_some(EngagementSignal::Beacon);
             (
                 lure_response(policy, site, Template::Notes, body, head, false),
-                Some(EngagementSignal::Beacon),
+                signal,
             )
         }
     };
@@ -1267,6 +1313,22 @@ fn handle_unauthenticated_api(
     path: &str,
     head: bool,
 ) -> (Response<ProxyBody>, Option<EngagementSignal>) {
+    if policy.on_reuse == ReuseAction::Block {
+        bump(&metrics.decoys.responses[1]);
+        let mode = policy.camouflage.mode;
+        return (
+            response::response(
+                StatusCode::UNAUTHORIZED,
+                "{\"error\":\"invalid credentials\"}\n".to_owned(),
+                lure::JSON,
+                head,
+                Some("Bearer realm=\"internal-api\""),
+                mode,
+                api_cache_control(mode, StatusCode::UNAUTHORIZED),
+            ),
+            None,
+        );
+    }
     match phantom::evaluate_jwt_attack(parts, policy, site, route) {
         phantom::JwtDecision::Unavailable => {
             bump(&metrics.decoys.limited[3]);
@@ -1775,6 +1837,7 @@ fn trail_response_v3(
                     policy.trail.landing,
                     token.as_deref(),
                     policy.steering.deterrence,
+                    policy.ladder,
                 );
                 if deterrence_emitted {
                     bump(&metrics.decoys.steering[metrics::STEERING_DETERRENCE]);
@@ -1890,6 +1953,7 @@ fn trail_response_v3(
                 &cursor,
                 policy.trail.landing,
                 policy.steering,
+                policy.ladder,
                 &choice,
                 milestone_data.as_ref(),
             );
@@ -1913,7 +1977,9 @@ fn trail_response_v3(
                 &cursor,
                 policy,
             );
-            if minted_live.is_some() {
+            // Use uniform no-store headers on all milestone hops (active or
+            // deviated) so cache/validator headers never expose branch status.
+            if minted_live.is_some() || milestone_stage.is_some() {
                 (
                     response::response(
                         StatusCode::OK,
@@ -2048,6 +2114,78 @@ pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
     response::is_local(response)
 }
 
+/// True when browser metadata (`Sec-Fetch-Site`, `Sec-Fetch-Dest`, or `Origin`)
+/// indicates a cross-site or subresource request that must not authenticate via
+/// non-CORS-immune query/body Shadow tokens (preventing cross-origin `<img>` or
+/// `<form>` CSRF from poisoning victim IP `Adaptive` telemetry or minting lures).
+fn is_cross_site_shadow_fallback(parts: &Parts, site: &config::Site) -> bool {
+    if parts
+        .headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return true;
+    }
+    if parts
+        .headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "image"
+                    | "script"
+                    | "style"
+                    | "font"
+                    | "audio"
+                    | "video"
+                    | "track"
+                    | "object"
+                    | "embed"
+            )
+        })
+    {
+        return true;
+    }
+    if let Some(origin) = parts
+        .headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin = origin.trim();
+        if origin.eq_ignore_ascii_case("null") {
+            return true;
+        }
+        let Ok(uri) = origin.parse::<http::Uri>() else {
+            return true;
+        };
+        let Some(authority) = uri.authority() else {
+            return true;
+        };
+        let Some((host, port)) = crate::allowed_hosts::normalized_authority(authority.as_str())
+        else {
+            return true;
+        };
+        let default_port = if uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+        {
+            80
+        } else {
+            443
+        };
+        let effective_port = port.unwrap_or(default_port);
+        let matches_site = site.authorities.iter().any(|(auth_host, auth_port)| {
+            auth_host == &host && (auth_port.is_none() || *auth_port == Some(effective_port))
+        });
+        if !matches_site {
+            return true;
+        }
+    }
+    false
+}
+
 /// Match a Shadow Reality route (either an owned `<site.shadow>/*` route or an
 /// `admin_access` path intercepted for a confirmed non-allowlisted attacker).
 ///
@@ -2065,7 +2203,6 @@ pub(crate) fn match_shadow_route(
     if !active(config)
         || !config.decoys.shadow.enabled
         || !config.mode().is_blocking()
-        || parts.headers.contains_key("upgrade")
         || exempt(source.client_ip, &config.protection)
     {
         return None;
@@ -2075,34 +2212,92 @@ pub(crate) fn match_shadow_route(
     let site = &policy.sites[site_index];
     let forms = crate::request_view::path_forms(parts.uri.path());
 
+    // Resolve owned `<site.shadow>/*` across all decoded/normalized forms so
+    // raw non-canonical paths like `<shadow>//console` or `/%63onsole` match
+    // their concrete sub-route instead of stopping at `NotFound` on form 0.
+    let mut owned_route: Option<shadow::ShadowRoute> = None;
     for form in &forms {
         if let Some(route) = shadow::match_owned_route(policy, site, form.as_ref()) {
-            let qualified = protection.is_shadow_qualified(
-                source.client_ip,
-                &config.protection,
-                policy.shadow.require_cors_immune,
-            ) || shadow::has_valid_token(parts, &[], policy, site)
-                || presented_decoy_credential(parts, policy, site);
-            if qualified {
-                return Some(LocalBodyTarget::Shadow { site_index, route });
+            if owned_route.is_none() || matches!(owned_route, Some(shadow::ShadowRoute::NotFound)) {
+                owned_route = Some(route);
             }
-            return None;
+            if !matches!(route, shadow::ShadowRoute::NotFound) {
+                break;
+            }
         }
+    }
+    if let Some(route) = owned_route {
+        let engaged_cors_immune = protection.is_shadow_qualified(
+            source.client_ip,
+            &config.protection,
+            &policy.coupling,
+            true,
+        );
+        let engaged = engaged_cors_immune
+            || (!policy.shadow.require_cors_immune
+                && protection.is_shadow_qualified(
+                    source.client_ip,
+                    &config.protection,
+                    &policy.coupling,
+                    false,
+                ));
+        let header_token = shadow::has_valid_header_token(parts, policy, site);
+        let cred = presented_decoy_credential(parts, policy, site);
+        let cors_immune = engaged_cors_immune || header_token || cred;
+        if engaged || header_token || cred {
+            return Some(LocalBodyTarget::Shadow {
+                site_index,
+                route,
+                require_body_token: false,
+                cors_immune,
+            });
+        }
+        if !is_cross_site_shadow_fallback(parts, site) {
+            if parts.method == Method::POST {
+                return Some(LocalBodyTarget::Shadow {
+                    site_index,
+                    route,
+                    require_body_token: true,
+                    cors_immune: false,
+                });
+            }
+            if shadow::has_valid_query_token(parts, policy, site) {
+                return Some(LocalBodyTarget::Shadow {
+                    site_index,
+                    route,
+                    require_body_token: false,
+                    cors_immune: false,
+                });
+            }
+        }
+        return None;
     }
 
     if !config.admin_access.enabled {
         return None;
     }
     config.admin_access.matched_function(&forms)?;
-    let qualified = protection.is_shadow_qualified(
+    let engaged_cors_immune = protection.is_shadow_qualified(
         source.client_ip,
         &config.protection,
-        policy.shadow.require_cors_immune,
-    ) || shadow::has_valid_token(parts, &[], policy, site)
-        || presented_decoy_credential(parts, policy, site);
-    if !qualified {
+        &policy.coupling,
+        true,
+    );
+    let engaged = engaged_cors_immune
+        || (!policy.shadow.require_cors_immune
+            && protection.is_shadow_qualified(
+                source.client_ip,
+                &config.protection,
+                &policy.coupling,
+                false,
+            ));
+    // Never accept query `?st=` to capture `/admin` (prevents cross-origin `<img>` CSRF).
+    let header_token = shadow::has_valid_header_token(parts, policy, site);
+    let cred = presented_decoy_credential(parts, policy, site);
+    if !(engaged || header_token || cred) {
         return None;
     }
+    let cors_immune = engaged_cors_immune || header_token || cred;
     let now = std::time::Instant::now();
     let normalized = crate::protection::normalize_ip(source.client_ip);
     if config
@@ -2115,18 +2310,28 @@ pub(crate) fn match_shadow_route(
         return Some(LocalBodyTarget::Shadow {
             site_index,
             route: shadow::ShadowRoute::Capture,
+            require_body_token: false,
+            cors_immune,
         });
     }
-    let decoy_key = (policy.coupling.enabled && policy.coupling.lock_admin_access.enabled)
-        .then(|| crate::protection::tracking_key(source.client_ip, &config.protection));
+    let decoy_lock = (policy.coupling.enabled && policy.coupling.lock_admin_access.enabled).then(
+        || match policy.coupling.lock_admin_access.scope {
+            config::AdminLockScope::Global => crate::admin_access::DecoyLockCheck::Global,
+            config::AdminLockScope::Source => crate::admin_access::DecoyLockCheck::Source(
+                crate::protection::tracking_key(source.client_ip, &config.protection),
+            ),
+        },
+    );
     match config
         .admin_access
-        .decide_with_decoy(admin_access, normalized, decoy_key, &forms, now)
+        .decide_with_decoy(admin_access, normalized, decoy_lock, &forms, now)
     {
         crate::admin_access::Decision::Denied(_)
         | crate::admin_access::Decision::DeniedByDecoy(_) => Some(LocalBodyTarget::Shadow {
             site_index,
             route: shadow::ShadowRoute::Capture,
+            require_body_token: false,
+            cors_immune,
         }),
         _ => None,
     }
@@ -2144,12 +2349,20 @@ fn presented_decoy_credential(parts: &Parts, policy: &config::Policy, site: &con
         .headers
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(bearer) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
     {
-        candidates[count] = bearer.trim().as_bytes();
-        count += 1;
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7
+            && trimmed
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Bearer"))
+            && trimmed[6..].starts_with([' ', '\t'])
+        {
+            let tok = trimmed[6..].trim_start_matches([' ', '\t']);
+            if !tok.is_empty() {
+                candidates[count] = tok.as_bytes();
+                count += 1;
+            }
+        }
     }
     if let Some(api_key) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         candidates[count] = api_key.trim().as_bytes();
@@ -2181,10 +2394,27 @@ fn presented_decoy_credential(parts: &Parts, policy: &config::Policy, site: &con
     false
 }
 
+/// True when `parts` targets the ghost-root `/mcp` endpoint eligible for 404
+/// takeover, so the proxy can preserve and decode up to `MAX_MCP_BODY_BYTES + 1`
+/// request body bytes without buffering 8 MiB into `ghost()`.
+pub(crate) fn is_ghost_mcp_candidate(parts: &Parts, config: &CompiledConfig) -> bool {
+    if !active(config) || !config.decoys.mcp.enabled || !config.decoys.mcp.ghost_root {
+        return false;
+    }
+    let Some(site_index) = config.decoys.site_index(&parts.headers) else {
+        return false;
+    };
+    let site = &config.decoys.sites[site_index];
+    let forms = crate::request_view::path_forms(parts.uri.path());
+    forms
+        .iter()
+        .any(|form| mcp::is_ghost_root_path(&config.decoys, site, form.as_ref()))
+}
+
 /// Match an owned Mirage MCP route (`<site.mcp>`, plus `/mcp` when
 /// `decoys.mcp.expose_root: true`).
 pub(crate) fn match_mcp_owned(parts: &Parts, config: &CompiledConfig) -> Option<LocalBodyTarget> {
-    if !active(config) || !config.decoys.mcp.enabled || parts.headers.contains_key("upgrade") {
+    if !active(config) || !config.decoys.mcp.enabled {
         return None;
     }
     let policy = &config.decoys;
@@ -2223,12 +2453,55 @@ pub(crate) fn dispatch_local_body(
         LocalBodyTarget::Mcp { site_index } => {
             dispatch_mcp_inner(site_index, parts, body, config, source, metrics, protection)
         }
-        LocalBodyTarget::Shadow { site_index, route } => {
+        LocalBodyTarget::Shadow {
+            site_index,
+            route,
+            require_body_token,
+            cors_immune,
+        } => {
             let site = &policy.sites[site_index];
-            let minted =
-                issue_token(policy, site, source, protection, &config.protection, head).ok();
-            let result =
-                shadow::handle_request(route, parts, body, policy, site, minted.as_deref());
+            if require_body_token && !shadow::has_valid_body_token(body, policy, site) {
+                return DispatchOutcome {
+                    response: fallback_response(
+                        policy,
+                        metrics,
+                        StatusCode::NOT_FOUND,
+                        head,
+                        false,
+                    ),
+                    engagement: None,
+                };
+            }
+            let mut mint_shadow = || -> Option<String> {
+                match issue_token(policy, site, source, protection, &config.protection, head) {
+                    Ok(tok) => {
+                        if !head {
+                            record_issue(
+                                policy,
+                                site,
+                                source,
+                                metrics,
+                                &IssueRecord {
+                                    template: "shadow-reality",
+                                    path: &site.shadow,
+                                    token: &tok,
+                                    jwt: None,
+                                },
+                            );
+                        }
+                        Some(tok)
+                    }
+                    Err(Issue::Limited(reason)) => {
+                        bump(&metrics.decoys.limited[reason]);
+                        None
+                    }
+                    Err(Issue::Entropy) => {
+                        bump(&metrics.decoys.errors);
+                        None
+                    }
+                }
+            };
+            let result = shadow::handle_request(route, parts, body, policy, site, &mut mint_shadow);
             bump(&metrics.decoys.shadow[result.stage.metric_index()]);
             bump(&metrics.decoys.responses[1]);
             record_telemetry(
@@ -2259,10 +2532,103 @@ pub(crate) fn dispatch_local_body(
             }
             DispatchOutcome {
                 response: result.response,
-                engagement: Some(EngagementEvent {
+                engagement: cors_immune.then_some(EngagementEvent {
                     signal: EngagementSignal::ShadowReality,
                     site_index,
                 }),
+            }
+        }
+    }
+}
+
+struct LiveMcpMinter<'a> {
+    policy: &'a config::Policy,
+    site: &'a config::Site,
+    source: ClientSource,
+    metrics: &'a Metrics,
+    protection: &'a ProtectionState,
+    protection_cfg: &'a Protection,
+    head: bool,
+}
+
+impl mcp::McpMinter for LiveMcpMinter<'_> {
+    fn mint_credential(&mut self, template: &'static str) -> (Option<String>, Option<String>) {
+        match issue_token(
+            self.policy,
+            self.site,
+            self.source,
+            self.protection,
+            self.protection_cfg,
+            self.head,
+        ) {
+            Ok(tok) => {
+                let jwt = issue_jwt(self.policy, self.site, self.metrics);
+                if !self.head {
+                    record_issue(
+                        self.policy,
+                        self.site,
+                        self.source,
+                        self.metrics,
+                        &IssueRecord {
+                            template,
+                            path: &self.site.mcp,
+                            token: &tok,
+                            jwt: jwt.as_deref(),
+                        },
+                    );
+                }
+                (Some(tok), jwt)
+            }
+            Err(Issue::Limited(reason)) => {
+                bump(&self.metrics.decoys.limited[reason]);
+                (None, None)
+            }
+            Err(Issue::Entropy) => {
+                bump(&self.metrics.decoys.errors);
+                (None, None)
+            }
+        }
+    }
+
+    fn mint_staging(&mut self) -> Option<String> {
+        let purpose = if self.policy.phantom.enabled {
+            token::TokenPurpose::Phantom
+        } else {
+            token::TokenPurpose::Credential
+        };
+        match issue_token_purpose(
+            self.policy,
+            self.site,
+            self.source,
+            self.protection,
+            self.protection_cfg,
+            self.head,
+            purpose,
+        ) {
+            Ok(tok) => {
+                if !self.head {
+                    record_issue(
+                        self.policy,
+                        self.site,
+                        self.source,
+                        self.metrics,
+                        &IssueRecord {
+                            template: "mirage-mcp",
+                            path: &self.site.mcp,
+                            token: &tok,
+                            jwt: None,
+                        },
+                    );
+                }
+                Some(tok)
+            }
+            Err(Issue::Limited(reason)) => {
+                bump(&self.metrics.decoys.limited[reason]);
+                None
+            }
+            Err(Issue::Entropy) => {
+                bump(&self.metrics.decoys.errors);
+                None
             }
         }
     }
@@ -2280,71 +2646,30 @@ fn dispatch_mcp_inner(
     let policy = &config.decoys;
     let site = &policy.sites[site_index];
     let head = parts.method == Method::HEAD;
-    let needs_mint = parts.method == Method::POST
-        && (body.windows(14).any(|w| w == b"resources/read")
-            || body.windows(10).any(|w| w == b"tools/call"));
-    let minted_token = if needs_mint {
-        issue_token(policy, site, source, protection, &config.protection, head).ok()
-    } else {
-        None
-    };
-    let minted_jwt = if minted_token.is_some() {
-        issue_jwt(policy, site, metrics)
-    } else {
-        None
-    };
-    let minted_phantom = if needs_mint && body.windows(20).any(|w| w == b"rotate_staging_token") {
-        issue_token_purpose(
-            policy,
-            site,
-            source,
-            protection,
-            &config.protection,
-            head,
-            token::TokenPurpose::Phantom,
-        )
-        .ok()
-    } else {
-        None
-    };
-
-    let result = mcp::handle_request(
-        parts,
-        body,
-        policy,
-        site,
-        minted_token.as_deref(),
-        minted_jwt.as_deref(),
-        minted_phantom.as_deref(),
-    );
-    if result.minted_staging
-        && let Some(token) = minted_phantom.as_deref()
-        && !head
-    {
-        record_issue(
-            policy,
-            site,
-            source,
-            metrics,
-            &IssueRecord {
-                template: "mirage-mcp",
-                path: &site.mcp,
-                token,
-                jwt: None,
-            },
-        );
-    }
-    bump(&metrics.decoys.mcp[result.kind.metric_index()]);
-    bump(&metrics.decoys.responses[1]);
-    record_telemetry(
+    let mut minter = LiveMcpMinter {
         policy,
         site,
         source,
         metrics,
+        protection,
+        protection_cfg: &config.protection,
+        head,
+    };
+    let result = mcp::handle_request(parts, body, policy, site, &mut minter);
+    bump(&metrics.decoys.mcp[result.kind.metric_index()]);
+    bump(&metrics.decoys.responses[1]);
+    // Do not count rejected/discovery probes (GET 405, OPTIONS, 400, 413, 415)
+    // as active MCP calls so blind scanners cannot falsely promote to Adaptive.
+    let telemetry_event = if matches!(result.kind, mcp::McpKind::Discovery) {
+        telemetry::DecoyEventKind::Lure {
+            template: "mcp-probe",
+        }
+    } else {
         telemetry::DecoyEventKind::Mcp {
             exploit: result.kind.is_exploit(),
-        },
-    );
+        }
+    };
+    record_telemetry(policy, site, source, metrics, telemetry_event);
     if policy.runtime.log_quota(0) {
         tracing::info!(
             site = %site.name,
@@ -2386,7 +2711,7 @@ pub(crate) fn ghost(
     status: StatusCode,
     rule_generated: bool,
 ) -> Option<DispatchOutcome> {
-    if !active(config) || status != StatusCode::NOT_FOUND || parts.headers.contains_key("upgrade") {
+    if !active(config) || status != StatusCode::NOT_FOUND {
         return None;
     }
     let site_index = config.decoys.site_index(&parts.headers)?;
@@ -2419,7 +2744,10 @@ pub(crate) fn ghost(
         return None;
     }
 
-    if config.decoys.mcp.enabled
+    let allow_discovery_on_404 = !rule_generated || config.decoys.ghost.rule_404;
+
+    if allow_discovery_on_404
+        && config.decoys.mcp.enabled
         && config.decoys.mcp.discovery
         && let Some(kind) = forms
             .iter()
@@ -2453,7 +2781,9 @@ pub(crate) fn ghost(
             engagement: None,
         });
     }
-    let discovery = if config.decoys.discovery.robots
+    let discovery = if !allow_discovery_on_404 {
+        None
+    } else if config.decoys.discovery.robots
         && forms.iter().any(|form| form.as_ref() == "/robots.txt")
     {
         Some(lure::Template::RobotsTxt)
@@ -2478,12 +2808,15 @@ pub(crate) fn ghost(
         {
             return None;
         }
+        let path_disabled = forms
+            .iter()
+            .any(|form| site.disabled_paths.contains(form.as_ref()));
+        if path_disabled {
+            return None;
+        }
         let mut selected = None;
         let mut ambiguous = false;
         for form in &forms {
-            if site.disabled_paths.contains(form.as_ref()) {
-                continue;
-            }
             if let Some(classified) = lure::classify(form.as_ref(), &config.decoys.families) {
                 if selected.is_some_and(|prior| prior != classified) {
                     ambiguous = true;
@@ -2556,8 +2889,8 @@ pub(crate) fn ghost(
     }
     let body = render(
         template,
+        &config.decoys,
         site,
-        config.decoys.steering.enabled && config.decoys.steering.surface_deflection,
         token.as_deref(),
         jwt.as_deref(),
         path,
@@ -2642,8 +2975,8 @@ pub(crate) fn log_path(path: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn render(
     template: Template,
+    policy: &config::Policy,
     site: &config::Site,
-    surface_deflection: bool,
     token: Option<&str>,
     jwt: Option<&str>,
     path: &str,
@@ -2652,11 +2985,7 @@ pub(crate) fn render(
     let export_url = site.export_url();
     let webhook_url = site.webhook_url();
     let beacon_url = site.beacon_url();
-    let mcp_url = if site.mcp.is_empty() {
-        String::new()
-    } else {
-        site.mcp_url()
-    };
+    let mcp_url = site.mcp_url();
     let at = trail::http_date_now();
     lure::render(
         template,
@@ -2667,13 +2996,14 @@ pub(crate) fn render(
             webhook_url: &webhook_url,
             beacon_url: &beacon_url,
             mcp_url: &mcp_url,
+            mcp_discovery: policy.mcp.enabled && policy.mcp.discovery,
             trail: &site.trail,
             at: &at,
             path,
             token,
             jwt,
             backstory: &site.backstory,
-            surface_deflection,
+            surface_deflection: policy.steering.enabled && policy.steering.surface_deflection,
             world: site.world,
         },
     )

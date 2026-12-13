@@ -278,7 +278,7 @@ pub struct LogArgs {
 
     /// Filter by logged action.
     ///
-    /// Accepted values: BLOCK, LOG. ALLOW rule matches are not logged, so
+    /// Accepted values: BLOCK, LOG, MIRAGE. ALLOW rule matches are not logged, so
     /// ALLOW is not accepted. Repeat or comma-separate.
     pub actions: Vec<String>,
 
@@ -1111,14 +1111,16 @@ mod tests {
 
     #[test]
     fn log_validates_action_and_status_values() {
-        let cli = Cli::try_parse_from(["kunato", "log", "--action", "block,log"])
+        let cli = Cli::try_parse_from(["kunato", "log", "--action", "block,log,mirage"])
             .expect("actions are case-insensitive");
         let Some(Command::Log(args)) = cli.command else {
             panic!("expected the log command");
         };
-        assert_eq!(args.actions.len(), 2);
+        assert_eq!(args.actions.len(), 3);
         assert!(args.actions.iter().all(|action| {
-            action.eq_ignore_ascii_case("BLOCK") || action.eq_ignore_ascii_case("LOG")
+            action.eq_ignore_ascii_case("BLOCK")
+                || action.eq_ignore_ascii_case("LOG")
+                || action.eq_ignore_ascii_case("MIRAGE")
         }));
 
         assert!(Cli::try_parse_from(["kunato", "log", "--action", "ALLOW"]).is_err());

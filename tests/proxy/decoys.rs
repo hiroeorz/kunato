@@ -255,11 +255,7 @@ async fn decoy_without_host_allowlisting_keeps_other_sites_on_normal_routing() {
     );
     assert_eq!(count.load(Ordering::Relaxed), 0);
 
-    for host in [
-        "other.example.test",
-        "unlisted.example.test",
-        "blog.example.test:8443",
-    ] {
+    for host in ["other.example.test", "unlisted.example.test"] {
         let headers = [
             ("host", host),
             ("x-forwarded-host", HOST),
@@ -271,8 +267,30 @@ async fn decoy_without_host_allowlisting_keeps_other_sites_on_normal_routing() {
             assert!(find_token(&body).is_none());
         }
     }
-    assert_eq!(count.load(Ordering::Relaxed), 9);
-    assert_eq!(running.metrics.decoys.blocked.load(Ordering::Relaxed), 1);
+    // Port-suffixed Host on a portless origin still resolves to the blog site
+    // so appending `:8443` cannot bypass decoys.
+    let port_headers = [
+        ("host", "blog.example.test:8443"),
+        ("x-forwarded-host", HOST),
+        ("x-api-key", &token),
+    ];
+    let (status, body, _) = request(running.addr, Method::GET, "/.env", &port_headers, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(find_token(&body).is_some());
+    assert_eq!(
+        request(running.addr, Method::GET, SINK, &port_headers, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(running.addr, Method::GET, "/healthy", &port_headers, &[])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 7);
+    assert_eq!(running.metrics.decoys.blocked.load(Ordering::Relaxed), 2);
     running.stop().await;
 }
 
@@ -4877,6 +4895,611 @@ async fn phase6_shadow_containment_logout_admin_tab_and_mcp_lure_hints() {
     );
 
     // Zero packets ever reached the real origin across the entire interaction!
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_security_hardening_upgrade_csrf_port_suffix_ssh_and_disabled_double_slash() {
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let config = format!(
+        "{}      disabled_paths: [/.env]\n",
+        phase6_config(upstream, "blocking", true)
+            .replace(
+                "      presets: [dotenv]\n",
+                "      presets: [dotenv, git-config]\n"
+            )
+            .replace(
+                "  on_reuse: MIRAGE\n",
+                "  on_reuse: MIRAGE\n  on_occurrence: BLOCK\n"
+            )
+    );
+    let running = start_kunato(&config).await;
+
+    // 1. `//.env` must NOT re-own `disabled_paths: [/.env]`; reaches upstream.
+    let clean = [("x-forwarded-for", "198.51.100.30")];
+    let (status, body, _) = request(running.addr, Method::GET, "//.env", &clean, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "real-origin://.env");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // 2. Benign `/api/users/id_42` must NOT be hijacked by Family::Ssh.
+    let (status, body, _) =
+        request(running.addr, Method::GET, "/api/users/id_42", &clean, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "real-origin:/api/users/id_42");
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+
+    // 3. Cross-origin CORS-safelisted `POST /api/v1/storage/mcp` with `Content-Type: text/plain`
+    // is rejected with 415 and does NOT qualify victim IP for Shadow Reality.
+    let victim = "198.51.100.31";
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[("x-forwarded-for", victim), ("content-type", "text/plain")],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (status, victim_admin, _) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[("x-forwarded-for", victim)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(victim_admin, "real-origin:/admin");
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+
+    // 4. Confirm attacker via JSON MCP initialize + inspect `Upgrade: x` non-bypass.
+    let attacker = "203.0.113.95";
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("upgrade", "x"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // `Upgrade: x` must NOT bypass Shadow Reality capture on `/admin`.
+    let (status, _, cap_headers) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[("x-forwarded-for", attacker), ("upgrade", "x")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let shadow_tok = cap_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("shadow token")
+        .to_owned();
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+
+    // 5. `/wp-login.php/` and `/xmlrpc.php/x` are gated by admin_access presets and
+    // captured into Shadow Reality for confirmed attackers.
+    for path in ["/wp-login.php/", "/xmlrpc.php/x"] {
+        let (status, _, _) = request(
+            running.addr,
+            Method::GET,
+            path,
+            &[("x-forwarded-for", attacker)],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+
+    // 6. Cross-origin `GET /admin?st=<valid_shadow_token>` must NOT capture a clean
+    // victim IP into Shadow Reality, and cross-site `<img>`/`<form>` requests against
+    // `<site.shadow>/*` must return 404 without poisoning victim Adaptive telemetry.
+    let (status, victim_admin_st, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("/admin?st={shadow_tok}"),
+        &[("x-forwarded-for", victim)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(victim_admin_st, "real-origin:/admin");
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+
+    let csrf_victim = "198.51.100.33";
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("/api/v1/storage/shadow/dashboard?st={shadow_tok}"),
+        &[
+            ("x-forwarded-for", csrf_victim),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-dest", "image"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let csrf_form = format!("shadow_token={shadow_tok}&cmd=env");
+    let (status, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", csrf_victim),
+            ("origin", "https://evil.example"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        csrf_form.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let snap = running.metrics.observations.snapshot(0).unwrap();
+    assert!(
+        !snap
+            .decoy_sessions
+            .iter()
+            .any(|s| s.client.to_string() == csrf_victim),
+        "cross-site Shadow CSRF must not create or promote a victim telemetry session"
+    );
+    let mcp_415_victim = snap
+        .decoy_sessions
+        .iter()
+        .find(|s| s.client.to_string() == victim)
+        .expect("415 probe recorded only as Blind lure");
+    assert_eq!(
+        mcp_415_victim.tier,
+        kunato::decoy::telemetry::AdaptivityTier::Blind
+    );
+    assert_eq!(mcp_415_victim.mcp_calls, 0);
+    assert_eq!(mcp_415_victim.shadow_turns, 0);
+
+    // 7. HTML form POST to `<site.shadow>/console` with body-only `shadow_token`
+    // succeeds even from a rotated IP (after advancing to dashboard), without
+    // poisoning that rotated IP into `cors_immune` Shadow capture on `/admin`.
+    let (status, _, dash_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/login",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("x-internal-gateway", "v1"),
+            ("x-shadow-token", &shadow_tok),
+        ],
+        br#"{"username":"admin' or '1'='1","password":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dash_tok = dash_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("dash token")
+        .to_owned();
+    let rotated = "198.51.100.32";
+    let form_body = format!("shadow_token={dash_tok}&cmd=id");
+    let (status, console_html, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", rotated),
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("accept", "text/html"),
+        ],
+        form_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(console_html.contains("uid=1001"), "{console_html}");
+    // Rotated IP submitting a plain form POST must NOT become cors_immune qualified on `/admin`.
+    let (status, rotated_admin, _) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[("x-forwarded-for", rotated)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rotated_admin, "real-origin:/admin");
+    assert_eq!(count.load(Ordering::Relaxed), 5);
+
+    // 8. Port-suffixed `Host: blog.example.test:8080` against portless `allowed_hosts`
+    // does NOT bypass Shadow Reality, Mirage MCP, or `on_occurrence: BLOCK`.
+    let (status, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[
+            ("host", "blog.example.test:8080"),
+            ("x-forwarded-for", attacker),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env.production",
+        &[
+            ("host", "blog.example.test:8080"),
+            ("x-forwarded-for", attacker),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let (status, block_body, _) = request(
+        running.addr,
+        Method::GET,
+        &format!("/search?q={token}"),
+        &[
+            ("host", "blog.example.test:8080"),
+            ("x-forwarded-for", attacker),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(block_body, "forbidden\n");
+    assert_eq!(count.load(Ordering::Relaxed), 5);
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn decoy_body_identity_encoding_large_multipart_occurrence_block_and_ghost_boundaries() {
+    use std::io::Write as _;
+
+    let (upstream, count) =
+        custom_404_upstream(&["/mcp", "/.well-known/mcp.json", "/robots.txt"]).await;
+    let config = format!(
+        "{}response_headers:\n  set:\n    content-security-policy: \"default-src *\"\n    cache-control: \"public, max-age=3600\"\n    set-cookie: \"sid=leaked\"\n    access-control-allow-origin: \"*\"\ncategories:\n  - name: block-discovery-404\n    action: BLOCK\n    response: {{ status: 404, body: \"rule-404\" }}\n    rules:\n      - name: block-mcp-manifest\n        match:\n          path: \"^/(?:\\\\.well-known/mcp\\\\.json|robots\\\\.txt)$\"\n",
+        phase6_config(upstream, "blocking", true)
+            .replace(
+                "  on_reuse: MIRAGE\n",
+                "  on_reuse: MIRAGE\n  on_occurrence: BLOCK\n  ghost: { upstream_404: true, rule_404: false }\n"
+            )
+            .replace(
+                "    sequence: { action: LOG, threshold: 100, min_dimensions: 2, min_windows: 2 }\n",
+                "    sequence: { action: BLOCK, threshold: 1, min_dimensions: 2, min_windows: 1 }\n"
+            )
+    );
+    let running = start_kunato(&config).await;
+    let client = "203.0.113.96";
+
+    // Mint a decoy token from /.env.
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", client)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = extract_token(&env_body);
+
+    // 1. `Content-Encoding: identity` request body carrying the decoy token is
+    // still scanned and blocked under `on_occurrence: BLOCK` with neutral body
+    // and no Set-Cookie / Access-Control-* leaks.
+    let json_body = format!(r#"{{"secret":"{token}"}}"#);
+    let (status, body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/submit",
+        &[
+            ("x-forwarded-for", client),
+            ("content-type", "application/json; charset=UTF-8"),
+            ("content-encoding", "identity"),
+        ],
+        json_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "forbidden\n");
+    assert!(!headers.contains_key("set-cookie"));
+    assert!(!headers.contains_key("access-control-allow-origin"));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+
+    // 2. Multipart body > 8 KiB (with > 8 KiB file part before text field carrying
+    // the decoy token) is still scanned and blocked under `on_occurrence: BLOCK`.
+    let big_file = "A".repeat(10 * 1024);
+    let multipart = format!(
+        "--b99\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n{big_file}\r\n--b99\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{token}\r\n--b99--\r\n"
+    );
+    let (status, body, _) = request(
+        running.addr,
+        Method::POST,
+        "/upload",
+        &[
+            ("x-forwarded-for", client),
+            ("content-type", "multipart/form-data; boundary=b99"),
+        ],
+        multipart.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "forbidden\n");
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+
+    // Confirm DecoyDetail recorded Disposition::Block for on_occurrence: BLOCK.
+    let snap = running.metrics.observations.snapshot(0).unwrap();
+    assert!(snap.events.iter().any(|ev| {
+        ev.disposition == kunato::console::model::Disposition::Block
+            && ev
+                .decoy
+                .as_ref()
+                .is_some_and(|d| d.context == kunato::console::model::DecoyContext::Occurrence)
+    }));
+
+    // 3. `ghost.rule_404: false` must NOT replace WAF rule-generated 404s on
+    // `/.well-known/mcp.json` or `/robots.txt` with 200 OK.
+    for (path, probe_ip) in [
+        ("/.well-known/mcp.json", "198.51.100.40"),
+        ("/robots.txt", "198.51.100.42"),
+    ] {
+        let (status, body, _) = request(
+            running.addr,
+            Method::GET,
+            path,
+            &[("x-forwarded-for", probe_ip)],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body, "rule-404", "{path}");
+    }
+
+    // 4. Ghost-root `/mcp` accepts gzip-encoded JSON-RPC POST AND does NOT
+    // accumulate `UpstreamNotFound` behavioral sequence bans from upstream 404s.
+    let mcp_client = "203.0.113.97";
+    let init_json = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(init_json).unwrap();
+    let gz_body = encoder.finish().unwrap();
+    let (status, mcp_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-forwarded-for", mcp_client),
+            ("content-type", "application/json"),
+            ("content-encoding", "gzip"),
+        ],
+        &gz_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(mcp_body.contains("serverInfo"), "{mcp_body}");
+    // Second ghost-root `/mcp` request must NOT be sequence-banned (`403`).
+    let (status, tools_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-forwarded-for", mcp_client),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tools_body.contains("rotate_staging_token"), "{tools_body}");
+
+    // 5. `response_headers` cannot weaken `SHADOW_CSP` on Shadow HTML views
+    // or leak `Cache-Control: public` onto Origin-mode decoy 404s.
+    let (status, _, cap_headers) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[("x-forwarded-for", mcp_client), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csp = cap_headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("SHADOW_CSP");
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(!cap_headers.contains_key("set-cookie"));
+    assert!(!cap_headers.contains_key("access-control-allow-origin"));
+
+    let (status, _, nf_headers) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/shadow/missing",
+        &[("x-forwarded-for", "198.51.100.41")],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        !nf_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("public")),
+        "Origin-mode decoy 404 must not inherit response_headers Cache-Control: {nf_headers:?}"
+    );
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase6_mirage_mcp_shadow_reality_and_h2_h3_no_content_length_on_204() {
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let config = format!(
+        "{}tls:\n  cert_file: {}\n  key_file: {}\nhttp3: {{ enabled: true }}\n",
+        phase6_config(upstream, "blocking", true),
+        cert_path.display(),
+        key_path.display()
+    );
+    let running = start_kunato(&config).await;
+    let attacker = "203.0.113.98";
+
+    // 1. HTTP/3 OPTIONS on `<site.mcp>` returns 204 No Content with NO Content-Length header.
+    let (status, body, headers) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri(format!("https://{HOST}/api/v1/storage/mcp"))
+            .header("x-forwarded-for", attacker)
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty());
+    assert!(
+        !headers.contains_key(http::header::CONTENT_LENGTH),
+        "204 No Content must not include Content-Length: {headers:?}"
+    );
+
+    // 2. HTTP/3 Mirage MCP `initialize` -> `tools/call` (`rotate_staging_token` Stage 3).
+    let (status, init_body, init_headers) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://{HOST}/api/v1/storage/mcp"))
+            .header("x-forwarded-for", attacker)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(init_body.contains("serverInfo"), "{init_body}");
+    let session_id = init_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id")
+        .to_owned();
+
+    // 3. HTTP/3 Shadow Reality full cycle: `/admin` capture -> `/shadow/login` ->
+    // `/shadow/console` -> `/shadow/logout`.
+    let (status, _, cap_headers) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("https://{HOST}/admin"))
+            .header("x-forwarded-for", attacker)
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let shadow_tok = cap_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("shadow token over h3")
+        .to_owned();
+
+    let (status, login_body, login_headers) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://{HOST}/api/v1/storage/shadow/login"))
+            .header("x-forwarded-for", attacker)
+            .header("content-type", "application/json")
+            .header("x-internal-gateway", "v1")
+            .header("x-shadow-token", &shadow_tok)
+            .header("mcp-session-id", &session_id)
+            .body(())
+            .unwrap(),
+        r#"{"username":"admin' or '1'='1","password":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(login_body.contains("dashboard"), "{login_body}");
+    let dash_tok = login_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("dash token over h3")
+        .to_owned();
+
+    let (status, console_body, _) = send_h3_request(
+        running.addr,
+        certificate.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://{HOST}/api/v1/storage/shadow/console"))
+            .header("x-forwarded-for", attacker)
+            .header("content-type", "application/json")
+            .header("x-shadow-token", &dash_tok)
+            .body(())
+            .unwrap(),
+        r#"{"cmd":"whoami"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(console_body.contains("deploy"), "{console_body}");
+
+    let (status, logout_body, _) = send_h3_request(
+        running.addr,
+        certificate,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://{HOST}/api/v1/storage/shadow/logout"))
+            .header("x-forwarded-for", attacker)
+            .header("x-shadow-token", &dash_tok)
+            .body(())
+            .unwrap(),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(logout_body.contains("signed_out"), "{logout_body}");
+
+    // 4. HTTP/2 OPTIONS on `<site.mcp>` also omits Content-Length on 204 No Content.
+    let (h2_upstream, _) = custom_404_upstream(&[]).await;
+    let h2_running = start_kunato(&phase6_config(h2_upstream, "blocking", true)).await;
+    let stream = TcpStream::connect(h2_running.addr).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let h2_req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri(format!("http://{HOST}/api/v1/storage/mcp"))
+        .header("x-forwarded-for", attacker)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let h2_resp = sender.send_request(h2_req).await.unwrap();
+    assert_eq!(h2_resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !h2_resp.headers().contains_key(http::header::CONTENT_LENGTH),
+        "HTTP/2 204 No Content must not include Content-Length: {:?}",
+        h2_resp.headers()
+    );
+    h2_running.stop().await;
+
+    // Zero packets reached the real origin across the entire HTTP/3 MCP + Shadow session!
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }

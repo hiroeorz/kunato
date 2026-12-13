@@ -1061,8 +1061,15 @@ fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
 fn parse_actions(value: &str) -> Result<Vec<String>, ParseError> {
     let mut actions = Vec::new();
     for action in value.split(',') {
-        if !action.eq_ignore_ascii_case("BLOCK") && !action.eq_ignore_ascii_case("LOG") {
-            return Err(invalid_value(action, "--action <ACTION>", "BLOCK or LOG"));
+        if !action.eq_ignore_ascii_case("BLOCK")
+            && !action.eq_ignore_ascii_case("LOG")
+            && !action.eq_ignore_ascii_case("MIRAGE")
+        {
+            return Err(invalid_value(
+                action,
+                "--action <ACTION>",
+                "BLOCK, LOG, or MIRAGE",
+            ));
         }
         actions.push(action.to_owned());
     }
@@ -1254,7 +1261,7 @@ Options:
       --attack <CLASS>       Filter by category-based attack type
       --category <NAME>      Filter by exact rule category name
       --rule <NAME>          Filter by exact rule name
-      --action <ACTION>      Filter by logged action [possible values: BLOCK, LOG]
+      --action <ACTION>      Filter by logged action [possible values: BLOCK, LOG, MIRAGE]
       --method <METHOD>      Filter by HTTP method
       --status <CODE>        Filter by recorded status code (100-599)
       --path <REGEX>         Filter by request path using a Rust regular expression

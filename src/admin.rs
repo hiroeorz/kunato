@@ -405,8 +405,10 @@ fn admin_access_set(
             whole_seconds(policy.max_ttl)
         ));
     }
-    match state.set(
+    let decoy_key = client.map(|ip| crate::protection::tracking_key(ip, &config.protection));
+    match state.set_with_decoy_key(
         client,
+        decoy_key,
         function,
         access,
         ttl,

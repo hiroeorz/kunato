@@ -1608,10 +1608,12 @@
     }
   }
 
-  async function fetchDeception(from, until, request) {
+  async function fetchDeception(from, request) {
     try {
       var tier = state.deceptionTier || "all";
-      var query = "?from_ms=" + from + "&until_ms=" + until + "&limit=64";
+      // Omit `until_ms` so the server defaults to current time and includes
+      // sessions updated inside the uncompleted UTC minute.
+      var query = "?from_ms=" + from + "&limit=64";
       if (tier !== "all") {
         query += "&tier=" + encodeURIComponent(tier);
       }
@@ -1652,7 +1654,7 @@
         state.metrics = data;
         renderMetrics();
         fetchCorrelations(data.from_ms, data.until_ms, request);
-        fetchDeception(data.from_ms, data.until_ms, request);
+        fetchDeception(data.from_ms, request);
       })
       .catch(function (error) {
         if (request !== metricsRequest) {
@@ -1726,7 +1728,7 @@
       state.deceptionTier = tier;
       syncTierButtons();
       if (state.metrics) {
-        fetchDeception(state.metrics.from_ms, state.metrics.until_ms, metricsRequest);
+        fetchDeception(state.metrics.from_ms, metricsRequest);
       }
     });
   });

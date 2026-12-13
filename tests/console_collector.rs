@@ -615,3 +615,119 @@ async fn collector_interval_does_not_stack_the_writers_metric_delay() {
     assert_eq!(collector.health().pending_minutes, 0);
     collector.shutdown(Duration::from_secs(1)).await.unwrap();
 }
+
+#[tokio::test]
+async fn collector_caps_session_batch_within_writer_limits_and_preserves_same_ms_mutations() {
+    use kunato::console::sessions::SessionQuery;
+    use kunato::decoy::telemetry::{AdaptivityTier, DecoySession};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let temp = tempfile::tempdir().unwrap();
+    let storage = StorageConfig::new(temp.path().join("history"));
+
+    // Tight max_batch_records = max_pending_minutes + 1 (= 11) so 15 sessions
+    // CANNOT fit into one metric batch; the collector must split sessions
+    // cleanly across snapshots instead of tripping storage_error.
+    let config = CollectorConfig {
+        max_pending_minutes: 10,
+        max_pending_events: 10,
+        max_event_bytes: 16 * 1024,
+        persist_interval: Duration::from_millis(1),
+        ..CollectorConfig::default()
+    };
+    let writer = WriterConfig {
+        max_batch_records: 11, // 1 checkpoint + 1 metric bucket + at most 9 sessions
+        max_batch_bytes: 512 * 1024,
+        ..fast_writer()
+    };
+    let mut collector = Collector::start(storage.clone(), writer, config)
+        .await
+        .unwrap();
+    let history = Arc::new(Observations::new());
+    requests(&history, 1, false).await;
+
+    let mut p1 = history.snapshot(0).unwrap();
+    let seen_ms = p1.observed_at_ms;
+    let make_session = |idx: u8, tier: AdaptivityTier, admin_locked: bool| DecoySession {
+        session_id: format!("{idx:016x}"),
+        site: "blog".to_owned(),
+        client: IpAddr::V4(Ipv4Addr::new(203, 0, 113, idx)),
+        first_seen_ms: seen_ms.saturating_sub(50_000),
+        last_seen_ms: seen_ms,
+        tier,
+        world: "ci-release".to_owned(),
+        entry_lure: Some("dotenv".to_owned()),
+        absorbed_requests: 2,
+        lure_hits: 1,
+        beacon_hits: 0,
+        credential_uses: 0,
+        trail_hops: 0,
+        max_trail_hop: 0,
+        semantic_gates_passed: 0,
+        trail_deviations: 0,
+        highest_milestone: 0,
+        phantom_probes: 0,
+        phantom_kinds_mask: 0,
+        gravity_throttled: 0,
+        admin_locked,
+        origin_pivot_hits: 0,
+        mcp_calls: 0,
+        mcp_exploits: 0,
+        shadow_turns: 0,
+        subsec_intervals: 0,
+        paced_intervals: 1,
+    };
+
+    // Snapshot 1 carries 15 sessions (1 Adaptive + 14 Blind), exceeding max_batch_records=11.
+    // Even without extra follow-up snapshots, dedicated session flights drain overflow sessions.
+    p1.decoy_sessions = (1..=15u8)
+        .map(|i| {
+            make_session(
+                i,
+                if i == 15 {
+                    AdaptivityTier::Adaptive
+                } else {
+                    AdaptivityTier::Blind
+                },
+                false,
+            )
+        })
+        .collect();
+    collector.receive(p1).await.unwrap();
+    committed(&mut collector).await;
+    assert!(collector.health().storage_error.is_none());
+
+    // Snapshot 2 mutates session #15 at the EXACT same `last_seen_ms` and
+    // `absorbed_requests` (setting `admin_locked = true` and `origin_pivot_hits = 1`).
+    // Calling `shutdown()` immediately (no synthetic p3 snapshot!) must drain BOTH
+    // the overflow sessions AND the same-ms mutation.
+    requests(&history, 1, false).await;
+    let mut p2 = history.snapshot(0).unwrap();
+    let mut mutated = make_session(15, AdaptivityTier::Adaptive, true);
+    mutated.origin_pivot_hits = 1;
+    p2.decoy_sessions = vec![mutated];
+    collector.receive(p2).await.unwrap();
+    collector.shutdown(Duration::from_secs(2)).await.unwrap();
+
+    let mut store = Store::open(storage).unwrap();
+    let page = store
+        .sessions(&SessionQuery {
+            source: "local-waf".into(),
+            tier: None,
+            from_ms: seen_ms.saturating_sub(60_000),
+            until_ms: seen_ms.saturating_add(60_000),
+            limit: 32,
+        })
+        .unwrap();
+    assert_eq!(page.records.len(), 15);
+    let s15 = page
+        .records
+        .iter()
+        .find(|s| s.session_id == "000000000000000f")
+        .expect("adaptive session persisted");
+    assert!(
+        s15.admin_locked,
+        "same-ms admin_locked mutation must persist"
+    );
+    assert_eq!(s15.origin_pivot_hits, 1);
+}

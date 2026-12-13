@@ -5,7 +5,7 @@
 //! paths, query strings, headers, tokens, or request bodies. Every request-path
 //! update uses `Mutex::try_lock()` so contention never stalls HTTP proxying.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -308,6 +308,20 @@ pub struct DecoyTelemetry {
     inner: Mutex<SessionTable>,
 }
 
+/// Normalize a client IP for per-source deception session tracking:
+/// IPv4-mapped IPv6 addresses map to IPv4, and native IPv6 addresses collapse
+/// to their `/64` prefix so rotating interface IDs share one session and cannot
+/// flood `MAX_DECOY_SESSIONS`.
+pub(crate) fn normalize_client_ip(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        },
+        v4 => v4,
+    }
+}
+
 impl DecoyTelemetry {
     pub fn new(generation: &str) -> Self {
         Self {
@@ -327,6 +341,7 @@ impl DecoyTelemetry {
         at_ms: u64,
         event: DecoyEventKind,
     ) -> SessionUpdate {
+        let client = normalize_client_ip(client);
         let Ok(mut table) = self.inner.try_lock() else {
             return SessionUpdate {
                 promoted_tier: None,
@@ -345,13 +360,13 @@ impl DecoyTelemetry {
             (idx, false)
         } else {
             if table.sessions.len() >= MAX_DECOY_SESSIONS
-                && let Some((oldest_idx, _)) = table
+                && let Some((evict_idx, _)) = table
                     .sessions
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, s)| s.last_seen_ms)
+                    .min_by_key(|(_, s)| (s.tier, s.last_seen_ms))
             {
-                table.sessions.swap_remove(oldest_idx);
+                table.sessions.swap_remove(evict_idx);
                 table.evictions = table.evictions.saturating_add(1);
             }
             let session_id = derive_session_id(&table.generation, site, client, at_ms);
@@ -389,8 +404,8 @@ impl DecoyTelemetry {
 
         let session = &mut table.sessions[idx];
         let prev_tier = session.tier;
-        if !newly_created {
-            let delta = at_ms.saturating_sub(session.last_seen_ms);
+        if !newly_created && at_ms >= session.last_seen_ms {
+            let delta = at_ms - session.last_seen_ms;
             if delta < SUBSEC_THRESHOLD_MS {
                 session.subsec_intervals = session.subsec_intervals.saturating_add(1);
             } else {
@@ -471,18 +486,28 @@ impl DecoyTelemetry {
     }
 
     /// Record a Phase 3 origin-only Gravity throttle against an active session.
+    /// Returns `Some(true)` if attached, `Some(false)` if no active session
+    /// exists, or `None` only on lock contention.
     pub(crate) fn record_gravity_throttle(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let client = normalize_client_ip(client);
         let mut table = self.inner.try_lock().ok()?;
-        let session = find_latest_active_mut(&mut table.sessions, client, at_ms)?;
+        let Some(session) = find_latest_active_mut(&mut table.sessions, client, at_ms) else {
+            return Some(false);
+        };
         session.gravity_throttled = session.gravity_throttled.saturating_add(1);
         session.last_seen_ms = session.last_seen_ms.max(at_ms);
         Some(true)
     }
 
     /// Record a Phase 3 Tier-2 `lock_admin_access` lockdown against an active session.
+    /// Returns `Some(true)` if attached, `Some(false)` if no active session
+    /// exists, or `None` only on lock contention.
     pub(crate) fn record_admin_lock(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let client = normalize_client_ip(client);
         let mut table = self.inner.try_lock().ok()?;
-        let session = find_latest_active_mut(&mut table.sessions, client, at_ms)?;
+        let Some(session) = find_latest_active_mut(&mut table.sessions, client, at_ms) else {
+            return Some(false);
+        };
         session.admin_locked = true;
         session.last_seen_ms = session.last_seen_ms.max(at_ms);
         Some(true)
@@ -493,6 +518,7 @@ impl DecoyTelemetry {
     /// Returns `Some(true)` when a pivot was recorded, `Some(false)` when no
     /// active decoy session exists, or `None` on lock contention.
     pub(crate) fn record_origin_pivot(&self, client: IpAddr, at_ms: u64) -> Option<bool> {
+        let client = normalize_client_ip(client);
         let mut table = self.inner.try_lock().ok()?;
         let Some(session) = find_latest_active_mut(&mut table.sessions, client, at_ms) else {
             return Some(false);
@@ -502,8 +528,9 @@ impl DecoyTelemetry {
         Some(true)
     }
 
-    /// Snapshot the `limit` most-recently-seen non-expired sessions for loopback
-    /// export, ordered by `last_seen_ms DESC`.
+    /// Snapshot up to `limit` non-expired sessions for loopback export,
+    /// prioritizing higher adaptivity tiers over Blind noise before sorting the
+    /// retained set by `last_seen_ms DESC`.
     pub(crate) fn top_sessions(&self, limit: usize, now_ms: u64) -> Vec<DecoySession> {
         let Ok(mut table) = self.inner.try_lock() else {
             return Vec::new();
@@ -513,11 +540,17 @@ impl DecoyTelemetry {
             .retain(|s| now_ms.saturating_sub(s.last_seen_ms) <= SESSION_MAX_AGE_MS);
         let mut out = table.sessions.clone();
         out.sort_by(|a, b| {
+            b.tier
+                .cmp(&a.tier)
+                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out.truncate(limit.min(MAX_SNAPSHOT_SESSIONS));
+        out.sort_by(|a, b| {
             b.last_seen_ms
                 .cmp(&a.last_seen_ms)
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
-        out.truncate(limit.min(MAX_SNAPSHOT_SESSIONS));
         out
     }
 
@@ -794,5 +827,58 @@ mod tests {
         assert_eq!(decoded.mcp_exploits, 1);
         decoded.mcp_exploits = 3;
         assert!(decoded.validate().is_err());
+    }
+
+    #[test]
+    fn ipv6_prefix_tier_eviction_clock_regression_and_missing_coupling_return_some_false() {
+        let t = DecoyTelemetry::new("gen-harden");
+        let base = 1_796_170_000_000u64;
+
+        // Missing sessions return Some(false), never None (lock contention only).
+        assert_eq!(t.record_gravity_throttle(ip(91), base), Some(false));
+        assert_eq!(t.record_admin_lock(ip(91), base), Some(false));
+
+        // IPv6 addresses in the same /64 share one Adaptive session; /64 key is stored.
+        let v6_a: IpAddr = "2001:db8:cafe:1::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:cafe:1::9999".parse().unwrap();
+        let v6_prefix: IpAddr = "2001:db8:cafe:1::".parse().unwrap();
+        let _ = t.record_decoy("blog", "ci-release", v6_a, base, DecoyEventKind::Shadow);
+        assert_eq!(t.record_gravity_throttle(v6_b, base + 1_000), Some(true));
+        assert_eq!(t.record_admin_lock(v6_b, base + 1_500), Some(true));
+        assert_eq!(t.record_origin_pivot(v6_b, base + 2_000), Some(true));
+
+        // Backward clock jump must not increment subsec_intervals.
+        let _ = t.record_decoy(
+            "blog",
+            "ci-release",
+            v6_b,
+            base + 500,
+            DecoyEventKind::Shadow,
+        );
+
+        // Flood with > MAX_DECOY_SESSIONS Blind IPv4 scanners at newer timestamps.
+        for idx in 0..(MAX_DECOY_SESSIONS + 40) {
+            let client = IpAddr::V4(Ipv4Addr::new(198, 51, (idx / 256) as u8, (idx % 256) as u8));
+            t.record_decoy(
+                "blog",
+                "ci-release",
+                client,
+                base + 10_000 + idx as u64 * 100,
+                DecoyEventKind::Lure { template: "dotenv" },
+            );
+        }
+
+        // The Adaptive IPv6 /64 session survives both table eviction and top_sessions(32) truncation.
+        let exported = t.top_sessions(MAX_SNAPSHOT_SESSIONS, base + 60_000);
+        let adaptive = exported
+            .iter()
+            .find(|s| s.client == v6_prefix)
+            .expect("Adaptive session must survive Blind flood");
+        assert_eq!(adaptive.tier, AdaptivityTier::Adaptive);
+        assert_eq!(adaptive.gravity_throttled, 1);
+        assert!(adaptive.admin_locked);
+        assert_eq!(adaptive.origin_pivot_hits, 1);
+        assert_eq!(adaptive.subsec_intervals, 0);
+        assert_eq!(adaptive.paced_intervals, 0);
     }
 }
