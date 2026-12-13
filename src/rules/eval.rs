@@ -1394,4 +1394,229 @@ categories:
         );
         assert!(outcome.blocked.is_none(), "distinct keys must pass");
     }
+
+    #[test]
+    fn bundled_xss_rules_cover_obfuscated_javascript_uri_and_bracket_dom_sinks() {
+        for uri in [
+            "/search?q=%3Ca%20href%3D%22java%26%239%3Bscript%3Aalert(1)%22%3Ex%3C/a%3E",
+            "/search?q=java%26%239script%3Aalert(1)",
+            "/search?q=java%26Tab%3Bscript%3Aalert(1)",
+            "/redirect?next=java%09script:alert(1)",
+            "/search?q=vb%09script:msgbox(1)",
+        ] {
+            assert_eq!(
+                bundled_rule(uri).as_deref(),
+                Some("javascript-uri"),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "/search?q=document%5B%27cookie%27%5D",
+            "/search?q=document%5B%22domain%22%5D",
+            "/search?q=window%5B%27location%27%5D",
+        ] {
+            assert_eq!(bundled_rule(uri).as_deref(), Some("dom-sinks"), "{uri}");
+        }
+        for benign in [
+            "/search?q=java+script%3A+guide",
+            "/search?q=document%5B%27title%27%5D",
+            "/search?q=window%5B%27innerWidth%27%5D",
+        ] {
+            assert!(bundled_rule(benign).is_none(), "{benign} must keep passing");
+        }
+    }
+
+    #[test]
+    fn bundled_open_redirect_rules_cover_slashless_urls_cookies_and_crlf() {
+        for uri in [
+            "/redirect?next=https:evil.example",
+            "/redirect?next=http:172.23.0.3:9999/victim",
+            "/redirect?goto=ftps:files.attacker.test/payload",
+        ] {
+            assert_eq!(
+                bundled_rule(uri).as_deref(),
+                Some("redirect-parameter-url"),
+                "{uri}"
+            );
+        }
+
+        let mut json = HeaderMap::new();
+        json.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        let outcome = evaluate_bundled_request(
+            Method::POST,
+            "/redirect",
+            &json,
+            br#"{"next":"https:evil.example"}"#,
+        );
+        assert_eq!(
+            outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("redirect-parameter-url")
+        );
+
+        let outcome = evaluate_bundled_request(
+            Method::POST,
+            "/redirect",
+            &json,
+            br#"{"next":"/ok\u000d\u000aSet-Cookie: session=admin"}"#,
+        );
+        assert_eq!(
+            outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("redirect-parameter-crlf")
+        );
+
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        let outcome = evaluate_bundled_request(
+            Method::POST,
+            "/redirect",
+            &form,
+            b"next=%2Fok%0d%0aSet-Cookie%3A+session%3Dadmin",
+        );
+        assert_eq!(
+            outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("redirect-parameter-crlf")
+        );
+
+        let mut cookie = HeaderMap::new();
+        cookie.insert(
+            "cookie",
+            "a=1;next=https:evil.example".parse().expect("header value"),
+        );
+        let outcome = evaluate_bundled_request(Method::GET, "/login", &cookie, b"");
+        assert_eq!(
+            outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("redirect-cookie-url")
+        );
+
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/redirect?next=/dashboard",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/redirect?next=https_guide",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/redirect",
+                json.clone(),
+                b"{\n  \"next\": \"/home\",\n  \"user\": \"alice\"\n}".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/notes",
+                json,
+                br#"{"text":"see https:evil.example in docs"}"#.as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(outcome.blocked.is_none(), "{uri} must keep passing");
+        }
+    }
+
+    #[test]
+    fn bundled_upload_rules_cover_json_filenames_get_queries_and_php_tags() {
+        let mut json = HeaderMap::new();
+        json.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        for body in [
+            br#"{"filename":"shell.php"}"#.as_slice(),
+            br#"{"fileName":"shell.py"}"#.as_slice(),
+            br#"{"filename":"shell.php.jpg"}"#.as_slice(),
+            br#"{"filename":".htaccess"}"#.as_slice(),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/upload", &json, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("json-executable-filenames"),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        for uri in [
+            "/upload?filename=shell.php",
+            "/upload?filename=shell.PHP",
+            "/upload?filename=shell.py",
+            "/uploads?filename=run.sh",
+        ] {
+            assert_eq!(
+                bundled_rule(uri).as_deref(),
+                Some("upload-path-query-executable-filenames"),
+                "{uri}"
+            );
+        }
+
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        for body in [
+            b"filename=img.png&content=%3C%3Fphp+system%28%24_GET%5Bc%5D%29%3B+%3F%3E".as_slice(),
+            b"data=<?php echo 1; ?>".as_slice(),
+            b"data=<?PHP echo 1; ?>".as_slice(),
+            b"data=<?=system($_GET[c])?>".as_slice(),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/upload", &form, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("upload-php-code-tag"),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        assert_eq!(
+            bundled_rule("/search?q=%3C%3Fphp+system%28%24_GET%5Bc%5D%29%3B%3F%3E").as_deref(),
+            Some("php-webshell-payload")
+        );
+
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/download?filename=index.php",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/upload?filename=photo.jpg",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/upload",
+                json.clone(),
+                br#"{"filename":"app.rb","note":"backup"}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/baser/api/admin/bc-theme-file/theme_files/edit.json",
+                json,
+                br#"{"fullpath":"layout%2Fdefault.php","contents":"<?php echo 1; ?>"}"#.as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(outcome.blocked.is_none(), "{uri} must keep passing");
+        }
+    }
 }

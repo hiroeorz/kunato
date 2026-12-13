@@ -1237,12 +1237,16 @@ categories:
       # without using an `on...=` attribute directly.
       - name: svg-smil-event-handlers
         match: { regex: '(?i)<\s*(set|animate|animatemotion|animatetransform)\b[^<>]{0,300}\battributename\s*=\s*[\x27"]?\s*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
+      # Browsers strip ASCII control bytes (TAB, LF, CR) and HTML character
+      # references for them inside URL schemes (`java&#9;script:`,
+      # `java%09script:`, `java&#9script:`, `java&Tab;script:`), while leaving
+      # plain space-separated prose (`java script:`) untouched.
       - name: javascript-uri
-        match: { regex: '(?i)(javascript|vbscript)\s*:', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(j(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*a(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*v(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*a(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*s(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*c(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*r(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*i(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*p(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*t|v(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*b(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*s(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*c(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*r(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*i(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*p(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*t)(?:[\x00-\x20]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*:', in: [query, body, headers, cookies] }
       - name: data-html-uri
         match: { regex: '(?i)data\s*:\s*(text/html|text/javascript|application/javascript|application/xhtml\+xml|image/svg\+xml|image/svg)', in: [query, body, headers, cookies] }
       - name: dom-sinks
-        match: { regex: '(?i)(document\.(cookie|domain|write)|window\.location|eval\s*\(|expression\s*\()', in: [query, body, cookies] }
+        match: { regex: '(?i)(document\s*(?:\.\s*(?:cookie|domain|write)|\[\s*[\x27"](?:cookie|domain|write)[\x27"]\s*\])|window\s*(?:\.\s*location|\[\s*[\x27"]location[\x27"]\s*\])|eval\s*\(|expression\s*\()', in: [query, body, cookies] }
 
   # Web cache deception: an authenticated request addressed as a static asset
   # can be stored by a cache that keys only on the URL. Static assets normally
@@ -1280,7 +1284,19 @@ categories:
     action: BLOCK
     rules:
       - name: redirect-parameter-url
-        match: { regex: '(?i)(^|[?&"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)["\x27]?\s*[:=]\s*"?((https?|ftps?):[\\/]{1,2}|[\\/]{2})', in: [query, body, cookies] }
+        match: { regex: '(?i)(^|[?&;"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)["\x27]?\s*[:=]\s*["\x27]?((https?|ftps?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|[\\/]{2})', in: [query, body, cookies] }
+      # Cookie-based redirect parameters (`Cookie: next=https:evil.example`)
+      # split into separate name/value pairs in the `cookies` target; inspect
+      # the Cookie header directly so cross-origin redirect cookies are caught.
+      - name: redirect-cookie-url
+        match:
+          headers:
+            Cookie: '(?i)(^|;\s*)(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)\s*=\s*["\x27]?((https?|ftps?)(?::|%3a)(?:[\\/]|%2f|%5c|[a-z0-9\[])|(?:[\\/]|%2f|%5c){2})'
+      # CR/LF bytes inside a redirect parameter value split the Location
+      # response header (`{"next":"/ok\u000d\u000aSet-Cookie: ..."}`). Quoted
+      # JSON matching leaves pretty-printed multiline JSON untouched.
+      - name: redirect-parameter-crlf
+        match: { regex: '(?i)"(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)"\s*:\s*"[^"\r\n]{0,256}[\r\n]|(^|[?&;\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)=[^&\r\n]{0,256}[\r\n]+[a-z][a-z0-9-]{1,40}:', in: [body] }
 
   # Directory traversal and local file inclusion.
   - name: path-traversal
@@ -1536,6 +1552,32 @@ categories:
       # multipart Content-Disposition header.
       - name: query-executable-filenames
         match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
+      # JSON upload APIs pass the target filename as a quoted key/value pair
+      # (`{"filename":"shell.php"}`) rather than `filename=...`.
+      - name: json-executable-filenames
+        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|htaccess|user\.ini)\b', in: [body] }
+      # Some upload endpoints accept filename parameters on GET requests
+      # (`GET /upload?filename=shell.php`). Scope GET matching to upload paths
+      # so benign file viewers (`GET /download?filename=index.php`) keep passing.
+      - name: upload-path-query-executable-filenames
+        match:
+          method: GET
+          path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?)(/|$)'
+          regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b'
+          in: [query]
+      # Non-multipart upload endpoints (form-urlencoded or JSON) are not scanned
+      # by multipart upload_inspection; reject PHP open tags posted to upload
+      # paths while leaving CMS theme/template editors outside upload paths alone.
+      - name: upload-php-code-tag
+        match:
+          method: [POST, PUT, PATCH]
+          path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?|attachments?)(/|$)'
+          regex: '(?i)(<\?php(?:\s|$|\(|/)|<\?=\s*(?:\$|[a-z_][a-z0-9_]*\s*\())'
+          in: [body]
+      # PHP webshell tags invoking superglobals or command/code execution sinks
+      # (`<?php system($_GET[c]); ?>`) have no benign use on non-authoring routes.
+      - name: php-webshell-payload
+        match: { regex: '(?i)<\?(?:php\b|=)[^?]{0,200}(?:\$_(?:GET|POST|REQUEST|COOKIE)\b|\b(?:system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec|eval|assert)\s*\()', in: [query, body] }
       - name: traversal-in-filename
         match: { regex: '(?i)filename\s*=\s*"[^"]*(\.\.[/\\]|\.\.%2f|\.\.%5c)', in: [body] }
       # Executing a script stored in a file-upload directory is the second half

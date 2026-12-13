@@ -1186,3 +1186,25 @@ POST /api/notes header="Content-Type: application/json" body="{\"text\":\"see ur
 POST /api/feed header="Content-Type: application/json" body="{\"next\":\"1767225600\",\"target\":123456789}"
 POST /api/releases header="Content-Type: application/json" body="{\"target\":\"10.2.3\"}"
 POST /fetch header="Content-Type: application/json" body="{\"url\":\"https://api.example.com/v1/items\"}"
+
+# --- Near-miss guards for the 2026-12-13 Shannon follow-up rules ---
+# Prose with a normal space between java and script, benign DOM property reads,
+# relative or non-URL redirect targets, multiline JSON around redirect keys,
+# benign JSON/GET upload filenames, and XML or non-code text in upload bodies.
+GET /search?q=java+script%3A+guide
+GET /search?q=document%5B%27title%27%5D
+GET /search?q=window%5B%27innerWidth%27%5D
+GET /redirect?next=/dashboard
+GET /redirect?next=settings
+GET /redirect?next=https_guide
+POST /redirect header="Content-Type: application/json" body="{\"next\":\"/home\"}"
+# Pretty-printed multiline JSON around `"next"` (actual LF bytes) must pass.
+POST /redirect header="Content-Type: application/json" bodyhex=7b0a2020226e657874223a20222f686f6d65222c0a20202275736572223a2022616c696365220a7d
+GET /login header="Cookie: a=1;next=/dashboard"
+POST /api/notes header="Content-Type: application/json" body="{\"text\":\"see https:evil.example in docs\"}"
+GET /upload?filename=photo.jpg
+GET /upload?filename=notes.txt
+POST /upload header="Content-Type: application/json" body="{\"filename\":\"photo.png\"}"
+POST /api/notes header="Content-Type: application/json" body="{\"note\":\"edit index.php\"}"
+POST /upload header="Content-Type: application/xml" body="<?xml version=\"1.0\"?><root/>"
+GET /search?q=php+open+tag+guide
