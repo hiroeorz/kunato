@@ -841,54 +841,64 @@ pub struct DecodedBodyForms {
     pub complete: bool,
 }
 
-fn push_percent_passes(current: &str, result: &mut DecodedBodyForms, budget: usize) -> bool {
-    if !current.contains('%') {
-        return true;
-    }
-    let mut current = current.to_owned();
-    for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = percent_decode(&current).into_owned();
-        if next == current {
-            break;
-        }
-        if !push_unique(result, &next, budget) {
-            return false;
-        }
-        current = next;
-    }
-    true
-}
-
 /// Add percent- and HTML/XML-entity-decoded variants. Applications routinely
 /// decode numeric character references before evaluating XML, SOAP, or HTML
 /// attributes, so a rule that only sees the raw body can miss the payload the
-/// origin executes.
+/// origin executes. Percent-decoding feeds into entity-decoding so a body that
+/// percent-encodes `&` (for example `text/plain` or a double-encoded form)
+/// still reveals the decoded entity form.
 fn push_text_decode_passes(current: &str, result: &mut DecodedBodyForms, budget: usize) -> bool {
-    if !push_percent_passes(current, result, budget) {
-        return false;
+    let mut decoded: Cow<'_, str> = Cow::Borrowed(current);
+    if current.contains('%') {
+        let mut cur = current.to_owned();
+        for _ in 0..MAX_PERCENT_DECODE_PASSES {
+            let next = percent_decode(&cur).into_owned();
+            if next == cur {
+                break;
+            }
+            if !push_unique(result, &next, budget) {
+                return false;
+            }
+            cur = next;
+        }
+        decoded = Cow::Owned(cur);
     }
-    if !current.contains('&') {
+    if !decoded.contains('&') {
         return true;
     }
-    let mut current = current.to_owned();
+    let mut cur = decoded.into_owned();
     for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = decode_entities(&current).into_owned();
-        if next == current {
+        let next = decode_entities(&cur).into_owned();
+        if next == cur {
             break;
         }
         if !push_unique(result, &next, budget) {
             return false;
         }
-        if !push_percent_passes(&next, result, budget) {
-            return false;
+        if next.contains('%') {
+            let mut pct = next;
+            for _ in 0..MAX_PERCENT_DECODE_PASSES {
+                let pnext = percent_decode(&pct).into_owned();
+                if pnext == pct {
+                    break;
+                }
+                if !push_unique(result, &pnext, budget) {
+                    return false;
+                }
+                pct = pnext;
+            }
+            cur = pct;
+        } else {
+            cur = next;
         }
-        current = next;
     }
     true
 }
 
-/// Decode HTML/XML character references (`&#x3c;`, `&#60;`, and the common
-/// named entities) in one pass. Unknown entities are left untouched.
+/// Decode HTML/XML character references (`&#x3c;`, `&#60;`, HTML5
+/// semicolon-less numeric references such as `&#60script`, and common named
+/// entities case-insensitively) in one pass. Unknown entities are left
+/// untouched.
 pub(crate) fn decode_entities(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
         return Cow::Borrowed(input);
@@ -903,6 +913,50 @@ pub(crate) fn decode_entities(input: &str) -> Cow<'_, str> {
             index += 1;
             continue;
         }
+        if bytes.get(index + 1) == Some(&b'#') {
+            let (is_hex, digits_start) = match bytes.get(index + 2) {
+                Some(b'x' | b'X') => (true, index + 3),
+                _ => (false, index + 2),
+            };
+            let max_end = (digits_start + 32).min(bytes.len());
+            let mut digits_end = digits_start;
+            while digits_end < max_end {
+                let byte = bytes[digits_end];
+                let ok = if is_hex {
+                    byte.is_ascii_hexdigit()
+                } else {
+                    byte.is_ascii_digit()
+                };
+                if !ok {
+                    break;
+                }
+                digits_end += 1;
+            }
+            if digits_end > digits_start {
+                let digits = &input[digits_start..digits_end];
+                let trimmed = digits.trim_start_matches('0');
+                let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+                let radix = if is_hex { 16 } else { 10 };
+                if let Some(decoded) = u32::from_str_radix(trimmed, radix)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    let next_index = if bytes.get(digits_end) == Some(&b';') {
+                        digits_end + 1
+                    } else {
+                        digits_end
+                    };
+                    output.push_str(&input[last..index]);
+                    output.push(decoded);
+                    changed = true;
+                    last = next_index;
+                    index = next_index;
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
+        }
         let Some(end_offset) = bytes[index + 1..]
             .iter()
             .take(32)
@@ -913,17 +967,7 @@ pub(crate) fn decode_entities(input: &str) -> Cow<'_, str> {
         };
         let end = index + 1 + end_offset;
         let entity = &input[index + 1..end];
-        let decoded = if let Some(hex) = entity
-            .strip_prefix("#x")
-            .or_else(|| entity.strip_prefix("#X"))
-        {
-            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-        } else if let Some(decimal) = entity.strip_prefix('#') {
-            decimal.parse::<u32>().ok().and_then(char::from_u32)
-        } else {
-            named_entity(entity)
-        };
-        if let Some(decoded) = decoded {
+        if let Some(decoded) = named_entity(entity) {
             output.push_str(&input[last..index]);
             output.push(decoded);
             changed = true;
@@ -942,7 +986,15 @@ pub(crate) fn decode_entities(input: &str) -> Cow<'_, str> {
 }
 
 fn named_entity(entity: &str) -> Option<char> {
-    Some(match entity {
+    if entity.is_empty() || entity.len() > 8 || !entity.is_ascii() {
+        return None;
+    }
+    let mut lower = [0u8; 8];
+    for (slot, byte) in lower.iter_mut().zip(entity.as_bytes()) {
+        *slot = byte.to_ascii_lowercase();
+    }
+    let name = std::str::from_utf8(&lower[..entity.len()]).ok()?;
+    Some(match name {
         "amp" => '&',
         "lt" => '<',
         "gt" => '>',
@@ -1009,6 +1061,57 @@ fn fits_budget(result: &mut DecodedBodyForms, additional: usize, budget: usize) 
         return false;
     }
     true
+}
+
+/// Percent- and HTML/XML-entity-decoded variants of `input` without converting
+/// `+` into a space, for headers and cookies where RFC 6265 / RFC 9110 preserve
+/// `+` literally. Chaining percent-decoding into entity-decoding (and back)
+/// keeps header and cookie inspection aligned with query and body inspection.
+pub fn text_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
+    let mut forms = Vec::with_capacity(MAX_PERCENT_DECODE_PASSES + 2);
+    forms.push(Cow::Borrowed(input));
+    if !input.contains('%') && !input.contains('&') {
+        return forms;
+    }
+    let mut current = input.to_owned();
+    if current.contains('%') {
+        for _ in 0..MAX_PERCENT_DECODE_PASSES {
+            let next = percent_decode(&current).into_owned();
+            if next == current {
+                break;
+            }
+            if !forms.iter().any(|form| form.as_ref() == next) {
+                forms.push(Cow::Owned(next.clone()));
+            }
+            current = next;
+        }
+    }
+    if !current.contains('&') {
+        return forms;
+    }
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let next = decode_entities(&current).into_owned();
+        if next == current {
+            break;
+        }
+        current = next;
+        if !forms.iter().any(|form| form.as_ref() == current) {
+            forms.push(Cow::Owned(current.clone()));
+        }
+        if current.contains('%') {
+            for _ in 0..MAX_PERCENT_DECODE_PASSES {
+                let pnext = percent_decode(&current).into_owned();
+                if pnext == current {
+                    break;
+                }
+                if !forms.iter().any(|form| form.as_ref() == pnext) {
+                    forms.push(Cow::Owned(pnext.clone()));
+                }
+                current = pnext;
+            }
+        }
+    }
+    forms
 }
 
 /// Percent-decoded variants of `input`, starting with the raw form, with at
@@ -2859,6 +2962,49 @@ mod tests {
         assert_eq!(
             disposition_filename("form-data; name=\"f\"; filename*=''%73hell.%70hp").as_deref(),
             Some("shell.php")
+        );
+    }
+
+    #[test]
+    fn body_and_text_decoders_chain_percent_and_html5_entities() {
+        let plain = decoded_body_forms(
+            b"%26%23x3c%3Bscript%26%23x3e%3Balert(1)",
+            &headers(CONTENT_TYPE, "text/plain"),
+        );
+        assert!(plain.complete);
+        assert!(
+            plain.forms.iter().any(|form| form == "<script>alert(1)"),
+            "percent-encoded HTML entities in text/plain must decode: {:?}",
+            plain.forms
+        );
+
+        let form = decoded_body_forms(
+            b"q=%2526%252360%253Bscript%2526%252362%253B",
+            &headers(CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        );
+        assert!(form.complete);
+        assert!(
+            form.forms.iter().any(|f| f == "q=<script>"),
+            "double-percent HTML entities in forms must decode: {:?}",
+            form.forms
+        );
+
+        assert_eq!(decode_entities("&LT;script&GT;"), "<script>");
+        assert_eq!(decode_entities("data&COLON;text/html"), "data:text/html");
+        assert_eq!(decode_entities("java&Tab;script:"), "java\tscript:");
+        assert_eq!(decode_entities("&#60script&#62"), "<script>");
+        assert_eq!(
+            decode_entities("&#106avascript:alert(1)"),
+            "javascript:alert(1)"
+        );
+        assert_eq!(decode_entities("&#0000000000000060;"), "<");
+        assert_eq!(decode_entities("&#0000;"), "\0");
+        assert_eq!(decode_entities("a=1&b=2"), "a=1&b=2");
+
+        let forms = text_decode_forms("a+b=%26LT%3Bscript%26GT%3B");
+        assert!(
+            forms.iter().any(|f| f == "a+b=<script>"),
+            "text_decode_forms must chain percent->entity without turning + into space: {forms:?}"
         );
     }
 }

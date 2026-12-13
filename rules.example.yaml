@@ -103,7 +103,7 @@ categories:
     rules:
       - name: login-attempts
         limit: { requests: 10, window: 60s }
-        match: { method: POST, path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|session)(\.(php|do|jsp|aspx|html))?/?$' }
+        match: { method: [POST, PUT, PATCH], path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|session)(\.(php|do|jsp|aspx|html))?/?$' }
 
   # Parameter pollution on privilege and redirect fields: a duplicate scalar
   # value lets an upstream parser choose a different value than the WAF saw.
@@ -1131,7 +1131,7 @@ categories:
       # the classic `admin'--` login bypass. Require a delimiter after the
       # marker so JSON command arguments such as `["--port"]` keep passing.
       - name: comment-terminated-string
-        match: { regex: '(?i)[\x27"]\s*(?:--|#)(?:&|;|\s|$)', in: [query, body, cookies] }
+        match: { regex: '(?i)[\x27"]\s*(?:--|#)(?:&|;|\s|$)|\x27\s*(?:--|#|/\*)\s*"(?:\s*[,}\]]|$)', in: [query, body, cookies] }
 
   # NoSQL injection operators.
   - name: nosql-injection
@@ -1156,7 +1156,7 @@ categories:
       - name: credential-wildcard
         match:
           path: '(?i)(login|logon|signin|sign-in|sign_in|auth|session|sso)'
-          regex: '(?i)(^|[?&\s;])(user(name)?|uid|uname|email|log(in)?|logon)\s*=\s*[^&\s]{0,24}(?:%2a|\*)|(^|[?&\s;])(pass(word)?|pwd)\s*=\s*(?:%2a|\*)(?:[&\s;]|$)'
+          regex: '(?i)(^|[?&\s;])(user(name)?|uid|uname|email|log(in)?|logon)\s*=\s*[^&\s]{0,24}(?:%2a|\*)|(^|[?&\s;])(pass(word)?|pwd)\s*=\s*(?:%2a|\*)(?:[&\s;]|$)|"(user(name)?|uid|uname|email|log(in)?|logon)"\s*:\s*"[^"\s]{0,24}\*"|"(pass(word)?|pwd)"\s*:\s*"\*"'
           in: [query, body, cookies]
 
   # XPath injection: predicate breakouts (`']//`, `'] | //`), path predicates
@@ -1194,9 +1194,9 @@ categories:
     action: BLOCK
     rules:
       - name: php-ini-directives
-        match: { regex: '(?i)(^|[\s"''=;])auto_(prepend|append)_file\s*=', in: [query, body] }
+        match: { regex: '(?i)(^|[\s"''=;,{])auto_(prepend|append)_file["\x27]?\s*[:=]', in: [query, body] }
       - name: php-url-include
-        match: { regex: '(?i)allow_url_(include|fopen)\s*=\s*(on|true|1)\b', in: [query, body] }
+        match: { regex: '(?i)allow_url_(include|fopen)["\x27]?\s*[:=]\s*["\x27]?(on|true|1)\b', in: [query, body] }
 
   # Server-side template injection: arithmetic probes and engine gadgets in the
   # delimiters of the common engines (Jinja/Twig, Freemarker, Velocity,
@@ -1216,7 +1216,7 @@ categories:
     action: BLOCK
     rules:
       - name: pollution-paths
-        match: { regex: '(?i)(__proto__|constructor\s*[\[.]\s*prototype)', in: [query, body, cookies] }
+        match: { regex: '(?i)(__proto__|constructor\s*(?:\.\s*prototype|\[\s*[\x27"\x60]?prototype[\x27"\x60]?\s*\]))', in: [query, body, cookies] }
 
   # Cross-site scripting signatures.
   - name: xss
@@ -1231,7 +1231,7 @@ categories:
       # inside a tag so a new handler cannot bypass the list, while leaving
       # plain text such as `online=true` outside tags alone.
       - name: tag-event-handlers
-        match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}\son[a-z]{4,}\s*=', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}[\s/"\x27]on[a-z]{4,}\s*=', in: [query, body, headers, cookies] }
       # SMIL SVG animation elements (`<set>`, `<animate>`) assign DOM event
       # handlers (`attributeName=onmouseover to=alert(1)`) or URL attributes
       # without using an `on...=` attribute directly.
@@ -1244,9 +1244,9 @@ categories:
       - name: javascript-uri
         match: { regex: '(?i)(j(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*a(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*v(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*a(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*s(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*c(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*r(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*i(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*p(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*t|v(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*b(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*s(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*c(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*r(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*i(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*p(?:[\x00-\x1f]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*t)(?:[\x00-\x20]|&#0*(?:9|10|13|x0*[9ad]);?|&(?:tab|newline);)*:', in: [query, body, headers, cookies] }
       - name: data-html-uri
-        match: { regex: '(?i)data\s*:\s*(text/html|text/javascript|application/javascript|application/xhtml\+xml|image/svg\+xml|image/svg)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)d[\x00-\x1f]*a[\x00-\x1f]*t[\x00-\x1f]*a[\x00-\x20]*:[\x00-\x20]*(?:t[\x00-\x1f]*e[\x00-\x1f]*x[\x00-\x1f]*t[\x00-\x1f]*/[\x00-\x1f]*(?:h[\x00-\x1f]*t[\x00-\x1f]*m[\x00-\x1f]*l|j[\x00-\x1f]*a[\x00-\x1f]*v[\x00-\x1f]*a[\x00-\x1f]*s[\x00-\x1f]*c[\x00-\x1f]*r[\x00-\x1f]*i[\x00-\x1f]*p[\x00-\x1f]*t)|a[\x00-\x1f]*p[\x00-\x1f]*p[\x00-\x1f]*l[\x00-\x1f]*i[\x00-\x1f]*c[\x00-\x1f]*a[\x00-\x1f]*t[\x00-\x1f]*i[\x00-\x1f]*o[\x00-\x1f]*n[\x00-\x1f]*/[\x00-\x1f]*(?:j[\x00-\x1f]*a[\x00-\x1f]*v[\x00-\x1f]*a[\x00-\x1f]*s[\x00-\x1f]*c[\x00-\x1f]*r[\x00-\x1f]*i[\x00-\x1f]*p[\x00-\x1f]*t|x[\x00-\x1f]*h[\x00-\x1f]*t[\x00-\x1f]*m[\x00-\x1f]*l\+x[\x00-\x1f]*m[\x00-\x1f]*l)|i[\x00-\x1f]*m[\x00-\x1f]*a[\x00-\x1f]*g[\x00-\x1f]*e[\x00-\x1f]*/[\x00-\x1f]*s[\x00-\x1f]*v[\x00-\x1f]*g)', in: [query, body, headers, cookies] }
       - name: dom-sinks
-        match: { regex: '(?i)(document\s*(?:\.\s*(?:cookie|domain|write)|\[\s*[\x27"](?:cookie|domain|write)[\x27"]\s*\])|window\s*(?:\.\s*location|\[\s*[\x27"]location[\x27"]\s*\])|eval\s*\(|expression\s*\()', in: [query, body, cookies] }
+        match: { regex: '(?i)(document\s*(?:\.\s*(?:cookie|domain|write|location)|\[\s*[\x27"\x60](?:cookie|domain|write|location)[\x27"\x60]\s*\])|(?:window|self|top|parent|globalthis)\s*(?:\.\s*location|\[\s*[\x27"\x60](?:location|eval)[\x27"\x60]\s*\])|eval\s*\(|expression\s*\()', in: [query, body, cookies] }
 
   # Web cache deception: an authenticated request addressed as a static asset
   # can be stored by a cache that keys only on the URL. Static assets normally
@@ -1273,7 +1273,7 @@ categories:
       - name: scriptable-css
         match: { regex: '(?i)(expression\s*\(|-moz-binding\s*:|url\s*\(\s*[\x27"]?\s*(javascript|vbscript)\s*:)', in: [query, body, headers] }
       - name: remote-style-load
-        match: { regex: '(?i)(@import\s+[^;]{0,200}(https?:)?//|url\s*\(\s*[\x27"]?\s*(https?:)?//)', in: [query, body] }
+        match: { regex: '(?i)(@import\s+[^;]{0,200}(?:https?:[\\/]{0,2}[a-z0-9\[]|[\\/]{2})|url\s*\(\s*[\x27"]?\s*(?:https?:[\\/]{0,2}[a-z0-9\[]|[\\/]{2}))', in: [query, body] }
       - name: attribute-selector-exfil
         match: { regex: '(?i)\[[^\]]{0,120}[*^$]=[^\]]{0,120}\]\s*\{[^}]{0,300}url\s*\(', in: [query, body] }
 
@@ -1284,7 +1284,7 @@ categories:
     action: BLOCK
     rules:
       - name: redirect-parameter-url
-        match: { regex: '(?i)(^|[?&;"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)["\x27]?\s*[:=]\s*["\x27]?((https?|ftps?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|[\\/]{2})', in: [query, body, cookies] }
+        match: { regex: '(?i)(^|[?&;"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*((h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|[\\/][\x00-\x1f]*[\\/])', in: [query, body, cookies] }
       # Cookie-based redirect parameters (`Cookie: next=https:evil.example`)
       # split into separate name/value pairs in the `cookies` target; inspect
       # the Cookie header directly so cross-origin redirect cookies are caught.
@@ -1292,11 +1292,11 @@ categories:
         match:
           headers:
             Cookie: '(?i)(^|;\s*)(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)\s*=\s*["\x27]?((https?|ftps?)(?::|%3a)(?:[\\/]|%2f|%5c|[a-z0-9\[])|(?:[\\/]|%2f|%5c){2})'
-      # CR/LF bytes inside a redirect parameter value split the Location
-      # response header (`{"next":"/ok\u000d\u000aSet-Cookie: ..."}`). Quoted
-      # JSON matching leaves pretty-printed multiline JSON untouched.
+      # CR/LF bytes inside a redirect or callback parameter value split the
+      # Location response header (`{"next":"/ok\u000d\u000aSet-Cookie: ..."}`).
+      # Quoted JSON matching leaves pretty-printed multiline JSON untouched.
       - name: redirect-parameter-crlf
-        match: { regex: '(?i)"(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)"\s*:\s*"[^"\r\n]{0,256}[\r\n]|(^|[?&;\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)=[^&\r\n]{0,256}[\r\n]+[a-z][a-z0-9-]{1,40}:', in: [body] }
+        match: { regex: '(?i)"(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location)"\s*:\s*"[^"\r\n]{0,256}[\r\n]|(^|[?&;\s])(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location)=[^&\r\n]{0,256}[\r\n]+[a-z][a-z0-9-]{1,40}:', in: [body] }
 
   # Directory traversal and local file inclusion.
   - name: path-traversal
@@ -1311,7 +1311,7 @@ categories:
       - name: sensitive-system-files-normalized
         match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|hosts)\b', in: [path, query, body] }
       - name: php-wrappers
-        match: { regex: '(?i)(php://(filter|input|data)|(expect|zip|phar)://)', in: [path, query, body] }
+        match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data)|(expect|zip|phar)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body] }
       - name: userdir-dot-segment
         match: { regex: '/~[^/]+/\./', in: [path] }
       - name: windows-short-names
@@ -1329,7 +1329,7 @@ categories:
       # `{"file":"\u002e."}` after JSON unescaping) carries no slash separator
       # and therefore slips past `dot-dot-slash` and `slash-dot-dot-traversal`.
       - name: bare-dot-dot-parameter
-        match: { regex: '(?i)(^|[?&"\x27{\s,])(file|filename|filepath|file_path|path|fullpath|full_path|dir|directory|folder|doc|document|download|attachment|template|tpl|include|page|view|resource|asset)["\x27]?\s*[:=]\s*["\x27]?\.\.["\x27]?([&},;\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27{\s,])(file|filename|filepath|file_path|path|fullpath|full_path|dir|directory|folder|doc|document|download|attachment|template|tpl|include|page|view|resource|asset)["\x27]?\s*[:=]\s*["\x27]?\.\.["\x27]?([&},;\s]|$)', in: [query, body, cookies] }
       # CVE-2021-3199 (ONLYOFFICE): the upload PoC body starts with
       # ENCRYPTED;/.. to escape the document working directory.
       - name: onlyoffice-encrypted-upload-traversal
@@ -1355,9 +1355,9 @@ categories:
     action: BLOCK
     rules:
       - name: remote-url-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(https?|ftps?|sftp|tftp|smb|nfs|gopher|dict):[\\/]{1,2}', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:(?:h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|(?:sftp|tftp|smb|nfs|gopher|dict)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{1,2})', in: [query, body] }
       - name: protocol-relative-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?[\\/]{2}', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*[\\/][\x00-\x1f]*[\\/]', in: [query, body] }
       # The data: and data:// wrappers are a remote-code channel when
       # `allow_url_include` is on; they have no legitimate use in an
       # include-style parameter.
@@ -1382,41 +1382,41 @@ categories:
     action: BLOCK
     rules:
       - name: metadata-endpoints
-        match: { regex: '(?i)(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(169[\x00-\x1f]*\.[\x00-\x1f]*254[\x00-\x1f]*\.[\x00-\x1f]*169[\x00-\x1f]*\.[\x00-\x1f]*254|metadata\.google\.internal|100\.100\.100\.200)', in: [query, body, headers, cookies] }
       - name: internal-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(?:[^\\/?#@\s]{1,64}@)?(127\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(?:[^\\/?#@\s]{1,64}@)?(127\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
       - name: encoded-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(2130706433|017700000001|0x7f0{5}1|0x7f\.0\.0\.1|0x7f\.1|0177\.0\.0\.1)([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(2130706433|017700000001|0x7f0{5}1|0x7f\.0\.0\.1|0x7f\.1|0177\.0\.0\.1)([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: encoded-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: ipv6-mapped-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
       # CVE-2026-103980 (ideon): IPv6 transition addresses embed IPv4 targets
       # that destination checks miss. NAT64, 6to4, and Teredo literals in a
       # request-supplied URL have no legitimate request-side use.
       - name: ipv6-transition-private-or-metadata-addresses
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}\[(64:ff9b:1?:[0-9a-f:.]*|2002:[0-9a-f:.]*|2001:0:[0-9a-f:.]*)\]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*\[(64:ff9b:1?:[0-9a-f:.]*|2002:[0-9a-f:.]*|2001:0:[0-9a-f:.]*)\]', in: [query, body, headers, cookies] }
       - name: single-label-host
-        match: { regex: '(?i)(https?|gopher|dict|ftp|sftp|tftp|ldap|ldaps):[\\/]{1,2}(?:[^\\/?#@\s]{1,64}@)?[a-z0-9_-]+\.?([\\:/?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{1,2}(?:[^\\/?#@\s]{1,64}@)?[a-z0-9_-]+\.?([\\:/?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: protocol-relative-internal
-        match: { regex: '(?i)[\\/]{2}(127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)[\\/][\x00-\x1f]*[\\/](127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
       - name: file-scheme
-        match: { regex: '(?i)file:[\\/]{2}', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(^|[^a-z0-9+.-])f[\x00-\x1f]*i[\x00-\x1f]*l[\x00-\x1f]*e[\x00-\x1f]*:[\x00-\x1f]*[\\/]', in: [query, body, headers, cookies] }
       # Legacy raw-TCP and port-probing URI schemes (`gopher://`, `dict://`,
       # `tftp://`) are used for SSRF protocol smuggling against multi-label
       # internal hostnames (`gopher://redis.internal:6379/_INFO`) that do not
       # match `internal-addresses` or `single-label-host`.
       - name: dangerous-non-http-schemes
-        match: { regex: '(?i)(^|[^a-z0-9+.-])(gopher|dict|tftp):[\\/]{1,2}', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(^|[^a-z0-9+.-])(g[\x00-\x1f]*o[\x00-\x1f]*p[\x00-\x1f]*h[\x00-\x1f]*e[\x00-\x1f]*r|d[\x00-\x1f]*i[\x00-\x1f]*c[\x00-\x1f]*t|t[\x00-\x1f]*f[\x00-\x1f]*t[\x00-\x1f]*p)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{1,2}', in: [query, body, headers, cookies] }
       # Application code commonly prepends http:// to a caller-supplied host,
       # so a bare internal host, IP, or scheme in a URL-like query, form, or
       # JSON string parameter is already an SSRF attempt even without `://`.
       - name: bare-internal-host-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27])(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([\\/:?#&;"\x27\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([\\/:?#&;"\x27\s]|$)', in: [query, body] }
       - name: bare-internal-scheme-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27])(file|gopher|dict|ftp|sftp|tftp|ldap|ldaps):', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(file|gopher|dict|ftp|sftp|tftp|ldap|ldaps):', in: [query, body] }
       - name: bare-encoded-address-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=|["\x27](url|uri|link|img|image|host|hostname|dest|destination|fetch|proxy|endpoint|callback|webhook)["\x27]\s*:\s*["\x27])(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&;"\x27\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|link|img|image|host|hostname|dest|destination|fetch|proxy|endpoint|callback|webhook)["\x27]\s*:\s*["\x27][\x00-\x20]*)(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&;"\x27\s]|$)', in: [query, body] }
 
   # Ruby deserialization payloads: base64 Marshal blobs (BAh7 is the base64 of
   # the "\x04\x08" Marshal header), percent-encoded raw Marshal bytes, and the
@@ -1553,9 +1553,10 @@ categories:
       - name: query-executable-filenames
         match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
       # JSON upload APIs pass the target filename as a quoted key/value pair
-      # (`{"filename":"shell.php"}`) rather than `filename=...`.
+      # (`{"filename":"shell.php"}`, `{"filename":"evil.jar"}`) rather than
+      # `filename=...`.
       - name: json-executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|htaccess|user\.ini)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [body] }
       # Some upload endpoints accept filename parameters on GET requests
       # (`GET /upload?filename=shell.php`). Scope GET matching to upload paths
       # so benign file viewers (`GET /download?filename=index.php`) keep passing.
@@ -1573,6 +1574,16 @@ categories:
           method: [POST, PUT, PATCH]
           path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?|attachments?)(/|$)'
           regex: '(?i)(<\?php(?:\s|$|\(|/)|<\?=\s*(?:\$|[a-z_][a-z0-9_]*\s*\())'
+          in: [body]
+      # Non-multipart upload endpoints carrying JSP/ASP directives (`<%@ page`)
+      # or scriptlet code (`<% out.print(...); %>`) bypass multipart
+      # upload_inspection. Require a directive or code-like token after `<%` so
+      # random binary marker bytes keep passing.
+      - name: upload-server-script-tag
+        match:
+          method: [POST, PUT, PATCH]
+          path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?|attachments?)(/|$)'
+          regex: '(?i)(<%\s*@\s*(?:page|include|taglib)\b|<%\s+(?:[a-z_][a-z0-9_.]*\s*[\(=]|import\b|dim\b|set\b))'
           in: [body]
       # PHP webshell tags invoking superglobals or command/code execution sinks
       # (`<?php system($_GET[c]); ?>`) have no benign use on non-authoring routes.
@@ -2272,7 +2283,7 @@ categories:
       # token serializes one GUID, so a multi-hundred-byte blob is a gadget
       # chain. A ViewState or legitimate token stays below the bound.
       - name: dotnet-anticsrf-objectstateformatter-blob
-        match: { regex: '(?i)__csrf(token|cookie)["\x27]?\s*[:=]\s*["\x27]?[A-Za-z0-9+/]{400,}', in: [cookies, query, body] }
+        match: { regex: '(?i)__csrf(token|cookie)["\x27]?\s*[:=]\s*["\x27]?[A-Za-z0-9+/]{400,}', in: [cookies, query, body, headers] }
 
   # Signatures for the 2026-11-21..2026-12-05 biweekly vulnerability intake.
   - name: cve-2026-12-05-signatures

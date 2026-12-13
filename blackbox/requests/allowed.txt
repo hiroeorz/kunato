@@ -1208,3 +1208,20 @@ POST /upload header="Content-Type: application/json" body="{\"filename\":\"photo
 POST /api/notes header="Content-Type: application/json" body="{\"note\":\"edit index.php\"}"
 POST /upload header="Content-Type: application/xml" body="<?xml version=\"1.0\"?><root/>"
 GET /search?q=php+open+tag+guide
+
+# --- Near-miss guards for the 2026-12-13 cross-category hardening sweep ---
+# Ordinary prose mentioning http:guide, file: readme, JSON CLI flags ["--"],
+# non-wildcard JSON login credentials, benign cookies, relative CSS URLs,
+# and ordinary text/plain bodies with ampersands or percent signs must pass.
+GET /search?q=see+http%3Aguide+and+file%3A+readme
+POST /api/cli header="Content-Type: application/json" body="{\"args\":[\"git\",\"checkout\",\"--\",\"README.md\"]}"
+POST /api/cli header="Content-Type: application/json" body="{\"args\":[\"--port\",\"8080\"]}"
+POST /login header="Content-Type: application/json" body="{\"username\":\"alice\",\"password\":\"p*ssword1\"}"
+POST /api/settings header="Content-Type: application/json" body="{\"allow_url_include\":false}"
+POST /style header="Content-Type: application/x-www-form-urlencoded" body="css=body{background:url(/static/bg.png)}"
+GET /item header="Cookie: id=42; file=report.txt; theme=dark"
+POST /comment header="Content-Type: text/plain" body="a=1&b=2&note=100%25+ok"
+POST /oauth header="Content-Type: application/json" bodyhex=7b0a20202272656469726563745f757269223a20222f6362222c0a2020227374617465223a20226f6b220a7d
+POST /upload header="Content-Type: application/x-www-form-urlencoded" body="data=discount+is+15%25+today"
+GET /search?q=Object.prototype.hasOwnProperty
+GET /search?q=document%5B%60title%60%5D

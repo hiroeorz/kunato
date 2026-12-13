@@ -1123,7 +1123,7 @@ categories:
             ("/fetch?url=localhost", "bare-internal-host-value"),
             ("/fetch?url=127.0.0.1:22", "bare-internal-host-value"),
             ("/fetch?url=0x7f000001", "bare-encoded-address-value"),
-            ("/fetch?url=file:/tmp/data", "bare-internal-scheme-value"),
+            ("/fetch?url=file:/tmp/data", "file-scheme"),
         ] {
             assert_eq!(bundled_rule(uri).as_deref(), Some(rule), "{uri}");
         }
@@ -1181,7 +1181,7 @@ categories:
         }
         assert_eq!(
             bundled_rule("/?u=file:/tmp/data").as_deref(),
-            Some("bare-internal-scheme-value")
+            Some("file-scheme")
         );
         let mut form = HeaderMap::new();
         form.insert(
@@ -1261,10 +1261,7 @@ categories:
                 br#"{"url":"\u00256cocalhost"}"#.as_slice(),
                 "bare-internal-host-value",
             ),
-            (
-                br#"{"url":"\u002566ile:/"}"#.as_slice(),
-                "bare-internal-scheme-value",
-            ),
+            (br#"{"url":"\u002566ile:/"}"#.as_slice(), "file-scheme"),
             (
                 br#"{"url":"\u002567opher:"}"#.as_slice(),
                 "bare-internal-scheme-value",
@@ -1493,7 +1490,7 @@ categories:
         let outcome = evaluate_bundled_request(Method::GET, "/login", &cookie, b"");
         assert_eq!(
             outcome.blocked.as_ref().map(|b| b.rule.as_str()),
-            Some("redirect-cookie-url")
+            Some("redirect-parameter-url")
         );
 
         for (method, uri, headers, body) in [
@@ -1613,6 +1610,260 @@ categories:
                 "/baser/api/admin/bc-theme-file/theme_files/edit.json",
                 json,
                 br#"{"fullpath":"layout%2Fdefault.php","contents":"<?php echo 1; ?>"}"#.as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(outcome.blocked.is_none(), "{uri} must keep passing");
+        }
+    }
+
+    #[test]
+    fn bundled_cross_category_hardening_blocks_bypass_variants_and_preserves_benign() {
+        let mut json = HeaderMap::new();
+        json.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        let mut plain = HeaderMap::new();
+        plain.insert("content-type", "text/plain".parse().expect("header value"));
+
+        for (method, uri, headers, body, expected_rule) in [
+            (
+                Method::POST,
+                "/comment",
+                plain.clone(),
+                b"%26%23x3c%3Bscript%26%23x3e%3Balert(1)".as_slice(),
+                "script-tags",
+            ),
+            (
+                Method::GET,
+                "/search?q=%26LT%3Bscript%26GT%3Balert(1)",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "script-tags",
+            ),
+            (
+                Method::GET,
+                "/search?q=%26%23106avascript:alert(1)",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "javascript-uri",
+            ),
+            (
+                Method::GET,
+                "/search?q=da%09ta:text/html,%3Cb%3Ehi%3C/b%3E",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "data-html-uri",
+            ),
+            (
+                Method::GET,
+                "/search?q=%3Cdiv/onbeforematch=alert(1)%3E",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "tag-event-handlers",
+            ),
+            (
+                Method::GET,
+                "/search?q=document%5B%60cookie%60%5D",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "dom-sinks",
+            ),
+            (
+                Method::POST,
+                "/api/merge",
+                json.clone(),
+                br#"{"expr":"constructor['prototype']['isAdmin']=true"}"#.as_slice(),
+                "pollution-paths",
+            ),
+            (
+                Method::GET,
+                "/fetch?url=http:127.0.0.1/admin",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "internal-addresses",
+            ),
+            (
+                Method::GET,
+                "/fetch?url=http://169.254.%09169.254/latest/meta-data/",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "metadata-endpoints",
+            ),
+            (
+                Method::GET,
+                "/fetch?q=file:/tmp/secret",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "file-scheme",
+            ),
+            (
+                Method::POST,
+                "/redirect",
+                json.clone(),
+                br#"{"next":" https://evil.example"}"#.as_slice(),
+                "redirect-parameter-url",
+            ),
+            (
+                Method::POST,
+                "/oauth",
+                json.clone(),
+                br#"{"redirect_uri":"/cb\u000d\u000aSet-Cookie: session=admin"}"#.as_slice(),
+                "redirect-parameter-crlf",
+            ),
+            (
+                Method::GET,
+                "/view?page=https:evil.example/shell.php",
+                HeaderMap::new(),
+                b"".as_slice(),
+                "remote-url-include-parameter",
+            ),
+            (
+                Method::POST,
+                "/api/auth/check",
+                json.clone(),
+                br#"{"username":"admin'--","password":"x"}"#.as_slice(),
+                "comment-terminated-string",
+            ),
+            (
+                Method::POST,
+                "/api/auth/check",
+                json.clone(),
+                br#"{"username":"*","password":"*"}"#.as_slice(),
+                "credential-wildcard",
+            ),
+            (
+                Method::POST,
+                "/api/settings",
+                json.clone(),
+                br#"{"auto_prepend_file":"/tmp/shell.php"}"#.as_slice(),
+                "php-ini-directives",
+            ),
+            (
+                Method::POST,
+                "/upload",
+                json.clone(),
+                br#"{"filename":"evil.jar"}"#.as_slice(),
+                "json-executable-filenames",
+            ),
+            (
+                Method::POST,
+                "/upload",
+                form.clone(),
+                b"data=%3C%25+out.print(1)%3B+%25%3E".as_slice(),
+                "upload-server-script-tag",
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{uri} / {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // Top-level Cookie pairs must match parameter-scoped signatures.
+        for (method, uri, cookie_val, expected_rule) in [
+            (Method::GET, "/item", "id=1>0", "numeric-comparison"),
+            (
+                Method::POST,
+                "/api/auth/check",
+                "username=*",
+                "credential-wildcard",
+            ),
+            (
+                Method::GET,
+                "/download",
+                "file=..",
+                "bare-dot-dot-parameter",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("cookie", cookie_val.parse().expect("header value"));
+            let outcome = evaluate_bundled_request(method, uri, &headers, b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "Cookie: {cookie_val}"
+            );
+        }
+
+        // login-throttle now covers PUT and PATCH as well as POST.
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        let login_rule = config
+            .categories
+            .iter()
+            .find(|c| c.name == "login-throttle")
+            .and_then(|c| c.rules.iter().find(|r| r.name == "login-attempts"))
+            .expect("login-attempts rule");
+        let headers = HeaderMap::new();
+        let uri: http::Uri = "/login".parse().expect("uri");
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let view = RequestView::new(
+                &method,
+                &uri,
+                &headers,
+                b"",
+                "198.51.100.10".parse().expect("ip"),
+            );
+            assert!(
+                login_rule.matcher.matches(&view),
+                "{method} /login must match login-attempts"
+            );
+        }
+        let get_view = RequestView::new(
+            &Method::GET,
+            &uri,
+            &headers,
+            b"",
+            "198.51.100.10".parse().expect("ip"),
+        );
+        assert!(
+            !login_rule.matcher.matches(&get_view),
+            "GET /login page view must not consume login-throttle budget"
+        );
+
+        // Benign near-misses must keep passing.
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/search?q=see+http%3Aguide+and+file%3A+readme",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/cli",
+                json.clone(),
+                br#"{"args":["git","checkout","--","README.md"]}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/auth/check",
+                json.clone(),
+                br#"{"username":"alice","password":"p*ssword1"}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/settings",
+                json,
+                br#"{"allow_url_include":false}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/style",
+                form,
+                b"css=body{background:url(/static/bg.png)}".as_slice(),
             ),
         ] {
             let outcome = evaluate_bundled_request(method, uri, &headers, body);

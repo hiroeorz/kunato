@@ -5,7 +5,7 @@ use http::header::HeaderName;
 use regex::Regex;
 
 use crate::cidr::IpNet;
-use crate::decoding::percent_decode_forms;
+use crate::decoding::text_decode_forms;
 use crate::geoip::CountryCode;
 use crate::request_view::{RequestView, ResponseView, cookie_pairs};
 
@@ -39,7 +39,7 @@ fn header_text(value: &http::HeaderValue) -> Cow<'_, str> {
 /// matches any form; an ALLOW must match all of them so one representation
 /// cannot shadow another. Header values other than cookies stay as received.
 fn cookie_regex_hits(value: &str, regexes: &[Regex], allow_mode: bool) -> bool {
-    let forms = percent_decode_forms(value);
+    let forms = text_decode_forms(value);
     if allow_mode {
         forms
             .iter()
@@ -52,10 +52,10 @@ fn cookie_regex_hits(value: &str, regexes: &[Regex], allow_mode: bool) -> bool {
 }
 
 /// Header values reach applications through framework-specific decoders too.
-/// Match the raw value and its percent-decoded forms; an ALLOW must match every
-/// form, while a BLOCK matches any.
+/// Match the raw value and its percent-/entity-decoded forms; an ALLOW must
+/// match every form, while a BLOCK matches any.
 fn header_regex_hits(value: &str, regexes: &[Regex], allow_mode: bool) -> bool {
-    let forms = percent_decode_forms(value);
+    let forms = text_decode_forms(value);
     if allow_mode {
         forms
             .iter()
@@ -82,7 +82,7 @@ fn is_same_origin_metadata(
 }
 
 fn header_payload_hits(value: &str, matcher: &PayloadMatcher, allow_mode: bool) -> bool {
-    let forms = percent_decode_forms(value);
+    let forms = text_decode_forms(value);
     if allow_mode {
         forms.iter().all(|form| matcher.hits(form))
     } else {
@@ -92,11 +92,12 @@ fn header_payload_hits(value: &str, matcher: &PayloadMatcher, allow_mode: bool) 
 
 /// A cookie name that an application may legitimately expose as a parameter.
 /// RFC 6265 token characters cannot carry the quotes, angle brackets, spaces,
-/// slashes, or control bytes used by injection payloads. Percent-encoded forms
-/// are checked too, so `%3Cscript%3E` cannot pass as a name.
+/// slashes, or control bytes used by injection payloads. Percent- and
+/// entity-decoded forms are checked too, so `%3Cscript%3E` or `&#60script&#62`
+/// cannot pass as a name.
 fn safe_cookie_name(name: &str) -> bool {
     !name.is_empty()
-        && percent_decode_forms(name).iter().all(|form| {
+        && text_decode_forms(name).iter().all(|form| {
             !form.is_empty()
                 && form.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric()
@@ -352,6 +353,7 @@ impl PayloadMatcher {
                 pairs.iter().any(|(name, value)| {
                     self.hits_cookie(name.as_ref(), false)
                         || self.hits_cookie(value.as_ref(), false)
+                        || self.hits_cookie_pair(name.as_ref(), value.as_ref())
                 })
             };
             if hit {
@@ -416,12 +418,26 @@ impl PayloadMatcher {
     }
 
     fn hits_cookie(&self, value: &str, allow_mode: bool) -> bool {
-        let forms = percent_decode_forms(value);
+        let forms = text_decode_forms(value);
         if allow_mode {
             forms.iter().all(|form| self.hits(form))
         } else {
             forms.iter().any(|form| self.hits(form))
         }
+    }
+
+    /// Match the reconstructed `name=value` cookie pair so parameter-scoped
+    /// signatures (`id=1>0`, `username=*`, `__CSRFCOOKIE=...`, `file=..`)
+    /// fire on top-level cookies rather than only nested cookie values.
+    fn hits_cookie_pair(&self, name: &str, value: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let mut pair = String::with_capacity(name.len() + 1 + value.len());
+        pair.push_str(name);
+        pair.push('=');
+        pair.push_str(value);
+        text_decode_forms(&pair).iter().any(|form| self.hits(form))
     }
 }
 
@@ -1225,5 +1241,60 @@ mod tests {
         headers.insert("host", HeaderValue::from_static("example.com"));
         headers.insert("referer", HeaderValue::from_static("javascript:alert(1)"));
         assert!(matcher.matches(&view(&method, &uri, &headers, b"")));
+    }
+
+    #[test]
+    fn header_and_cookie_payloads_decode_html_entities_and_cookie_pairs() {
+        let method = Method::GET;
+        let uri: Uri = "/profile".parse().expect("valid URI");
+
+        let header_matcher = Matcher {
+            payload: Some(PayloadMatcher {
+                regexes: vec![regex(r"(?i)<\s*script\b")],
+                targets: TARGET_HEADERS,
+            }),
+            ..Matcher::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "referer",
+            HeaderValue::from_static("&#60;script&#62;alert(1)&#60;/script&#62;"),
+        );
+        assert!(header_matcher.matches(&view(&method, &uri, &headers, b"")));
+
+        let cookie_entity_matcher = Matcher {
+            payload: Some(PayloadMatcher {
+                regexes: vec![regex(r"(?i)<\s*script\b")],
+                targets: TARGET_COOKIES,
+            }),
+            ..Matcher::default()
+        };
+        for raw_cookie in ["x=&#60%3Bscript&#62%3Balert(1)", "x=&#60script&#62alert(1)"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, HeaderValue::from_static(raw_cookie));
+            assert!(
+                cookie_entity_matcher.matches(&view(&method, &uri, &headers, b"")),
+                "{raw_cookie} must match decoded cookie entity"
+            );
+        }
+        // Raw Cookie headers carrying literal `;`-terminated entities are split
+        // by RFC 6265 cookie parsing but caught via TARGET_HEADERS.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_static("x=&#60;script&#62;alert(1)"),
+        );
+        assert!(header_matcher.matches(&view(&method, &uri, &headers, b"")));
+
+        let cookie_pair_matcher = Matcher {
+            payload: Some(PayloadMatcher {
+                regexes: vec![regex(r"(?i)(^|[?&\s])id=\d+>\d+")],
+                targets: TARGET_COOKIES,
+            }),
+            ..Matcher::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("id=1>0"));
+        assert!(cookie_pair_matcher.matches(&view(&method, &uri, &headers, b"")));
     }
 }
