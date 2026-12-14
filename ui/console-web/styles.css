@@ -3019,6 +3019,28 @@ th.num {
   color: #2f558c;
 }
 
+.containment-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  border: 1px solid var(--border);
+}
+
+.containment-badge.is-contained {
+  border-color: #b5ddc4;
+  background: #edf8f1;
+  color: #216b3f;
+}
+
+.containment-badge.is-pivoted {
+  border-color: #ebd0a7;
+  background: #fdf6ea;
+  color: #965c14;
+}
+
 .deception-absorbed {
   margin-left: auto;
   color: var(--muted);

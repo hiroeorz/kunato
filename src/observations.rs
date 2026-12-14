@@ -944,6 +944,19 @@ impl Observations {
         if let Some(tier) = update.promoted_tier {
             decoy_metrics.adaptivity[tier.index()].fetch_add(1, Ordering::Relaxed);
         }
+        if update.dwell_delta_ms > 0 {
+            decoy_metrics
+                .dwell_ms
+                .fetch_add(update.dwell_delta_ms, Ordering::Relaxed);
+        }
+        if update.paced_turn {
+            decoy_metrics.paced_turns.fetch_add(1, Ordering::Relaxed);
+        }
+        if update.reward_unlocked {
+            decoy_metrics
+                .rewards_unlocked
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if !self.enabled {
             return;
         }
@@ -951,6 +964,13 @@ impl Observations {
         let client_str = crate::decoy::telemetry::normalize_client_ip(client).to_string();
         self.additional.decoy_activity(now, partition, |activity| {
             activity.absorbed_requests = activity.absorbed_requests.saturating_add(1);
+            activity.dwell_ms = activity.dwell_ms.saturating_add(update.dwell_delta_ms);
+            if update.paced_turn {
+                activity.paced_turns = activity.paced_turns.saturating_add(1);
+            }
+            if update.reward_unlocked {
+                activity.rewards_unlocked = activity.rewards_unlocked.saturating_add(1);
+            }
             if let Some(tier) = update.promoted_tier {
                 match tier {
                     crate::decoy::telemetry::AdaptivityTier::Blind => {
@@ -972,6 +992,7 @@ impl Observations {
                     deviated,
                     milestone,
                     is_share,
+                    reward_unlocked: _,
                 } => {
                     activity.trail_hops = activity.trail_hops.saturating_add(1);
                     if !deviated && !is_share && hop >= 1 {
@@ -994,13 +1015,16 @@ impl Observations {
                             activity.phantom_adaptations.saturating_add(1);
                     }
                 }
-                crate::decoy::telemetry::DecoyEventKind::Mcp { exploit } => {
+                crate::decoy::telemetry::DecoyEventKind::Mcp {
+                    exploit,
+                    reward_unlocked: _,
+                } => {
                     activity.mcp_calls = activity.mcp_calls.saturating_add(1);
                     if exploit {
                         activity.mcp_exploits = activity.mcp_exploits.saturating_add(1);
                     }
                 }
-                crate::decoy::telemetry::DecoyEventKind::Shadow => {
+                crate::decoy::telemetry::DecoyEventKind::Shadow { reward_unlocked: _ } => {
                     activity.shadow_turns = activity.shadow_turns.saturating_add(1);
                 }
                 _ => {}
@@ -2487,14 +2511,19 @@ mod tests {
             "blog",
             "ci-release",
             source.client_ip,
-            crate::decoy::telemetry::DecoyEventKind::Mcp { exploit: true },
+            crate::decoy::telemetry::DecoyEventKind::Mcp {
+                exploit: true,
+                reward_unlocked: true,
+            },
             &decoy_metrics,
         );
         history.record_decoy_activity(
             "blog",
             "ci-release",
             source.client_ip,
-            crate::decoy::telemetry::DecoyEventKind::Shadow,
+            crate::decoy::telemetry::DecoyEventKind::Shadow {
+                reward_unlocked: true,
+            },
             &decoy_metrics,
         );
         // Gravity on an unknown IP must not mark additional_missed_updates.

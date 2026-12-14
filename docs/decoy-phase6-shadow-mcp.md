@@ -25,7 +25,7 @@ Phase 6 extends this layer into two high-leverage frontiers:
 1. **Mirage MCP Server (`src/decoy/mcp.rs`) — Agentic Front Door**:
    - Autonomous AI agents increasingly begin reconnaissance by probing agent-native surfaces: `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and `/mcp` (Model Context Protocol over JSON-RPC 2.0).
    - Kunato embeds a pure-Rust, stateless, zero-execution Mirage MCP server at each decoy site's owned `<sink-parent>/mcp` path, plus safe 404-ghost synthesis for discovery documents and root `/mcp` (never hijacking a real origin MCP server or `llms.txt` that returns non-404). Existing lures (`/.env`, `api-docs`, `openapi.json`, `notes`, and the MIRAGE storage sink) also advertise the MCP endpoint when `decoys.mcp.enabled` is true so agents exploring conventional lures discover the MCP surface too.
-   - Exposes five backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`) and internal resources that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, and Restore Trail.
+   - Exposes five backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`) and internal resources that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, explicit elevation/unlock reward contracts, and Restore Trail.
 
 2. **Shadow Reality (`src/decoy/shadow.rs`) — Parallel Mirror Realm for Confirmed Attackers**:
    - Implements Mechanism D from [decoy-next-generation.md](decoy-next-generation.md#L512-L518).
@@ -33,8 +33,8 @@ Phase 6 extends this layer into two high-leverage frontiers:
    - Progresses through four completely stateless stages authenticated by an HMAC-SHA256 + XOR-masked pocket state token (carried via `X-Shadow-Token`, `Authorization: Bearer`, or HTML hidden form field — never `Set-Cookie`):
      1. Mirror admin login (HTML and JSON dual-mode)
      2. Mirror MFA / recovery challenge
-     3. Mirror operational dashboard (backstory-consistent)
-     4. Pocket virtual diagnostics shell (`ls`, `pwd`, `cd`, `cat`, `env`, `id`, `uname`, `ps`, `echo >`, `touch`, `sudo`, `curl`, ...) and mirror SQL inspector (`SHOW TABLES`, `SELECT`, read-only write refusal) — with **zero OS command execution, zero database execution, zero server-side per-session storage, and zero upstream packets**.
+     3. Mirror operational dashboard (backstory-consistent, carrying a stateless 3-step break-glass elevation checklist that advances as manifest/token audits complete)
+     4. Pocket virtual diagnostics shell (`ls`, `pwd`, `cd`, `cat`, `env`, `id`, `uname`, `ps`, `echo >`, `touch`, `sudo`, `curl`, ...) and mirror SQL inspector (`SHOW TABLES`, `SELECT`, read-only write refusal — recirculating privilege/write attempts into decoy workflows under default `steering.posture: retention`, or emitting SIEM/audit alerts under `deterrence`) — with **zero OS command execution, zero database execution, zero server-side per-session storage, and zero upstream packets**.
 
 ---
 
@@ -88,8 +88,9 @@ Both `decoys.mcp` and `decoys.shadow` default to enabled whenever `decoys` is en
 - **Prometheus (`src/decoy/metrics.rs`)**:
   - `kunato_decoy_mcp_total{kind="discovery|initialize|tools-list|resources|tool-call|tool-exploit"}`
   - `kunato_decoy_shadow_total{stage="capture|login|mfa|dashboard|console|sql"}`
+  - Retention effectiveness counters: `kunato_decoy_dwell_milliseconds_total`, `kunato_decoy_paced_turns_total`, and `kunato_decoy_rewards_unlocked_total`.
 - **Adaptivity telemetry & EDR (`src/decoy/telemetry.rs`, `src/console/measurements.rs`, `src/edr.rs`)**:
-  - Backward-compatible optional counters on `DecoySession`, `DecoyActivity`, and `AdaptiveReconEvidence`: `mcp_calls`, `mcp_exploits`, `shadow_turns` (`#[serde(default, skip_serializing_if = "is_zero_...")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
+  - Backward-compatible optional counters on `DecoySession`, `DecoyActivity`, and `AdaptiveReconEvidence`: `mcp_calls`, `mcp_exploits`, `shadow_turns`, `rewards_unlocked`, `dwell_ms`, and `paced_turns` (`#[serde(default, skip_serializing_if = "is_zero_...")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
   - Promotion to `AdaptivityTier::Adaptive` when `mcp_calls >= 2`, any MCP exploit probe occurs, or `shadow_turns >= 1`.
 - **Console UI (`ui/console-web/app.js`, `ui/console-web/edr.js`)**:
-  - Surfaces MCP calls/exploits and Shadow Reality turns in Active Deception Timeline cards and EDR adaptive deception findings.
+  - Surfaces MCP calls/exploits, Shadow Reality turns, total/max dwell time, paced turns, unlocked canary rewards, and containment badges (`CONTAINED` / `PIVOTED`) in Active Deception Timeline cards, KPIs, and EDR adaptive deception findings.

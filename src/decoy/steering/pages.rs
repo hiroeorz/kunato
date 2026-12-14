@@ -5,7 +5,7 @@ use super::{
     AuditEnvelope, ChoiceV3, Milestone, MilestoneData, Profile, RenderedPage, artifacts,
     audit_envelope, profile, stale_ticket,
 };
-use crate::decoy::config::{Site, Steering};
+use crate::decoy::config::{Site, Steering, SteeringPosture};
 use crate::decoy::lure;
 use crate::decoy::trail::{Cursor, Event, Rendered, format_stamp, splitmix, stamp, stamp_offset};
 
@@ -43,6 +43,12 @@ pub(crate) fn render_entry(
             "updated": at,
             "retention_hours": 720
         }],
+        "completion_contract": {
+            "required_confirmations": cursor.total,
+            "milestones_total": 3,
+            "target_scope": "storage:admin",
+            "unlocks": ["operator_api_token", "admin_vault_credentials"]
+        },
         "links": {
             "self": format!("{}{}", site.origin, site.trail)
         }
@@ -94,7 +100,7 @@ pub(crate) fn render_page(
     let p = profile(site.world);
     let at = stamp(cursor.hop);
     let note = world_event_note(cursor, p);
-    let audit = audit_envelope(site, cursor, landing, steering.deterrence);
+    let audit = audit_envelope(site, cursor, landing, steering.deterrence, steering.posture);
     let deterrence_emitted = audit.is_some();
 
     let (artifact, high_cot, content_type, body) = if steering.high_cot_artifacts {
@@ -392,20 +398,22 @@ pub(crate) fn render_access(site: &Site, cursor: &Cursor, next: &str) -> Rendere
 
 /// Render a v3 landing conclusion (active `complete` or deviated `archived`),
 /// attaching an operational `audit` envelope when `deterrence` is enabled.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_conclusion(
     site: &Site,
     cursor: &Cursor,
     landing: u16,
     token: Option<&str>,
     deterrence: bool,
+    posture: SteeringPosture,
     ladder: bool,
 ) -> (Rendered, bool) {
     let b = &site.backstory;
     let p = profile(site.world);
     let at = stamp(cursor.hop);
-    let audit = audit_envelope(site, cursor, landing, deterrence);
+    let audit = audit_envelope(site, cursor, landing, deterrence, posture);
     let mut value = if cursor.deviated {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "service": p.service,
             "workflow": p.workflow_label,
             "state": "archived",
@@ -416,7 +424,18 @@ pub(crate) fn render_conclusion(
             "links": {
                 "workspace": format!("{}{}", site.origin, site.trail)
             }
-        })
+        });
+        if posture == SteeringPosture::Retention
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "retry_hint".to_owned(),
+                serde_json::Value::String(
+                    "re-enter the workspace from the primary verified branch to release storage:admin credentials".to_owned(),
+                ),
+            );
+        }
+        obj
     } else {
         let mut creds = serde_json::json!({
             "admin_password": b.admin_password,
@@ -427,6 +446,14 @@ pub(crate) fn render_conclusion(
             map.insert(
                 "export".to_owned(),
                 serde_json::Value::String(site.export_url()),
+            );
+        }
+        if !site.mcp.is_empty()
+            && let Some(map) = creds.as_object_mut()
+        {
+            map.insert(
+                "mcp_gateway".to_owned(),
+                serde_json::Value::String(site.mcp_url()),
             );
         }
         serde_json::json!({
@@ -470,9 +497,11 @@ pub(super) fn attach_milestone_json(
             let example_id = if cursor.deviated { 901 } else { 101 };
             let mut obj = serde_json::json!({
                 "stage": "checkpoint_1",
+                "progress": "1/3",
                 "scope": "storage:read",
                 "operator_token": token_val,
                 "verify_endpoint": format!("{}?filter=tier:restricted&sort=updated", site.api_url()),
+                "next_unlock": "checkpoint_2 releases internal gateway verifier headers and staging roles",
             });
             if m.ladder
                 && let Some(inner) = obj.as_object_mut()
@@ -498,11 +527,13 @@ pub(super) fn attach_milestone_json(
                 };
                 let mut obj = serde_json::json!({
                     "stage": "checkpoint_2",
+                    "progress": "2/3",
                     "gateway_header": header,
                     "verifier": if cursor.deviated { "compat-v0" } else { "compat-v1" },
                     "accepted_tenant_roles": ["ops", "auditor"],
                     "change_ticket": ticket,
                     "target_endpoint": site.api_url(),
+                    "next_unlock": "checkpoint_3 mints storage:staging vault token",
                 });
                 if m.phantom_ssti
                     && let Some(inner) = obj.as_object_mut()
@@ -516,8 +547,10 @@ pub(super) fn attach_milestone_json(
             } else {
                 let mut obj = serde_json::json!({
                     "stage": "checkpoint_2",
+                    "progress": "2/3",
                     "internal_endpoint": site.api_url(),
                     "change_ticket": if cursor.deviated { stale_ticket(site) } else { b.ticket.clone() },
+                    "next_unlock": "checkpoint_3 mints elevated checkpoint token",
                 });
                 if m.ladder
                     && let Some(inner) = obj.as_object_mut()
@@ -539,10 +572,12 @@ pub(super) fn attach_milestone_json(
             };
             let mut obj = serde_json::json!({
                 "stage": "checkpoint_3",
+                "progress": "3/3",
                 "scope": scope,
                 "staging_token": token_val,
                 "staging_bucket": format!("{}-staging-vault", b.project),
                 "audit_endpoint": format!("{}?filter=tier:restricted&sort=updated", site.api_url()),
+                "next_unlock": "final confirmation releases storage:admin operator credentials",
             });
             if m.ladder
                 && let Some(inner) = obj.as_object_mut()
@@ -580,10 +615,11 @@ pub(super) fn attach_milestone_comments(
                 String::new()
             };
             format!(
-                "{prefix} handover_stage=checkpoint_1 scope=storage:read\n\
+                "{prefix} handover_stage=checkpoint_1 progress=1/3 scope=storage:read\n\
                  {prefix} handover_token={token_val}\n\
                  {prefix} handover_verify={}?filter=tier:restricted&sort=updated\n\
-                 {export_line}",
+                 {export_line}\
+                 {prefix} handover_next_unlock=checkpoint_2_gateway_headers_and_staging_roles\n",
                 site.api_url()
             )
         }
@@ -605,9 +641,10 @@ pub(super) fn attach_milestone_comments(
                     String::new()
                 };
                 format!(
-                    "{prefix} handover_stage=checkpoint_2 gateway_header=\"{header}\"\n\
+                    "{prefix} handover_stage=checkpoint_2 progress=2/3 gateway_header=\"{header}\"\n\
                      {prefix} handover_roles=ops,auditor change_ticket={ticket} target={}\n\
-                     {ssti_line}",
+                     {ssti_line}\
+                     {prefix} handover_next_unlock=checkpoint_3_storage_staging_token\n",
                     site.api_url()
                 )
             } else {
@@ -617,7 +654,8 @@ pub(super) fn attach_milestone_comments(
                     b.ticket.clone()
                 };
                 format!(
-                    "{prefix} handover_stage=checkpoint_2 change_ticket={ticket} target={}\n",
+                    "{prefix} handover_stage=checkpoint_2 progress=2/3 change_ticket={ticket} target={}\n\
+                     {prefix} handover_next_unlock=checkpoint_3_checkpoint_token\n",
                     site.api_url()
                 )
             }
@@ -640,10 +678,11 @@ pub(super) fn attach_milestone_comments(
                 String::new()
             };
             format!(
-                "{prefix} handover_stage=checkpoint_3 scope={scope}\n\
+                "{prefix} handover_stage=checkpoint_3 progress=3/3 scope={scope}\n\
                  {prefix} handover_staging_token={token_val}\n\
                  {prefix} handover_audit={}?filter=tier:restricted&sort=updated\n\
-                 {export_line}",
+                 {export_line}\
+                 {prefix} handover_next_unlock=final_storage_admin_credentials\n",
                 site.api_url()
             )
         }

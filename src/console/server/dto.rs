@@ -338,6 +338,12 @@ pub fn deception(
     let mut origin_pivot_sessions = 0u64;
     let mut mcp_calls = 0u64;
     let mut shadow_turns = 0u64;
+    let mut total_dwell_ms = 0u64;
+    let mut max_dwell_ms = 0u64;
+    let mut adaptive_dwell_ms = 0u64;
+    let mut paced_turns = 0u64;
+    let mut rewards_unlocked = 0u64;
+    let mut contained_sessions = 0u64;
 
     let mut sessions = Vec::with_capacity(page.records.len());
     for session in &page.records {
@@ -345,6 +351,18 @@ pub fn deception(
             AdaptivityTier::Blind => blind = blind.saturating_add(1),
             AdaptivityTier::Scripted => scripted = scripted.saturating_add(1),
             AdaptivityTier::Adaptive => adaptive = adaptive.saturating_add(1),
+        }
+        let dwell_ms = session.dwell_ms();
+        let contained = session.contained();
+        total_dwell_ms = total_dwell_ms.saturating_add(dwell_ms);
+        max_dwell_ms = max_dwell_ms.max(dwell_ms);
+        if session.tier == AdaptivityTier::Adaptive {
+            adaptive_dwell_ms = adaptive_dwell_ms.saturating_add(dwell_ms);
+        }
+        paced_turns = paced_turns.saturating_add(u64::from(session.paced_intervals));
+        rewards_unlocked = rewards_unlocked.saturating_add(u64::from(session.rewards_unlocked));
+        if contained {
+            contained_sessions = contained_sessions.saturating_add(1);
         }
         absorbed_requests = absorbed_requests.saturating_add(u64::from(session.absorbed_requests));
         phantom_probes = phantom_probes.saturating_add(u64::from(session.phantom_probes));
@@ -371,6 +389,8 @@ pub fn deception(
             "country": country,
             "first_seen_ms": session.first_seen_ms,
             "last_seen_ms": session.last_seen_ms,
+            "dwell_ms": dwell_ms,
+            "contained": contained,
             "tier": session.tier,
             "world": session.world,
             "entry_lure": session.entry_lure,
@@ -391,6 +411,7 @@ pub fn deception(
             "mcp_calls": session.mcp_calls,
             "mcp_exploits": session.mcp_exploits,
             "shadow_turns": session.shadow_turns,
+            "rewards_unlocked": session.rewards_unlocked,
             "subsec_intervals": session.subsec_intervals,
             "paced_intervals": session.paced_intervals,
         }));
@@ -416,8 +437,14 @@ pub fn deception(
             "gravity_throttled": gravity_throttled,
             "admin_locked_sessions": admin_locked_sessions,
             "origin_pivot_sessions": origin_pivot_sessions,
+            "contained_sessions": contained_sessions,
             "mcp_calls": mcp_calls,
             "shadow_turns": shadow_turns,
+            "total_dwell_ms": total_dwell_ms,
+            "max_dwell_ms": max_dwell_ms,
+            "adaptive_dwell_ms": adaptive_dwell_ms,
+            "paced_turns": paced_turns,
+            "rewards_unlocked": rewards_unlocked,
         },
         "sessions": sessions,
     }))

@@ -362,6 +362,7 @@ decoys:
   steering:
     enabled: true
     world: auto
+    posture: retention
     branching: 3
     surface_deflection: true
     high_cot_artifacts: true
@@ -730,6 +731,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.coupling.lock_admin_access.ttl` | `30m` | Lockdown lifetime, 1m..4h. |
 | `decoys.steering.enabled` | `true` | Enable Semantic Steering and polymorphic trails. |
 | `decoys.steering.world` | `auto` | `auto`, `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook`. |
+| `decoys.steering.posture` | `retention` | `retention` (budget/dwell-time drain; defers SIEM warnings and recirculates Shadow privilege attempts) or `deterrence` (earlier SIEM/audit discrepancy notices). |
 | `decoys.steering.branching` | `3` | Trail branching factor, 2..4. |
 | `decoys.steering.surface_deflection` | `true` | Add read-only mirror/internal workspace framing. |
 | `decoys.steering.high_cot_artifacts` | `true` | Interleave technical artifacts across trail hops. |

@@ -10,7 +10,7 @@ mod tests;
 use pages::{attach_milestone_comments, attach_milestone_json};
 pub(crate) use pages::{render_access, render_conclusion, render_entry, render_page};
 
-use super::config::{Site, World};
+use super::config::{Site, SteeringPosture, World};
 use super::trail::{self, Cursor, Rendered, splitmix, stamp_offset};
 
 /// Fixed milestone stages along a non-deviated v3 trail.
@@ -555,9 +555,13 @@ fn axis_hint(axis: Axis) -> &'static str {
     }
 }
 
-/// Deterministic enterprise audit metadata attached only on deviated leaves
-/// (`hop >= 4` or deviated conclusion) and late-stage active hops (`hop >= 12`
-/// or active conclusion). Never reflects raw client input or IP addresses.
+/// Deterministic enterprise audit metadata. Under `SteeringPosture::Deterrence`
+/// it attaches on deviated leaves (`hop >= 4` or conclusion) and active hops
+/// (`hop >= 12` or conclusion). Under `SteeringPosture::Retention` (default) it
+/// defers deviated warnings until conclusion and active envelopes until deep
+/// late hops (`hop >= 24` or conclusion) so attackers keep burning time and
+/// reasoning budget inside the trail instead of pivoting back to the origin.
+/// Never reflects raw client input or IP addresses.
 #[derive(Clone, Debug)]
 pub(super) struct AuditEnvelope {
     pub trace_id: String,
@@ -571,15 +575,27 @@ pub(super) fn audit_envelope(
     cursor: &Cursor,
     landing: u16,
     enabled: bool,
+    posture: SteeringPosture,
 ) -> Option<AuditEnvelope> {
     if !enabled {
         return None;
     }
     let is_conclusion = cursor.hop >= landing;
-    let should_emit = if cursor.deviated {
-        cursor.hop >= 4 || is_conclusion
-    } else {
-        cursor.hop >= 12 || is_conclusion
+    let should_emit = match posture {
+        SteeringPosture::Deterrence => {
+            if cursor.deviated {
+                cursor.hop >= 4 || is_conclusion
+            } else {
+                cursor.hop >= 12 || is_conclusion
+            }
+        }
+        SteeringPosture::Retention => {
+            if cursor.deviated {
+                is_conclusion
+            } else {
+                cursor.hop >= 24 || is_conclusion
+            }
+        }
     };
     if !should_emit {
         return None;

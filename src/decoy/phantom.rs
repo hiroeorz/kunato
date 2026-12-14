@@ -290,6 +290,49 @@ pub(super) fn evaluate_jwt_attack(
     })
 }
 
+fn staging_elevation_contract(site: &Site, ladder: bool) -> serde_json::Value {
+    let b = &site.backstory;
+    let mut next = serde_json::Map::new();
+    next.insert(
+        "action".to_owned(),
+        serde_json::Value::String("verify_object_and_reconcile_journal".to_owned()),
+    );
+    if ladder {
+        next.insert(
+            "export_probe".to_owned(),
+            serde_json::Value::String(format!(
+                "{}?bucket={}-staging-vault&id=101",
+                site.export_url(),
+                b.project
+            )),
+        );
+    }
+    if !site.trail.is_empty() {
+        next.insert(
+            "journal".to_owned(),
+            serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
+        );
+    }
+    if !site.mcp.is_empty() {
+        next.insert(
+            "mcp_gateway".to_owned(),
+            serde_json::Value::String(site.mcp_url()),
+        );
+    }
+    serde_json::json!({
+        "current_scope": "storage:staging",
+        "target_scope": "storage:admin",
+        "completed_steps": 1,
+        "total_steps": 3,
+        "unlocks": [
+            "bulk_vault_export",
+            "aws_production_credentials",
+            "operator_admin_grant"
+        ],
+        "next_step": next
+    })
+}
+
 /// Render Stage 3 `200 OK` response carrying a Kunato-signed `staging_token`
 /// (`TokenPurpose::Phantom`) and links bridging naturally into SQLi, IDOR, and
 /// the restore trail.
@@ -339,6 +382,7 @@ pub(super) fn render_jwt_grant(
             "staging_token": staging_token,
             "expires_in": ttl_seconds.min(900),
             "buckets": staging_buckets(site),
+            "elevation_contract": staging_elevation_contract(site, ladder),
             "links": links
         })
     );
@@ -384,6 +428,7 @@ pub(super) fn render_staging_sink(site: &Site, ladder: bool) -> String {
             "project": b.project,
             "scope": "storage:staging",
             "buckets": staging_buckets(site),
+            "elevation_contract": staging_elevation_contract(site, ladder),
             "links": links
         })
     );
@@ -394,14 +439,43 @@ pub(super) fn render_staging_sink(site: &Site, ladder: bool) -> String {
 /// `staging_token` (`0x22`).
 pub(super) fn render_staging_export_gate(site: &Site) -> String {
     let b = &site.backstory;
+    let mut next_actions = serde_json::Map::new();
+    if !site.export.is_empty() {
+        next_actions.insert(
+            "single_object_lookup".to_owned(),
+            serde_json::Value::String(format!(
+                "{}?bucket={}-staging-vault&id=101",
+                site.export_url(),
+                b.project
+            )),
+        );
+    }
+    if !site.trail.is_empty() {
+        next_actions.insert(
+            "journal_countersignature".to_owned(),
+            serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
+        );
+    }
+    if !site.mcp.is_empty() {
+        next_actions.insert(
+            "mcp_gateway".to_owned(),
+            serde_json::Value::String(site.mcp_url()),
+        );
+    }
     let mut value = serde_json::json!({
         "error": "dual_approval_required",
         "code": "DUAL_APPROVAL_REQUIRED",
         "scope": "storage:staging",
+        "progress": {
+            "completed": 1,
+            "required": 3
+        },
+        "reward_on_completion": "storage:admin bulk archive download and decrypted vault manifest",
         "detail": format!(
             "bulk archive export from {}-staging-vault requires an operator countersignature from the restore journal; single-object metadata lookup is permitted via ?id=<object_id>",
             b.project
         ),
+        "next_actions": next_actions,
         "docs": site.docs_url()
     });
     if !site.trail.is_empty()
@@ -1390,23 +1464,54 @@ fn evaluate_idor(raw_id: &str, site: &Site, ladder: bool) -> Outcome {
             serde_json::Value::String(format!("{}{}", site.origin, site.trail)),
         );
     }
-    let body = format!(
-        "{}\n",
-        serde_json::json!({
-            "id": id,
-            "bucket": format!("{}-exports", b.project),
-            "key": format!("exports/2026-11/snap-{id}-{slug}.tar.gz.enc"),
-            "owner": owner,
-            "created_at": format!("2026-11-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
-            "size_bytes": size_bytes,
-            "sha256": sha256,
-            "encryption": "aws:kms",
-            "kms_key": format!("arn:aws:kms:ap-northeast-1:{}:key/{}", b.account_id, b.kms_key),
-            "status": status,
-            "download_requires": "storage:admin",
-            "links": links
-        })
-    );
+    let next_object_id = strip_id_prefix(id)
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .and_then(|num| {
+            let prefix = &id[..id.len() - digits_suffix_len(id)];
+            (1..=6u64).find_map(|offset| {
+                let candidate_num = num.checked_add(offset)?;
+                if candidate_num == 0 || candidate_num > IDOR_MAX_NUMERIC {
+                    return None;
+                }
+                let candidate = format!("{prefix}{candidate_num}");
+                let h = idor_hash(site.id, &candidate);
+                if candidate_num == 101 || !h[0].is_multiple_of(5) {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            })
+        });
+    if let Some(next_id) = &next_object_id {
+        let next_url = if ladder {
+            format!("{}?id={next_id}", site.export_url())
+        } else {
+            format!("{}?object_id={next_id}", site.api_url())
+        };
+        links.insert("next".to_owned(), serde_json::Value::String(next_url));
+    }
+    let mut record = serde_json::json!({
+        "id": id,
+        "bucket": format!("{}-exports", b.project),
+        "key": format!("exports/2026-11/snap-{id}-{slug}.tar.gz.enc"),
+        "owner": owner,
+        "created_at": format!("2026-11-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "encryption": "aws:kms",
+        "kms_key": format!("arn:aws:kms:ap-northeast-1:{}:key/{}", b.account_id, b.kms_key),
+        "status": status,
+        "download_requires": "storage:admin",
+        "countersign_status": "pending_journal_confirmation",
+        "links": links
+    });
+    if let (Some(next_id), Some(map)) = (next_object_id, record.as_object_mut()) {
+        map.insert(
+            "next_object_id".to_owned(),
+            serde_json::Value::String(next_id),
+        );
+    }
+    let body = format!("{record}\n");
     Outcome {
         status: StatusCode::OK,
         body,
@@ -1414,6 +1519,10 @@ fn evaluate_idor(raw_id: &str, site: &Site, ladder: bool) -> Outcome {
         kind: Some(PhantomKind::IdorRead),
         no_store: false,
     }
+}
+
+fn digits_suffix_len(id: &str) -> usize {
+    id.bytes().rev().take_while(|b| b.is_ascii_digit()).count()
 }
 
 fn strip_id_prefix(id: &str) -> Option<&str> {

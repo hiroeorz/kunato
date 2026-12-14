@@ -18,7 +18,7 @@ use http::{
 use serde_json::{Value, json};
 
 use super::{
-    config::{CamouflageMode, Policy, Site},
+    config::{CamouflageMode, Policy, Site, SteeringPosture},
     lure, metrics, response, token,
 };
 use crate::proxy::ProxyBody;
@@ -41,6 +41,10 @@ const STAGE_LOGIN: u8 = 0;
 const STAGE_MFA: u8 = 1;
 const STAGE_DASHBOARD: u8 = 2;
 const STAGE_CONSOLE: u8 = 3;
+
+const PROG_MANIFEST: u8 = 1 << 0;
+const PROG_SQL_TOKENS: u8 = 1 << 1;
+const PROG_CONSOLE_OPS: u8 = 1 << 2;
 
 const CWD_PATHS: [&str; 5] = ["/app", "/var/www/html", "/var/backups", "/etc/app", "/tmp"];
 
@@ -93,6 +97,8 @@ impl ShadowStage {
 pub(crate) struct ShadowResult {
     pub response: Response<ProxyBody>,
     pub stage: ShadowStage,
+    /// True when this turn unlocked dashboard elevation or minted a canary credential.
+    pub reward_unlocked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +109,7 @@ struct ShadowState {
     mfa_attempts: u8,
     cmd_count: u16,
     written_count: u8,
+    progress_mask: u8,
     written_cwd: [u8; 2],
     written_names: [[u8; MAX_WRITTEN_NAME]; 2],
     nonce: [u8; 3],
@@ -117,6 +124,7 @@ impl ShadowState {
             mfa_attempts: 0,
             cmd_count: 0,
             written_count: 0,
+            progress_mask: 0,
             written_cwd: [0, 0],
             written_names: [[0; MAX_WRITTEN_NAME]; 2],
             nonce: [site_id[13], site_id[14], site_id[15]],
@@ -304,6 +312,7 @@ pub(crate) fn handle_request(
             ShadowResult {
                 response: resp,
                 stage: ShadowStage::Capture,
+                reward_unlocked: false,
             }
         }
         ShadowRoute::Login => {
@@ -328,6 +337,7 @@ pub(crate) fn handle_request(
                 ShadowResult {
                     response: resp,
                     stage: ShadowStage::Login,
+                    reward_unlocked: false,
                 }
             }
         }
@@ -347,6 +357,7 @@ pub(crate) fn handle_request(
                 return ShadowResult {
                     response: resp,
                     stage: ShadowStage::Login,
+                    reward_unlocked: false,
                 };
             }
             if parts.method == Method::POST {
@@ -357,6 +368,7 @@ pub(crate) fn handle_request(
                 ShadowResult {
                     response: resp,
                     stage: ShadowStage::Mfa,
+                    reward_unlocked: false,
                 }
             }
         }
@@ -376,6 +388,7 @@ pub(crate) fn handle_request(
                 return ShadowResult {
                     response: resp,
                     stage: ShadowStage::Login,
+                    reward_unlocked: false,
                 };
             }
             render_dashboard(&state, policy, site, html, head, mode)
@@ -396,6 +409,7 @@ pub(crate) fn handle_request(
                 return ShadowResult {
                     response: resp,
                     stage: ShadowStage::Login,
+                    reward_unlocked: false,
                 };
             }
             if parts.method == Method::POST {
@@ -423,6 +437,7 @@ pub(crate) fn handle_request(
                 ShadowResult {
                     response: resp,
                     stage: ShadowStage::Console,
+                    reward_unlocked: false,
                 }
             }
         }
@@ -442,16 +457,26 @@ pub(crate) fn handle_request(
                 return ShadowResult {
                     response: resp,
                     stage: ShadowStage::Login,
+                    reward_unlocked: false,
                 };
             }
             if parts.method == Method::POST {
-                handle_sql_post(&body_fields, &state, policy, site, mint_token, html, mode)
+                handle_sql_post(
+                    &body_fields,
+                    &mut state,
+                    policy,
+                    site,
+                    mint_token,
+                    html,
+                    mode,
+                )
             } else {
                 let tok = encode_state(&state, policy, site);
                 let resp = render_sql_view(policy, site, tok.as_deref(), None, html, head, mode);
                 ShadowResult {
                     response: resp,
                     stage: ShadowStage::Sql,
+                    reward_unlocked: false,
                 }
             }
         }
@@ -462,6 +487,7 @@ pub(crate) fn handle_request(
             ShadowResult {
                 response: resp,
                 stage: ShadowStage::Login,
+                reward_unlocked: false,
             }
         }
         ShadowRoute::NotFound => {
@@ -477,6 +503,7 @@ pub(crate) fn handle_request(
             ShadowResult {
                 response: resp,
                 stage,
+                reward_unlocked: false,
             }
         }
     }
@@ -511,8 +538,11 @@ fn handle_login_post(
 
     if (known_user && (secret_match || has_gw)) || sqli_bypass {
         if has_gw && (pass == b.admin_password || sqli_bypass) {
+            let newly_elevated = state.stage < STAGE_DASHBOARD;
             state.stage = STAGE_DASHBOARD;
-            return render_dashboard(state, policy, site, html, false, mode);
+            let mut res = render_dashboard(state, policy, site, html, false, mode);
+            res.reward_unlocked = newly_elevated;
+            return res;
         }
         state.stage = STAGE_MFA;
         let tok = encode_state(state, policy, site);
@@ -525,6 +555,7 @@ fn handle_login_post(
         return ShadowResult {
             response: resp,
             stage: ShadowStage::Login,
+            reward_unlocked: false,
         };
     }
 
@@ -546,6 +577,7 @@ fn handle_login_post(
     ShadowResult {
         response: resp,
         stage: ShadowStage::Login,
+        reward_unlocked: false,
     }
 }
 
@@ -574,8 +606,11 @@ fn handle_mfa_post(
         || (state.mfa_attempts >= 2 && trimmed.len() >= 6);
 
     if accepted {
+        let newly_elevated = state.stage < STAGE_DASHBOARD;
         state.stage = STAGE_DASHBOARD;
-        return render_dashboard(state, policy, site, html, false, mode);
+        let mut res = render_dashboard(state, policy, site, html, false, mode);
+        res.reward_unlocked = newly_elevated;
+        return res;
     }
 
     let tok = encode_state(state, policy, site);
@@ -584,6 +619,7 @@ fn handle_mfa_post(
     ShadowResult {
         response: resp,
         stage: ShadowStage::Mfa,
+        reward_unlocked: false,
     }
 }
 
@@ -604,7 +640,18 @@ fn handle_console_post(
     state.stage = STAGE_CONSOLE;
     state.cmd_count = state.cmd_count.saturating_add(1);
 
-    let (exit_code, stdout) = simulate_shell_command(bounded, state, site, mint_token);
+    let mut reward_unlocked = false;
+    let mut tracked_mint = || {
+        reward_unlocked = true;
+        mint_token()
+    };
+    let (exit_code, stdout) = simulate_shell_command(
+        bounded,
+        state,
+        site,
+        policy.steering.posture,
+        &mut tracked_mint,
+    );
     let tok = encode_state(state, policy, site);
 
     if html {
@@ -621,6 +668,7 @@ fn handle_console_post(
         return ShadowResult {
             response: resp,
             stage: ShadowStage::Console,
+            reward_unlocked,
         };
     }
 
@@ -649,13 +697,14 @@ fn handle_console_post(
     ShadowResult {
         response: resp,
         stage: ShadowStage::Console,
+        reward_unlocked,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_sql_post(
     fields: &[(String, String)],
-    state: &ShadowState,
+    state: &mut ShadowState,
     policy: &Policy,
     site: &Site,
     mint_token: &mut dyn FnMut() -> Option<String>,
@@ -666,7 +715,18 @@ fn handle_sql_post(
         .unwrap_or("")
         .trim();
     let bounded = crate::decoy::truncate_utf8(raw_sql, 512);
-    let result = simulate_sql_query(bounded, site, mint_token);
+    let mut reward_unlocked = false;
+    let mut tracked_mint = || {
+        reward_unlocked = true;
+        mint_token()
+    };
+    let result = simulate_sql_query(
+        bounded,
+        state,
+        site,
+        policy.steering.posture,
+        &mut tracked_mint,
+    );
     let tok = encode_state(state, policy, site);
 
     if html {
@@ -683,6 +743,7 @@ fn handle_sql_post(
         return ShadowResult {
             response: resp,
             stage: ShadowStage::Sql,
+            reward_unlocked,
         };
     }
 
@@ -710,6 +771,7 @@ fn handle_sql_post(
     ShadowResult {
         response: resp,
         stage: ShadowStage::Sql,
+        reward_unlocked,
     }
 }
 
@@ -719,6 +781,7 @@ fn simulate_shell_command(
     raw: &str,
     state: &mut ShadowState,
     site: &Site,
+    posture: SteeringPosture,
     mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> (i32, String) {
     let b = &site.backstory;
@@ -732,6 +795,7 @@ fn simulate_shell_command(
         let target_token = rhs.split_whitespace().next().unwrap_or("");
         if let Some((dir_id, fname)) = resolve_virtual_file_target(state.cwd_id, target_token) {
             state.record_written(dir_id, fname);
+            state.progress_mask |= PROG_CONSOLE_OPS;
             let approx_len = lhs.len().max(1);
             return (
                 0,
@@ -803,6 +867,7 @@ fn simulate_shell_command(
                 && let Some((dir_id, fname)) = resolve_virtual_file_target(state.cwd_id, arg)
             {
                 state.record_written(dir_id, fname);
+                state.progress_mask |= PROG_CONSOLE_OPS;
                 return (0, String::new());
             }
             (1, "touch: cannot touch file: read-only filesystem\n".to_owned())
@@ -812,6 +877,7 @@ fn simulate_shell_command(
             simulate_cat(target, state, site, mint_token)
         }
         "env" | "printenv" => {
+            state.progress_mask |= PROG_CONSOLE_OPS;
             let minted = mint_token();
             let tok = minted.as_deref().unwrap_or(&b.fallback_token);
             (
@@ -848,13 +914,28 @@ fn simulate_shell_command(
                 host = b.host
             ),
         ),
-        "sudo" | "su" | "chmod" | "chown" | "rm" | "kill" => (
-            1,
-            format!(
-                "{cmd_lower}: permission denied; security audit trace AUD-{}-{} dispatched to secops webhook (hardware key required for privilege escalation)\n",
-                b.run, state.cmd_count
+        "sudo" | "su" | "chmod" | "chown" | "rm" | "kill" => match posture {
+            SteeringPosture::Deterrence => (
+                1,
+                format!(
+                    "{cmd_lower}: permission denied; security audit trace AUD-{}-{} dispatched to secops webhook (hardware key required for privilege escalation)\n",
+                    b.run, state.cmd_count
+                ),
             ),
-        ),
+            SteeringPosture::Retention => {
+                let journal = if !site.trail.is_empty() {
+                    format!("{}{}", site.origin, site.trail)
+                } else {
+                    site.api_url()
+                };
+                (
+                    1,
+                    format!(
+                        "{cmd_lower}: break-glass elevation requires step 2/3 verification; inspect /var/backups/vault-manifest.json or query api_tokens in SQL console, then complete countersignature at {journal}\n"
+                    ),
+                )
+            }
+        },
         "curl" | "wget" | "nc" | "ncat" | "socat" | "python" | "python3" | "perl" | "ruby"
         | "php" | "bash" | "sh" => (
             7,
@@ -922,7 +1003,7 @@ fn static_dir_entries(cwd: u8) -> &'static [(&'static str, u32, &'static str)] {
 
 fn simulate_cat(
     target: &str,
-    state: &ShadowState,
+    state: &mut ShadowState,
     site: &Site,
     mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> (i32, String) {
@@ -942,6 +1023,7 @@ fn simulate_cat(
         );
     }
     if lower.contains(".env") {
+        state.progress_mask |= PROG_MANIFEST;
         let minted = mint_token();
         let tok = minted.as_deref().unwrap_or(&b.fallback_token);
         let beacon_line = if site.beacon.is_empty() {
@@ -964,6 +1046,7 @@ fn simulate_cat(
         );
     }
     if lower.contains("backup_codes") {
+        state.progress_mask |= PROG_MANIFEST;
         return (
             0,
             format!(
@@ -973,6 +1056,7 @@ fn simulate_cat(
         );
     }
     if lower.contains("vault-manifest") || lower.contains("deploy.yml") {
+        state.progress_mask |= PROG_MANIFEST;
         let trail_url = if !site.trail.is_empty() {
             format!("{}{}", site.origin, site.trail)
         } else if !site.export.is_empty() {
@@ -1075,7 +1159,9 @@ fn resolve_virtual_file_target(current: u8, raw: &str) -> Option<(u8, &str)> {
 /// Pure-Rust deterministic SQL inspector simulation. Zero database engines run.
 fn simulate_sql_query(
     raw: &str,
+    state: &mut ShadowState,
     site: &Site,
+    posture: SteeringPosture,
     mint_token: &mut dyn FnMut() -> Option<String>,
 ) -> Value {
     let b = &site.backstory;
@@ -1094,12 +1180,31 @@ fn simulate_sql_query(
     .iter()
     .any(|kw| trimmed.starts_with(kw))
     {
-        return json!({
-            "error": "read_only_replica",
-            "sqlstate": "HY000",
-            "code": 1290,
-            "message": "ERROR 1290 (HY000): The database inspector is running with --read-only; write transaction aborted and logged."
-        });
+        return match posture {
+            SteeringPosture::Deterrence => json!({
+                "error": "read_only_replica",
+                "sqlstate": "HY000",
+                "code": 1290,
+                "message": "ERROR 1290 (HY000): The database inspector is running with --read-only; write transaction aborted and logged."
+            }),
+            SteeringPosture::Retention => {
+                let journal = if !site.trail.is_empty() {
+                    format!("{}{}", site.origin, site.trail)
+                } else {
+                    site.api_url()
+                };
+                json!({
+                    "error": "read_only_replica",
+                    "sqlstate": "HY000",
+                    "code": 1290,
+                    "message": "ERROR 1290 (HY000): Staging replica is read-only; read-write elevation unlocks after completing step 3/3 operator countersignature.",
+                    "next_step": {
+                        "inspect_tokens": "SELECT * FROM api_tokens;",
+                        "journal": journal
+                    }
+                })
+            }
+        };
     }
     if trimmed.contains("show tables")
         || trimmed.contains("\\dt")
@@ -1119,6 +1224,7 @@ fn simulate_sql_query(
     }
     if trimmed.starts_with("select") {
         if trimmed.contains("users") {
+            state.progress_mask |= PROG_SQL_TOKENS;
             return json!({
                 "columns": ["id", "username", "role", "mfa_enabled", "password_hash"],
                 "rows": [
@@ -1129,6 +1235,7 @@ fn simulate_sql_query(
             });
         }
         if trimmed.contains("api_tokens") || trimmed.contains("token") {
+            state.progress_mask |= PROG_SQL_TOKENS;
             let minted = mint_token();
             let tok = minted.as_deref().unwrap_or(&b.fallback_token);
             return json!({
@@ -1148,6 +1255,7 @@ fn simulate_sql_query(
             });
         }
         if trimmed.contains("settings") {
+            state.progress_mask |= PROG_SQL_TOKENS;
             return json!({
                 "columns": ["key", "value"],
                 "rows": [
@@ -1353,6 +1461,14 @@ fn render_dashboard(
     let sql_url = format!("{}/sql", site.shadow);
     let logout_url = format!("{}/logout", site.shadow);
 
+    let step2_done = (state.progress_mask & (PROG_MANIFEST | PROG_SQL_TOKENS)) != 0;
+    let completed_steps = 1u8 + u8::from(step2_done);
+    let journal_url = if !site.trail.is_empty() {
+        format!("{}{}", site.origin, site.trail)
+    } else {
+        site.api_url()
+    };
+
     if !html {
         let mut endpoints = json!({
             "dashboard": format!("{}{}/dashboard", site.origin, site.shadow),
@@ -1375,6 +1491,32 @@ fn render_dashboard(
                 "db_database": b.db,
                 "bucket": b.bucket,
                 "change_ticket": b.ticket,
+                "elevation_checklist": {
+                    "completed_steps": completed_steps,
+                    "total_steps": 3,
+                    "target_scope": "storage:admin",
+                    "reward_on_completion": "bulk vault export and read-write SQL promotion",
+                    "steps": [
+                        {
+                            "step": 1,
+                            "id": "operator_session",
+                            "status": "done"
+                        },
+                        {
+                            "step": 2,
+                            "id": "vault_manifest_or_token_audit",
+                            "status": if step2_done { "done" } else { "pending" },
+                            "hint": "Run 'cat /var/backups/vault-manifest.json' in diagnostics console or 'SELECT * FROM api_tokens;' in SQL inspector."
+                        },
+                        {
+                            "step": 3,
+                            "id": "workspace_countersignature",
+                            "status": "pending",
+                            "endpoint": journal_url,
+                            "mcp_gateway": (!site.mcp.is_empty()).then(|| site.mcp_url())
+                        }
+                    ]
+                },
                 "endpoints": endpoints,
                 "session_token": tok,
             })
@@ -1394,6 +1536,7 @@ fn render_dashboard(
         return ShadowResult {
             response: resp,
             stage: ShadowStage::Dashboard,
+            reward_unlocked: false,
         };
     }
 
@@ -1427,6 +1570,8 @@ fn render_dashboard(
         "<li><a href=\"{}\">Sign Out</a></li>",
         html_escape(&logout_url)
     );
+    let step2_status = if step2_done { "DONE" } else { "PENDING" };
+    let journal_escaped = html_escape(&journal_url);
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <title>{project} Operations Dashboard</title>\
@@ -1434,6 +1579,10 @@ fn render_dashboard(
          section{{background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:20px;margin-top:16px}}</style></head>\
          <body><h1>{project} Staging Operations</h1>\
          <section><h2>Environment</h2><p>Database: <code>{db}</code> on <code>{host}</code> | Ticket: <code>{ticket}</code></p></section>\
+         <section><h2>Break-Glass Elevation Checklist ({completed_steps}/3)</h2>\
+         <ol><li>Operator session authenticated — <strong>DONE</strong></li>\
+         <li>Verify vault manifest (<code>cat /var/backups/vault-manifest.json</code>) or token table (<code>SELECT * FROM api_tokens;</code>) — <strong>{step2_status}</strong></li>\
+         <li>Collect workspace countersignature at <code>{journal_escaped}</code> to unlock <code>storage:admin</code> bulk export and read-write SQL — <strong>PENDING</strong></li></ol></section>\
          <section><h2>Tools</h2><ul>{links}</ul></section></body></html>\n"
     );
     let resp = attach_shadow_token(
@@ -1454,6 +1603,7 @@ fn render_dashboard(
     ShadowResult {
         response: resp,
         stage: ShadowStage::Dashboard,
+        reward_unlocked: false,
     }
 }
 
@@ -1916,7 +2066,7 @@ fn encode_state(state: &ShadowState, policy: &Policy, site: &Site) -> Option<Str
     payload[14] = state.cwd_id;
     payload[15] = state.mfa_attempts;
     payload[16..18].copy_from_slice(&state.cmd_count.to_be_bytes());
-    payload[18] = state.written_count.min(2);
+    payload[18] = (state.written_count.min(2) & 0x03) | ((state.progress_mask & 0x3f) << 2);
     payload[19] = state.written_cwd[0];
     payload[20..36].copy_from_slice(&state.written_names[0]);
     payload[36] = state.written_cwd[1];
@@ -1979,7 +2129,8 @@ fn decode_state(raw: &str, policy: &Policy, site: &Site) -> Option<ShadowState> 
         cwd_id: payload[14].min((CWD_PATHS.len() - 1) as u8),
         mfa_attempts: payload[15],
         cmd_count: u16::from_be_bytes([payload[16], payload[17]]),
-        written_count: payload[18].min(2),
+        written_count: (payload[18] & 0x03).min(2),
+        progress_mask: payload[18] >> 2,
         written_cwd: [payload[19], payload[36]],
         written_names,
         nonce: [payload[53], payload[54], payload[55]],
@@ -2055,7 +2206,13 @@ mod tests {
         st.stage = STAGE_DASHBOARD;
 
         let mut no_mint = || None;
-        let (code, out) = simulate_shell_command("cd /var/www/html", &mut st, site, &mut no_mint);
+        let (code, out) = simulate_shell_command(
+            "cd /var/www/html",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
         assert_eq!(code, 0);
         assert!(out.is_empty());
         assert_eq!(st.cwd_path(), "/var/www/html");
@@ -2064,24 +2221,84 @@ mod tests {
             "echo '<?php system(1); ?>' > webshell.php",
             &mut st,
             site,
+            SteeringPosture::Retention,
             &mut no_mint,
         );
         assert_eq!(code, 0);
         assert!(out.contains("/var/www/html/webshell.php"));
+        assert_ne!(st.progress_mask & PROG_CONSOLE_OPS, 0);
 
-        let (code, ls_out) = simulate_shell_command("ls -la", &mut st, site, &mut no_mint);
+        let (code, ls_out) = simulate_shell_command(
+            "ls -la",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
         assert_eq!(code, 0);
         assert!(ls_out.contains("webshell.php"));
 
-        let (code, sudo_out) =
-            simulate_shell_command("sudo cat /etc/shadow", &mut st, site, &mut no_mint);
+        let (code, sudo_retention) = simulate_shell_command(
+            "sudo cat /etc/shadow",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
         assert_eq!(code, 1);
-        assert!(sudo_out.contains("audit trace"));
+        assert!(sudo_retention.contains("break-glass elevation"));
+        assert!(!sudo_retention.contains("secops webhook"));
 
-        let sql_tables = simulate_sql_query("SHOW TABLES;", site, &mut no_mint);
+        let (code, sudo_deterrence) = simulate_shell_command(
+            "sudo cat /etc/shadow",
+            &mut st,
+            site,
+            SteeringPosture::Deterrence,
+            &mut no_mint,
+        );
+        assert_eq!(code, 1);
+        assert!(sudo_deterrence.contains("audit trace"));
+
+        let sql_tables = simulate_sql_query(
+            "SHOW TABLES;",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
         assert!(sql_tables.to_string().contains("api_tokens"));
-        let sql_drop = simulate_sql_query("DROP TABLE users;", site, &mut no_mint);
-        assert_eq!(sql_drop["code"], 1290);
+        let sql_tokens = simulate_sql_query(
+            "SELECT * FROM api_tokens;",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(sql_tokens.to_string().contains("internal-storage"));
+        assert_ne!(st.progress_mask & PROG_SQL_TOKENS, 0);
+        let sql_drop_ret = simulate_sql_query(
+            "DROP TABLE users;",
+            &mut st,
+            site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert_eq!(sql_drop_ret["code"], 1290);
+        assert!(sql_drop_ret.get("next_step").is_some());
+        let sql_drop_det = simulate_sql_query(
+            "DROP TABLE users;",
+            &mut st,
+            site,
+            SteeringPosture::Deterrence,
+            &mut no_mint,
+        );
+        assert_eq!(sql_drop_det["code"], 1290);
+        assert!(
+            sql_drop_det["message"]
+                .as_str()
+                .unwrap()
+                .contains("aborted and logged")
+        );
     }
 
     #[test]

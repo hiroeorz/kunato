@@ -1837,6 +1837,7 @@ fn trail_response_v3(
                     policy.trail.landing,
                     token.as_deref(),
                     policy.steering.deterrence,
+                    policy.steering.posture,
                     policy.ladder,
                 );
                 if deterrence_emitted {
@@ -2075,12 +2076,14 @@ fn log_trail(
             deviated: cursor.deviated,
             milestone: 0,
             is_share: true,
+            reward_unlocked: false,
         },
         _ => telemetry::DecoyEventKind::TrailHop {
             hop: cursor.hop,
             deviated: cursor.deviated,
             milestone,
             is_share: false,
+            reward_unlocked: !cursor.deviated && (kind == "landing" || matches!(milestone, 1 | 3)),
         },
     };
     metrics.observations.record_decoy_activity(
@@ -2509,7 +2512,9 @@ pub(crate) fn dispatch_local_body(
                 site,
                 source,
                 metrics,
-                telemetry::DecoyEventKind::Shadow,
+                telemetry::DecoyEventKind::Shadow {
+                    reward_unlocked: result.reward_unlocked,
+                },
             );
             if matches!(route, shadow::ShadowRoute::Capture) {
                 metrics
@@ -2667,6 +2672,7 @@ fn dispatch_mcp_inner(
     } else {
         telemetry::DecoyEventKind::Mcp {
             exploit: result.kind.is_exploit(),
+            reward_unlocked: result.reward_unlocked,
         }
     };
     record_telemetry(policy, site, source, metrics, telemetry_event);

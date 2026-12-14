@@ -933,7 +933,11 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         default_cfg
             .decoy_summary()
             .unwrap()
-            .contains("steering=auto(b=3,deflect,cot,milestones,deter)")
+            .contains("steering=auto(b=3,retention,deflect,cot,milestones,deter)")
+    );
+    assert_eq!(
+        default_cfg.decoys.steering.posture,
+        config::SteeringPosture::Retention
     );
 
     let disabled =
@@ -943,13 +947,17 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
     assert!(disabled.decoy_summary().unwrap().contains("steering=off"));
 
     let enabled = crate::config::parse(&format!(
-        "{BASE}{DECOYS}  trail: {{enabled: true, landing: 20}}\n  steering:\n    enabled: true\n    world: ci-release\n    branching: 4\n    surface_deflection: true\n    high_cot_artifacts: true\n    milestones: true\n    deterrence: true\n"
+        "{BASE}{DECOYS}  trail: {{enabled: true, landing: 20}}\n  steering:\n    enabled: true\n    world: ci-release\n    posture: deterrence\n    branching: 4\n    surface_deflection: true\n    high_cot_artifacts: true\n    milestones: true\n    deterrence: true\n"
     ))
     .unwrap();
     assert!(enabled.decoys.steering.enabled);
     assert_eq!(
         enabled.decoys.steering.world,
         config::SteeringWorld::CiRelease
+    );
+    assert_eq!(
+        enabled.decoys.steering.posture,
+        config::SteeringPosture::Deterrence
     );
     assert_eq!(enabled.decoys.steering.branching, 4);
     assert_eq!(enabled.decoys.sites[0].world, config::World::CiRelease);
@@ -958,7 +966,7 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         enabled
             .decoy_summary()
             .unwrap()
-            .contains("steering=ci-release(b=4,deflect,cot,milestones,deter)")
+            .contains("steering=ci-release(b=4,deterrence,deflect,cot,milestones,deter)")
     );
 
     // Non-fatal warning when trail-dependent steering features are enabled while trail is off.
@@ -985,6 +993,7 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         format!("{BASE}{DECOYS}  steering: {{enabled: true, branching: 5}}\n"),
         format!("{BASE}{DECOYS}  steering: {{enabled: false, branching: 9}}\n"),
         format!("{BASE}{DECOYS}  steering: {{enabled: true, world: unknown-world}}\n"),
+        format!("{BASE}{DECOYS}  steering: {{enabled: true, posture: unknown-posture}}\n"),
         format!(
             "{BASE}{DECOYS}  steering: {{enabled: true, surface_deflection: false, high_cot_artifacts: false, milestones: false, deterrence: false}}\n"
         ),
@@ -1010,6 +1019,16 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         assert!(
             rendered.contains(&format!("kunato_decoy_steering_total{{kind=\"{kind}\"}} 0")),
             "missing steering metric label: {kind}"
+        );
+    }
+    for retention_metric in [
+        "kunato_decoy_dwell_milliseconds_total 0",
+        "kunato_decoy_paced_turns_total 0",
+        "kunato_decoy_rewards_unlocked_total 0",
+    ] {
+        assert!(
+            rendered.contains(retention_metric),
+            "missing retention metric: {retention_metric}"
         );
     }
 }

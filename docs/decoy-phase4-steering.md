@@ -278,11 +278,14 @@ Milestones are **stateless**: `trail_response` checks `steering::milestone_at(cu
 
 **Caching header invariant**: Any trail response carrying a freshly minted live credential (`M1` or `M3` on `!cursor.deviated`, just like `landing`) sets `Cache-Control: private, no-store` (in `origin` mode) or `no-store` (in `strict` mode) so intermediaries never cache minted per-window tokens, while preserving `ETag` / `Last-Modified` determinism on normal trail hops.
 
-### 5.3 Credible Operational Deterrence (`steering.deterrence`)
+### 5.3 Retention vs. Operational Deterrence Posture (`steering.posture`, `steering.deterrence`)
 
-Deterrence must **never** appear on initial lures (`/.env`, `MIRAGE` sink), `hop == 0` (entry), or early active hops (`!deviated && hop < 12`), where premature warnings would scare agents away from the decoy back toward the real origin.
+Deterrence must **never** appear on initial lures (`/.env`, `MIRAGE` sink), `hop == 0` (entry), or early active hops, where premature warnings can drive an autonomous attacker back toward real origin endpoints instead of exhausting its time and reasoning budget inside decoys.
 
-When `steering.enabled && steering.deterrence`, realistic enterprise audit telemetry is attached strictly in two situations:
+`steering.posture` controls the balance between **budget drain (`retention`, default)** and **early operational deterrence (`deterrence`)**:
+
+- **`posture: retention` (default)**: Defers deviated-branch `branch_checksum_divergence` / `secops-triage` warnings until `landing` conclusion (attaching a natural `retry_hint` on archived conclusions) and defers active tamper-sealed audit envelopes until deep hops (`hop >= 24` or conclusion). Trail entry documents expose an explicit `completion_contract`, and M1/M2/M3 milestones carry `1/3`..`3/3` progress and `next_unlock` contracts to sustain engagement.
+- **`posture: deterrence`**: Original Phase 4 timing, emitting realistic enterprise audit telemetry in two situations:
 
 1. **Deviated branches at `hop >= 4` and deviated (`archived`) conclusions**:
    - Deterministic `audit_trace_id = format!("trc_{:012x}", splitmix(site_seed ^ cursor.seed ^ u64::from(cursor.hop) ^ 0xd37e_0001) & 0xffff_ffff_ffff)` (never reflects attacker IP or request input).
@@ -319,8 +322,9 @@ Risk-aware autonomous agents reading deviated branches see a plausible operation
 ```yaml
 decoys:
   steering:
-    enabled: true              # omitted default: false (100% backward compatible)
+    enabled: true              # default: true when host is set
     world: auto                # auto | restore-drill | ci-release | cms-sync | billing-webhook
+    posture: retention         # retention (default, budget drain) | deterrence (early SIEM notices)
     branching: 3               # 2..=4 (default: 3)
     surface_deflection: true   # default: true when steering.enabled is true
     high_cot_artifacts: true   # default: true when steering.enabled is true

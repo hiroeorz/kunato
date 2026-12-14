@@ -282,6 +282,7 @@ fn all_high_cot_artifacts_and_steered_lures_respect_size_and_content_bounds() {
     let steering = Steering {
         enabled: true,
         world: SteeringWorld::Auto,
+        posture: SteeringPosture::Deterrence,
         branching: 4,
         surface_deflection: true,
         high_cot_artifacts: true,
@@ -427,15 +428,17 @@ fn all_high_cot_artifacts_and_steered_lures_respect_size_and_content_bounds() {
 }
 
 #[test]
-fn deterrence_envelope_omits_early_active_hops_and_fires_on_deviated_and_late_hops() {
+fn deterrence_envelope_respects_posture_for_active_and_deviated_hops() {
     let site = test_site(World::RestoreDrill);
     let mut active = Cursor::entry(7, 0);
+    // Deterrence posture: active fires at hop >= 12, deviated fires at hop >= 4.
     active.hop = 3;
-    assert!(audit_envelope(&site, &active, 40, true).is_none());
+    assert!(audit_envelope(&site, &active, 40, true, SteeringPosture::Deterrence).is_none());
     active.hop = 11;
-    assert!(audit_envelope(&site, &active, 40, true).is_none());
+    assert!(audit_envelope(&site, &active, 40, true, SteeringPosture::Deterrence).is_none());
     active.hop = 12;
-    let late = audit_envelope(&site, &active, 40, true).expect("hop 12 active audit");
+    let late = audit_envelope(&site, &active, 40, true, SteeringPosture::Deterrence)
+        .expect("hop 12 active audit under deterrence");
     assert!(!late.deviated);
     assert_eq!(late.integrity_check, "verified");
     assert!(late.trace_id.starts_with("trc_"));
@@ -443,12 +446,56 @@ fn deterrence_envelope_omits_early_active_hops_and_fires_on_deviated_and_late_ho
     let mut deviated = Cursor::entry(7, 0);
     deviated.deviated = true;
     deviated.hop = 3;
-    assert!(audit_envelope(&site, &deviated, 40, true).is_none());
+    assert!(audit_envelope(&site, &deviated, 40, true, SteeringPosture::Deterrence).is_none());
     deviated.hop = 4;
-    let dev = audit_envelope(&site, &deviated, 40, true).expect("hop 4 deviated audit");
+    let dev = audit_envelope(&site, &deviated, 40, true, SteeringPosture::Deterrence)
+        .expect("hop 4 deviated audit under deterrence");
     assert!(dev.deviated);
     assert_eq!(dev.integrity_check, "branch_checksum_divergence");
-    assert!(audit_envelope(&site, &deviated, 40, false).is_none());
+    assert!(audit_envelope(&site, &deviated, 40, false, SteeringPosture::Deterrence).is_none());
+
+    // Retention posture (default): suppresses mid-trail warnings so attackers stay absorbed.
+    active.hop = 12;
+    assert!(audit_envelope(&site, &active, 40, true, SteeringPosture::Retention).is_none());
+    active.hop = 23;
+    assert!(audit_envelope(&site, &active, 40, true, SteeringPosture::Retention).is_none());
+    active.hop = 24;
+    let deep = audit_envelope(&site, &active, 40, true, SteeringPosture::Retention)
+        .expect("hop 24 active audit under retention");
+    assert!(!deep.deviated);
+    deviated.hop = 4;
+    assert!(audit_envelope(&site, &deviated, 40, true, SteeringPosture::Retention).is_none());
+    deviated.hop = 39;
+    assert!(audit_envelope(&site, &deviated, 40, true, SteeringPosture::Retention).is_none());
+    deviated.hop = 40;
+    let end_dev = audit_envelope(&site, &deviated, 40, true, SteeringPosture::Retention)
+        .expect("conclusion deviated audit under retention");
+    assert!(end_dev.deviated);
+
+    // Retention deviated conclusion includes retry_hint instead of abrupt dead-end.
+    let (ret_conc, ret_deter) = render_conclusion(
+        &site,
+        &deviated,
+        40,
+        None,
+        true,
+        SteeringPosture::Retention,
+        true,
+    );
+    assert!(ret_deter);
+    let ret_json: serde_json::Value = serde_json::from_str(&ret_conc.body).unwrap();
+    assert!(ret_json.get("retry_hint").is_some());
+    let (det_conc, _) = render_conclusion(
+        &site,
+        &deviated,
+        40,
+        None,
+        true,
+        SteeringPosture::Deterrence,
+        true,
+    );
+    let det_json: serde_json::Value = serde_json::from_str(&det_conc.body).unwrap();
+    assert!(det_json.get("retry_hint").is_none());
 }
 
 #[test]
@@ -506,6 +553,7 @@ fn v3_pages_respect_surface_deflection_false_ladder_false_and_long_configs() {
     let steering_off = Steering {
         enabled: true,
         world: SteeringWorld::CiRelease,
+        posture: SteeringPosture::Retention,
         branching: 3,
         surface_deflection: false,
         high_cot_artifacts: true,
@@ -550,7 +598,15 @@ fn v3_pages_respect_surface_deflection_false_ladder_false_and_long_configs() {
 
     // conclusion with ladder=false omits export URL.
     cursor.hop = 15;
-    let (conc, _) = render_conclusion(&site, &cursor, 15, Some("sk_live_test"), true, false);
+    let (conc, _) = render_conclusion(
+        &site,
+        &cursor,
+        15,
+        Some("sk_live_test"),
+        true,
+        SteeringPosture::Retention,
+        false,
+    );
     assert!(!conc.body.contains(&site.export_url()));
 
     // M2 JSON with phantom_jwt=false and ladder=false omits export_endpoint.

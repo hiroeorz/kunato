@@ -485,15 +485,37 @@ impl World {
     }
 }
 
+/// Strategic posture for Phase 4 semantic steering and Shadow Reality.
+/// `retention` (default) prioritizes attacker time and token budget drain by
+/// deferring audit/SIEM alerts and keeping clear progression contracts visible.
+/// `deterrence` emits earlier SIEM/audit discrepancy warnings to discourage
+/// risk-aware actors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SteeringPosture {
+    #[default]
+    Retention,
+    Deterrence,
+}
+
+impl SteeringPosture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retention => "retention",
+            Self::Deterrence => "deterrence",
+        }
+    }
+}
+
 /// Semantic Steering, polymorphic multi-axis trail (`Cursor` v3), high-CoT
-/// technical artifacts, Dopamine-Drip milestones, and credible operational
-/// deterrence. Omitting the block keeps steering disabled for backward
-/// compatibility with classic v2 trails and fixed lures.
+/// technical artifacts, Dopamine-Drip milestones, and configurable retention vs.
+/// operational deterrence posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Steering {
     pub enabled: bool,
     pub world: SteeringWorld,
+    pub posture: SteeringPosture,
     pub branching: u8,
     pub surface_deflection: bool,
     pub high_cot_artifacts: bool,
@@ -506,6 +528,7 @@ impl Default for Steering {
         Self {
             enabled: true,
             world: SteeringWorld::Auto,
+            posture: SteeringPosture::Retention,
             branching: 3,
             surface_deflection: true,
             high_cot_artifacts: true,
@@ -534,9 +557,10 @@ impl Steering {
             features.push("deter");
         }
         format!(
-            "{}(b={},{})",
+            "{}(b={},{},{})",
             self.world.as_str(),
             self.branching,
+            self.posture.as_str(),
             features.join(",")
         )
     }

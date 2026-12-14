@@ -604,6 +604,24 @@
           " Shadow turns";
       }
       lines.push(deceptionContext + ".");
+      if ((evidence.dwell_ms || 0) > 0 || (evidence.paced_turns || 0) > 0 || (evidence.rewards_unlocked || 0) > 0) {
+        var sec = Math.round(Number(evidence.dwell_ms || 0) / 1000);
+        var held =
+          sec < 60
+            ? sec + "s"
+            : sec < 3600
+              ? Math.floor(sec / 60) + "m" + (sec % 60 ? " " + (sec % 60) + "s" : "")
+              : (sec / 3600).toFixed(1) + "h";
+        lines.push(
+          "Retention impact: " +
+            held +
+            " held, " +
+            number(evidence.paced_turns || 0) +
+            " paced turns, " +
+            number(evidence.rewards_unlocked || 0) +
+            " canary rewards unlocked."
+        );
+      }
       if ((evidence.gravity_throttled || 0) > 0 || (evidence.admin_locks || 0) > 0) {
         lines.push(
           "Asymmetric coupling: " +

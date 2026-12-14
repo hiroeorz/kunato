@@ -459,6 +459,12 @@ pub struct DecoyActivity {
     pub mcp_exploits: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub shadow_turns: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dwell_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub paced_turns: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rewards_unlocked: u64,
     pub adaptivity_blind: u64,
     pub adaptivity_scripted: u64,
     pub adaptivity_adaptive: u64,
@@ -481,6 +487,9 @@ impl DecoyActivity {
         self.mcp_calls = add(self.mcp_calls, other.mcp_calls)?;
         self.mcp_exploits = add(self.mcp_exploits, other.mcp_exploits)?;
         self.shadow_turns = add(self.shadow_turns, other.shadow_turns)?;
+        self.dwell_ms = add(self.dwell_ms, other.dwell_ms)?;
+        self.paced_turns = add(self.paced_turns, other.paced_turns)?;
+        self.rewards_unlocked = add(self.rewards_unlocked, other.rewards_unlocked)?;
         self.adaptivity_blind = add(self.adaptivity_blind, other.adaptivity_blind)?;
         self.adaptivity_scripted = add(self.adaptivity_scripted, other.adaptivity_scripted)?;
         self.adaptivity_adaptive = add(self.adaptivity_adaptive, other.adaptivity_adaptive)?;
@@ -493,6 +502,8 @@ impl DecoyActivity {
         if self.phantom_adaptations > self.phantom_probes
             || self.semantic_gates_passed > self.trail_hops
             || self.mcp_exploits > self.mcp_calls
+            || self.paced_turns > self.absorbed_requests
+            || self.rewards_unlocked > self.absorbed_requests
         {
             return Err(Error::Invalid("invalid decoy activity measurements"));
         }

@@ -103,11 +103,17 @@ pub struct DecoySession {
     pub mcp_exploits: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub shadow_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub rewards_unlocked: u16,
     pub subsec_intervals: u16,
     pub paced_intervals: u16,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 
@@ -154,10 +160,21 @@ impl DecoySession {
             || self.highest_milestone > 3
             || u32::from(self.semantic_gates_passed) > self.trail_hops
             || self.mcp_exploits > self.mcp_calls
+            || u32::from(self.rewards_unlocked) > self.absorbed_requests
         {
             return Err(Error::Invalid("invalid decoy session counters"));
         }
         Ok(())
+    }
+
+    /// Observed session dwell time in milliseconds (`last_seen_ms - first_seen_ms`).
+    pub fn dwell_ms(&self) -> u64 {
+        self.last_seen_ms.saturating_sub(self.first_seen_ms)
+    }
+
+    /// True when the session produced zero recorded origin-pivot rejections.
+    pub fn contained(&self) -> bool {
+        self.origin_pivot_hits == 0
     }
 
     /// Monotonically merge a newer or replayed snapshot of the same session so
@@ -193,6 +210,7 @@ impl DecoySession {
         self.mcp_calls = self.mcp_calls.max(incoming.mcp_calls);
         self.mcp_exploits = self.mcp_exploits.max(incoming.mcp_exploits);
         self.shadow_turns = self.shadow_turns.max(incoming.shadow_turns);
+        self.rewards_unlocked = self.rewards_unlocked.max(incoming.rewards_unlocked);
         self.subsec_intervals = self.subsec_intervals.max(incoming.subsec_intervals);
         self.paced_intervals = self.paced_intervals.max(incoming.paced_intervals);
     }
@@ -258,6 +276,7 @@ pub(crate) enum DecoyEventKind {
         deviated: bool,
         milestone: u8,
         is_share: bool,
+        reward_unlocked: bool,
     },
     Phantom {
         kind_index: usize,
@@ -265,8 +284,11 @@ pub(crate) enum DecoyEventKind {
     },
     Mcp {
         exploit: bool,
+        reward_unlocked: bool,
     },
-    Shadow,
+    Shadow {
+        reward_unlocked: bool,
+    },
 }
 
 impl DecoyEventKind {
@@ -279,7 +301,24 @@ impl DecoyEventKind {
             Self::TrailEntry | Self::TrailHop { .. } => "trail-entry",
             Self::Phantom { .. } => "phantom-api",
             Self::Mcp { .. } => "mirage-mcp",
-            Self::Shadow => "shadow-admin",
+            Self::Shadow { .. } => "shadow-admin",
+        }
+    }
+
+    pub(crate) fn reward_unlocked(self) -> bool {
+        match self {
+            Self::TrailHop {
+                deviated,
+                reward_unlocked,
+                ..
+            } => !deviated && reward_unlocked,
+            // PhantomKind::JwtGrant has index 2.
+            Self::Phantom { kind_index, .. } => kind_index == 2,
+            Self::Mcp {
+                reward_unlocked, ..
+            }
+            | Self::Shadow { reward_unlocked } => reward_unlocked,
+            _ => false,
         }
     }
 }
@@ -293,6 +332,12 @@ pub(crate) struct SessionUpdate {
     pub is_adaptive: bool,
     /// True if `try_lock()` could not acquire the tracker without waiting.
     pub contended: bool,
+    /// Observed dwell-time increment (ms) added by this request inside an existing session.
+    pub dwell_delta_ms: u64,
+    /// True when this request followed a `>= 1s` inter-request pause inside an existing session.
+    pub paced_turn: bool,
+    /// True when this request unlocked a canary reward or elevation grant.
+    pub reward_unlocked: bool,
 }
 
 struct SessionTable {
@@ -347,6 +392,9 @@ impl DecoyTelemetry {
                 promoted_tier: None,
                 is_adaptive: false,
                 contended: true,
+                dwell_delta_ms: 0,
+                paced_turn: false,
+                reward_unlocked: false,
             };
         };
         let existing_idx = table.sessions.iter().position(|s| {
@@ -396,6 +444,7 @@ impl DecoyTelemetry {
                 mcp_calls: 0,
                 mcp_exploits: 0,
                 shadow_turns: 0,
+                rewards_unlocked: 0,
                 subsec_intervals: 0,
                 paced_intervals: 0,
             });
@@ -404,16 +453,24 @@ impl DecoyTelemetry {
 
         let session = &mut table.sessions[idx];
         let prev_tier = session.tier;
+        let mut dwell_delta_ms = 0u64;
+        let mut paced_turn = false;
         if !newly_created && at_ms >= session.last_seen_ms {
             let delta = at_ms - session.last_seen_ms;
+            dwell_delta_ms = delta;
             if delta < SUBSEC_THRESHOLD_MS {
                 session.subsec_intervals = session.subsec_intervals.saturating_add(1);
             } else {
                 session.paced_intervals = session.paced_intervals.saturating_add(1);
+                paced_turn = true;
             }
         }
         session.last_seen_ms = session.last_seen_ms.max(at_ms);
         session.absorbed_requests = session.absorbed_requests.saturating_add(1);
+        let reward_unlocked = event.reward_unlocked();
+        if reward_unlocked {
+            session.rewards_unlocked = session.rewards_unlocked.saturating_add(1);
+        }
         if session.world == "classic" && world != "classic" {
             session.world = world.to_owned();
         }
@@ -435,6 +492,7 @@ impl DecoyTelemetry {
                 deviated,
                 milestone,
                 is_share,
+                reward_unlocked: _,
             } => {
                 session.trail_hops = session.trail_hops.saturating_add(1);
                 session.max_trail_hop = session.max_trail_hop.max(hop);
@@ -459,13 +517,16 @@ impl DecoyTelemetry {
                     session.credential_uses = session.credential_uses.saturating_add(1);
                 }
             }
-            DecoyEventKind::Mcp { exploit } => {
+            DecoyEventKind::Mcp {
+                exploit,
+                reward_unlocked: _,
+            } => {
                 session.mcp_calls = session.mcp_calls.saturating_add(1);
                 if exploit {
                     session.mcp_exploits = session.mcp_exploits.saturating_add(1);
                 }
             }
-            DecoyEventKind::Shadow => {
+            DecoyEventKind::Shadow { reward_unlocked: _ } => {
                 session.shadow_turns = session.shadow_turns.saturating_add(1);
             }
         }
@@ -482,6 +543,9 @@ impl DecoyTelemetry {
             promoted_tier,
             is_adaptive,
             contended: false,
+            dwell_delta_ms,
+            paced_turn,
+            reward_unlocked,
         }
     }
 
@@ -668,6 +732,7 @@ mod tests {
                     deviated: false,
                     milestone: if hop == 4 { 1 } else { 0 },
                     is_share: false,
+                    reward_unlocked: hop == 4,
                 },
             );
             if res.promoted_tier == Some(AdaptivityTier::Adaptive) {
@@ -765,30 +830,55 @@ mod tests {
             "ci-release",
             ip(10),
             base,
-            DecoyEventKind::Mcp { exploit: false },
+            DecoyEventKind::Mcp {
+                exploit: false,
+                reward_unlocked: false,
+            },
         );
         assert_eq!(u1.promoted_tier, Some(AdaptivityTier::Blind));
+        assert_eq!(u1.dwell_delta_ms, 0);
+        assert!(!u1.paced_turn);
+        assert!(!u1.reward_unlocked);
         let u2 = t.record_decoy(
             "blog",
             "ci-release",
             ip(10),
             base + 2_000,
-            DecoyEventKind::Mcp { exploit: true },
+            DecoyEventKind::Mcp {
+                exploit: true,
+                reward_unlocked: true,
+            },
         );
         assert_eq!(u2.promoted_tier, Some(AdaptivityTier::Adaptive));
+        assert_eq!(u2.dwell_delta_ms, 2_000);
+        assert!(u2.paced_turn);
+        assert!(u2.reward_unlocked);
 
-        let u3 = t.record_decoy("blog", "ci-release", ip(11), base, DecoyEventKind::Shadow);
+        let u3 = t.record_decoy(
+            "blog",
+            "ci-release",
+            ip(11),
+            base,
+            DecoyEventKind::Shadow {
+                reward_unlocked: true,
+            },
+        );
         assert_eq!(u3.promoted_tier, Some(AdaptivityTier::Adaptive));
+        assert!(u3.reward_unlocked);
 
         let sessions = t.top_sessions(8, base + 5_000);
         let s10 = sessions.iter().find(|s| s.client == ip(10)).unwrap();
         assert_eq!(s10.mcp_calls, 2);
         assert_eq!(s10.mcp_exploits, 1);
+        assert_eq!(s10.rewards_unlocked, 1);
+        assert_eq!(s10.dwell_ms(), 2_000);
+        assert!(s10.contained());
         assert_eq!(s10.entry_lure.as_deref(), Some("mirage-mcp"));
         s10.validate().unwrap();
 
         let s11 = sessions.iter().find(|s| s.client == ip(11)).unwrap();
         assert_eq!(s11.shadow_turns, 1);
+        assert_eq!(s11.rewards_unlocked, 1);
         assert_eq!(s11.entry_lure.as_deref(), Some("shadow-admin"));
         s11.validate().unwrap();
 
@@ -842,7 +932,15 @@ mod tests {
         let v6_a: IpAddr = "2001:db8:cafe:1::1".parse().unwrap();
         let v6_b: IpAddr = "2001:db8:cafe:1::9999".parse().unwrap();
         let v6_prefix: IpAddr = "2001:db8:cafe:1::".parse().unwrap();
-        let _ = t.record_decoy("blog", "ci-release", v6_a, base, DecoyEventKind::Shadow);
+        let _ = t.record_decoy(
+            "blog",
+            "ci-release",
+            v6_a,
+            base,
+            DecoyEventKind::Shadow {
+                reward_unlocked: false,
+            },
+        );
         assert_eq!(t.record_gravity_throttle(v6_b, base + 1_000), Some(true));
         assert_eq!(t.record_admin_lock(v6_b, base + 1_500), Some(true));
         assert_eq!(t.record_origin_pivot(v6_b, base + 2_000), Some(true));
@@ -853,7 +951,9 @@ mod tests {
             "ci-release",
             v6_b,
             base + 500,
-            DecoyEventKind::Shadow,
+            DecoyEventKind::Shadow {
+                reward_unlocked: false,
+            },
         );
 
         // Flood with > MAX_DECOY_SESSIONS Blind IPv4 scanners at newer timestamps.

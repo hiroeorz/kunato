@@ -288,7 +288,15 @@ Added to `src/console/server/mod.rs` and `src/console/server/dto.rs`:
       "milestones_reached": 2,
       "gravity_throttled": 4,
       "admin_locked_sessions": 1,
-      "origin_pivot_sessions": 0
+      "origin_pivot_sessions": 0,
+      "contained_sessions": 3,
+      "mcp_calls": 4,
+      "shadow_turns": 6,
+      "total_dwell_ms": 840000,
+      "max_dwell_ms": 840000,
+      "adaptive_dwell_ms": 840000,
+      "paced_turns": 36,
+      "rewards_unlocked": 3
     },
     "sessions": [
       {
@@ -298,6 +306,8 @@ Added to `src/console/server/mod.rs` and `src/console/server/dto.rs`:
         "country": "JP",
         "first_seen_ms": 1796169100000,
         "last_seen_ms": 1796169940000,
+        "dwell_ms": 840000,
+        "contained": true,
         "tier": "adaptive",
         "world": "ci-release",
         "entry_lure": "dotenv",
@@ -315,6 +325,10 @@ Added to `src/console/server/mod.rs` and `src/console/server/dto.rs`:
         "gravity_throttled": 4,
         "admin_locked": true,
         "origin_pivot_hits": 0,
+        "mcp_calls": 4,
+        "mcp_exploits": 2,
+        "shadow_turns": 6,
+        "rewards_unlocked": 3,
         "subsec_intervals": 1,
         "paced_intervals": 36
       }

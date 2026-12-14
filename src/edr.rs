@@ -247,6 +247,12 @@ pub struct AdaptiveReconEvidence {
     pub mcp_exploits: u64,
     #[serde(default)]
     pub shadow_turns: u64,
+    #[serde(default)]
+    pub dwell_ms: u64,
+    #[serde(default)]
+    pub paced_turns: u64,
+    #[serde(default)]
+    pub rewards_unlocked: u64,
     pub origin_pivots: u64,
     pub auth_failures: u64,
     pub active_buckets: u32,
@@ -538,6 +544,9 @@ struct DecoyBucketFields {
     mcp_calls: u64,
     mcp_exploits: u64,
     shadow_turns: u64,
+    dwell_ms: u64,
+    paced_turns: u64,
+    rewards_unlocked: u64,
     adaptive_sources: Vec<(String, u64, u64)>,
     pivot_sources: Vec<(String, u64, u64)>,
     omitted: bool,
@@ -653,6 +662,9 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
             mcp_calls: activity.mcp_calls,
             mcp_exploits: activity.mcp_exploits,
             shadow_turns: activity.shadow_turns,
+            dwell_ms: activity.dwell_ms,
+            paced_turns: activity.paced_turns,
+            rewards_unlocked: activity.rewards_unlocked,
             adaptive_sources: ranking_entries(&activity.adaptive_sources),
             pivot_sources: ranking_entries(&activity.pivot_sources),
             omitted: activity.adaptive_sources.omitted_upper_bound != 0
@@ -759,6 +771,9 @@ struct WindowData {
     decoy_mcp_calls: u64,
     decoy_mcp_exploits: u64,
     decoy_shadow_turns: u64,
+    decoy_dwell_ms: u64,
+    decoy_paced_turns: u64,
+    decoy_rewards_unlocked: u64,
     auth_successes: u64,
     success_omitted: u64,
     status_401: u64,
@@ -795,6 +810,9 @@ impl WindowData {
             decoy_mcp_calls: 0,
             decoy_mcp_exploits: 0,
             decoy_shadow_turns: 0,
+            decoy_dwell_ms: 0,
+            decoy_paced_turns: 0,
+            decoy_rewards_unlocked: 0,
             auth_successes: 0,
             success_omitted: 0,
             status_401: 0,
@@ -917,6 +935,13 @@ impl WindowData {
         self.decoy_shadow_turns = self
             .decoy_shadow_turns
             .saturating_add(record.decoy.shadow_turns);
+        self.decoy_dwell_ms = self.decoy_dwell_ms.saturating_add(record.decoy.dwell_ms);
+        self.decoy_paced_turns = self
+            .decoy_paced_turns
+            .saturating_add(record.decoy.paced_turns);
+        self.decoy_rewards_unlocked = self
+            .decoy_rewards_unlocked
+            .saturating_add(record.decoy.rewards_unlocked);
         for (source, count, _error) in record.decoy.adaptive_sources {
             let entry = self.adaptive_sources.entry(source).or_default();
             entry
@@ -1012,6 +1037,9 @@ impl WindowData {
                     mcp_calls: self.decoy_mcp_calls,
                     mcp_exploits: self.decoy_mcp_exploits,
                     shadow_turns: self.decoy_shadow_turns,
+                    dwell_ms: self.decoy_dwell_ms,
+                    paced_turns: self.decoy_paced_turns,
+                    rewards_unlocked: self.decoy_rewards_unlocked,
                     origin_pivots: series.pivot_hits,
                     auth_failures,
                     active_buckets,

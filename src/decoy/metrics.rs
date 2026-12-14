@@ -63,6 +63,12 @@ pub struct Metrics {
     pub invalid: [AtomicU64; 4],
     pub errors: AtomicU64,
     pub suppressed: [AtomicU64; 3],
+    /// Cumulative observed decoy session dwell time in milliseconds.
+    pub dwell_ms: AtomicU64,
+    /// Cumulative inter-request turns with a `>= 1s` pause inside active decoy sessions.
+    pub paced_turns: AtomicU64,
+    /// Cumulative canary rewards or elevation grants unlocked across decoy surfaces.
+    pub rewards_unlocked: AtomicU64,
 }
 
 pub(crate) fn bump(counter: &AtomicU64) {
@@ -222,6 +228,9 @@ impl Metrics {
             ("detected", &self.detected),
             ("occurrence_blocked", &self.occurrence_blocked),
             ("token_errors", &self.errors),
+            ("dwell_milliseconds", &self.dwell_ms),
+            ("paced_turns", &self.paced_turns),
+            ("rewards_unlocked", &self.rewards_unlocked),
         ] {
             let _ = writeln!(
                 out,

@@ -223,6 +223,7 @@ mod tests {
             mcp_calls: 0,
             mcp_exploits: 0,
             shadow_turns: 0,
+            rewards_unlocked: 1,
             subsec_intervals: 0,
             paced_intervals: 11,
         }

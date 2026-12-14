@@ -390,19 +390,30 @@
     return families;
   }
 
+  function formatDurationMs(ms) {
+    if (!ms || ms <= 0) {
+      return "0s";
+    }
+    if (ms < 1000) {
+      return "<1s";
+    }
+    var sec = Math.round(ms / 1000);
+    if (sec < 60) {
+      return sec + "s";
+    }
+    if (sec < 3600) {
+      var min = Math.floor(sec / 60);
+      var rem = sec % 60;
+      return rem ? min + "m " + rem + "s" : min + "m";
+    }
+    return (sec / 3600).toFixed(1) + "h";
+  }
+
   function formatSessionSpan(firstMs, lastMs) {
     if (!firstMs || !lastMs || lastMs <= firstMs) {
       return "<1s";
     }
-    var sec = Math.round((lastMs - firstMs) / 1000);
-    if (sec < 60) {
-      return sec + "s";
-    }
-    var min = Math.round(sec / 60);
-    if (min < 60) {
-      return min + "m";
-    }
-    return (sec / 3600).toFixed(1) + "h";
+    return formatDurationMs(lastMs - firstMs);
   }
 
   function deceptionProgressionText(session) {
@@ -448,6 +459,9 @@
     }
     if ((session.shadow_turns || 0) > 0) {
       stages.push(plural(session.shadow_turns, "shadow turn", "shadow turns"));
+    }
+    if ((session.rewards_unlocked || 0) > 0) {
+      stages.push(plural(session.rewards_unlocked, "canary reward", "canary rewards"));
     }
     var coupling = [];
     if ((session.gravity_throttled || 0) > 0) {
@@ -513,12 +527,27 @@
     scope.textContent = String(session.site || "site") + " · " + String(session.world || "classic");
     head.appendChild(scope);
 
+    var contained =
+      session.contained !== undefined
+        ? Boolean(session.contained)
+        : (session.origin_pivot_hits || 0) === 0;
+    var containment = document.createElement("span");
+    containment.className = "containment-badge " + (contained ? "is-contained" : "is-pivoted");
+    containment.textContent = contained ? "CONTAINED" : "PIVOTED";
+    head.appendChild(containment);
+
+    var dwellMs =
+      session.dwell_ms !== undefined
+        ? Number(session.dwell_ms || 0)
+        : session.first_seen_ms && session.last_seen_ms && session.last_seen_ms > session.first_seen_ms
+          ? session.last_seen_ms - session.first_seen_ms
+          : 0;
     var absorbed = document.createElement("span");
     absorbed.className = "deception-absorbed";
     absorbed.textContent =
       number(session.absorbed_requests || 0) +
-      " absorbed · " +
-      formatSessionSpan(session.first_seen_ms, session.last_seen_ms);
+      " absorbed · held " +
+      (dwellMs > 0 ? formatDurationMs(dwellMs) : "<1s");
     head.appendChild(absorbed);
 
     card.appendChild(head);
@@ -577,9 +606,19 @@
     var adaptive = sessions.filter(function (s) {
       return s.tier === "adaptive";
     }).length;
+    var totalDwellMs = sessions.reduce(function (acc, s) {
+      var span =
+        s.first_seen_ms && s.last_seen_ms && s.last_seen_ms > s.first_seen_ms
+          ? s.last_seen_ms - s.first_seen_ms
+          : 0;
+      return acc + span;
+    }, 0);
     var summaryText = plural(sessions.length, "active session", "active sessions");
     if (adaptive > 0) {
       summaryText += " · " + adaptive + " adaptive";
+    }
+    if (totalDwellMs > 0) {
+      summaryText += " · " + formatDurationMs(totalDwellMs) + " held";
     }
     text(summary, summaryText);
     sessions.slice(0, 32).forEach(function (session) {
@@ -607,7 +646,27 @@
       return;
     }
     var summary = data.summary || {};
+    var sessionCount = Number(summary.sessions || 0);
+    var containedCount = Number(
+      summary.contained_sessions !== undefined
+        ? summary.contained_sessions
+        : Math.max(0, sessionCount - Number(summary.origin_pivot_sessions || 0))
+    );
+    var containmentLabel =
+      sessionCount > 0
+        ? Math.round((containedCount / sessionCount) * 100) +
+          "% (" +
+          number(containedCount) +
+          "/" +
+          number(sessionCount) +
+          ")"
+        : "—";
     var kpiItems = [
+      ["Total dwell", formatDurationMs(summary.total_dwell_ms || 0)],
+      ["Longest hold", formatDurationMs(summary.max_dwell_ms || 0)],
+      ["Containment", containmentLabel],
+      ["Paced turns", number(summary.paced_turns || 0)],
+      ["Canary rewards", number(summary.rewards_unlocked || 0)],
       ["Absorbed", number(summary.absorbed_requests || 0)],
       ["Adaptive", number(summary.adaptive || 0)],
       ["Scripted", number(summary.scripted || 0)],

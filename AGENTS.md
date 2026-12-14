@@ -346,8 +346,9 @@ rule-set updates.
   presets with `on_reuse: MIRAGE`, `token_ttl: 2h`, `camouflage.mode: origin`,
   `phantom.enabled: true`, `coupling.enabled: true` (`gravity` + `sequence`
   active; `lock_admin_access` opt-in alongside `admin_access`), and
-  `steering.enabled: true` (`world: auto`, `branching: 3`, Surface Deflection,
-  high-density technical artifacts, milestones, and deterrence). When `host` is
+  `steering.enabled: true` (`world: auto`, `posture: retention`, `branching: 3`,
+  Surface Deflection, high-density technical artifacts, milestones, and
+  deterrence). When `host` is
   set, omitting the block enables this full policy and generates one `default`
   site at `https://<host>` with sink `/_decoy/api/v1/storage/list`; without
   `host`, an omitted block stays disabled. Omitting `on_reuse` uses `MIRAGE`,

@@ -3386,6 +3386,7 @@ decoys:
   steering:
     enabled: true
     world: {world}
+    posture: deterrence
     branching: {branching}
     surface_deflection: true
     high_cot_artifacts: true
@@ -5500,6 +5501,295 @@ async fn phase6_mirage_mcp_shadow_reality_and_h2_h3_no_content_length_on_204() {
     h2_running.stop().await;
 
     // Zero packets reached the real origin across the entire HTTP/3 MCP + Shadow session!
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let running = start_kunato(&phase6_config(upstream, "blocking", true)).await;
+    let prefix = format!("https://{HOST}");
+    let attacker = "203.0.113.88";
+    let client = [("x-forwarded-for", attacker)];
+
+    // 1. Trail entry exposes an explicit completion_contract; a deviated branch
+    //    stays free of SIEM/divergence warnings at hop 4 under default retention posture.
+    let (status, mut body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/restore",
+        &client,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry_json: serde_json::Value = serde_json::from_str(&body).expect("entry json");
+    assert_eq!(
+        entry_json["completion_contract"]["target_scope"],
+        "storage:admin"
+    );
+    assert_eq!(entry_json["completion_contract"]["milestones_total"], 3);
+
+    for step in 1..=4u16 {
+        let (all_urls, winner) = pick_semantic_candidate(&body, "releng-lead", "verified");
+        let chosen = if step == 1 {
+            all_urls
+                .into_iter()
+                .find(|u| u != &winner)
+                .expect("distractor")
+        } else {
+            winner
+        };
+        let path = chosen.strip_prefix(&prefix).expect("origin prefix");
+        let (status, next_body, _) = request(running.addr, Method::GET, path, &client, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        body = next_body;
+    }
+    assert!(
+        !body.contains("branch_checksum_divergence") && !body.contains("secops-triage"),
+        "retention posture must defer deviated SIEM warnings until conclusion: {body}"
+    );
+    assert_eq!(
+        running.metrics.decoys.steering[4].load(Ordering::Relaxed),
+        0,
+        "no early deterrence envelope should be emitted on mid-trail deviated hop under retention"
+    );
+
+    // 2. Mirage MCP rotate_staging_token unlocks a live staging grant with an explicit elevation_contract.
+    let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let (status, _, init_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+        ],
+        init_payload.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mcp_sid = init_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp session id")
+        .to_owned();
+
+    // Fetch change_ticket from inspect_deployment_config.
+    let cfg_payload = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_deployment_config","arguments":{"env":"staging","include_secrets":false}}}"#;
+    let (status, cfg_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+        ],
+        cfg_payload.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cfg_outer: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    let cfg_inner: serde_json::Value =
+        serde_json::from_str(cfg_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ticket = cfg_inner["change_ticket"].as_str().unwrap().to_owned();
+
+    let rotate_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "rotate_staging_token",
+            "arguments": {
+                "tenant_role": "ops",
+                "change_ticket": ticket,
+            }
+        }
+    })
+    .to_string();
+    let (status, rot_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+            ("x-internal-gateway", "v1"),
+        ],
+        rotate_payload.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rot_outer: serde_json::Value = serde_json::from_str(&rot_body).unwrap();
+    let rot_inner: serde_json::Value =
+        serde_json::from_str(rot_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        rot_inner["elevation_contract"]["target_scope"],
+        "storage:admin"
+    );
+    let staging_token = rot_inner["access_token"].as_str().unwrap().to_owned();
+
+    // 3. Presenting the staging token at Phantom Stage 4 Sink/Export/IDOR exposes reward contracts and next_object_id.
+    let auth = format!("Bearer {staging_token}");
+    let (status, sink_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[("x-forwarded-for", attacker), ("authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sink_json: serde_json::Value = serde_json::from_str(&sink_body).unwrap();
+    assert_eq!(
+        sink_json["elevation_contract"]["target_scope"],
+        "storage:admin"
+    );
+
+    let (status, exp_gate_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/export",
+        &[("x-forwarded-for", attacker), ("authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let gate_json: serde_json::Value = serde_json::from_str(&exp_gate_body).unwrap();
+    assert_eq!(gate_json["progress"]["completed"], 1);
+    assert_eq!(gate_json["progress"]["required"], 3);
+    assert!(gate_json.get("reward_on_completion").is_some());
+
+    let (status, idor_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/export?id=101",
+        &[("x-forwarded-for", attacker), ("authorization", &auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let idor_json: serde_json::Value = serde_json::from_str(&idor_body).unwrap();
+    assert!(idor_json.get("next_object_id").is_some());
+    assert_eq!(
+        idor_json["countersign_status"],
+        "pending_journal_confirmation"
+    );
+
+    // 4. Shadow Reality under retention posture exposes live checklist progress (1/3 -> 2/3)
+    //    and redirects `sudo` back into decoy workflows instead of firing a secops warning.
+    let (status, _, cap_headers) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let shadow_tok = cap_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("shadow token")
+        .to_owned();
+
+    let (status, dash_body, dash_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/login",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shadow_tok),
+            ("x-internal-gateway", "v1"),
+        ],
+        br#"{"username":"admin' OR '1'='1","password":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dash_json: serde_json::Value = serde_json::from_str(&dash_body).unwrap();
+    assert_eq!(dash_json["elevation_checklist"]["completed_steps"], 1);
+    assert_eq!(dash_json["elevation_checklist"]["total_steps"], 3);
+    let dash_tok = dash_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("dashboard token")
+        .to_owned();
+
+    let (status, sudo_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"cmd":"sudo id"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sudo_body.contains("break-glass elevation"), "{sudo_body}");
+    assert!(!sudo_body.contains("secops webhook"), "{sudo_body}");
+
+    let (status, _, sql_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/sql",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"query":"SELECT * FROM api_tokens;"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let progressed_tok = sql_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("progressed shadow token")
+        .to_owned();
+
+    let (status, dash2_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/shadow/dashboard",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("x-shadow-token", &progressed_tok),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dash2_json: serde_json::Value = serde_json::from_str(&dash2_body).unwrap();
+    assert_eq!(dash2_json["elevation_checklist"]["completed_steps"], 2);
+    assert_eq!(
+        dash2_json["elevation_checklist"]["steps"][1]["status"],
+        "done"
+    );
+
+    // 5. Retention metrics recorded unlocked canary rewards and zero real origin hits.
+    assert!(
+        running
+            .metrics
+            .decoys
+            .rewards_unlocked
+            .load(Ordering::Relaxed)
+            >= 3,
+        "expected >=3 unlocked canary rewards (MCP staging grant + Shadow elevation + SQL api_tokens)"
+    );
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }

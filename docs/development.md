@@ -2622,6 +2622,7 @@ decoys:
   steering:
     enabled: true
     world: auto
+    posture: retention
     branching: 3
     surface_deflection: true
     high_cot_artifacts: true
@@ -2718,11 +2719,12 @@ The table below describes the defaults.
 | `coupling.lock_admin_access.ttl` | `30m` | Whole seconds in 1m..4h; automatic expiry of decoy-triggered `admin_access` lockdowns |
 | `steering.enabled` | `true` | Enable Phase 4 Semantic Steering, polymorphic multi-axis trail (`Cursor` v3), high-density artifacts, milestones, and deterrence; requires at least one feature enabled |
 | `steering.world` | `auto` | `auto` (site-derived from `site.id[1] % 4`), `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook` |
+| `steering.posture` | `retention` | `retention` (prioritize attacker time and token budget drain: defer deviated SIEM notices until conclusion and active envelopes until `hop >= 24`, recirculate Shadow privilege/write attempts) or `deterrence` (emit earlier SIEM notices at `hop >= 4` deviated / `hop >= 12` active and Shadow audit alerts) |
 | `steering.branching` | `3` | Trail branching factor in `2..=4` (bound into v3 cursor HMACs; reload fails closed on prior cursors) |
 | `steering.surface_deflection` | `true` | Add subtle operational read-only-mirror vs. internal-workspace framing to lures and `MIRAGE` API responses (zero overt prompt injection) |
 | `steering.high_cot_artifacts` | `true` | Interleave four deterministic infrastructure artifacts (Nginx, IAM policy, GraphQL SDL, PostgreSQL RLS migration) across trail hops |
-| `steering.milestones` | `true` | Emit verifiable intermediate milestones on non-deviated hops (4, 9, 15 for `landing >= 20`) interlocking with Phase 2 Phantom Oracles and Phase 3 `lock_admin_access` |
-| `steering.deterrence` | `true` | Attach realistic SIEM/audit discrepancy metadata on deviated leaves (`hop >= 4`) and late-stage active hops (`hop >= 12` / conclusion) |
+| `steering.milestones` | `true` | Emit verifiable intermediate milestones on non-deviated hops (4, 9, 15 for `landing >= 20`) with explicit `1/3`..`3/3` progress contracts interlocking with Phase 2 Phantom Oracles and Phase 3 `lock_admin_access` |
+| `steering.deterrence` | `true` | Attach realistic SIEM/audit discrepancy metadata according to `steering.posture` (`retention` defers to deep/conclusion hops; `deterrence` emits at `hop >= 4` deviated / `hop >= 12` active) |
 | `mcp.enabled` | `true` | Enable Phase 6 stateless Mirage MCP JSON-RPC 2.0 server at `<sink-parent>/mcp` (`<= 8 KiB` POST body, zero code execution) |
 | `mcp.discovery` | `true` | Synthesize `/.well-known/mcp.json`, `/.well-known/agent-card.json`, and `/llms.txt` on 404 (never replaces real upstream files) |
 | `mcp.ghost_root` | `true` | Answer root `/mcp` with Mirage MCP only when the upstream returns `404` |

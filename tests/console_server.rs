@@ -1246,6 +1246,7 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
             mcp_calls: 0,
             mcp_exploits: 0,
             shadow_turns: 0,
+            rewards_unlocked: 3,
             subsec_intervals: 1,
             paced_intervals: 22,
         };
@@ -1275,6 +1276,7 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
             mcp_calls: 0,
             mcp_exploits: 0,
             shadow_turns: 0,
+            rewards_unlocked: 0,
             subsec_intervals: 0,
             paced_intervals: 1,
         };
@@ -1399,6 +1401,12 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
     assert_eq!(value["summary"]["gravity_throttled"], 3);
     assert_eq!(value["summary"]["admin_locked_sessions"], 1);
     assert_eq!(value["summary"]["origin_pivot_sessions"], 1);
+    assert_eq!(value["summary"]["contained_sessions"], 1);
+    assert_eq!(value["summary"]["total_dwell_ms"], 33_000);
+    assert_eq!(value["summary"]["max_dwell_ms"], 30_000);
+    assert_eq!(value["summary"]["adaptive_dwell_ms"], 30_000);
+    assert_eq!(value["summary"]["paced_turns"], 23);
+    assert_eq!(value["summary"]["rewards_unlocked"], 3);
 
     // Filtered query returns only the adaptive session with GeoIP country & decoded phantom_families.
     let (status, body, _) = request(
@@ -1422,6 +1430,9 @@ async fn deception_api_enforces_auth_read_only_filters_and_enriches_sessions() {
         serde_json::json!(["jwt", "sqli"])
     );
     assert_eq!(session["admin_locked"], true);
+    assert_eq!(session["dwell_ms"], 30_000);
+    assert_eq!(session["contained"], false);
+    assert_eq!(session["rewards_unlocked"], 3);
 
     running.stop().await;
     collector.shutdown(Duration::from_secs(1)).await.unwrap();
