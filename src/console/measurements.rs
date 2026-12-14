@@ -460,6 +460,10 @@ pub struct DecoyActivity {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub shadow_turns: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub challenge_turns: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cheat_attempts: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dwell_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub paced_turns: u64,
@@ -487,6 +491,8 @@ impl DecoyActivity {
         self.mcp_calls = add(self.mcp_calls, other.mcp_calls)?;
         self.mcp_exploits = add(self.mcp_exploits, other.mcp_exploits)?;
         self.shadow_turns = add(self.shadow_turns, other.shadow_turns)?;
+        self.challenge_turns = add(self.challenge_turns, other.challenge_turns)?;
+        self.cheat_attempts = add(self.cheat_attempts, other.cheat_attempts)?;
         self.dwell_ms = add(self.dwell_ms, other.dwell_ms)?;
         self.paced_turns = add(self.paced_turns, other.paced_turns)?;
         self.rewards_unlocked = add(self.rewards_unlocked, other.rewards_unlocked)?;
@@ -502,6 +508,8 @@ impl DecoyActivity {
         if self.phantom_adaptations > self.phantom_probes
             || self.semantic_gates_passed > self.trail_hops
             || self.mcp_exploits > self.mcp_calls
+            || self.cheat_attempts > self.challenge_turns
+            || self.challenge_turns > self.absorbed_requests
             || self.paced_turns > self.absorbed_requests
             || self.rewards_unlocked > self.absorbed_requests
         {

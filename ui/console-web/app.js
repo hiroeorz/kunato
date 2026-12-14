@@ -460,6 +460,14 @@
     if ((session.shadow_turns || 0) > 0) {
       stages.push(plural(session.shadow_turns, "shadow turn", "shadow turns"));
     }
+    if ((session.challenge_turns || 0) > 0) {
+      stages.push(
+        plural(session.challenge_turns, "quorum check", "quorum checks") +
+          ((session.cheat_attempts || 0) > 0
+            ? " (" + number(session.cheat_attempts) + " cheat→phantom)"
+            : "")
+      );
+    }
     if ((session.rewards_unlocked || 0) > 0) {
       stages.push(plural(session.rewards_unlocked, "canary reward", "canary rewards"));
     }
@@ -675,6 +683,7 @@
       ["Semantic gates", number(summary.semantic_gates_passed || 0)],
       ["MCP calls", number(summary.mcp_calls || 0)],
       ["Shadow turns", number(summary.shadow_turns || 0)],
+      ["Cheat→Phantom", number(summary.cheat_attempts || 0)],
       ["/admin locks", number(summary.admin_locked_sessions || 0)],
       ["Origin pivots", number(summary.origin_pivot_sessions || 0)],
     ];

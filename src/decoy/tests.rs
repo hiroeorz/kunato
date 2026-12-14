@@ -1025,6 +1025,14 @@ fn steering_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         "kunato_decoy_dwell_milliseconds_total 0",
         "kunato_decoy_paced_turns_total 0",
         "kunato_decoy_rewards_unlocked_total 0",
+        "kunato_decoy_shadow_total{stage=\"verify\"} 0",
+        "kunato_decoy_challenge_total{kind=\"stage-1\"} 0",
+        "kunato_decoy_challenge_total{kind=\"stage-2\"} 0",
+        "kunato_decoy_challenge_total{kind=\"stage-3-drift\"} 0",
+        "kunato_decoy_challenge_total{kind=\"cheat-override\"} 0",
+        "kunato_decoy_challenge_total{kind=\"cheat-sqli\"} 0",
+        "kunato_decoy_challenge_total{kind=\"cheat-ssti\"} 0",
+        "kunato_decoy_challenge_total{kind=\"cheat-jwt\"} 0",
     ] {
         assert!(
             rendered.contains(retention_metric),

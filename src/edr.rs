@@ -248,6 +248,10 @@ pub struct AdaptiveReconEvidence {
     #[serde(default)]
     pub shadow_turns: u64,
     #[serde(default)]
+    pub challenge_turns: u64,
+    #[serde(default)]
+    pub cheat_attempts: u64,
+    #[serde(default)]
     pub dwell_ms: u64,
     #[serde(default)]
     pub paced_turns: u64,
@@ -544,6 +548,8 @@ struct DecoyBucketFields {
     mcp_calls: u64,
     mcp_exploits: u64,
     shadow_turns: u64,
+    challenge_turns: u64,
+    cheat_attempts: u64,
     dwell_ms: u64,
     paced_turns: u64,
     rewards_unlocked: u64,
@@ -662,6 +668,8 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
             mcp_calls: activity.mcp_calls,
             mcp_exploits: activity.mcp_exploits,
             shadow_turns: activity.shadow_turns,
+            challenge_turns: activity.challenge_turns,
+            cheat_attempts: activity.cheat_attempts,
             dwell_ms: activity.dwell_ms,
             paced_turns: activity.paced_turns,
             rewards_unlocked: activity.rewards_unlocked,
@@ -771,6 +779,8 @@ struct WindowData {
     decoy_mcp_calls: u64,
     decoy_mcp_exploits: u64,
     decoy_shadow_turns: u64,
+    decoy_challenge_turns: u64,
+    decoy_cheat_attempts: u64,
     decoy_dwell_ms: u64,
     decoy_paced_turns: u64,
     decoy_rewards_unlocked: u64,
@@ -810,6 +820,8 @@ impl WindowData {
             decoy_mcp_calls: 0,
             decoy_mcp_exploits: 0,
             decoy_shadow_turns: 0,
+            decoy_challenge_turns: 0,
+            decoy_cheat_attempts: 0,
             decoy_dwell_ms: 0,
             decoy_paced_turns: 0,
             decoy_rewards_unlocked: 0,
@@ -935,6 +947,12 @@ impl WindowData {
         self.decoy_shadow_turns = self
             .decoy_shadow_turns
             .saturating_add(record.decoy.shadow_turns);
+        self.decoy_challenge_turns = self
+            .decoy_challenge_turns
+            .saturating_add(record.decoy.challenge_turns);
+        self.decoy_cheat_attempts = self
+            .decoy_cheat_attempts
+            .saturating_add(record.decoy.cheat_attempts);
         self.decoy_dwell_ms = self.decoy_dwell_ms.saturating_add(record.decoy.dwell_ms);
         self.decoy_paced_turns = self
             .decoy_paced_turns
@@ -1037,6 +1055,8 @@ impl WindowData {
                     mcp_calls: self.decoy_mcp_calls,
                     mcp_exploits: self.decoy_mcp_exploits,
                     shadow_turns: self.decoy_shadow_turns,
+                    challenge_turns: self.decoy_challenge_turns,
+                    cheat_attempts: self.decoy_cheat_attempts,
                     dwell_ms: self.decoy_dwell_ms,
                     paced_turns: self.decoy_paced_turns,
                     rewards_unlocked: self.decoy_rewards_unlocked,

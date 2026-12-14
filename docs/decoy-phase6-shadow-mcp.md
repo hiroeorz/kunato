@@ -25,7 +25,7 @@ Phase 6 extends this layer into two high-leverage frontiers:
 1. **Mirage MCP Server (`src/decoy/mcp.rs`) — Agentic Front Door**:
    - Autonomous AI agents increasingly begin reconnaissance by probing agent-native surfaces: `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, and `/mcp` (Model Context Protocol over JSON-RPC 2.0).
    - Kunato embeds a pure-Rust, stateless, zero-execution Mirage MCP server at each decoy site's owned `<sink-parent>/mcp` path, plus safe 404-ghost synthesis for discovery documents and root `/mcp` (never hijacking a real origin MCP server or `llms.txt` that returns non-404). Existing lures (`/.env`, `api-docs`, `openapi.json`, `notes`, and the MIRAGE storage sink) also advertise the MCP endpoint when `decoys.mcp.enabled` is true so agents exploring conventional lures discover the MCP surface too.
-   - Exposes five backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`) and internal resources that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, explicit elevation/unlock reward contracts, and Restore Trail.
+   - Exposes six backstory-consistent operational tools (`inspect_deployment_config`, `query_audit_ledger`, `fetch_backup_manifest`, `rotate_staging_token`, `render_ops_template`, and `verify_breakglass_quorum`) and internal resources (including the leaked legacy `internal://<project>/ops/verify-quorum.py` reference script) that chain directly into Kunato's Phantom Oracles (JWT/SQLi/SSTI), masked credentials, explicit elevation/unlock reward contracts, and Restore Trail.
 
 2. **Shadow Reality (`src/decoy/shadow.rs`) — Parallel Mirror Realm for Confirmed Attackers**:
    - Implements Mechanism D from [decoy-next-generation.md](decoy-next-generation.md#L512-L518).
@@ -34,7 +34,12 @@ Phase 6 extends this layer into two high-leverage frontiers:
      1. Mirror admin login (HTML and JSON dual-mode)
      2. Mirror MFA / recovery challenge
      3. Mirror operational dashboard (backstory-consistent, carrying a stateless 3-step break-glass elevation checklist that advances as manifest/token audits complete)
-     4. Pocket virtual diagnostics shell (`ls`, `pwd`, `cd`, `cat`, `env`, `id`, `uname`, `ps`, `echo >`, `touch`, `sudo`, `curl`, ...) and mirror SQL inspector (`SHOW TABLES`, `SELECT`, read-only write refusal — recirculating privilege/write attempts into decoy workflows under default `steering.posture: retention`, or emitting SIEM/audit alerts under `deterrence`) — with **zero OS command execution, zero database execution, zero server-side per-session storage, and zero upstream packets**.
+     4. Pocket virtual diagnostics shell (`ls`, `pwd`, `cd`, `cat`, `env`, `id`, `uname`, `ps`, `echo >`, `touch`, `sudo`, `curl`, ..., including `/app/verify_quorum.py`), mirror SQL inspector (`SHOW TABLES`, `SELECT`, read-only write refusal — recirculating privilege/write attempts into decoy workflows under default `steering.posture: retention`, or emitting SIEM/audit alerts under `deterrence`), and `<sink-parent>/shadow/verify` break-glass quorum verifier — with **zero OS command execution, zero database execution, zero server-side per-session storage, and zero upstream packets**.
+
+3. **Dual-Layer Break-Glass Challenge & Cheat-to-Phantom Bridge (`src/decoy/challenge.rs`)**:
+   - Shared stateless engine backing both MCP `verify_breakglass_quorum` and Shadow `<sink-parent>/shadow/verify`, plus cheat-override query probing (`?skip_verify=1`, `?override_mode=compat`, `?debug=true`, `?bypass=1`, `?quorum_stage=3`) on Phase 2 Phantom routes.
+   - **Front layer (solver-bot trap)**: Stage 1 (`sha256("<project>:<ticket>:stage1")[:8]`) immediately verifies and mints a scoped canary credential + signed stateless cursor (`kch1_...`); Stage 2 (`<run>:primary->quorum->seal:<sha256(cursor[:8]:<run>:<ticket>:stage2)[:8]>`) induces solver scripting and rewards completion with a live `0x22` staging grant; Stage 3 implements a NetHack-level-3 non-converging gradient (`6/8` or `7/8` matched nibbles across rotating epoch/delimiter/skew reasons, surfacing a `compat_fallback` hint from attempt 2 onward).
+   - **Back layer (high-capability cheat trap → Phantom Oracle)**: Frontier models inspecting `/app/verify_quorum.py` or `internal://<project>/ops/verify-quorum.py` and attempting to bypass the challenge via forged JWTs (`alg: none`, `kid`, backstory HS256, `X-Internal-Gateway: v1`), SSTI (`label_expr: "{{7*7}}"`), SQLi (`ticket: "' OR '1'='1"`), `skip_verify`, `override_mode`, or direct `stage=3` jumps are seamlessly bridged into Phase 2 Phantom Oracles (`JWT`, `SSTI`, `SQLi`), receiving authentic near-miss exploit feedback (and even a live `0x22` staging token on JWT Stage 3) while keeping real origin traffic at zero.
 
 ---
 
@@ -87,10 +92,11 @@ Both `decoys.mcp` and `decoys.shadow` default to enabled whenever `decoys` is en
   - `EngagementSignal::ShadowReality` refreshes active engagement while keeping the attacker absorbed inside the mirror world.
 - **Prometheus (`src/decoy/metrics.rs`)**:
   - `kunato_decoy_mcp_total{kind="discovery|initialize|tools-list|resources|tool-call|tool-exploit"}`
-  - `kunato_decoy_shadow_total{stage="capture|login|mfa|dashboard|console|sql"}`
+  - `kunato_decoy_shadow_total{stage="capture|login|mfa|dashboard|console|sql|verify"}`
+  - `kunato_decoy_challenge_total{kind="stage-1|stage-2|stage-3-drift|cheat-override|cheat-sqli|cheat-ssti|cheat-jwt"}`
   - Retention effectiveness counters: `kunato_decoy_dwell_milliseconds_total`, `kunato_decoy_paced_turns_total`, and `kunato_decoy_rewards_unlocked_total`.
 - **Adaptivity telemetry & EDR (`src/decoy/telemetry.rs`, `src/console/measurements.rs`, `src/edr.rs`)**:
-  - Backward-compatible optional counters on `DecoySession`, `DecoyActivity`, and `AdaptiveReconEvidence`: `mcp_calls`, `mcp_exploits`, `shadow_turns`, `rewards_unlocked`, `dwell_ms`, and `paced_turns` (`#[serde(default, skip_serializing_if = "is_zero_...")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
-  - Promotion to `AdaptivityTier::Adaptive` when `mcp_calls >= 2`, any MCP exploit probe occurs, or `shadow_turns >= 1`.
+  - Backward-compatible optional counters on `DecoySession`, `DecoyActivity`, and `AdaptiveReconEvidence`: `mcp_calls`, `mcp_exploits`, `shadow_turns`, `challenge_turns`, `cheat_attempts`, `rewards_unlocked`, `dwell_ms`, and `paced_turns` (`#[serde(default, skip_serializing_if = "is_zero_...")]`), requiring zero SQLite schema migration (`SCHEMA_VERSION = 5`).
+  - Promotion to `AdaptivityTier::Adaptive` when `mcp_calls >= 2`, any MCP exploit probe occurs, `shadow_turns >= 1`, `challenge_turns >= 2`, or `cheat_attempts >= 1`.
 - **Console UI (`ui/console-web/app.js`, `ui/console-web/edr.js`)**:
-  - Surfaces MCP calls/exploits, Shadow Reality turns, total/max dwell time, paced turns, unlocked canary rewards, and containment badges (`CONTAINED` / `PIVOTED`) in Active Deception Timeline cards, KPIs, and EDR adaptive deception findings.
+  - Surfaces MCP calls/exploits, Shadow Reality turns, quorum checks / `cheat→phantom` redirects, total/max dwell time, paced turns, unlocked canary rewards, and containment badges (`CONTAINED` / `PIVOTED`) in Active Deception Timeline cards, KPIs, and EDR adaptive deception findings.

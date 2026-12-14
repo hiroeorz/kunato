@@ -292,6 +292,8 @@ Added to `src/console/server/mod.rs` and `src/console/server/dto.rs`:
       "contained_sessions": 3,
       "mcp_calls": 4,
       "shadow_turns": 6,
+      "challenge_turns": 3,
+      "cheat_attempts": 2,
       "total_dwell_ms": 840000,
       "max_dwell_ms": 840000,
       "adaptive_dwell_ms": 840000,
@@ -328,6 +330,8 @@ Added to `src/console/server/mod.rs` and `src/console/server/dto.rs`:
         "mcp_calls": 4,
         "mcp_exploits": 2,
         "shadow_turns": 6,
+        "challenge_turns": 3,
+        "cheat_attempts": 2,
         "rewards_unlocked": 3,
         "subsec_intervals": 1,
         "paced_intervals": 36

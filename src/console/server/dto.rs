@@ -338,6 +338,8 @@ pub fn deception(
     let mut origin_pivot_sessions = 0u64;
     let mut mcp_calls = 0u64;
     let mut shadow_turns = 0u64;
+    let mut challenge_turns = 0u64;
+    let mut cheat_attempts = 0u64;
     let mut total_dwell_ms = 0u64;
     let mut max_dwell_ms = 0u64;
     let mut adaptive_dwell_ms = 0u64;
@@ -379,6 +381,8 @@ pub fn deception(
         }
         mcp_calls = mcp_calls.saturating_add(u64::from(session.mcp_calls));
         shadow_turns = shadow_turns.saturating_add(u64::from(session.shadow_turns));
+        challenge_turns = challenge_turns.saturating_add(u64::from(session.challenge_turns));
+        cheat_attempts = cheat_attempts.saturating_add(u64::from(session.cheat_attempts));
         let country = geoip
             .lookup(session.client)
             .map(|code| code.as_str().to_owned());
@@ -411,6 +415,8 @@ pub fn deception(
             "mcp_calls": session.mcp_calls,
             "mcp_exploits": session.mcp_exploits,
             "shadow_turns": session.shadow_turns,
+            "challenge_turns": session.challenge_turns,
+            "cheat_attempts": session.cheat_attempts,
             "rewards_unlocked": session.rewards_unlocked,
             "subsec_intervals": session.subsec_intervals,
             "paced_intervals": session.paced_intervals,
@@ -440,6 +446,8 @@ pub fn deception(
             "contained_sessions": contained_sessions,
             "mcp_calls": mcp_calls,
             "shadow_turns": shadow_turns,
+            "challenge_turns": challenge_turns,
+            "cheat_attempts": cheat_attempts,
             "total_dwell_ms": total_dwell_ms,
             "max_dwell_ms": max_dwell_ms,
             "adaptive_dwell_ms": adaptive_dwell_ms,

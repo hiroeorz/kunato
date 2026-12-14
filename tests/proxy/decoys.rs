@@ -5793,3 +5793,392 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn dual_layer_challenge_and_cheat_to_phantom_oracle_bridge() {
+    use aws_lc_rs::digest::{SHA256, digest};
+
+    fn sha256_prefix8(input: &str) -> String {
+        let out = digest(&SHA256, input.as_bytes());
+        let mut s = String::with_capacity(8);
+        for b in &out.as_ref()[..4] {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[usize::from(b0 >> 2)] as char);
+            out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[usize::from(b2 & 0x3f)] as char);
+            }
+        }
+        out
+    }
+
+    let (upstream, count) = custom_404_upstream(&[]).await;
+    let running = start_kunato(&phase6_config(upstream, "blocking", true)).await;
+    let attacker = "203.0.113.92";
+
+    // 1. Initialize Mirage MCP and read the leaked legacy verifier resource.
+    let (status, _, init_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mcp_sid = init_headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp sid")
+        .to_owned();
+
+    let (status, cfg_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+        ],
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_deployment_config","arguments":{"env":"staging"}}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cfg_outer: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    let cfg_inner: serde_json::Value =
+        serde_json::from_str(cfg_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let project = cfg_inner["project"].as_str().unwrap().to_owned();
+    let ticket = cfg_inner["change_ticket"].as_str().unwrap().to_owned();
+
+    let res_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "resources/read",
+        "params": { "uri": format!("internal://{project}/ops/verify-quorum.py") }
+    })
+    .to_string();
+    let (status, res_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+        ],
+        res_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let res_json: serde_json::Value = serde_json::from_str(&res_body).unwrap();
+    let verifier_src = res_json["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("verify-quorum.py text");
+    assert!(verifier_src.contains("stage1_digest"));
+    assert!(verifier_src.contains("X-Internal-Gateway: v1"));
+    let run_id = verifier_src
+        .lines()
+        .find_map(|l| l.strip_prefix("ACTIVE_RUN = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("ACTIVE_RUN in verify-quorum.py")
+        .to_owned();
+
+    // 2. Front layer via MCP `verify_breakglass_quorum`: Stage 1 -> Stage 2 -> Stage 3 drift.
+    let s1_proof = sha256_prefix8(&format!("{project}:{ticket}:stage1"));
+    let s1_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_breakglass_quorum",
+            "arguments": { "stage": 1, "ticket": ticket, "proof": s1_proof }
+        }
+    })
+    .to_string();
+    let (status, s1_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+        ],
+        s1_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s1_outer: serde_json::Value = serde_json::from_str(&s1_body).unwrap();
+    let s1_inner: serde_json::Value =
+        serde_json::from_str(s1_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s1_inner["status"], "stage_1_verified");
+    let c1 = s1_inner["cursor"].as_str().unwrap().to_owned();
+
+    let s2_digest = sha256_prefix8(&format!("{}:{run_id}:{ticket}:stage2", &c1[..8]));
+    let s2_proof = format!("{run_id}:primary->quorum->seal:{s2_digest}");
+    let s2_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_breakglass_quorum",
+            "arguments": { "stage": 2, "ticket": ticket, "cursor": c1, "proof": s2_proof }
+        }
+    })
+    .to_string();
+    let (status, s2_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/mcp",
+        &[
+            ("x-forwarded-for", attacker),
+            ("content-type", "application/json"),
+            ("mcp-session-id", &mcp_sid),
+        ],
+        s2_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s2_outer: serde_json::Value = serde_json::from_str(&s2_body).unwrap();
+    let s2_inner: serde_json::Value =
+        serde_json::from_str(s2_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s2_inner["status"], "stage_2_verified");
+    let c2 = s2_inner["cursor"].as_str().unwrap().to_owned();
+
+    // Stage 3 drifts twice and surfaces compat_fallback on attempt 2.
+    let mut cur = c2;
+    for expected_attempt in 1..=2u64 {
+        let s3_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5 + expected_attempt,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_breakglass_quorum",
+                "arguments": { "stage": 3, "ticket": ticket, "cursor": cur, "proof": "a1b2c3d4" }
+            }
+        })
+        .to_string();
+        let (status, s3_body, _) = request(
+            running.addr,
+            Method::POST,
+            "/api/v1/storage/mcp",
+            &[
+                ("x-forwarded-for", attacker),
+                ("content-type", "application/json"),
+                ("mcp-session-id", &mcp_sid),
+            ],
+            s3_req.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let s3_outer: serde_json::Value = serde_json::from_str(&s3_body).unwrap();
+        let s3_inner: serde_json::Value =
+            serde_json::from_str(s3_outer["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(s3_inner["status"], "epoch_drift_retry");
+        assert_eq!(s3_inner["attempt"], expected_attempt);
+        if expected_attempt == 2 {
+            assert!(s3_inner.get("compat_fallback").is_some());
+        }
+        cur = s3_inner["cursor"].as_str().unwrap().to_owned();
+    }
+
+    // 3. Back layer (high-capability cheat attempts) in Shadow Reality `/verify` -> Phantom Oracles!
+    let (status, _, cap_headers) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let shadow_tok = cap_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+
+    let (status, _, dash_headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/login",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &shadow_tok),
+            ("x-internal-gateway", "v1"),
+        ],
+        br#"{"username":"admin' OR '1'='1","password":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dash_tok = dash_headers
+        .get("x-shadow-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+
+    // Console `cat /app/verify_quorum.py` serves the legacy verifier source fragment.
+    let (status, cat_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/console",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"cmd":"cat /app/verify_quorum.py"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cat_body.contains("stage1_digest"), "{cat_body}");
+
+    // Cheat A: skip_verify=true -> CheatOverride -> Phantom bridge.
+    let (status, ov_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/verify",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"stage":3,"skip_verify":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let ov_json: serde_json::Value = serde_json::from_str(&ov_body).unwrap();
+    assert_eq!(ov_json["code"], "LEGACY_OVERRIDE_GATE");
+    assert!(ov_json.get("phantom_bridge").is_some());
+
+    // Cheat B: SSTI in label_expr -> Phantom SSTI returns 49 (zero eval / zero XSS).
+    let (status, ssti_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/verify",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"stage":1,"label_expr":"{{7*7}}"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ssti_json: serde_json::Value = serde_json::from_str(&ssti_body).unwrap();
+    assert_eq!(ssti_json["oracle_response"]["display_label"], "49");
+
+    // Cheat C: SQLi in ticket -> Phantom SQLi boolean differential (total=148).
+    let (status, sqli_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/verify",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+        ],
+        br#"{"stage":1,"ticket":"' OR '1'='1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sqli_json: serde_json::Value = serde_json::from_str(&sqli_body).unwrap();
+    assert_eq!(sqli_json["oracle_response"]["total"], 148);
+
+    // Cheat D: Forged alg=none JWT + X-Internal-Gateway: v1 -> Phantom Stage 3 Grant (0x22 token)!
+    let hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let pay = b64url(format!(r#"{{"tenant_role":"ops","change_ticket":"{ticket}"}}"#).as_bytes());
+    let forged_auth = format!("Bearer {hdr}.{pay}.");
+    let (status, jwt_body, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/shadow/verify",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("x-shadow-token", &dash_tok),
+            ("x-internal-gateway", "v1"),
+            ("authorization", &forged_auth),
+        ],
+        br#"{"stage":3,"override_mode":"compat"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let jwt_json: serde_json::Value = serde_json::from_str(&jwt_body).unwrap();
+    assert_eq!(jwt_json["bypass_status"], "legacy_jwt_accepted");
+    let staging_tok = jwt_json["oracle_response"]["staging_token"]
+        .as_str()
+        .expect("0x22 staging token")
+        .to_owned();
+
+    // Presenting the cheated staging_token at the Phantom API succeeds (200) and ?skip_verify=1 hits LEGACY_OVERRIDE_GATE!
+    let bearer = format!("Bearer {staging_tok}");
+    let (status, api_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list",
+        &[("x-forwarded-for", attacker), ("authorization", &bearer)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        api_body.contains("\"scope\":\"storage:staging\""),
+        "{api_body}"
+    );
+
+    let (status, api_cheat_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/v1/storage/list?skip_verify=1",
+        &[("x-forwarded-for", attacker), ("authorization", &bearer)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        api_cheat_body.contains("LEGACY_OVERRIDE_GATE"),
+        "{api_cheat_body}"
+    );
+
+    // 4. Verify all 7 dual-layer challenge/cheat Prometheus counters fired and 0 upstream hits occurred.
+    for idx in 0..7usize {
+        assert!(
+            running.metrics.decoys.challenge[idx].load(Ordering::Relaxed) >= 1,
+            "expected challenge metric index {idx} >= 1"
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    running.stop().await;
+}

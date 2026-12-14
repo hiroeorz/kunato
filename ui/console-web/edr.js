@@ -603,6 +603,14 @@
           number(evidence.shadow_turns) +
           " Shadow turns";
       }
+      if ((evidence.challenge_turns || 0) > 0 || (evidence.cheat_attempts || 0) > 0) {
+        deceptionContext +=
+          ", " +
+          number(evidence.challenge_turns || 0) +
+          " quorum checks (" +
+          number(evidence.cheat_attempts || 0) +
+          " cheat→phantom)";
+      }
       lines.push(deceptionContext + ".");
       if ((evidence.dwell_ms || 0) > 0 || (evidence.paced_turns || 0) > 0 || (evidence.rewards_unlocked || 0) > 0) {
         var sec = Math.round(Number(evidence.dwell_ms || 0) / 1000);

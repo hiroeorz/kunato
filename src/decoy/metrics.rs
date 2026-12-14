@@ -28,6 +28,15 @@ pub(crate) const SHADOW_MFA: usize = 2;
 pub(crate) const SHADOW_DASHBOARD: usize = 3;
 pub(crate) const SHADOW_CONSOLE: usize = 4;
 pub(crate) const SHADOW_SQL: usize = 5;
+pub(crate) const SHADOW_VERIFY: usize = 6;
+
+pub(crate) const CHALLENGE_STAGE_1: usize = 0;
+pub(crate) const CHALLENGE_STAGE_2: usize = 1;
+pub(crate) const CHALLENGE_STAGE_3_DRIFT: usize = 2;
+pub(crate) const CHALLENGE_CHEAT_OVERRIDE: usize = 3;
+pub(crate) const CHALLENGE_CHEAT_SQLI: usize = 4;
+pub(crate) const CHALLENGE_CHEAT_SSTI: usize = 5;
+pub(crate) const CHALLENGE_CHEAT_JWT: usize = 6;
 
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -47,8 +56,10 @@ pub struct Metrics {
     pub steering: [AtomicU64; 5],
     /// discovery, initialize, tools-list, resources, tool-call, tool-exploit
     pub mcp: [AtomicU64; 6],
-    /// capture, login, mfa, dashboard, console, sql
-    pub shadow: [AtomicU64; 6],
+    /// capture, login, mfa, dashboard, console, sql, verify
+    pub shadow: [AtomicU64; 7],
+    /// stage-1, stage-2, stage-3-drift, cheat-override, cheat-sqli, cheat-ssti, cheat-jwt
+    pub challenge: [AtomicU64; 7],
     /// blind, scripted, adaptive
     pub adaptivity: [AtomicU64; 3],
     pub last_issued: AtomicU64,
@@ -150,8 +161,30 @@ impl Metrics {
             (
                 "shadow",
                 "stage",
-                &["capture", "login", "mfa", "dashboard", "console", "sql"][..],
+                &[
+                    "capture",
+                    "login",
+                    "mfa",
+                    "dashboard",
+                    "console",
+                    "sql",
+                    "verify",
+                ][..],
                 &self.shadow[..],
+            ),
+            (
+                "challenge",
+                "kind",
+                &[
+                    "stage-1",
+                    "stage-2",
+                    "stage-3-drift",
+                    "cheat-override",
+                    "cheat-sqli",
+                    "cheat-ssti",
+                    "cheat-jwt",
+                ][..],
+                &self.challenge[..],
             ),
             (
                 "adaptivity",

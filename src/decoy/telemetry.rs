@@ -103,6 +103,10 @@ pub struct DecoySession {
     pub mcp_exploits: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub shadow_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub challenge_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cheat_attempts: u32,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub rewards_unlocked: u16,
     pub subsec_intervals: u16,
@@ -160,6 +164,8 @@ impl DecoySession {
             || self.highest_milestone > 3
             || u32::from(self.semantic_gates_passed) > self.trail_hops
             || self.mcp_exploits > self.mcp_calls
+            || self.cheat_attempts > self.challenge_turns
+            || self.challenge_turns > self.absorbed_requests
             || u32::from(self.rewards_unlocked) > self.absorbed_requests
         {
             return Err(Error::Invalid("invalid decoy session counters"));
@@ -210,6 +216,8 @@ impl DecoySession {
         self.mcp_calls = self.mcp_calls.max(incoming.mcp_calls);
         self.mcp_exploits = self.mcp_exploits.max(incoming.mcp_exploits);
         self.shadow_turns = self.shadow_turns.max(incoming.shadow_turns);
+        self.challenge_turns = self.challenge_turns.max(incoming.challenge_turns);
+        self.cheat_attempts = self.cheat_attempts.max(incoming.cheat_attempts);
         self.rewards_unlocked = self.rewards_unlocked.max(incoming.rewards_unlocked);
         self.subsec_intervals = self.subsec_intervals.max(incoming.subsec_intervals);
         self.paced_intervals = self.paced_intervals.max(incoming.paced_intervals);
@@ -249,6 +257,8 @@ impl DecoySession {
             || self.mcp_calls >= 2
             || self.mcp_exploits >= 1
             || self.shadow_turns >= 1
+            || self.challenge_turns >= 2
+            || self.cheat_attempts >= 1
             || (self.credential_uses >= 1
                 && (self.phantom_probes >= 1 || (self.beacon_hits >= 1 && self.trail_hops >= 2)));
         if adaptive {
@@ -285,9 +295,13 @@ pub(crate) enum DecoyEventKind {
     Mcp {
         exploit: bool,
         reward_unlocked: bool,
+        challenge_cheat: Option<bool>,
+        phantom_kind_index: Option<usize>,
     },
     Shadow {
         reward_unlocked: bool,
+        challenge_cheat: Option<bool>,
+        phantom_kind_index: Option<usize>,
     },
 }
 
@@ -317,7 +331,9 @@ impl DecoyEventKind {
             Self::Mcp {
                 reward_unlocked, ..
             }
-            | Self::Shadow { reward_unlocked } => reward_unlocked,
+            | Self::Shadow {
+                reward_unlocked, ..
+            } => reward_unlocked,
             _ => false,
         }
     }
@@ -444,6 +460,8 @@ impl DecoyTelemetry {
                 mcp_calls: 0,
                 mcp_exploits: 0,
                 shadow_turns: 0,
+                challenge_turns: 0,
+                cheat_attempts: 0,
                 rewards_unlocked: 0,
                 subsec_intervals: 0,
                 paced_intervals: 0,
@@ -520,14 +538,44 @@ impl DecoyTelemetry {
             DecoyEventKind::Mcp {
                 exploit,
                 reward_unlocked: _,
+                challenge_cheat,
+                phantom_kind_index,
             } => {
                 session.mcp_calls = session.mcp_calls.saturating_add(1);
                 if exploit {
                     session.mcp_exploits = session.mcp_exploits.saturating_add(1);
                 }
+                if let Some(is_cheat) = challenge_cheat {
+                    session.challenge_turns = session.challenge_turns.saturating_add(1);
+                    if is_cheat {
+                        session.cheat_attempts = session.cheat_attempts.saturating_add(1);
+                    }
+                }
+                if let Some(kind_index) = phantom_kind_index {
+                    session.phantom_probes = session.phantom_probes.saturating_add(1);
+                    if kind_index < 11 {
+                        session.phantom_kinds_mask |= 1u16 << kind_index;
+                    }
+                }
             }
-            DecoyEventKind::Shadow { reward_unlocked: _ } => {
+            DecoyEventKind::Shadow {
+                reward_unlocked: _,
+                challenge_cheat,
+                phantom_kind_index,
+            } => {
                 session.shadow_turns = session.shadow_turns.saturating_add(1);
+                if let Some(is_cheat) = challenge_cheat {
+                    session.challenge_turns = session.challenge_turns.saturating_add(1);
+                    if is_cheat {
+                        session.cheat_attempts = session.cheat_attempts.saturating_add(1);
+                    }
+                }
+                if let Some(kind_index) = phantom_kind_index {
+                    session.phantom_probes = session.phantom_probes.saturating_add(1);
+                    if kind_index < 11 {
+                        session.phantom_kinds_mask |= 1u16 << kind_index;
+                    }
+                }
             }
         }
 
@@ -833,6 +881,8 @@ mod tests {
             DecoyEventKind::Mcp {
                 exploit: false,
                 reward_unlocked: false,
+                challenge_cheat: None,
+                phantom_kind_index: None,
             },
         );
         assert_eq!(u1.promoted_tier, Some(AdaptivityTier::Blind));
@@ -847,6 +897,8 @@ mod tests {
             DecoyEventKind::Mcp {
                 exploit: true,
                 reward_unlocked: true,
+                challenge_cheat: Some(true),
+                phantom_kind_index: Some(2),
             },
         );
         assert_eq!(u2.promoted_tier, Some(AdaptivityTier::Adaptive));
@@ -861,6 +913,8 @@ mod tests {
             base,
             DecoyEventKind::Shadow {
                 reward_unlocked: true,
+                challenge_cheat: Some(false),
+                phantom_kind_index: None,
             },
         );
         assert_eq!(u3.promoted_tier, Some(AdaptivityTier::Adaptive));
@@ -870,6 +924,10 @@ mod tests {
         let s10 = sessions.iter().find(|s| s.client == ip(10)).unwrap();
         assert_eq!(s10.mcp_calls, 2);
         assert_eq!(s10.mcp_exploits, 1);
+        assert_eq!(s10.challenge_turns, 1);
+        assert_eq!(s10.cheat_attempts, 1);
+        assert_eq!(s10.phantom_probes, 1);
+        assert_eq!(s10.phantom_families(), vec!["jwt"]);
         assert_eq!(s10.rewards_unlocked, 1);
         assert_eq!(s10.dwell_ms(), 2_000);
         assert!(s10.contained());
@@ -878,6 +936,8 @@ mod tests {
 
         let s11 = sessions.iter().find(|s| s.client == ip(11)).unwrap();
         assert_eq!(s11.shadow_turns, 1);
+        assert_eq!(s11.challenge_turns, 1);
+        assert_eq!(s11.cheat_attempts, 0);
         assert_eq!(s11.rewards_unlocked, 1);
         assert_eq!(s11.entry_lure.as_deref(), Some("shadow-admin"));
         s11.validate().unwrap();
@@ -939,6 +999,8 @@ mod tests {
             base,
             DecoyEventKind::Shadow {
                 reward_unlocked: false,
+                challenge_cheat: None,
+                phantom_kind_index: None,
             },
         );
         assert_eq!(t.record_gravity_throttle(v6_b, base + 1_000), Some(true));
@@ -953,6 +1015,8 @@ mod tests {
             base + 500,
             DecoyEventKind::Shadow {
                 reward_unlocked: false,
+                challenge_cheat: None,
+                phantom_kind_index: None,
             },
         );
 

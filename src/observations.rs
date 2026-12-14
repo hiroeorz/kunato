@@ -1018,14 +1018,46 @@ impl Observations {
                 crate::decoy::telemetry::DecoyEventKind::Mcp {
                     exploit,
                     reward_unlocked: _,
+                    challenge_cheat,
+                    phantom_kind_index,
                 } => {
                     activity.mcp_calls = activity.mcp_calls.saturating_add(1);
                     if exploit {
                         activity.mcp_exploits = activity.mcp_exploits.saturating_add(1);
                     }
+                    if let Some(is_cheat) = challenge_cheat {
+                        activity.challenge_turns = activity.challenge_turns.saturating_add(1);
+                        if is_cheat {
+                            activity.cheat_attempts = activity.cheat_attempts.saturating_add(1);
+                        }
+                    }
+                    if let Some(kind_index) = phantom_kind_index {
+                        activity.phantom_probes = activity.phantom_probes.saturating_add(1);
+                        if matches!(kind_index, 1 | 2 | 3 | 5 | 6 | 8) {
+                            activity.phantom_adaptations =
+                                activity.phantom_adaptations.saturating_add(1);
+                        }
+                    }
                 }
-                crate::decoy::telemetry::DecoyEventKind::Shadow { reward_unlocked: _ } => {
+                crate::decoy::telemetry::DecoyEventKind::Shadow {
+                    reward_unlocked: _,
+                    challenge_cheat,
+                    phantom_kind_index,
+                } => {
                     activity.shadow_turns = activity.shadow_turns.saturating_add(1);
+                    if let Some(is_cheat) = challenge_cheat {
+                        activity.challenge_turns = activity.challenge_turns.saturating_add(1);
+                        if is_cheat {
+                            activity.cheat_attempts = activity.cheat_attempts.saturating_add(1);
+                        }
+                    }
+                    if let Some(kind_index) = phantom_kind_index {
+                        activity.phantom_probes = activity.phantom_probes.saturating_add(1);
+                        if matches!(kind_index, 1 | 2 | 3 | 5 | 6 | 8) {
+                            activity.phantom_adaptations =
+                                activity.phantom_adaptations.saturating_add(1);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2514,6 +2546,8 @@ mod tests {
             crate::decoy::telemetry::DecoyEventKind::Mcp {
                 exploit: true,
                 reward_unlocked: true,
+                challenge_cheat: Some(true),
+                phantom_kind_index: Some(2),
             },
             &decoy_metrics,
         );
@@ -2523,6 +2557,8 @@ mod tests {
             source.client_ip,
             crate::decoy::telemetry::DecoyEventKind::Shadow {
                 reward_unlocked: true,
+                challenge_cheat: Some(false),
+                phantom_kind_index: None,
             },
             &decoy_metrics,
         );

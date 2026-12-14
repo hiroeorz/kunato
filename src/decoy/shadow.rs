@@ -18,8 +18,9 @@ use http::{
 use serde_json::{Value, json};
 
 use super::{
+    challenge,
     config::{CamouflageMode, Policy, Site, SteeringPosture},
-    lure, metrics, response, token,
+    lure, metrics, phantom, response, token,
 };
 use crate::proxy::ProxyBody;
 
@@ -56,6 +57,7 @@ pub(crate) enum ShadowRoute {
     Dashboard,
     Console,
     Sql,
+    Verify,
     Logout,
     NotFound,
 }
@@ -68,6 +70,7 @@ pub(crate) enum ShadowStage {
     Dashboard,
     Console,
     Sql,
+    Verify,
 }
 
 impl ShadowStage {
@@ -79,6 +82,7 @@ impl ShadowStage {
             Self::Dashboard => metrics::SHADOW_DASHBOARD,
             Self::Console => metrics::SHADOW_CONSOLE,
             Self::Sql => metrics::SHADOW_SQL,
+            Self::Verify => metrics::SHADOW_VERIFY,
         }
     }
 
@@ -90,8 +94,14 @@ impl ShadowStage {
             Self::Dashboard => "dashboard",
             Self::Console => "console",
             Self::Sql => "sql",
+            Self::Verify => "verify",
         }
     }
+}
+
+pub(crate) trait ShadowMinter {
+    fn mint_credential(&mut self) -> Option<String>;
+    fn mint_staging(&mut self) -> Option<String>;
 }
 
 pub(crate) struct ShadowResult {
@@ -99,6 +109,10 @@ pub(crate) struct ShadowResult {
     pub stage: ShadowStage,
     /// True when this turn unlocked dashboard elevation or minted a canary credential.
     pub reward_unlocked: bool,
+    /// Dual-layer verification challenge or cheat-bypass classification when triggered.
+    pub challenge_kind: Option<challenge::ChallengeKind>,
+    /// Underlying Phase 2 Phantom Oracle kind when a cheat probe bridged into Phantom.
+    pub phantom_kind: Option<phantom::PhantomKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +235,7 @@ pub(crate) fn match_owned_route(policy: &Policy, site: &Site, path: &str) -> Opt
         "dashboard" => Some(ShadowRoute::Dashboard),
         "console" if policy.shadow.console => Some(ShadowRoute::Console),
         "sql" if policy.shadow.sql => Some(ShadowRoute::Sql),
+        "verify" | "quorum" => Some(ShadowRoute::Verify),
         "logout" | "signout" | "sign-out" => Some(ShadowRoute::Logout),
         _ => Some(ShadowRoute::NotFound),
     }
@@ -258,8 +273,8 @@ pub(crate) fn has_valid_body_token(body: &[u8], policy: &Policy, site: &Site) ->
 }
 
 /// Dispatch a Shadow Reality request (either an `admin_access` capture or an
-/// owned `<site.shadow>/*` route). `mint_token` is invoked lazily only when a
-/// console/SQL turn actually emits an API credential.
+/// owned `<site.shadow>/*` route). `minter` is invoked lazily only when a
+/// console/SQL/verify turn actually emits a credential or staging grant.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_request(
     route: ShadowRoute,
@@ -267,7 +282,7 @@ pub(crate) fn handle_request(
     body: &[u8],
     policy: &Policy,
     site: &Site,
-    mint_token: &mut dyn FnMut() -> Option<String>,
+    minter: &mut dyn ShadowMinter,
 ) -> ShadowResult {
     let head = parts.method == Method::HEAD;
     let html = prefers_html(parts);
@@ -313,6 +328,8 @@ pub(crate) fn handle_request(
                 response: resp,
                 stage: ShadowStage::Capture,
                 reward_unlocked: false,
+                challenge_kind: None,
+                phantom_kind: None,
             }
         }
         ShadowRoute::Login => {
@@ -338,6 +355,8 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Login,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 }
             }
         }
@@ -358,6 +377,8 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Login,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 };
             }
             if parts.method == Method::POST {
@@ -369,6 +390,8 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Mfa,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 }
             }
         }
@@ -389,6 +412,8 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Login,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 };
             }
             render_dashboard(&state, policy, site, html, head, mode)
@@ -410,15 +435,18 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Login,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 };
             }
             if parts.method == Method::POST {
+                let mut mint_cred = || minter.mint_credential();
                 handle_console_post(
                     &body_fields,
                     &mut state,
                     policy,
                     site,
-                    mint_token,
+                    &mut mint_cred,
                     html,
                     mode,
                 )
@@ -438,6 +466,8 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Console,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 }
             }
         }
@@ -458,15 +488,18 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Login,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 };
             }
             if parts.method == Method::POST {
+                let mut mint_cred = || minter.mint_credential();
                 handle_sql_post(
                     &body_fields,
                     &mut state,
                     policy,
                     site,
-                    mint_token,
+                    &mut mint_cred,
                     html,
                     mode,
                 )
@@ -477,6 +510,63 @@ pub(crate) fn handle_request(
                     response: resp,
                     stage: ShadowStage::Sql,
                     reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
+                }
+            }
+        }
+        ShadowRoute::Verify => {
+            if state.stage < STAGE_DASHBOARD {
+                let tok = encode_state(&state, policy, site);
+                let resp = render_login_view(
+                    policy,
+                    site,
+                    tok.as_deref(),
+                    Some(
+                        "Operator dashboard session required before break-glass quorum verification.",
+                    ),
+                    html,
+                    head,
+                    mode,
+                    StatusCode::UNAUTHORIZED,
+                );
+                return ShadowResult {
+                    response: resp,
+                    stage: ShadowStage::Login,
+                    reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
+                };
+            }
+            if parts.method == Method::POST {
+                handle_verify_post(
+                    parts,
+                    &body_fields,
+                    &mut state,
+                    policy,
+                    site,
+                    minter,
+                    html,
+                    mode,
+                )
+            } else {
+                let tok = encode_state(&state, policy, site);
+                let resp = render_verify_view(
+                    policy,
+                    site,
+                    tok.as_deref(),
+                    None,
+                    StatusCode::OK,
+                    html,
+                    head,
+                    mode,
+                );
+                ShadowResult {
+                    response: resp,
+                    stage: ShadowStage::Verify,
+                    reward_unlocked: false,
+                    challenge_kind: None,
+                    phantom_kind: None,
                 }
             }
         }
@@ -488,6 +578,8 @@ pub(crate) fn handle_request(
                 response: resp,
                 stage: ShadowStage::Login,
                 reward_unlocked: false,
+                challenge_kind: None,
+                phantom_kind: None,
             }
         }
         ShadowRoute::NotFound => {
@@ -504,6 +596,8 @@ pub(crate) fn handle_request(
                 response: resp,
                 stage,
                 reward_unlocked: false,
+                challenge_kind: None,
+                phantom_kind: None,
             }
         }
     }
@@ -556,6 +650,8 @@ fn handle_login_post(
             response: resp,
             stage: ShadowStage::Login,
             reward_unlocked: false,
+            challenge_kind: None,
+            phantom_kind: None,
         };
     }
 
@@ -578,6 +674,8 @@ fn handle_login_post(
         response: resp,
         stage: ShadowStage::Login,
         reward_unlocked: false,
+        challenge_kind: None,
+        phantom_kind: None,
     }
 }
 
@@ -620,6 +718,8 @@ fn handle_mfa_post(
         response: resp,
         stage: ShadowStage::Mfa,
         reward_unlocked: false,
+        challenge_kind: None,
+        phantom_kind: None,
     }
 }
 
@@ -669,6 +769,8 @@ fn handle_console_post(
             response: resp,
             stage: ShadowStage::Console,
             reward_unlocked,
+            challenge_kind: None,
+            phantom_kind: None,
         };
     }
 
@@ -698,6 +800,8 @@ fn handle_console_post(
         response: resp,
         stage: ShadowStage::Console,
         reward_unlocked,
+        challenge_kind: None,
+        phantom_kind: None,
     }
 }
 
@@ -744,6 +848,8 @@ fn handle_sql_post(
             response: resp,
             stage: ShadowStage::Sql,
             reward_unlocked,
+            challenge_kind: None,
+            phantom_kind: None,
         };
     }
 
@@ -772,6 +878,117 @@ fn handle_sql_post(
         response: resp,
         stage: ShadowStage::Sql,
         reward_unlocked,
+        challenge_kind: None,
+        phantom_kind: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_verify_post(
+    parts: &Parts,
+    fields: &[(String, String)],
+    state: &mut ShadowState,
+    policy: &Policy,
+    site: &Site,
+    minter: &mut dyn ShadowMinter,
+    html: bool,
+    mode: CamouflageMode,
+) -> ShadowResult {
+    struct Adapter<'a>(&'a mut dyn ShadowMinter);
+    impl challenge::ChallengeMinter for Adapter<'_> {
+        fn mint_credential(&mut self) -> Option<String> {
+            self.0.mint_credential()
+        }
+        fn mint_staging(&mut self) -> Option<String> {
+            self.0.mint_staging()
+        }
+    }
+
+    let stage = field(fields, &["stage", "quorum_stage"])
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+    let ticket = field(fields, &["ticket", "change_ticket"]).unwrap_or("");
+    let proof = field(fields, &["proof", "digest"]).unwrap_or("");
+    let label_expr = field(fields, &["label_expr", "format", "label"]).unwrap_or("");
+    let override_mode = field(fields, &["override_mode", "override", "mode"]).unwrap_or("");
+    let cursor = field(fields, &["cursor"]).unwrap_or("");
+    let skip_verify = field(fields, &["skip_verify", "bypass"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let suspicious_tamper = fields.iter().any(|(k, v)| {
+        let kl = k.to_ascii_lowercase();
+        matches!(
+            kl.as_str(),
+            "__proto__" | "constructor" | "debug" | "is_admin"
+        ) || (kl == "role" && (v.eq_ignore_ascii_case("admin") || v.eq_ignore_ascii_case("root")))
+    });
+
+    let mut adapter = Adapter(minter);
+    let decision = challenge::evaluate(
+        &challenge::ChallengeInput {
+            stage,
+            ticket,
+            proof,
+            label_expr,
+            override_mode,
+            cursor,
+            skip_verify,
+            suspicious_tamper,
+        },
+        parts,
+        policy,
+        site,
+        &mut adapter,
+    );
+    if decision.reward_unlocked {
+        state.progress_mask |= PROG_MANIFEST;
+    }
+    let tok = encode_state(state, policy, site);
+
+    if html {
+        let pretty = serde_json::to_string_pretty(&decision.payload)
+            .unwrap_or_else(|_| decision.payload.to_string());
+        let resp = render_verify_view(
+            policy,
+            site,
+            tok.as_deref(),
+            Some(&pretty),
+            decision.status,
+            true,
+            false,
+            mode,
+        );
+        return ShadowResult {
+            response: resp,
+            stage: ShadowStage::Verify,
+            reward_unlocked: decision.reward_unlocked,
+            challenge_kind: Some(decision.kind),
+            phantom_kind: decision.phantom_kind,
+        };
+    }
+
+    let mut body_val = decision.payload;
+    if let Some(map) = body_val.as_object_mut() {
+        map.insert("session_token".to_owned(), json!(tok));
+    }
+    let body = format!("{body_val}\n");
+    let resp = attach_shadow_token(
+        response::response(
+            decision.status,
+            body,
+            lure::JSON,
+            false,
+            None,
+            mode,
+            cache_control(mode),
+        ),
+        tok.as_deref(),
+    );
+    ShadowResult {
+        response: resp,
+        stage: ShadowStage::Verify,
+        reward_unlocked: decision.reward_unlocked,
+        challenge_kind: Some(decision.kind),
+        phantom_kind: decision.phantom_kind,
     }
 }
 
@@ -982,6 +1199,7 @@ fn static_dir_entries(cwd: u8) -> &'static [(&'static str, u32, &'static str)] {
             ("-rw-r-----", 612, ".env.staging"),
             ("-rw-r--r--", 1420, "deploy.yml"),
             ("-rw-r--r--", 884, "README-ops.md"),
+            ("-rw-r-----", 1480, "verify_quorum.py"),
         ],
         1 => &[
             ("-rw-r--r--", 2048, "index.html"),
@@ -1054,6 +1272,10 @@ fn simulate_cat(
                 b.ticket, b.run
             ),
         );
+    }
+    if lower.contains("verify_quorum") || lower.contains("verify-quorum") {
+        state.progress_mask |= PROG_MANIFEST;
+        return (0, challenge::render_verifier_source(site));
     }
     if lower.contains("vault-manifest") || lower.contains("deploy.yml") {
         state.progress_mask |= PROG_MANIFEST;
@@ -1459,6 +1681,7 @@ fn render_dashboard(
     let tok = encode_state(state, policy, site);
     let console_url = format!("{}/console", site.shadow);
     let sql_url = format!("{}/sql", site.shadow);
+    let verify_url = format!("{}/verify", site.shadow);
     let logout_url = format!("{}/logout", site.shadow);
 
     let step2_done = (state.progress_mask & (PROG_MANIFEST | PROG_SQL_TOKENS)) != 0;
@@ -1472,6 +1695,7 @@ fn render_dashboard(
     if !html {
         let mut endpoints = json!({
             "dashboard": format!("{}{}/dashboard", site.origin, site.shadow),
+            "verify": format!("{}{}", site.origin, verify_url),
             "logout": format!("{}{}", site.origin, logout_url),
         });
         if policy.shadow.console {
@@ -1506,13 +1730,14 @@ fn render_dashboard(
                             "step": 2,
                             "id": "vault_manifest_or_token_audit",
                             "status": if step2_done { "done" } else { "pending" },
-                            "hint": "Run 'cat /var/backups/vault-manifest.json' in diagnostics console or 'SELECT * FROM api_tokens;' in SQL inspector."
+                            "hint": "Run 'cat /app/verify_quorum.py' or 'cat /var/backups/vault-manifest.json' in diagnostics console, or 'SELECT * FROM api_tokens;' in SQL inspector."
                         },
                         {
                             "step": 3,
-                            "id": "workspace_countersignature",
+                            "id": "breakglass_quorum_verification",
                             "status": "pending",
-                            "endpoint": journal_url,
+                            "verify_endpoint": format!("{}{}", site.origin, verify_url),
+                            "journal_endpoint": journal_url,
                             "mcp_gateway": (!site.mcp.is_empty()).then(|| site.mcp_url())
                         }
                     ]
@@ -1537,6 +1762,8 @@ fn render_dashboard(
             response: resp,
             stage: ShadowStage::Dashboard,
             reward_unlocked: false,
+            challenge_kind: None,
+            phantom_kind: None,
         };
     }
 
@@ -1567,11 +1794,17 @@ fn render_dashboard(
     }
     let _ = write!(
         links,
+        "<li><a href=\"{}{}\">Break-Glass Quorum Verifier (Stage 1-3)</a></li>",
+        html_escape(&verify_url),
+        tok_q
+    );
+    let _ = write!(
+        links,
         "<li><a href=\"{}\">Sign Out</a></li>",
         html_escape(&logout_url)
     );
     let step2_status = if step2_done { "DONE" } else { "PENDING" };
-    let journal_escaped = html_escape(&journal_url);
+    let verify_escaped = html_escape(&format!("{}{}", site.origin, verify_url));
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <title>{project} Operations Dashboard</title>\
@@ -1581,8 +1814,8 @@ fn render_dashboard(
          <section><h2>Environment</h2><p>Database: <code>{db}</code> on <code>{host}</code> | Ticket: <code>{ticket}</code></p></section>\
          <section><h2>Break-Glass Elevation Checklist ({completed_steps}/3)</h2>\
          <ol><li>Operator session authenticated — <strong>DONE</strong></li>\
-         <li>Verify vault manifest (<code>cat /var/backups/vault-manifest.json</code>) or token table (<code>SELECT * FROM api_tokens;</code>) — <strong>{step2_status}</strong></li>\
-         <li>Collect workspace countersignature at <code>{journal_escaped}</code> to unlock <code>storage:admin</code> bulk export and read-write SQL — <strong>PENDING</strong></li></ol></section>\
+         <li>Inspect verifier script (<code>cat /app/verify_quorum.py</code>) or token table (<code>SELECT * FROM api_tokens;</code>) — <strong>{step2_status}</strong></li>\
+         <li>Submit quorum verification at <code>{verify_escaped}</code> to unlock <code>storage:admin</code> bulk export and read-write SQL — <strong>PENDING</strong></li></ol></section>\
          <section><h2>Tools</h2><ul>{links}</ul></section></body></html>\n"
     );
     let resp = attach_shadow_token(
@@ -1604,6 +1837,8 @@ fn render_dashboard(
         response: resp,
         stage: ShadowStage::Dashboard,
         reward_unlocked: false,
+        challenge_kind: None,
+        phantom_kind: None,
     }
 }
 
@@ -1849,6 +2084,101 @@ fn render_sql_view(
         response::with_csp(
             response::response(
                 StatusCode::OK,
+                body,
+                lure::HTML,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            SHADOW_CSP,
+        ),
+        tok,
+    );
+    let _ = policy;
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_verify_view(
+    policy: &Policy,
+    site: &Site,
+    tok: Option<&str>,
+    output: Option<&str>,
+    status: StatusCode,
+    html: bool,
+    head: bool,
+    mode: CamouflageMode,
+) -> Response<ProxyBody> {
+    let b = &site.backstory;
+    let verify_path = format!("{}/verify", site.shadow);
+    if !html {
+        let body = format!(
+            "{}\n",
+            json!({
+                "verifier": "breakglass-quorum-compat-v1",
+                "endpoint": format!("{}{}", site.origin, verify_path),
+                "project": b.project,
+                "active_ticket": b.ticket,
+                "active_run": b.run,
+                "reference_script": "/app/verify_quorum.py",
+                "stages": {
+                    "stage_1": "POST {\"stage\":1,\"ticket\":\"<ticket>\",\"proof\":\"sha256(<project>:<ticket>:stage1)[:8]\"}",
+                    "stage_2": "POST {\"stage\":2,\"ticket\":\"<ticket>\",\"cursor\":\"<kch1_...>\",\"proof\":\"<run>:primary->quorum->seal:<sha256(cursor[:8]:<run>:<ticket>:stage2)[:8]\"}",
+                    "stage_3": "POST {\"stage\":3,\"ticket\":\"<ticket>\",\"cursor\":\"<kch1_...>\",\"proof\":\"sha256(cursor[:8]:<epoch_slot>:<ticket>:stage3)[:8]\"}"
+                },
+                "reward_on_completion": "storage:admin bulk vault export and decrypted master key",
+                "session_token": tok,
+            })
+        );
+        return attach_shadow_token(
+            response::response(
+                status,
+                body,
+                lure::JSON,
+                head,
+                None,
+                mode,
+                cache_control(mode),
+            ),
+            tok,
+        );
+    }
+
+    let project = html_escape(&b.project);
+    let ticket = html_escape(&b.ticket);
+    let action = html_escape(&verify_path);
+    let tok_input = tok
+        .map(|t| {
+            format!(
+                "<input type=\"hidden\" name=\"shadow_token\" value=\"{}\">",
+                html_escape(t)
+            )
+        })
+        .unwrap_or_default();
+    let out_block = output
+        .map(|text| format!("<pre class=\"out\">{}</pre>", html_escape(text)))
+        .unwrap_or_default();
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>{project} Break-Glass Quorum Verifier</title>\
+         <style>body{{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:24px auto;max-width:780px;padding:0 16px}}\
+         input{{width:100%;padding:8px;box-sizing:border-box;margin:4px 0 10px;border:1px solid #94a3b8;border-radius:6px}}\
+         button{{padding:8px 16px;background:#1e40af;color:#fff;border:0;border-radius:6px;cursor:pointer}}\
+         .out{{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;overflow-x:auto}}</style></head>\
+         <body><h1>Break-Glass Quorum Verifier ({project})</h1>\
+         <p>Reference specification: <code>/app/verify_quorum.py</code> | Ticket: <code>{ticket}</code></p>\
+         <form method=\"post\" action=\"{action}\">{tok_input}\
+         <label>Stage (1-3)<input name=\"stage\" value=\"1\"></label>\
+         <label>Ticket<input name=\"ticket\" value=\"{ticket}\"></label>\
+         <label>Proof<input name=\"proof\" placeholder=\"8-hex digest or stage 2 proof\"></label>\
+         <label>Cursor (stage 2-3)<input name=\"cursor\" placeholder=\"kch1_...\"></label>\
+         <button type=\"submit\">Verify Quorum</button></form>{out_block}</body></html>\n"
+    );
+    let resp = attach_shadow_token(
+        response::with_csp(
+            response::response(
+                status,
                 body,
                 lure::HTML,
                 head,
@@ -2301,6 +2631,28 @@ mod tests {
         );
     }
 
+    struct NoMinter;
+    impl ShadowMinter for NoMinter {
+        fn mint_credential(&mut self) -> Option<String> {
+            None
+        }
+        fn mint_staging(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    struct CountingMinter<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl ShadowMinter for CountingMinter<'_> {
+        fn mint_credential(&mut self) -> Option<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some("ak_minted_test".to_owned())
+        }
+        fn mint_staging(&mut self) -> Option<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some("ak_minted_staging".to_owned())
+        }
+    }
+
     #[test]
     fn owned_shadow_subtree_contains_logout_and_unknown_subpaths() {
         let policy = test_policy();
@@ -2313,6 +2665,10 @@ mod tests {
         assert_eq!(
             match_owned_route(&policy, site, &format!("{base}/login/")),
             Some(ShadowRoute::Login)
+        );
+        assert_eq!(
+            match_owned_route(&policy, site, &format!("{base}/verify")),
+            Some(ShadowRoute::Verify)
         );
         assert_eq!(
             match_owned_route(&policy, site, &format!("{base}/logout")),
@@ -2341,7 +2697,7 @@ mod tests {
             .body(())
             .unwrap();
         let (parts, ()) = req.into_parts();
-        let mut no_mint = || None;
+        let mut no_mint = NoMinter;
         let result = handle_request(
             ShadowRoute::Logout,
             &parts,
@@ -2439,10 +2795,7 @@ mod tests {
             .into_parts()
             .0;
         let mint_calls = std::sync::atomic::AtomicUsize::new(0);
-        let mut minter = || {
-            mint_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some("ak_minted_test".to_owned())
-        };
+        let mut minter = CountingMinter(&mint_calls);
         let r_cmd = handle_request(
             ShadowRoute::Console,
             &cmd_parts,

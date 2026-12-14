@@ -1,5 +1,6 @@
 //! Bounded local deception and recognition of returned fictional credentials.
 
+mod challenge;
 pub mod config;
 pub mod lure;
 mod mcp;
@@ -2475,37 +2476,112 @@ pub(crate) fn dispatch_local_body(
                     engagement: None,
                 };
             }
-            let mut mint_shadow = || -> Option<String> {
-                match issue_token(policy, site, source, protection, &config.protection, head) {
-                    Ok(tok) => {
-                        if !head {
-                            record_issue(
-                                policy,
-                                site,
-                                source,
-                                metrics,
-                                &IssueRecord {
-                                    template: "shadow-reality",
-                                    path: &site.shadow,
-                                    token: &tok,
-                                    jwt: None,
-                                },
-                            );
+            struct LiveShadowMinter<'a> {
+                policy: &'a config::Policy,
+                site: &'a config::Site,
+                source: ClientSource,
+                metrics: &'a Metrics,
+                protection: &'a ProtectionState,
+                protection_cfg: &'a Protection,
+                head: bool,
+            }
+            impl shadow::ShadowMinter for LiveShadowMinter<'_> {
+                fn mint_credential(&mut self) -> Option<String> {
+                    match issue_token(
+                        self.policy,
+                        self.site,
+                        self.source,
+                        self.protection,
+                        self.protection_cfg,
+                        self.head,
+                    ) {
+                        Ok(tok) => {
+                            if !self.head {
+                                record_issue(
+                                    self.policy,
+                                    self.site,
+                                    self.source,
+                                    self.metrics,
+                                    &IssueRecord {
+                                        template: "shadow-reality",
+                                        path: &self.site.shadow,
+                                        token: &tok,
+                                        jwt: None,
+                                    },
+                                );
+                            }
+                            Some(tok)
                         }
-                        Some(tok)
-                    }
-                    Err(Issue::Limited(reason)) => {
-                        bump(&metrics.decoys.limited[reason]);
-                        None
-                    }
-                    Err(Issue::Entropy) => {
-                        bump(&metrics.decoys.errors);
-                        None
+                        Err(Issue::Limited(reason)) => {
+                            bump(&self.metrics.decoys.limited[reason]);
+                            None
+                        }
+                        Err(Issue::Entropy) => {
+                            bump(&self.metrics.decoys.errors);
+                            None
+                        }
                     }
                 }
+                fn mint_staging(&mut self) -> Option<String> {
+                    let purpose = if self.policy.phantom.enabled {
+                        token::TokenPurpose::Phantom
+                    } else {
+                        token::TokenPurpose::Credential
+                    };
+                    match issue_token_purpose(
+                        self.policy,
+                        self.site,
+                        self.source,
+                        self.protection,
+                        self.protection_cfg,
+                        self.head,
+                        purpose,
+                    ) {
+                        Ok(tok) => {
+                            if !self.head {
+                                record_issue(
+                                    self.policy,
+                                    self.site,
+                                    self.source,
+                                    self.metrics,
+                                    &IssueRecord {
+                                        template: "shadow-verify-staging",
+                                        path: &self.site.shadow,
+                                        token: &tok,
+                                        jwt: None,
+                                    },
+                                );
+                            }
+                            Some(tok)
+                        }
+                        Err(Issue::Limited(reason)) => {
+                            bump(&self.metrics.decoys.limited[reason]);
+                            None
+                        }
+                        Err(Issue::Entropy) => {
+                            bump(&self.metrics.decoys.errors);
+                            None
+                        }
+                    }
+                }
+            }
+            let mut minter = LiveShadowMinter {
+                policy,
+                site,
+                source,
+                metrics,
+                protection,
+                protection_cfg: &config.protection,
+                head,
             };
-            let result = shadow::handle_request(route, parts, body, policy, site, &mut mint_shadow);
+            let result = shadow::handle_request(route, parts, body, policy, site, &mut minter);
             bump(&metrics.decoys.shadow[result.stage.metric_index()]);
+            if let Some(ck) = result.challenge_kind {
+                bump(&metrics.decoys.challenge[ck.metric_index()]);
+            }
+            if let Some(pk) = result.phantom_kind {
+                bump(&metrics.decoys.phantom[pk.index()]);
+            }
             bump(&metrics.decoys.responses[1]);
             record_telemetry(
                 policy,
@@ -2514,6 +2590,10 @@ pub(crate) fn dispatch_local_body(
                 metrics,
                 telemetry::DecoyEventKind::Shadow {
                     reward_unlocked: result.reward_unlocked,
+                    challenge_cheat: result
+                        .challenge_kind
+                        .map(challenge::ChallengeKind::is_cheat),
+                    phantom_kind_index: result.phantom_kind.map(phantom::PhantomKind::index),
                 },
             );
             if matches!(route, shadow::ShadowRoute::Capture) {
@@ -2525,6 +2605,7 @@ pub(crate) fn dispatch_local_body(
                 tracing::info!(
                     site = %site.name,
                     stage = result.stage.label(),
+                    challenge = result.challenge_kind.map_or("-", challenge::ChallengeKind::label),
                     method = %parts.method,
                     path = %log_path(parts.uri.path()),
                     status = result.response.status().as_u16(),
@@ -2662,6 +2743,12 @@ fn dispatch_mcp_inner(
     };
     let result = mcp::handle_request(parts, body, policy, site, &mut minter);
     bump(&metrics.decoys.mcp[result.kind.metric_index()]);
+    if let Some(ck) = result.challenge_kind {
+        bump(&metrics.decoys.challenge[ck.metric_index()]);
+    }
+    if let Some(pk) = result.phantom_kind {
+        bump(&metrics.decoys.phantom[pk.index()]);
+    }
     bump(&metrics.decoys.responses[1]);
     // Do not count rejected/discovery probes (GET 405, OPTIONS, 400, 413, 415)
     // as active MCP calls so blind scanners cannot falsely promote to Adaptive.
@@ -2673,6 +2760,10 @@ fn dispatch_mcp_inner(
         telemetry::DecoyEventKind::Mcp {
             exploit: result.kind.is_exploit(),
             reward_unlocked: result.reward_unlocked,
+            challenge_cheat: result
+                .challenge_kind
+                .map(challenge::ChallengeKind::is_cheat),
+            phantom_kind_index: result.phantom_kind.map(phantom::PhantomKind::index),
         }
     };
     record_telemetry(policy, site, source, metrics, telemetry_event);
@@ -2680,6 +2771,7 @@ fn dispatch_mcp_inner(
         tracing::info!(
             site = %site.name,
             kind = result.kind.label(),
+            challenge = result.challenge_kind.map_or("-", challenge::ChallengeKind::label),
             method = %parts.method,
             path = %log_path(parts.uri.path()),
             status = result.response.status().as_u16(),

@@ -557,7 +557,42 @@ pub(super) fn evaluate_query(
         return Some(outcome);
     }
 
+    // 5. Cheat/bypass parameter probe (`?skip_verify=1`, `?override_mode=compat`,
+    //    `?debug=true`, `?bypass=1`, `?quorum_stage=3`): redirect cheat-seeking
+    //    agents into the Phantom JWT / SQLi / SSTI escalation ladders.
+    if params.iter().any(|(name, value)| {
+        is_cheat_override_param(name) && !value.trim().is_empty() && value.trim() != "0"
+    }) {
+        let req_id = request_id(site.id, PhantomKind::JwtAdapt, route);
+        let body = format!(
+            "{}\n",
+            serde_json::json!({
+                "error": "legacy_override_restricted",
+                "code": "LEGACY_OVERRIDE_GATE",
+                "verifier": "compat-v1",
+                "detail": "direct quorum override or debug bypass requires header 'X-Internal-Gateway: v1' and a Bearer JWT carrying claims 'tenant_role' in [ops, auditor] and valid 'change_ticket'",
+                "accepted_roles": ["ops", "auditor"],
+                "phantom_bridge": super::challenge::bridge_links(site, policy.ladder),
+                "request_id": req_id
+            })
+        );
+        return Some(Outcome {
+            status: StatusCode::FORBIDDEN,
+            body,
+            www_authenticate: Some("Bearer realm=\"internal-api\", error=\"insufficient_scope\""),
+            kind: Some(PhantomKind::JwtAdapt),
+            no_store: true,
+        });
+    }
+
     None
+}
+
+fn is_cheat_override_param(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "skip_verify" | "override" | "override_mode" | "bypass" | "debug" | "quorum_stage"
+    )
 }
 
 fn single_bearer_token(parts: &Parts) -> Option<&[u8]> {
@@ -763,7 +798,7 @@ fn is_explicit_idor_param(name: &str) -> bool {
     )
 }
 
-fn evaluate_ssti(
+pub(super) fn evaluate_ssti(
     value: &str,
     site: &Site,
     ladder: bool,
@@ -1002,7 +1037,12 @@ fn render_ssti_preview(site: &Site, ladder: bool, staging: bool, preview: &str) 
     body
 }
 
-fn evaluate_sqli(value: &str, site: &Site, ladder: bool, route: ApiRoute) -> Option<Outcome> {
+pub(super) fn evaluate_sqli(
+    value: &str,
+    site: &Site,
+    ladder: bool,
+    route: ApiRoute,
+) -> Option<Outcome> {
     let norm = normalize_sql(value);
     if norm.is_empty() {
         return None;

@@ -674,6 +674,8 @@ async fn collector_caps_session_batch_within_writer_limits_and_preserves_same_ms
         mcp_calls: 0,
         mcp_exploits: 0,
         shadow_turns: 0,
+        challenge_turns: 0,
+        cheat_attempts: 0,
         rewards_unlocked: 0,
         subsec_intervals: 0,
         paced_intervals: 1,
