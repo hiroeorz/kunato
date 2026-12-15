@@ -1870,4 +1870,116 @@ categories:
             assert!(outcome.blocked.is_none(), "{uri} must keep passing");
         }
     }
+
+    #[test]
+    fn bundled_rules_and_decoders_stop_control_character_normalization_bypasses() {
+        for (uri, expected_rule) in [
+            (
+                "/search?q=%3Cimg%20src%3Dx%20onerror%01%3Dalert(1)%3E",
+                "event-handlers",
+            ),
+            (
+                "/search?q=%3Cimg%20src%3Dx%20onerror%7f%3Dalert(1)%3E",
+                "event-handlers",
+            ),
+            (
+                "/search?q=%3Cimg%01src%3Dx%01oncustom%01%3D1%3E",
+                "tag-event-handlers",
+            ),
+            (
+                "/search?q=%3Cimg%20src%3Dx%20onerr%01or%3Dalert(1)%3E",
+                "event-handlers",
+            ),
+            (
+                "/search?q=%3Cimg%20src%3Dx%20onerror%26%231%3B%3Dalert(1)%3E",
+                "event-handlers",
+            ),
+            (
+                "/search?q=%3C%01script%3Ealert(1)%3C/script%3E",
+                "script-tags",
+            ),
+            ("/search?q=%3Cscr%01ipt%3Ealert(1)", "script-tags"),
+            (
+                "/search?q=%3Cset%20attributeName%01%3Donerror%3E",
+                "svg-smil-event-handlers",
+            ),
+            ("/items?id=1%20UNION%01SELECT%201", "union-select"),
+            ("/items?id=1%20UNI%01ON%20SEL%01ECT%201", "union-select"),
+            ("/search?q=plain%01probe", "control-characters-in-query"),
+            ("/search?q=plain%2501probe", "control-characters-in-query"),
+            (
+                "/search?q=plain%26%231%3Bprobe",
+                "control-characters-in-query",
+            ),
+        ] {
+            assert_eq!(
+                bundled_rule(uri).as_deref(),
+                Some(expected_rule),
+                "{uri} must be blocked by {expected_rule}"
+            );
+        }
+
+        let mut json = HeaderMap::new();
+        json.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        for (body, expected_rule) in [
+            (
+                br#"{"q":"<img src=x onerror\u0001=alert(1)>"}"#.as_slice(),
+                "event-handlers",
+            ),
+            (
+                br#"{"q":"<scr\u0002ipt>alert(1)</script>"}"#.as_slice(),
+                "script-tags",
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/search", &json, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let mut cookie_hdr = HeaderMap::new();
+        cookie_hdr.insert(
+            "cookie",
+            "q=%3Cimg%20src%3Dx%20onerror%01%3Dalert(1)%3E"
+                .parse()
+                .expect("header value"),
+        );
+        let cookie_outcome = evaluate_bundled_request(Method::GET, "/search", &cookie_hdr, b"");
+        assert_eq!(
+            cookie_outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("event-handlers")
+        );
+
+        // Near-miss benign inputs (TAB in query, UTF-8 multibyte query, prose with
+        // `online=true`, and multiline JSON with LF/TAB) must keep passing.
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/search?q=hello%09world&status=online%3Dtrue",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%E6%A4%9C%E7%B4%A2",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/search",
+                json,
+                b"{\n\t\"q\": \"normal search\"\n}".as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(outcome.blocked.is_none(), "{uri} must keep passing");
+        }
+    }
 }

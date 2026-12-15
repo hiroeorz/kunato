@@ -863,36 +863,123 @@ fn push_text_decode_passes(current: &str, result: &mut DecodedBodyForms, budget:
         }
         decoded = Cow::Owned(cur);
     }
-    if !decoded.contains('&') {
-        return true;
-    }
-    let mut cur = decoded.into_owned();
-    for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = decode_entities(&cur).into_owned();
-        if next == cur {
-            break;
-        }
-        if !push_unique(result, &next, budget) {
-            return false;
-        }
-        if next.contains('%') {
-            let mut pct = next;
-            for _ in 0..MAX_PERCENT_DECODE_PASSES {
-                let pnext = percent_decode(&pct).into_owned();
-                if pnext == pct {
-                    break;
-                }
-                if !push_unique(result, &pnext, budget) {
-                    return false;
-                }
-                pct = pnext;
+    let mut final_form = decoded;
+    if final_form.contains('&') {
+        let mut cur = final_form.into_owned();
+        for _ in 0..MAX_PERCENT_DECODE_PASSES {
+            let next = decode_entities(&cur).into_owned();
+            if next == cur {
+                break;
             }
-            cur = pct;
-        } else {
-            cur = next;
+            if !push_unique(result, &next, budget) {
+                return false;
+            }
+            if next.contains('%') {
+                let mut pct = next;
+                for _ in 0..MAX_PERCENT_DECODE_PASSES {
+                    let pnext = percent_decode(&pct).into_owned();
+                    if pnext == pct {
+                        break;
+                    }
+                    if !push_unique(result, &pnext, budget) {
+                        return false;
+                    }
+                    pct = pnext;
+                }
+                cur = pct;
+            } else {
+                cur = next;
+            }
         }
+        final_form = Cow::Owned(cur);
+    }
+    if !push_control_normalized_body_forms(current, result, budget) {
+        return false;
+    }
+    if final_form.as_ref() != current
+        && !push_control_normalized_body_forms(final_form.as_ref(), result, budget)
+    {
+        return false;
     }
     true
+}
+
+fn is_non_whitespace_ascii_control(byte: u8) -> bool {
+    byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r')
+}
+
+/// Replace non-whitespace ASCII control bytes (`0x00`–`0x08`, `0x0B`, `0x0C`,
+/// `0x0E`–`0x1F`, `0x7F`) with ASCII spaces, matching origin sanitizers that
+/// flatten non-printable characters to spaces (`printable`-style filters).
+/// Returns `None` when no such byte is present.
+fn replace_non_whitespace_controls_with_space(input: &str) -> Option<String> {
+    if !input.bytes().any(is_non_whitespace_ascii_control) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if is_non_whitespace_ascii_control(byte) {
+            out.push(b' ');
+        } else {
+            out.push(byte);
+        }
+    }
+    // Replacing ASCII bytes (< 0x80) with ASCII space (0x20) preserves UTF-8 validity.
+    Some(String::from_utf8(out).expect("ASCII byte replacement preserves UTF-8"))
+}
+
+/// Strip non-whitespace ASCII control bytes (`0x00`–`0x08`, `0x0B`, `0x0C`,
+/// `0x0E`–`0x1F`, `0x7F`), matching origin sanitizers and parsers that discard
+/// non-printable bytes before evaluating keywords or markup.
+/// Returns `None` when no such byte is present.
+fn strip_non_whitespace_controls(input: &str) -> Option<String> {
+    if !input.bytes().any(is_non_whitespace_ascii_control) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if !is_non_whitespace_ascii_control(byte) {
+            out.push(byte);
+        }
+    }
+    // Removing ASCII bytes (< 0x80) preserves UTF-8 validity.
+    Some(String::from_utf8(out).expect("ASCII byte removal preserves UTF-8"))
+}
+
+fn push_control_normalized_body_forms(
+    text: &str,
+    result: &mut DecodedBodyForms,
+    budget: usize,
+) -> bool {
+    if let Some(spaced) = replace_non_whitespace_controls_with_space(text)
+        && !push_owned(result, spaced, budget)
+    {
+        return false;
+    }
+    if let Some(stripped) = strip_non_whitespace_controls(text)
+        && !push_owned(result, stripped, budget)
+    {
+        return false;
+    }
+    true
+}
+
+fn push_control_normalized_cow_forms(forms: &mut Vec<Cow<'_, str>>) {
+    let base_len = forms.len();
+    for index in 0..base_len {
+        let spaced = replace_non_whitespace_controls_with_space(forms[index].as_ref());
+        let stripped = strip_non_whitespace_controls(forms[index].as_ref());
+        if let Some(candidate) = spaced
+            && !forms.iter().any(|form| form.as_ref() == candidate)
+        {
+            forms.push(Cow::Owned(candidate));
+        }
+        if let Some(candidate) = stripped
+            && !forms.iter().any(|form| form.as_ref() == candidate)
+        {
+            forms.push(Cow::Owned(candidate));
+        }
+    }
 }
 
 /// Decode HTML/XML character references (`&#x3c;`, `&#60;`, HTML5
@@ -1070,47 +1157,46 @@ fn fits_budget(result: &mut DecodedBodyForms, additional: usize, budget: usize) 
 pub fn text_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
     let mut forms = Vec::with_capacity(MAX_PERCENT_DECODE_PASSES + 2);
     forms.push(Cow::Borrowed(input));
-    if !input.contains('%') && !input.contains('&') {
-        return forms;
-    }
-    let mut current = input.to_owned();
-    if current.contains('%') {
-        for _ in 0..MAX_PERCENT_DECODE_PASSES {
-            let next = percent_decode(&current).into_owned();
-            if next == current {
-                break;
-            }
-            if !forms.iter().any(|form| form.as_ref() == next) {
-                forms.push(Cow::Owned(next.clone()));
-            }
-            current = next;
-        }
-    }
-    if !current.contains('&') {
-        return forms;
-    }
-    for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = decode_entities(&current).into_owned();
-        if next == current {
-            break;
-        }
-        current = next;
-        if !forms.iter().any(|form| form.as_ref() == current) {
-            forms.push(Cow::Owned(current.clone()));
-        }
+    if input.contains('%') || input.contains('&') {
+        let mut current = input.to_owned();
         if current.contains('%') {
             for _ in 0..MAX_PERCENT_DECODE_PASSES {
-                let pnext = percent_decode(&current).into_owned();
-                if pnext == current {
+                let next = percent_decode(&current).into_owned();
+                if next == current {
                     break;
                 }
-                if !forms.iter().any(|form| form.as_ref() == pnext) {
-                    forms.push(Cow::Owned(pnext.clone()));
+                if !forms.iter().any(|form| form.as_ref() == next) {
+                    forms.push(Cow::Owned(next.clone()));
                 }
-                current = pnext;
+                current = next;
+            }
+        }
+        if current.contains('&') {
+            for _ in 0..MAX_PERCENT_DECODE_PASSES {
+                let next = decode_entities(&current).into_owned();
+                if next == current {
+                    break;
+                }
+                current = next;
+                if !forms.iter().any(|form| form.as_ref() == current) {
+                    forms.push(Cow::Owned(current.clone()));
+                }
+                if current.contains('%') {
+                    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+                        let pnext = percent_decode(&current).into_owned();
+                        if pnext == current {
+                            break;
+                        }
+                        if !forms.iter().any(|form| form.as_ref() == pnext) {
+                            forms.push(Cow::Owned(pnext.clone()));
+                        }
+                        current = pnext;
+                    }
+                }
             }
         }
     }
+    push_control_normalized_cow_forms(&mut forms);
     forms
 }
 
@@ -1142,33 +1228,33 @@ pub fn percent_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
 pub fn query_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
     let mut forms = Vec::with_capacity(MAX_PERCENT_DECODE_PASSES + 1);
     forms.push(Cow::Borrowed(input));
-    if !input.contains('%') && !input.contains('+') && !input.contains('&') {
-        return forms;
+    if input.contains('%') || input.contains('+') || input.contains('&') {
+        let mut current = input.to_owned();
+        for _ in 0..MAX_PERCENT_DECODE_PASSES {
+            let next = String::from_utf8_lossy(&form_decode(current.as_bytes())).into_owned();
+            if next == current {
+                break;
+            }
+            forms.push(Cow::Owned(next.clone()));
+            current = next;
+        }
+        for _ in 0..MAX_PERCENT_DECODE_PASSES {
+            let next = decode_entities(&current).into_owned();
+            if next == current {
+                break;
+            }
+            current = next;
+            let decoded = String::from_utf8_lossy(&form_decode(current.as_bytes())).into_owned();
+            if decoded != current {
+                forms.push(Cow::Owned(decoded.clone()));
+                current = decoded;
+            }
+            if !forms.iter().any(|form| form.as_ref() == current) {
+                forms.push(Cow::Owned(current.clone()));
+            }
+        }
     }
-    let mut current = input.to_owned();
-    for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = String::from_utf8_lossy(&form_decode(current.as_bytes())).into_owned();
-        if next == current {
-            break;
-        }
-        forms.push(Cow::Owned(next.clone()));
-        current = next;
-    }
-    for _ in 0..MAX_PERCENT_DECODE_PASSES {
-        let next = decode_entities(&current).into_owned();
-        if next == current {
-            break;
-        }
-        current = next;
-        let decoded = String::from_utf8_lossy(&form_decode(current.as_bytes())).into_owned();
-        if decoded != current {
-            forms.push(Cow::Owned(decoded.clone()));
-            current = decoded;
-        }
-        if !forms.iter().any(|form| form.as_ref() == current) {
-            forms.push(Cow::Owned(current.clone()));
-        }
-    }
+    push_control_normalized_cow_forms(&mut forms);
     forms
 }
 
@@ -3005,6 +3091,71 @@ mod tests {
         assert!(
             forms.iter().any(|f| f == "a+b=<script>"),
             "text_decode_forms must chain percent->entity without turning + into space: {forms:?}"
+        );
+    }
+
+    #[test]
+    fn decoders_normalize_non_whitespace_ascii_controls_to_space_and_stripped_forms() {
+        let query = query_decode_forms("q=%3Cimg%20src%3Dx%20onerror%01%3Dalert(1)%3E");
+        assert!(
+            query.iter().any(|f| f == "q=<img src=x onerror =alert(1)>"),
+            "query_decode_forms must expose space-replaced control form: {query:?}"
+        );
+        assert!(
+            query.iter().any(|f| f == "q=<img src=x onerror=alert(1)>"),
+            "query_decode_forms must expose control-stripped form: {query:?}"
+        );
+
+        let entity_query = query_decode_forms("q=%3Cscr&#1;ipt%3E");
+        assert!(
+            entity_query.iter().any(|f| f == "q=<script>"),
+            "entity-decoded control bytes must be stripped in query forms: {entity_query:?}"
+        );
+
+        let header = text_decode_forms("onerr%01or%02=1");
+        assert!(
+            header.iter().any(|f| f == "onerror=1"),
+            "text_decode_forms must strip non-whitespace controls: {header:?}"
+        );
+        assert!(
+            header.iter().any(|f| f == "onerr or =1"),
+            "text_decode_forms must space-replace non-whitespace controls: {header:?}"
+        );
+
+        let json_body = decoded_body_forms(
+            br#"{"q":"<img src=x onerror\u0001=alert(1)>"}"#,
+            &headers(CONTENT_TYPE, "application/json"),
+        );
+        assert!(json_body.complete);
+        assert!(
+            json_body
+                .forms
+                .iter()
+                .any(|f| f == r#"{"q":"<img src=x onerror =alert(1)>"}"#),
+            "JSON-escaped control bytes must produce space-replaced form: {:?}",
+            json_body.forms
+        );
+        assert!(
+            json_body
+                .forms
+                .iter()
+                .any(|f| f == r#"{"q":"<img src=x onerror=alert(1)>"}"#),
+            "JSON-escaped control bytes must produce stripped form: {:?}",
+            json_body.forms
+        );
+
+        // Ordinary whitespace (TAB/LF/CR) and UTF-8 multibyte text must not be altered.
+        let clean = query_decode_forms("q=%E6%97%A5%E6%9C%AC%E8%AA%9E%09ok");
+        assert!(clean.iter().all(|f| !f.contains("日本語ok")));
+        let multiline = decoded_body_forms(
+            b"{\n  \"next\": \"/home\"\n}",
+            &headers(CONTENT_TYPE, "application/json"),
+        );
+        assert!(multiline.complete);
+        assert!(
+            multiline.forms.is_empty(),
+            "pretty-printed JSON without control bytes must not allocate extra forms: {:?}",
+            multiline.forms
         );
     }
 }

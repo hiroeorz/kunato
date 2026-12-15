@@ -1225,3 +1225,10 @@ POST /oauth header="Content-Type: application/json" bodyhex=7b0a2020227265646972
 POST /upload header="Content-Type: application/x-www-form-urlencoded" body="data=discount+is+15%25+today"
 GET /search?q=Object.prototype.hasOwnProperty
 GET /search?q=document%5B%60title%60%5D
+
+# --- Near-miss guards for control-character normalization hardening ---
+# Ordinary query TAB (%09), UTF-8 multibyte text, plain `online=true` outside tags,
+# and pretty-printed multiline JSON with LF/TAB must keep passing.
+GET /search?q=hello%09world&status=online%3Dtrue
+GET /search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%E6%A4%9C%E7%B4%A2
+POST /search header="Content-Type: application/json" bodyhex=7b0a092271223a20226e6f726d616c20736561726368220a7d

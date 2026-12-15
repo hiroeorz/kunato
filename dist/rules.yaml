@@ -1164,20 +1164,20 @@ categories:
     action: BLOCK
     rules:
       - name: script-tags
-        match: { regex: '(?i)<\s*/?\s*(script|iframe|object|embed|applet)\b', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[\s\x00-\x1f\x7f]*/?[\s\x00-\x1f\x7f]*(script|iframe|object|embed|applet)\b', in: [query, body, headers, cookies] }
       - name: event-handlers
-        match: { regex: '(?i)\bon(error|load|loadstart|progress|canplay|canplaythrough|play|playing|pause|seeking|seeked|ended|volumechange|ratechange|durationchange|timeupdate|suspend|waiting|stalled|emptied|abort|click|dblclick|mousedown|mouseup|mouseover|mouseout|mousemove|focusin|focusout|focus|blur|change|submit|reset|keydown|keyup|keypress|input|start|begin|end|repeat|animationstart|animationend|animationiteration|transitionend|transitionrun|transitionstart|transitioncancel|toggle|beforetoggle|pageshow|scroll|wheel|drag|drop|copy|cut|paste|pointerdown|pointerup|pointermove|pointerover|pointerout|pointerenter|pointerleave|pointercancel|touchstart|touchend|touchmove|touchcancel|contentvisibilityautostatechange)\s*=', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)\bon(error|load|loadstart|progress|canplay|canplaythrough|play|playing|pause|seeking|seeked|ended|volumechange|ratechange|durationchange|timeupdate|suspend|waiting|stalled|emptied|abort|click|dblclick|mousedown|mouseup|mouseover|mouseout|mousemove|focusin|focusout|focus|blur|change|submit|reset|keydown|keyup|keypress|input|start|begin|end|repeat|animationstart|animationend|animationiteration|transitionend|transitionrun|transitionstart|transitioncancel|toggle|beforetoggle|pageshow|scroll|wheel|drag|drop|copy|cut|paste|pointerdown|pointerup|pointermove|pointerover|pointerout|pointerenter|pointerleave|pointercancel|touchstart|touchend|touchmove|touchcancel|contentvisibilityautostatechange)[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
       # The handler list is not exhaustive: media and newer DOM events keep
       # appearing (`onloadstart`, for example). Match any `on...=` attribute
       # inside a tag so a new handler cannot bypass the list, while leaving
       # plain text such as `online=true` outside tags alone.
       - name: tag-event-handlers
-        match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}[\s/"\x27]on[a-z]{4,}\s*=', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}[\s\x00-\x1f\x7f/"\x27]on[a-z]{4,}[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
       # SMIL SVG animation elements (`<set>`, `<animate>`) assign DOM event
       # handlers (`attributeName=onmouseover to=alert(1)`) or URL attributes
       # without using an `on...=` attribute directly.
       - name: svg-smil-event-handlers
-        match: { regex: '(?i)<\s*(set|animate|animatemotion|animatetransform)\b[^<>]{0,300}\battributename\s*=\s*[\x27"]?\s*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[\s\x00-\x1f\x7f]*(set|animate|animatemotion|animatetransform)\b[^<>]{0,300}\battributename[\s\x00-\x1f\x7f]*=[\s\x00-\x1f\x7f]*[\x27"]?[\s\x00-\x1f\x7f]*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
       # Browsers strip ASCII control bytes (TAB, LF, CR) and HTML character
       # references for them inside URL schemes (`java&#9;script:`,
       # `java%09script:`, `java&#9script:`, `java&Tab;script:`), while leaving
@@ -1415,6 +1415,12 @@ categories:
       # path-based authorization (`/admin%09`).
       - name: control-characters-in-path
         match: { regex: '(?i)%(0[1-9bcef]|1[0-9a-f]|7f)', in: [path] }
+      # Non-whitespace ASCII control bytes in query strings (excluding TAB/LF/CR
+      # and NUL which is caught above) have no legitimate role in URL queries and
+      # are inserted to exploit normalization differentials with sanitizers that
+      # strip or space-replace control bytes (for example `onerror%01=`).
+      - name: control-characters-in-query
+        match: { regex: '(?i)(%(0[1-8bcef]|1[0-9a-f]|7f)|[\x01-\x08\x0b\x0c\x0e-\x1f\x7f])', in: [query] }
       - name: double-encoded-characters
         match: { regex: '(?i)%25(2e|3c|3e|27|22|2f|5c)', in: [path, query] }
       - name: malformed-host-header

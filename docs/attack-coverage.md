@@ -3,7 +3,7 @@
 Status of common WAF attack classes against the bundled set shipped with Kunato
 (`rules.example.yaml`, mirrored by `dist/rules.yaml`) and the mechanisms in
 `src/` (rule engine, protocol/resource limits, protection). Snapshot date:
-2026-12-13; the managed set carries 637 rules.
+2026-12-16; the managed set carries 638 rules.
 
 This file is a living tracker: update the verdicts and evidence whenever the
 bundled rules or the engine capabilities change (see the "Attack Coverage
@@ -48,7 +48,7 @@ routes and does not change the bundled verdicts.
 
 | Attack | Status | Evidence / notes |
 | --- | --- | --- |
-| Reflected XSS | ✅ | `xss`: script/iframe/object/embed, broad event-handler list (media, animation, pointer, and touch handlers included), `tag-event-handlers` matches any `on...=` inside a tag across whitespace, `/`, and quote-adjacent HTML5 separators so an unlisted handler cannot bypass it, `svg-smil-event-handlers` blocks SMIL `<set>`/`<animate>` elements assigning `on...` event handlers or URL attributes (`attributeName=onmouseover`, `attributeName=xlink:href`) while benign SVG visual animations (`opacity`, `fill`) pass, `javascript:`/`vbscript:` and `data:text/html` (including ASCII control bytes and HTML5 numeric/named references inserted inside the scheme or MIME type while leaving plain space-separated prose alone), and DOM sinks (dot and single/double/backtick bracket notation on `document`, `window`, `self`, `top`, `parent`, and `globalThis`); matched in query, body, header, and cookie values with chained percent-to-entity decoding (including HTML5 uppercase named and semicolon-less numeric references) across all four targets |
+| Reflected XSS | ✅ | `xss`: script/iframe/object/embed, broad event-handler list (media, animation, pointer, and touch handlers included), `tag-event-handlers` matches any `on...=` inside a tag across whitespace, `/`, ASCII control bytes, and quote-adjacent HTML5 separators so an unlisted handler or control-padded separator cannot bypass it, `svg-smil-event-handlers` blocks SMIL `<set>`/`<animate>` elements assigning `on...` event handlers or URL attributes (`attributeName=onmouseover`, `attributeName=xlink:href`) while benign SVG visual animations (`opacity`, `fill`) pass, `javascript:`/`vbscript:` and `data:text/html` (including ASCII control bytes and HTML5 numeric/named references inserted inside the scheme or MIME type while leaving plain space-separated prose alone), and DOM sinks (dot and single/double/backtick bracket notation on `document`, `window`, `self`, `top`, `parent`, and `globalThis`); matched in query, body, header, and cookie values with chained percent-to-entity decoding (including HTML5 uppercase named and semicolon-less numeric references) and space-replaced/stripped normalization of non-whitespace ASCII control bytes across all four targets |
 | Stored XSS | 🔶 | Input-side detection uses the same rules and `xss` matches header and decoded cookie values, so header-injection stored XSS (Crafty Controller CVE-2026-18516) is stopped at the input; output-time context escaping is the application's job. `response-leaks` ships no XSS signatures |
 | DOM Based XSS | 🔶 | `dom-sinks` (`document.cookie`, `document['cookie']`, ``document[`cookie`]``, `document.location`, `window['location']`, `window['eval']`, `eval(` etc.) exists but the root cause is client-side |
 | HTML Injection | 🔶 | script/iframe-like tags are blocked; generic tags (`<div>`) pass |
@@ -152,7 +152,7 @@ tests exercise these paths without adding attack signatures or changing verdicts
 | --- | --- | --- |
 | IDOR / BOLA | ❌ | Undetectable in principle at the WAF layer |
 | Forced Browsing | 🔶 | `sensitive-files` (BLOCK/404) plus `admin-interfaces` (LOG by default); the default-enabled `admin_access` gate applies a configurable default state and time-limited `open`/`close` overrides to declared administrative functions, and a closed request gets `404` before forwarding |
-| URL Manipulation | 🔶 | Path normalization, matrix parameters, encoded separators, and encoded ASCII control characters in paths (`protocol-anomalies.control-characters-in-path`, covering `%09`/`%0b`/`%0c`/`%1f`/`%7f` and double-encoded forms) are blocked; general parameter tampering is not |
+| URL Manipulation | 🔶 | Path normalization, matrix parameters, encoded separators, encoded ASCII control characters in paths (`protocol-anomalies.control-characters-in-path`, covering `%09`/`%0b`/`%0c`/`%1f`/`%7f` and double-encoded forms), and non-whitespace ASCII control characters in queries (`protocol-anomalies.control-characters-in-query`, covering `%01`–`%08`/`%0b`/`%0c`/`%0e`–`%1f`/`%7f`, double-encoded, and entity-decoded forms while leaving `%09` TAB untouched) are blocked; general parameter tampering is not |
 | Fragment-confused path | ✅ | `cve-2026-11-13-signatures.oauth2-proxy-encoded-fragment-path` rejects a raw or once-decoded `%23` in the path, the OAuth2 Proxy skip-auth bypass primitive (CVE-2026-41059). Query values may still carry `%23`; a site that needs a literal encoded hash in a path needs a local override |
 | Parameter Tampering | ❌ | Business-logic dependent |
 | Privilege-Escalation Requests | ❌ | No generic rule (many CVE-specific auth-bypass signatures exist) |
@@ -584,4 +584,4 @@ transport-based. Unit and proxy tests cover spoofed prefixes, untrusted peers,
 bounded/malformed chains, shared HTTP/2 connections, HTTP/3, WebSocket, and
 authentication outcome counts. This closes a deployment limitation without
 changing category verdicts or the bundled rule count; behavioral actions
-still default to LOG. The snapshot date is 2026-12-13.
+still default to LOG. The snapshot date is 2026-12-16.
