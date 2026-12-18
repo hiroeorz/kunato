@@ -27,13 +27,13 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use http::header::{CONTENT_TYPE, HeaderMap};
 use http::{Method, StatusCode, Uri};
 
-use crate::config::{UploadExpansion, UploadInspection};
+use crate::config::{UploadExpansion, UploadImageLimits, UploadInspection};
 use crate::decoding::{MultipartPart, multipart_boundaries, multipart_parts, percent_decode_forms};
 
 const SAFE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "pdf", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "mp3", "mp4", "m4a", "wav", "ogg",
-    "flac", "webm", "mov", "avi", "mkv", "woff", "woff2", "ttf", "otf",
+    "jpg", "jpeg", "jpe", "png", "gif", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff",
+    "ico", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "mp3",
+    "mp4", "m4a", "wav", "ogg", "flac", "webm", "mov", "avi", "mkv", "woff", "woff2", "ttf", "otf",
 ];
 
 const ACTIVE_WEB_EXTENSIONS: &[&str] = &["html", "htm", "xhtml", "shtml", "svg", "js", "mjs"];
@@ -66,6 +66,8 @@ pub(crate) enum DangerousKind {
     ArchiveUnsupported,
     /// The archive expands to executable, script, or active web content.
     ArchiveContent,
+    /// The declared image dimensions exceed `limits.upload_image`.
+    ImageDimensions,
 }
 
 impl DangerousKind {
@@ -80,6 +82,7 @@ impl DangerousKind {
             Self::ArchiveMalformed => "archive-malformed",
             Self::ArchiveUnsupported => "archive-unsupported",
             Self::ArchiveContent => "archive-content",
+            Self::ImageDimensions => "image-dimensions",
         }
     }
 }
@@ -98,6 +101,7 @@ impl Rejection {
             DangerousKind::ArchiveMalformed | DangerousKind::ArchiveUnsupported => {
                 StatusCode::BAD_REQUEST
             }
+            DangerousKind::ImageDimensions => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::FORBIDDEN,
         }
     }
@@ -110,6 +114,7 @@ impl Rejection {
                 "upload archive uses compression or encryption that cannot be inspected"
             }
             DangerousKind::ArchiveContent => "upload archive contains executable or script content",
+            DangerousKind::ImageDimensions => "image dimensions exceed the configured limit",
             _ => "upload content does not match its declared type",
         }
     }
@@ -138,11 +143,12 @@ pub(crate) fn is_multipart(headers: &HeaderMap) -> bool {
 /// Checks every file part in a multipart body. Returns the first rejection, or
 /// `None` when the request is not an inspectable multipart upload or nothing
 /// dangerous was found.
-pub(crate) fn inspect(
+pub(crate) fn inspect_with_limits(
     headers: &HeaderMap,
     body: &[u8],
     mode: UploadInspection,
     expansion: UploadExpansion,
+    image: UploadImageLimits,
 ) -> Option<Rejection> {
     if mode == UploadInspection::Off || body.is_empty() {
         return None;
@@ -164,13 +170,23 @@ pub(crate) fn inspect(
             continue;
         };
         for part in parts {
-            let Some(rejection) = inspect_part(part, mode, expansion, &mut budget) else {
+            let Some(rejection) = inspect_part(part, mode, expansion, image, &mut budget) else {
                 continue;
             };
             return Some(rejection);
         }
     }
     None
+}
+
+#[cfg(test)]
+fn inspect(
+    headers: &HeaderMap,
+    body: &[u8],
+    mode: UploadInspection,
+    expansion: UploadExpansion,
+) -> Option<Rejection> {
+    inspect_with_limits(headers, body, mode, expansion, UploadImageLimits::default())
 }
 
 /// True when a non-multipart write request names an executable or server-side
@@ -332,6 +348,7 @@ fn inspect_part(
     part: MultipartPart<'_>,
     mode: UploadInspection,
     expansion: UploadExpansion,
+    image: UploadImageLimits,
     budget: &mut usize,
 ) -> Option<Rejection> {
     let filename = part.filename()?;
@@ -374,6 +391,17 @@ fn inspect_part(
             None if claim == Claim::Safe => {
                 let format = expected_format(declared.as_deref(), &filename)?;
                 if format.matches(part.value) {
+                    if format.is_image()
+                        && image_dimensions(format, part.value).is_some_and(|(width, height)| {
+                            image_limit_exceeded(width, height, image)
+                        })
+                    {
+                        return Some(Rejection {
+                            filename,
+                            declared,
+                            kind: DangerousKind::ImageDimensions,
+                        });
+                    }
                     return None;
                 }
                 DangerousKind::FormatMismatch
@@ -1217,7 +1245,8 @@ fn blocks(mode: UploadInspection, claim: Claim, kind: DangerousKind) -> bool {
             | DangerousKind::ArchiveExpansion
             | DangerousKind::ArchiveMalformed
             | DangerousKind::ArchiveUnsupported
-            | DangerousKind::ArchiveContent => true,
+            | DangerousKind::ArchiveContent
+            | DangerousKind::ImageDimensions => true,
             DangerousKind::ActiveWeb => claim != Claim::ActiveWeb,
         },
     }
@@ -1256,6 +1285,7 @@ enum ExpectedFormat {
     Png,
     Gif,
     Webp,
+    AvifHeic,
     Bmp,
     Tiff,
     Icon,
@@ -1282,6 +1312,7 @@ impl ExpectedFormat {
             Self::Png => value.starts_with(b"\x89PNG\r\n\x1a\n"),
             Self::Gif => value.starts_with(b"GIF87a") || value.starts_with(b"GIF89a"),
             Self::Webp => riff(value, b"WEBP"),
+            Self::AvifHeic => isobmff_image(value),
             Self::Wav => riff(value, b"WAVE"),
             Self::Avi => riff(value, b"AVI "),
             Self::Bmp => value.starts_with(b"BM"),
@@ -1340,6 +1371,353 @@ fn riff(value: &[u8], kind: &[u8; 4]) -> bool {
     value.len() >= 12 && value.starts_with(b"RIFF") && value[8..12] == *kind
 }
 
+impl ExpectedFormat {
+    fn is_image(self) -> bool {
+        matches!(
+            self,
+            Self::Jpeg
+                | Self::Png
+                | Self::Gif
+                | Self::Webp
+                | Self::AvifHeic
+                | Self::Bmp
+                | Self::Tiff
+                | Self::Icon
+        )
+    }
+}
+
+fn read_u16_at(value: &[u8], offset: usize, big_endian: bool) -> Option<u16> {
+    let bytes: [u8; 2] = value.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(if big_endian {
+        u16::from_be_bytes(bytes)
+    } else {
+        u16::from_le_bytes(bytes)
+    })
+}
+
+fn read_u32_at(value: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
+    let bytes: [u8; 4] = value.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(if big_endian {
+        u32::from_be_bytes(bytes)
+    } else {
+        u32::from_le_bytes(bytes)
+    })
+}
+
+fn read_u64_be_at(value: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = value.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
+fn read_u24_le_at(value: &[u8], offset: usize) -> Option<u32> {
+    let bytes = value.get(offset..offset.checked_add(3)?)?;
+    Some(u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16))
+}
+
+fn image_limit_exceeded(width: u32, height: u32, limits: UploadImageLimits) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let width = u64::from(width);
+    let height = u64::from(height);
+    (limits.max_width != 0 && width > limits.max_width as u64)
+        || (limits.max_height != 0 && height > limits.max_height as u64)
+        || (limits.max_pixels != 0 && width.saturating_mul(height) > limits.max_pixels)
+}
+
+fn image_dimensions(format: ExpectedFormat, value: &[u8]) -> Option<(u32, u32)> {
+    match format {
+        ExpectedFormat::Png => png_dimensions(value),
+        ExpectedFormat::Jpeg => jpeg_dimensions(value),
+        ExpectedFormat::Gif => gif_dimensions(value),
+        ExpectedFormat::Webp => webp_dimensions(value),
+        ExpectedFormat::AvifHeic => avif_heic_dimensions(value),
+        ExpectedFormat::Bmp => bmp_dimensions(value),
+        ExpectedFormat::Tiff => tiff_dimensions(value),
+        ExpectedFormat::Icon => icon_dimensions(value),
+        _ => None,
+    }
+}
+
+const ISOBMFF_IMAGE_BRANDS: &[&[u8]] = &[
+    b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+    b"mif1", b"msf1",
+];
+
+fn box_header(value: &[u8], offset: usize, limit: usize) -> Option<(usize, usize, [u8; 4])> {
+    if offset.checked_add(8)? > limit {
+        return None;
+    }
+    let size32 = read_u32_at(value, offset, true)?;
+    let box_type: [u8; 4] = value.get(offset + 4..offset + 8)?.try_into().ok()?;
+    let (header, size) = match size32 {
+        0 => (8, limit.checked_sub(offset)?),
+        1 => {
+            if offset.checked_add(16)? > limit {
+                return None;
+            }
+            (
+                16,
+                usize::try_from(read_u64_be_at(value, offset + 8)?).ok()?,
+            )
+        }
+        size => (8, usize::try_from(size).ok()?),
+    };
+    let box_end = offset.checked_add(size)?;
+    if size < header || box_end > limit {
+        return None;
+    }
+    Some((header, box_end, box_type))
+}
+
+fn isobmff_image(value: &[u8]) -> bool {
+    let Some((header, box_end, box_type)) = box_header(value, 0, value.len()) else {
+        return false;
+    };
+    if box_type != *b"ftyp" || header.checked_add(8).is_none_or(|end| end > box_end) {
+        return false;
+    }
+    let content = header;
+    let major = &value[content..content + 4];
+    if ISOBMFF_IMAGE_BRANDS.contains(&major) {
+        return true;
+    }
+    let mut offset = content + 8;
+    while offset + 4 <= box_end {
+        let brand = &value[offset..offset + 4];
+        if ISOBMFF_IMAGE_BRANDS.contains(&brand) {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+fn avif_heic_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    let mut max = None;
+    scan_avif_heic_boxes(value, 0, value.len(), 0, &mut max);
+    max
+}
+
+fn scan_avif_heic_boxes(
+    value: &[u8],
+    start: usize,
+    end: usize,
+    depth: u8,
+    max: &mut Option<(u32, u32)>,
+) {
+    if depth > 16 {
+        return;
+    }
+    let mut offset = start;
+    while offset.checked_add(8).is_some_and(|next| next <= end) {
+        let Some((header, box_end, box_type)) = box_header(value, offset, end) else {
+            return;
+        };
+        let Some(content) = offset.checked_add(header) else {
+            return;
+        };
+        if box_type == *b"ispe" {
+            if content.checked_add(12).is_some_and(|next| next <= box_end) {
+                let width = read_u32_at(value, content + 4, true).unwrap_or(0);
+                let height = read_u32_at(value, content + 8, true).unwrap_or(0);
+                if width > 0 && height > 0 {
+                    *max = Some(match *max {
+                        Some((previous_width, previous_height)) => {
+                            (previous_width.max(width), previous_height.max(height))
+                        }
+                        None => (width, height),
+                    });
+                }
+            }
+        } else if box_type == *b"meta" {
+            if let Some(child_start) = content.checked_add(4)
+                && child_start <= box_end
+            {
+                scan_avif_heic_boxes(value, child_start, box_end, depth + 1, max);
+            }
+        } else if box_type == *b"iprp" || box_type == *b"ipco" {
+            scan_avif_heic_boxes(value, content, box_end, depth + 1, max);
+        }
+        if box_end <= offset {
+            return;
+        }
+        offset = box_end;
+    }
+}
+
+fn png_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    if value.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    if read_u32_at(value, 8, true)? != 13 {
+        return None;
+    }
+    let bit_depth = *value.get(24)?;
+    let color_type = *value.get(25)?;
+    let compression = *value.get(26)?;
+    let filter = *value.get(27)?;
+    let interlace = *value.get(28)?;
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16)
+        || !matches!(color_type, 0 | 2 | 3 | 4 | 6)
+        || compression != 0
+        || filter != 0
+        || interlace > 1
+    {
+        return None;
+    }
+    Some((read_u32_at(value, 16, true)?, read_u32_at(value, 20, true)?))
+}
+
+fn gif_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    Some((
+        u32::from(read_u16_at(value, 6, false)?),
+        u32::from(read_u16_at(value, 8, false)?),
+    ))
+}
+
+fn bmp_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    let header_size = read_u32_at(value, 14, false)?;
+    match header_size {
+        12 => Some((
+            u32::from(read_u16_at(value, 18, false)?),
+            u32::from(read_u16_at(value, 20, false)?),
+        )),
+        size if size >= 40 => {
+            let width = read_u32_at(value, 18, false)? as i32;
+            let height = read_u32_at(value, 22, false)? as i32;
+            Some((width.unsigned_abs(), height.unsigned_abs()))
+        }
+        _ => None,
+    }
+}
+
+fn icon_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    if value.len() < 22 || value.get(2) != Some(&1) || value.get(3) != Some(&0) {
+        return None;
+    }
+    let width = if value[6] == 0 {
+        256
+    } else {
+        u32::from(value[6])
+    };
+    let height = if value[7] == 0 {
+        256
+    } else {
+        u32::from(value[7])
+    };
+    Some((width, height))
+}
+
+fn tiff_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    let little = value.starts_with(b"II*\x00");
+    let big = value.starts_with(b"MM\x00*");
+    if !little && !big {
+        return None;
+    }
+    let big_endian = big;
+    let ifd = read_u32_at(value, 4, big_endian)? as usize;
+    let count = read_u16_at(value, ifd, big_endian)?;
+    if count > 4096 {
+        return None;
+    }
+    let mut width = None;
+    let mut height = None;
+    for index in 0..usize::from(count) {
+        let entry = ifd.checked_add(2)?.checked_add(index.checked_mul(12)?)?;
+        let tag = read_u16_at(value, entry, big_endian)?;
+        let kind = read_u16_at(value, entry.checked_add(2)?, big_endian)?;
+        let count = read_u32_at(value, entry.checked_add(4)?, big_endian)?;
+        if count != 1 {
+            continue;
+        }
+        let field = entry.checked_add(8)?;
+        let dimension = match kind {
+            3 => read_u16_at(value, field, big_endian).map(u32::from),
+            4 => read_u32_at(value, field, big_endian),
+            _ => None,
+        };
+        match tag {
+            256 => width = dimension,
+            257 => height = dimension,
+            _ => {}
+        }
+        if width.is_some() && height.is_some() {
+            break;
+        }
+    }
+    Some((width?, height?))
+}
+
+fn jpeg_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    let mut index = 2usize;
+    let mut segments = 0usize;
+    while index < value.len() && segments < 4096 {
+        if value.get(index) != Some(&0xff) {
+            return None;
+        }
+        let mut marker_index = index.checked_add(1)?;
+        while value.get(marker_index) == Some(&0xff) {
+            marker_index = marker_index.checked_add(1)?;
+        }
+        let marker = *value.get(marker_index)?;
+        index = marker_index.checked_add(1)?;
+        if marker == 0xda || marker == 0xd9 {
+            return None;
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        let length = usize::from(read_u16_at(value, index, true)?);
+        if length < 2 {
+            return None;
+        }
+        let payload = index.checked_add(2)?;
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let height = read_u16_at(value, payload.checked_add(1)?, true)?;
+            let width = read_u16_at(value, payload.checked_add(3)?, true)?;
+            return Some((u32::from(width), u32::from(height)));
+        }
+        index = index.checked_add(length)?;
+        segments += 1;
+    }
+    None
+}
+
+fn webp_dimensions(value: &[u8]) -> Option<(u32, u32)> {
+    let mut index = 12usize;
+    let mut chunks = 0usize;
+    while index.checked_add(8)? <= value.len() && chunks < 32 {
+        let kind = value.get(index..index.checked_add(4)?)?;
+        let length = read_u32_at(value, index.checked_add(4)?, false)? as usize;
+        let data = index.checked_add(8)?;
+        let end = data.checked_add(length)?;
+        if end > value.len() {
+            return None;
+        }
+        if kind == b"VP8X" {
+            return Some((
+                read_u24_le_at(value, data.checked_add(4)?)?.checked_add(1)?,
+                read_u24_le_at(value, data.checked_add(7)?)?.checked_add(1)?,
+            ));
+        }
+        if kind == b"VP8 " {
+            return Some((
+                u32::from(read_u16_at(value, data.checked_add(6)?, false)? & 0x3fff),
+                u32::from(read_u16_at(value, data.checked_add(8)?, false)? & 0x3fff),
+            ));
+        }
+        if kind == b"VP8L" {
+            let bits = read_u32_at(value, data.checked_add(1)?, false)?;
+            return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
+        }
+        index = end.checked_add(length & 1)?;
+        chunks += 1;
+    }
+    None
+}
+
 /// The format a safe claim promises. A declared safe type wins over the
 /// filename, mirroring [`claim_for`]; a declared type the inspection cannot
 /// verify disables the signature check instead of guessing from the name.
@@ -1363,6 +1741,12 @@ fn format_for_media_type(media_type: &str) -> Option<ExpectedFormat> {
         "image/png" | "image/apng" => ExpectedFormat::Png,
         "image/gif" => ExpectedFormat::Gif,
         "image/webp" => ExpectedFormat::Webp,
+        "image/avif"
+        | "image/avif-sequence"
+        | "image/heic"
+        | "image/heic-sequence"
+        | "image/heif"
+        | "image/heif-sequence" => ExpectedFormat::AvifHeic,
         "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" => ExpectedFormat::Bmp,
         "image/tiff" | "image/x-tiff" => ExpectedFormat::Tiff,
         "image/x-icon" | "image/vnd.microsoft.icon" => ExpectedFormat::Icon,
@@ -1402,6 +1786,7 @@ fn format_for_extension(filename: &str) -> Option<ExpectedFormat> {
         "png" => ExpectedFormat::Png,
         "gif" => ExpectedFormat::Gif,
         "webp" => ExpectedFormat::Webp,
+        "avif" | "heic" | "heif" => ExpectedFormat::AvifHeic,
         "bmp" => ExpectedFormat::Bmp,
         "tif" | "tiff" => ExpectedFormat::Tiff,
         "ico" => ExpectedFormat::Icon,
@@ -2675,11 +3060,11 @@ mod tests {
 
     #[test]
     fn unverifiable_safe_types_still_verify_the_filename_signature() {
-        let bytes = body(&[("photo.jpg", Some("image/heic"), b"not a jpeg")]);
+        let bytes = body(&[("photo.jpg", Some("image/jxl"), b"not a jpeg")]);
         let rejection = inspect(&headers(), &bytes, UploadInspection::Strict).expect("rejected");
         assert_eq!(rejection.kind, DangerousKind::FormatMismatch);
 
-        let bytes = body(&[("photo.jpg", Some("image/heic"), b"\xff\xd8\xff\xe0JFIF")]);
+        let bytes = body(&[("photo.jpg", Some("image/jxl"), b"\xff\xd8\xff\xe0JFIF")]);
         assert!(inspect(&headers(), &bytes, UploadInspection::Strict).is_none());
     }
 
@@ -2894,8 +3279,7 @@ mod tests {
 
     #[test]
     fn unverifiable_safe_claims_are_not_signature_checked() {
-        for (filename, media_type) in [("photo.heic", "image/heic"), ("track.opus", "audio/x-opus")]
-        {
+        for (filename, media_type) in [("photo.jxl", "image/jxl"), ("track.opus", "audio/x-opus")] {
             let body = body(&[(filename, Some(media_type), b"not that format")]);
             assert!(
                 inspect_mismatch(&body).is_none(),
@@ -3209,6 +3593,207 @@ mod tests {
     fn disabled_inspection_accepts_everything() {
         let body = body(&[("x.jpg", Some("image/jpeg"), b"<?php echo 1;")]);
         assert!(inspect(&headers(), &body, UploadInspection::Off).is_none());
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut value = b"\x89PNG\r\n\x1a\n".to_vec();
+        value.extend_from_slice(&13u32.to_be_bytes());
+        value.extend_from_slice(b"IHDR");
+        value.extend_from_slice(&width.to_be_bytes());
+        value.extend_from_slice(&height.to_be_bytes());
+        value.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        value
+    }
+
+    fn avif_header(width: u32, height: u32, brand: &[u8; 4]) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(&24u32.to_be_bytes());
+        value.extend_from_slice(b"ftyp");
+        value.extend_from_slice(brand);
+        value.extend_from_slice(&0u32.to_be_bytes());
+        value.extend_from_slice(b"mif1");
+        value.extend_from_slice(brand);
+        value.extend_from_slice(&48u32.to_be_bytes());
+        value.extend_from_slice(b"meta");
+        value.extend_from_slice(&[0, 0, 0, 0]);
+        value.extend_from_slice(&36u32.to_be_bytes());
+        value.extend_from_slice(b"iprp");
+        value.extend_from_slice(&28u32.to_be_bytes());
+        value.extend_from_slice(b"ipco");
+        value.extend_from_slice(&20u32.to_be_bytes());
+        value.extend_from_slice(b"ispe");
+        value.extend_from_slice(&[0, 0, 0, 0]);
+        value.extend_from_slice(&width.to_be_bytes());
+        value.extend_from_slice(&height.to_be_bytes());
+        value
+    }
+
+    #[test]
+    fn image_dimensions_are_parsed_from_common_headers() {
+        assert_eq!(
+            image_dimensions(ExpectedFormat::Png, &png_header(100_000, 80_000)),
+            Some((100_000, 80_000))
+        );
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&3u16.to_le_bytes());
+        assert_eq!(image_dimensions(ExpectedFormat::Gif, &gif), Some((2, 3)));
+
+        let mut bmp = vec![0u8; 26];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&7i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&9i32.to_le_bytes());
+        assert_eq!(image_dimensions(ExpectedFormat::Bmp, &bmp), Some((7, 9)));
+
+        let mut jpeg = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03,
+        ];
+        jpeg.extend_from_slice(&[0u8; 20]);
+        assert_eq!(image_dimensions(ExpectedFormat::Jpeg, &jpeg), Some((3, 2)));
+
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0, 0, 0, 0, 99, 0, 0, 49, 0, 0]);
+        assert_eq!(
+            image_dimensions(ExpectedFormat::Webp, &webp),
+            Some((100, 50))
+        );
+
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&256u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&11u32.to_le_bytes());
+        tiff.extend_from_slice(&257u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&13u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            image_dimensions(ExpectedFormat::Tiff, &tiff),
+            Some((11, 13))
+        );
+
+        let mut ico = vec![0u8; 22];
+        ico[2] = 1;
+        ico[4] = 1;
+        ico[6] = 4;
+        ico[7] = 5;
+        assert_eq!(image_dimensions(ExpectedFormat::Icon, &ico), Some((4, 5)));
+
+        for brand in [*b"avif", *b"heic"] {
+            let avif = avif_header(100_000, 80_000, &brand);
+            assert_eq!(
+                image_dimensions(ExpectedFormat::AvifHeic, &avif),
+                Some((100_000, 80_000))
+            );
+            assert!(ExpectedFormat::AvifHeic.matches(&avif));
+        }
+        assert!(!ExpectedFormat::AvifHeic.matches(b"not an ISOBMFF image"));
+        assert_eq!(
+            expected_format(None, "photo.avif"),
+            Some(ExpectedFormat::AvifHeic)
+        );
+        assert_eq!(
+            expected_format(None, "photo.heic"),
+            Some(ExpectedFormat::AvifHeic)
+        );
+    }
+
+    #[test]
+    fn avif_heic_claims_are_signature_verified() {
+        let bad = body(&[("photo.avif", Some("image/avif"), b"not avif")]);
+        let rejection = inspect_mismatch(&bad).expect("rejected");
+        assert_eq!(rejection.kind, DangerousKind::FormatMismatch);
+    }
+
+    #[test]
+    fn upload_image_dimensions_are_bounded() {
+        let limits = UploadImageLimits {
+            max_width: 10_000,
+            max_height: 10_000,
+            max_pixels: 100_000_000,
+        };
+        let normal_png = png_header(1_000, 1_000);
+        let normal = body(&[("photo.png", Some("image/png"), &normal_png)]);
+        assert!(
+            super::inspect_with_limits(
+                &headers(),
+                &normal,
+                UploadInspection::Strict,
+                UploadExpansion::disabled(),
+                limits,
+            )
+            .is_none()
+        );
+
+        let huge_png = png_header(100_000, 100_000);
+        let huge = body(&[("photo.png", Some("image/png"), &huge_png)]);
+        let rejection = super::inspect_with_limits(
+            &headers(),
+            &huge,
+            UploadInspection::Strict,
+            UploadExpansion::disabled(),
+            limits,
+        )
+        .expect("huge image rejected");
+        assert_eq!(rejection.kind, DangerousKind::ImageDimensions);
+        assert_eq!(rejection.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            rejection.message(),
+            "image dimensions exceed the configured limit"
+        );
+
+        for (filename, media_type, brand) in [
+            ("photo.avif", "image/avif", *b"avif"),
+            ("photo.heic", "image/heic", *b"heic"),
+        ] {
+            let normal_avif = avif_header(1_000, 1_000, &brand);
+            let normal_avif_body = body(&[(filename, Some(media_type), &normal_avif)]);
+            assert!(
+                super::inspect_with_limits(
+                    &headers(),
+                    &normal_avif_body,
+                    UploadInspection::Strict,
+                    UploadExpansion::disabled(),
+                    limits,
+                )
+                .is_none(),
+                "{media_type} normal image rejected"
+            );
+
+            let huge_avif = avif_header(100_000, 100_000, &brand);
+            let huge_avif_body = body(&[(filename, Some(media_type), &huge_avif)]);
+            let rejection = super::inspect_with_limits(
+                &headers(),
+                &huge_avif_body,
+                UploadInspection::Strict,
+                UploadExpansion::disabled(),
+                limits,
+            )
+            .expect("huge AVIF/HEIC rejected");
+            assert_eq!(rejection.kind, DangerousKind::ImageDimensions);
+        }
+
+        let disabled = UploadImageLimits {
+            max_width: 0,
+            max_height: 0,
+            max_pixels: 0,
+        };
+        assert!(
+            super::inspect_with_limits(
+                &headers(),
+                &huge,
+                UploadInspection::Strict,
+                UploadExpansion::disabled(),
+                disabled,
+            )
+            .is_none()
+        );
     }
 
     #[test]

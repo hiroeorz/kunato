@@ -1,0 +1,1 @@
+{"name":"app","domain":"app.example.test","backendHost":"app","backendPort":8080,"requireAuth":true,"skipAuthRoutes":"/health"}

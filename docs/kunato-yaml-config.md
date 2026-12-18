@@ -143,6 +143,10 @@ limits:
     max_bytes: 67108864
     max_total_bytes: 67108864
     max_entries: 4096
+  upload_image:
+    max_width: 16384
+    max_height: 16384
+    max_pixels: 64000000
   max_concurrent_streams: 100
   graphql:
     enabled: true
@@ -166,6 +170,7 @@ limits:
       strict: false
       json_keys: true
       allow_parameters: [tag]
+      signing_parameters: [_hash]
     cache_deception:
       enabled: true
       static_suffixes: [.css, .js, .png]
@@ -183,6 +188,8 @@ limits:
     max_fields: 1000
     max_empty_files: 16
     max_complexity: 4096
+  json:
+    max_keys: 256
   saml:
     mode: strict
     max_decoded_bytes: 1048576
@@ -491,6 +498,9 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.upload_expansion.max_bytes` | `67108864` (64 MiB) | Expanded bytes allowed per archive. |
 | `limits.upload_expansion.max_total_bytes` | `67108864` (64 MiB) | Expanded bytes allowed across one request. |
 | `limits.upload_expansion.max_entries` | `4096` | ZIP entries inspected per archive. |
+| `limits.upload_image.max_width` | `16384` | Maximum declared image width in pixels; `0` disables the bound. |
+| `limits.upload_image.max_height` | `16384` | Maximum declared image height in pixels; `0` disables the bound. |
+| `limits.upload_image.max_pixels` | `64000000` | Maximum declared total image pixels; `0` disables the bound. |
 | `limits.max_concurrent_streams` | `100` | Maximum concurrent HTTP/2 / HTTP/3 streams per connection. |
 | `limits.graphql.enabled` | `true` | Enable GraphQL document analysis. |
 | `limits.graphql.paths` | `[]` | Extra exact GraphQL endpoint paths; `/graphql`, `/api/graphql`, and `/gql` are recognized automatically. |
@@ -506,10 +516,11 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.hardening.ssrf.enabled` | enabled when a host or suffix is listed | Reject SSRF-shaped internal destinations; explicit `false` disables it. |
 | `limits.hardening.ssrf.internal_hosts` | `[]` | Exact internal host names to protect. |
 | `limits.hardening.ssrf.internal_suffixes` | `[]` | Internal suffixes; a leading dot is optional. |
-| `limits.hardening.duplicate_parameters.enabled` | `true` | Reject conflicting duplicate query/form parameters. |
-| `limits.hardening.duplicate_parameters.strict` | `false` | Check every name; the default checks privilege, identity, and redirect names only. |
+| `limits.hardening.duplicate_parameters.enabled` | `true` | Reject conflicting duplicate query/form parameters. Signed queries with a configured signing parameter also reject PHP-normalized aliases, conflicting duplicate scalar names, empty names, and forms over 1000 pairs, even when this switch is false. |
+| `limits.hardening.duplicate_parameters.strict` | `false` | Check every name; the default checks privilege, identity, redirect, and `_hash` names only. |
 | `limits.hardening.duplicate_parameters.json_keys` | `true` | Also inspect duplicate JSON keys. |
 | `limits.hardening.duplicate_parameters.allow_parameters` | `[]` | Parameter names allowed to repeat. |
+| `limits.hardening.duplicate_parameters.signing_parameters` | `[_hash]` | Parameter names that mark a signed query; accepts custom UriSigner hash parameter names. |
 | `limits.hardening.cache_deception.enabled` | `true` | Reject cache-deception path/cookie shapes. |
 | `limits.hardening.cache_deception.static_suffixes` | `[]` | Static suffixes; empty uses the built-in list. |
 | `limits.hardening.cache_deception.auth_cookies` | `[]` | Authentication cookies; empty uses the built-in list. |
@@ -525,6 +536,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.form.max_fields` | `1000` | Maximum decoded fields. |
 | `limits.form.max_empty_files` | `16` | Maximum empty file parts. |
 | `limits.form.max_complexity` | `4096` | Maximum aggregate form complexity. |
+| `limits.json.max_keys` | `256` | Maximum member keys in any JSON object; `0` disables the check. |
 | `limits.saml.mode` | `strict` | `off`, `log`, or `strict` SAML structural inspection. |
 | `limits.saml.max_decoded_bytes` | `1048576` (1 MiB) | Request-wide decoded SAML budget. |
 | `limits.saml.multi_assertion` | `block` | `log` or `block` for multiple assertions with different subjects. |

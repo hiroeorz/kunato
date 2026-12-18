@@ -19,6 +19,7 @@ pub enum Violation {
     Uninspectable,
     InternalHost(String),
     DuplicateParameter(String),
+    AmbiguousSignedQuery(String),
     CacheDeception,
     Redirect(String),
 }
@@ -26,7 +27,9 @@ pub enum Violation {
 impl Violation {
     pub fn status(&self) -> http::StatusCode {
         match self {
-            Self::Uninspectable | Self::DuplicateParameter(_) => http::StatusCode::BAD_REQUEST,
+            Self::Uninspectable | Self::DuplicateParameter(_) | Self::AmbiguousSignedQuery(_) => {
+                http::StatusCode::BAD_REQUEST
+            }
             Self::InternalHost(_) | Self::CacheDeception | Self::Redirect(_) => {
                 http::StatusCode::FORBIDDEN
             }
@@ -38,6 +41,7 @@ impl Violation {
             Self::Uninspectable => "structured request body could not be inspected",
             Self::InternalHost(_) => "request targets an internal host",
             Self::DuplicateParameter(_) => "conflicting duplicate request parameter",
+            Self::AmbiguousSignedQuery(_) => "ambiguous signed query parameter",
             Self::CacheDeception => "authenticated request addressed as a static asset",
             Self::Redirect(_) => "redirect target is not allowed",
         }
@@ -59,6 +63,9 @@ pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> 
         && let Some(host) = internal_host(view, policy, inspect_body)
     {
         return Some(Violation::InternalHost(host));
+    }
+    if let Some(name) = signed_query_violation(view, policy) {
+        return Some(Violation::AmbiguousSignedQuery(name));
     }
     if policy.duplicates.enabled
         && let Some(name) = duplicate_parameter(view, policy, inspect_body)
@@ -435,6 +442,79 @@ fn duplicate_parameter(
     None
 }
 
+const MAX_SIGNED_QUERY_PAIRS: usize = 1000;
+
+fn signed_query_violation(view: &RequestView<'_>, policy: &Hardening) -> Option<String> {
+    view.query_forms
+        .iter()
+        .find_map(|query| signed_query_violation_for(query, policy))
+}
+
+/// A signed Symfony URI carries a configured signing parameter (default
+/// `_hash`). PHP's `parse_str` maps dots, spaces, and `[` in parameter names to
+/// `_`, ignores empty names, and truncates very large forms. Reject aliases,
+/// conflicting duplicate scalar names, empty names, and overlong signed forms.
+fn signed_query_violation_for(pairs: &str, policy: &Hardening) -> Option<String> {
+    let parsed: Vec<(String, String)> = pairs
+        .split('&')
+        .map(|pair| {
+            let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            (form_value(raw_name), form_value(raw_value))
+        })
+        .collect();
+    let signing_keys: Vec<String> = policy
+        .duplicates
+        .signing_parameters
+        .iter()
+        .map(|name| php_parameter_key(name))
+        .collect();
+    if !parsed
+        .iter()
+        .any(|(name, _)| signing_keys.contains(&php_parameter_key(name)))
+    {
+        return None;
+    }
+    if parsed.iter().any(|(name, _)| name.is_empty()) {
+        return Some("empty".to_owned());
+    }
+    if parsed.len() > MAX_SIGNED_QUERY_PAIRS {
+        return Some("count".to_owned());
+    }
+
+    let mut spellings: HashMap<String, String> = HashMap::new();
+    for (name, _) in &parsed {
+        let normalized = php_parameter_key(name);
+        if let Some(previous) = spellings.get(&normalized) {
+            if previous != name {
+                return Some(normalized);
+            }
+        } else {
+            spellings.insert(normalized, name.clone());
+        }
+    }
+
+    let mut values: HashMap<String, String> = HashMap::new();
+    for (name, value) in parsed {
+        if name.contains('[')
+            || policy
+                .duplicates
+                .allow_parameters
+                .iter()
+                .any(|entry| entry == &php_parameter_name(&name))
+        {
+            continue;
+        }
+        if let Some(previous) = values.get(&name) {
+            if previous != &value {
+                return Some(php_parameter_key(&name));
+            }
+        } else {
+            values.insert(name, value);
+        }
+    }
+    None
+}
+
 /// Names whose conflicting duplicates change authorization, identity, or a
 /// redirect target. The non-strict policy checks only these because repeated
 /// array parameters are otherwise indistinguishable from an attack.
@@ -463,6 +543,7 @@ const SENSITIVE_DUPLICATE_PARAMETERS: &[&str] = &[
     "return_url",
     "role",
     "roles",
+    "_hash",
     "scope",
     "scopes",
     "tenant",
@@ -563,8 +644,8 @@ fn form_value(value: &str) -> String {
 }
 
 /// PHP normalizes dots, spaces, and `[` in request parameter names to `_`.
-/// Comparing raw names lets `is.admin` and `is_admin` reach the same PHP key
-/// while the duplicate check sees two different names.
+/// Without this mapping, `is.admin` and `is_admin` would reach the same PHP
+/// key while the duplicate check saw two different names.
 pub(crate) fn php_parameter_key(name: &str) -> String {
     name.chars()
         .map(|character| match character {
@@ -867,6 +948,7 @@ mod tests {
                 strict: true,
                 json_keys: true,
                 allow_parameters: vec!["tag".to_owned()],
+                signing_parameters: vec!["_hash".to_owned()],
             },
             cache: CachePolicy {
                 enabled: true,
@@ -1070,6 +1152,78 @@ mod tests {
         assert_eq!(
             inspect(&view(&uri, &headers, b"is.admin=1&is_admin=2"), &policy()),
             Some(Violation::DuplicateParameter("is_admin".to_owned()))
+        );
+    }
+
+    #[test]
+    fn signed_query_forms_are_checked() {
+        let headers = HeaderMap::new();
+        let mut non_strict = policy();
+        non_strict.duplicates.strict = false;
+        for target in [
+            "/unsubscribe?user_id=1&.hash=x&_hash=H",
+            "/foo?user_id=2&user.id=1&_hash=H",
+            "/foo?user_id=2&user%2Eid=1&_hash=H",
+            "/foo?user_id=2&user%5Bid=1&_hash=H",
+            "/foo?user_id=2&user+id=1&_hash=H",
+            "/foo?user_id=2&user_id=3&_hash=H",
+            "/foo?=x&_hash=H",
+            "/foo?_hash=1&_hash=2",
+        ] {
+            let uri: Uri = target.parse().unwrap();
+            assert!(
+                matches!(
+                    inspect(&view(&uri, &headers, b""), &non_strict),
+                    Some(Violation::AmbiguousSignedQuery(_))
+                ),
+                "{target}"
+            );
+        }
+        for target in [
+            "/unsubscribe?user_id=1&_hash=H",
+            "/foo?a%5Bb.c%5D=1&_hash=H",
+            "/foo?a%5B%5D=1&a%5B%5D=2&_hash=H",
+            "/foo?user_id=2&user.id=1",
+            "/foo?user_id=2&user_id=3",
+        ] {
+            let uri: Uri = target.parse().unwrap();
+            assert_eq!(
+                inspect(&view(&uri, &headers, b""), &non_strict),
+                None,
+                "{target}"
+            );
+        }
+        let mut disabled = policy();
+        disabled.duplicates.enabled = false;
+        let uri: Uri = "/foo?user_id=2&user.id=1&_hash=H".parse().unwrap();
+        assert!(matches!(
+            inspect(&view(&uri, &headers, b""), &disabled),
+            Some(Violation::AmbiguousSignedQuery(_))
+        ));
+
+        let mut custom = non_strict.clone();
+        custom.duplicates.signing_parameters = vec!["custom_signature".to_owned()];
+        let uri: Uri = "/foo?user_id=2&user.id=1&custom_signature=H"
+            .parse()
+            .unwrap();
+        assert!(matches!(
+            inspect(&view(&uri, &headers, b""), &custom),
+            Some(Violation::AmbiguousSignedQuery(_))
+        ));
+        let uri: Uri = "/foo?user_id=2&user.id=1".parse().unwrap();
+        assert_eq!(inspect(&view(&uri, &headers, b""), &custom), None);
+
+        let mut long = String::from("_hash=H");
+        for index in 0..1000 {
+            long.push_str(&format!("&p{index}=1"));
+        }
+        assert_eq!(
+            signed_query_violation_for(&long, &non_strict),
+            Some("count".to_owned())
+        );
+        assert_eq!(
+            signed_query_violation_for("=x&_hash=H", &non_strict),
+            Some("empty".to_owned())
         );
     }
 

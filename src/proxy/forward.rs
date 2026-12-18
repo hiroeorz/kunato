@@ -194,6 +194,32 @@ const LEGACY_IDENTITY_HEADERS: [&str; 13] = [
 const CANONICAL_FORWARDED_HEADERS: [&str; 3] =
     ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"];
 
+const TRUSTED_IDENTITY_HEADER_PREFIXES: [&str; 7] = [
+    "remote-",
+    "x-remote-",
+    "x-forwarded-",
+    "x-original-",
+    "x-auth-request-",
+    "x-authenticated-",
+    "x-role",
+];
+
+/// PHP and CGI map `-` and `_` in a header name to the same `HTTP_*` key, so
+/// an underscore spelling such as `Remote_User` or `X_Forwarded_For` can evade
+/// stripping of the hyphenated identity or proxy header (GoDoxy
+/// CVE-2026-152637). The request head rejects these aliases before forwarding.
+pub(crate) fn is_ambiguous_trusted_header_alias(name: &str) -> bool {
+    if !name.contains('_') {
+        return false;
+    }
+    let folded = name.to_ascii_lowercase().replace('_', "-");
+    TRUSTED_IDENTITY_HEADER_PREFIXES
+        .iter()
+        .any(|prefix| folded.starts_with(prefix))
+        || LEGACY_IDENTITY_HEADERS.contains(&folded.as_str())
+        || CANONICAL_FORWARDED_HEADERS.contains(&folded.as_str())
+}
+
 fn strip_forged_forwarded_headers(target: &mut HeaderMap) {
     let forged: Vec<HeaderName> = target
         .keys()

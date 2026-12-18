@@ -229,10 +229,10 @@ A file part whose declared type (or, when generic or absent, filename extension)
 claims an image, PDF, office document, media file, or font must not contain an
 executable header or active markup at the leading position, or a server-side
 script marker anywhere - including PHP short tags whose body looks like code -
-and must start with the claimed format's signature (JPEG, PNG, GIF, PDF,
-ZIP/OOXML/ODF, OLE/RTF, media containers, and fonts), so source text renamed to
-`.jpg` or `.pdf` is rejected even without a marker. Formats the check cannot
-verify, such as `image/heic`, are exempt. Markers are scanned across the whole
+and must start with the claimed format's signature (JPEG, PNG, GIF, AVIF/HEIC,
+PDF, ZIP/OOXML/ODF, OLE/RTF, media containers, and fonts), so source text
+renamed to `.jpg` or `.pdf` is rejected even without a marker. Formats the check
+cannot verify, such as `image/jxl`, are exempt. Markers are scanned across the whole
 inspected part, bounded by `max_body_bytes`, so a valid image header followed by
 padding and a marker is rejected regardless of offset. A non-multipart write
 request whose `Content-Type` or path names an executable or server-side script

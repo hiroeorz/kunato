@@ -313,7 +313,7 @@ session, MFA, or SSO endpoints. The default is the union of the bundled
 `login-throttle` paths and common API/SSO forms:
 
 ```text
-(?i)^/(wp-login\.php|xmlrpc\.php|login|logon|signin|sign_in|sign-in|session)(\.(php|do|jsp|aspx|html))?/?$
+(?i)^/(wp-login\.php|xmlrpc\.php|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$
 (?i)^/(users/sign_in|admin/login|api(/v[0-9]+)?/(auth|login|token|session|oauth|mfa|otp)|oauth|saml|auth|realms|openid-connect)(/|$)
 ```
 

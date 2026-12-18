@@ -103,7 +103,7 @@ categories:
     rules:
       - name: login-attempts
         limit: { requests: 10, window: 60s }
-        match: { method: [POST, PUT, PATCH], path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|session)(\.(php|do|jsp|aspx|html))?/?$' }
+        match: { method: [POST, PUT, PATCH], path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$' }
 
   # Parameter pollution on privilege and redirect fields: a duplicate scalar
   # value lets an upstream parser choose a different value than the WAF saw.
@@ -168,8 +168,10 @@ categories:
   - name: bad-methods
     action: BLOCK
     rules:
+      # CVE-2026-150301 (Hono): TrieRouter looks up handlers by HTTP method
+      # name on a plain object; a `__proto__` method pollutes Object.prototype.
       - name: dangerous-methods
-        match: { method: [TRACE, TRACK, CONNECT, DEBUG] }
+        match: { method: [TRACE, TRACK, CONNECT, DEBUG, __proto__] }
 
   # Exploits that travel in headers or payloads.
   - name: known-exploits
@@ -404,7 +406,7 @@ categories:
       - name: ilo-accountservice-access
         match: { path: '(?i)^/rest/v1/accountservice' }
       - name: tomcat-trailing-slash-jsp-write
-        match: { method: PUT, path: '(?i)\.jsp/$' }
+        match: { method: [PUT, DELETE, PROPPATCH], path: '(?i)\.jspx?/$' }
       - name: solr-admin-cores
         match: { path: '(?i)^/solr/admin/cores$' }
       - name: solr-config-api
@@ -1216,7 +1218,7 @@ categories:
     action: BLOCK
     rules:
       - name: pollution-paths
-        match: { regex: '(?i)(__proto__|constructor\s*(?:\.\s*prototype|\[\s*[\x27"\x60]?prototype[\x27"\x60]?\s*\]))', in: [query, body, cookies] }
+        match: { regex: '(?i)(__proto__|constructor\s*(?:\.\s*prototype|\[\s*[\x27"\x60]?prototype[\x27"\x60]?\s*\]))', in: [query, body, cookies, headers] }
 
   # Cross-site scripting signatures.
   - name: xss
@@ -1283,20 +1285,23 @@ categories:
   - name: open-redirect
     action: BLOCK
     rules:
+      # CVE-2024-25608 (Liferay, KEV): HtmlUtil.escapeRedirect also guards
+      # FORWARD_URL and noSuchEntryRedirect; include those parameter names in
+      # the generic absolute/protocol-relative target check.
       - name: redirect-parameter-url
-        match: { regex: '(?i)(^|[?&;"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*((h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|[\\/][\x00-\x1f]*[\\/])', in: [query, body, cookies] }
+        match: { regex: '(?i)(^|[?&;"\x27\s])(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|forward(_?url)?|no_?such_?entry_?redirect)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*((h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|[\\/][\x00-\x1f]*[\\/])', in: [query, body, cookies] }
       # Cookie-based redirect parameters (`Cookie: next=https:evil.example`)
       # split into separate name/value pairs in the `cookies` target; inspect
       # the Cookie header directly so cross-origin redirect cookies are caught.
       - name: redirect-cookie-url
         match:
           headers:
-            Cookie: '(?i)(^|;\s*)(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url)\s*=\s*["\x27]?((https?|ftps?)(?::|%3a)(?:[\\/]|%2f|%5c|[a-z0-9\[])|(?:[\\/]|%2f|%5c){2})'
+            Cookie: '(?i)(^|;\s*)(redirect(_to|_url|_path)?|redir|return_to|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|forward(_?url)?|no_?such_?entry_?redirect)\s*=\s*["\x27]?((https?|ftps?)(?::|%3a)(?:[\\/]|%2f|%5c|[a-z0-9\[])|(?:[\\/]|%2f|%5c){2})'
       # CR/LF bytes inside a redirect or callback parameter value split the
       # Location response header (`{"next":"/ok\u000d\u000aSet-Cookie: ..."}`).
       # Quoted JSON matching leaves pretty-printed multiline JSON untouched.
       - name: redirect-parameter-crlf
-        match: { regex: '(?i)"(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location)"\s*:\s*"[^"\r\n]{0,256}[\r\n]|(^|[?&;\s])(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location)=[^&\r\n]{0,256}[\r\n]+[a-z][a-z0-9-]{1,40}:', in: [body] }
+        match: { regex: '(?i)"(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location|forward(_?url)?|no_?such_?entry_?redirect)"\s*:\s*"[^"\r\n]{0,256}[\r\n]|(^|[?&;\s])(redirect(_to|_url|_uri|_path)?|redir|return_(to|url)|reset_url|next|continue|goto|dest(ination)?|target_url|out_url|url|callback|location|forward(_?url)?|no_?such_?entry_?redirect)=[^&\r\n]{0,256}[\r\n]+[a-z][a-z0-9-]{1,40}:', in: [body] }
 
   # Directory traversal and local file inclusion.
   - name: path-traversal
@@ -1344,6 +1349,14 @@ categories:
         match: { regex: '(?i)(;|%3b)', in: [path] }
       - name: encoded-path-separator
         match: { regex: '(?i)(%2f|%5c)', in: [path] }
+      # CVE-2026-137599 (Apache Tomcat): context path normalization is cubic
+      # on request URIs with long runs of adjacent slashes or dot segments.
+      - name: repeated-path-separator
+        match: { regex: '/{3,}', in: [path] }
+      - name: dot-path-segment
+        match: { regex: '(?i)(^|/)\.(/|$)', in: [path] }
+      - name: dense-double-slash-segments
+        match: { regex: '(?i)(?:^|/)(?:[^/?#]*//){4,}', in: [path] }
 
   # Remote file inclusion: include-style parameters that point at a remote
   # URL, a protocol-relative URL, or a UNC host. Per-host allowlisting cannot
@@ -1521,6 +1534,14 @@ categories:
         match: { regex: '(?i)(^|/)\.dav(/|$)', in: [path] }
       - name: webdav-lock-abuse
         match: { method: LOCK, headers: { Timeout: '(?i)(infinite|second-\d{10,})' } }
+      # CVE-2026-152877 (lighttpd): mod_webdav_lock() loops forever when a
+      # comma-separated Timeout value does not begin with Second-. A list that
+      # starts with Second- is safe because the parser breaks after that token.
+      - name: webdav-lock-timeout-malformed
+        match:
+          method: LOCK
+          headers:
+            Timeout: '(?i)^(?:[^,]{0,6}|[^s][^,]*|s[^e][^,]*|se[^c][^,]*|sec[^o][^,]*|seco[^n][^,]*|secon[^d][^,]*|second[^-][^,]*),'
       # CVE-2026-27654 (nginx): COPY or MOVE to the same resource or a
       # parent/child collection overflows a buffer. Narrow this rule if the
       # protected application needs WebDAV copies.
@@ -2431,6 +2452,317 @@ categories:
       # which `struts-expression-injection` in cve-2019-signatures already
       # blocks.
 
+  # Signatures for the 2026-12-11..2026-12-18 vulnerability intake.
+  - name: cve-2026-12-18-signatures
+    action: BLOCK
+    rules:
+      # CVE-2026-77402 (Spiral Framework, 9.8): Session::validID() compares
+      # preg_match() with !== false, so every string passes; FileHandler then
+      # joins the raw `sid` cookie onto the session directory and writes the
+      # serialized session through a path with `..` segments. A session id
+      # never carries a path separator.
+      - name: spiral-sid-cookie-traversal
+        match: { cookies: { sid: '(?i)(\.\.[/\\]|\.\.(%2f|%5c)|%2e%2e|%252e%252e|[/\\]\.\.)' } }
+      # CVE-2026-150728 (PHP session files, 6.3): with strict mode the files
+      # handler checks whether the supplied id exists before validating its
+      # characters, so `../` reaches paths outside session.save_path. The
+      # default cookie name is PHPSESSID; deployments that rename it need a
+      # matching rule.
+      - name: php-session-id-cookie-traversal
+        match: { cookies: { PHPSESSID: '(?i)(\.\.[/\\]|\.\.(%2f|%5c)|%2e%2e|%252e%252e|[/\\]\.\.)' } }
+      # CVE-2026-142119 (ONLYOFFICE Workspace on Mono, 9.8, KEV): ViewState
+      # integrity is disabled, so a crafted __VIEWSTATE deserializes through
+      # ObjectStateFormatter. Ordinary logins also post __VIEWSTATE, so the
+      # rule keys only on the TypeConfuseDelegateMono LosFormatter gadget type
+      # markers in the public payload. It is not a MAC check; patch 12.9.0.
+      - name: onlyoffice-viewstate-gadget
+        match:
+          method: POST
+          path: '(?i)\.aspx$'
+          regex: '(U3lzdGVtLkNvbGxlY3Rpb25zLkdlbmVyaWMuU29ydGVkU2V0|U3lzdGVtLlJlZmxlY3Rpb24uTWVtYmVySW5mb1NlcmlhbGl6YXRpb25Ib2xkZXI)'
+          in: [body]
+      # CVE-2026-86934 (FileMaker Server Web Publishing, 9.1, KEV): the
+      # extended privilege header is an internal fmphp-proxy trust signal. A
+      # client request to the XML Web Publishing interface that carries it
+      # bypasses the disabled Custom Web Publishing setting.
+      - name: filemaker-extended-privilege-header
+        match:
+          path: '(?i)^/fmi/xml/'
+          headers:
+            X-FMI-PE-ExtendedPrivilege: '.*'
+      # GHSA-3422-566c-6jgv (d9/Directus, 7.5): the deep query parameter is
+      # parsed as a JSON string and its keys are used with a prototype-walking
+      # setter. Inherited built-in method names corrupt a shared built-in and
+      # crash the Node process before any permission check.
+      - name: directus-deep-builtin-prototype-pollution
+        match:
+          regex: '(?i)(^|&)deep=\s*(?:%7b|\{)\s*(?:"|%22)(?:tostring|hasownproperty|valueof|isprototypeof|tolocalestring|propertyisenumerable|__definegetter__|__definesetter__|__lookupgetter__|__lookupsetter__)(?:"|%22)\s*(?::|%3a)'
+          in: [query]
+      # GHSA-vj8w-6ggc-jp53 (d9/Directus, 7.5): utility endpoints verify a
+      # caller-supplied Argon2 hash and honor its cost parameters. Block only
+      # clearly above-default memory, iteration, or parallelism values so a
+      # normal explicit verification request still passes.
+      - name: directus-argon2-high-cost-verify
+        match:
+          method: POST
+          path: '(?i)^/(?:utils/hash/(?:generate|verify)|graphql)$'
+          regex: '(?i)(?:\$argon2(?:id|i|d)\$v=\d+\$m=\d{6,},t=\d+|\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d{2,}|\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d{2,})'
+          in: [body]
+      # GHSA-x6rf-prwv-q8pp (d9/Directus, 7.5): the asset transform checks the
+      # stored source dimensions but not the caller's target width and height.
+      # Accept the default transform limit of 6000 while rejecting larger
+      # GET/HEAD targets that would allocate huge image buffers.
+      - name: directus-asset-transform-oversize
+        match:
+          method: [GET, HEAD]
+          path: '(?i)^/assets/'
+          regex: '(?i)(^|&)(?:width|height)=(?:[\s+]|%20|%2b)*0*(?:[1-9]\d{4,}|[7-9]\d{3}|6(?:00[1-9]|0[1-9]\d|[1-9]\d{2}))(?:&|$)'
+          in: [query]
+      # CVE-2026-150447 / CVE-2026-151515 (parse-nested-form-data, Axios):
+      # form and FormData field names with large numeric array indices make
+      # sparse arrays that stall the Node event loop.
+      - name: numeric-array-index
+        match: { regex: '\[\s*\d{7,}\s*\]', in: [query, body] }
+      # CVE-2026-138230 / CVE-2026-138316 (Apache Grails): a long (192+ digit)
+      # numeric literal or quoted value causes quadratic conversion. The
+      # vendor fix uses a 1000-character threshold; this stays within the
+      # regex compiler size limit and is stricter.
+      - name: long-numeric-literal
+        match: { regex: '(?:^|[^0-9A-Za-z])[+-]?\d{192,}(?:$|[^0-9A-Za-z])', in: [query, body] }
+      # CVE-2026-138232 (Apache Grails): a four-digit or larger scientific
+      # exponent (the fixed boundary is a BigDecimal scale beyond 1000) takes
+      # super-linear conversion time; 1e6 and normal IDs still pass.
+      - name: long-scientific-exponent
+        match: { regex: '(?i)(^|[&=:,\[\{\s"])[+-]?\d+(?:\.\d+)?e[+-]?0*[1-9]\d{3,}(?:[&\s,"\]\}]|$)', in: [query, body] }
+      # CVE-2026-153857 (Eclipse Vert.x vertx-auth-ldap, 9.1): an empty password
+      # reaches the LDAP simple bind and succeeds when the server permits
+      # unauthenticated binds. Only common login endpoints are matched, and
+      # normal non-empty password fields pass.
+      - name: login-empty-password
+        match:
+          method: [POST, PUT, PATCH]
+          path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$'
+          regex: '(?i)(?:^|[?&\s])(?:password|passwd|pwd|pass|j_password)=(?:[\s+]|%20|%09)*(?:&|$)|"(?:password|passwd|pwd|pass|j_password)"\s*:\s*"[\s]*"'
+          in: [query, body]
+      # CVE-2026-140858 (Eclipse Vert.x vertx-mail-client, 8.7): a bare LF in an
+      # address display name is written into SMTP DATA. An email address field
+      # never carries a newline in a legitimate request.
+      - name: mail-address-field-newline
+        match:
+          regex: '(?i)(^|[?&"\x27\s])(from|to|cc|bcc|sender|email|display_name|reply_to|replyto)(\[\])?["\x27]?\s*[:=]\s*["\x27]?[^"&\r\n]{0,200}?(?:%0a|%0d|\r|\n|\\r|\\n)'
+          in: [query, body]
+      # CVE-2026-140858: a `name` field used as a display name is blocked only
+      # when a newline is followed by an SMTP header or the end-of-data dot;
+      # ordinary multi-line content behind other field names stays allowed.
+      - name: mail-name-header-newline
+        match:
+          regex: '(?i)(^|[?&"\x27\s])name(\[\])?["\x27]?\s*[:=]\s*["\x27]?[^"&\r\n]{0,200}?(?:%0a|%0d|\r|\n|\\r|\\n)\s*(?:(?:bcc|cc|to|from|subject|reply-to|reply_to|content-type|return-path|sender|x-[a-z0-9-]+)\s*(?::|%3a)|\.)'
+          in: [query, body]
+      # CVE-2026-149617 (Symfony HttpKernel HttpCache, 8.2): ESI and SSI apply
+      # their patterns inside CDATA and comments in reflected XML responses.
+      # Block ESI/SSI directives in client-controlled inputs; prose without
+      # markup still passes.
+      - name: symfony-esi-ssi-markers
+        match:
+          regex: '(?i)<\s*esi\s*:\s*(?:include|remove|comment)\b|<!--\s*#\s*(?:include|echo|exec|config|set|if|elif|else|endif|block|endblock|printenv|flastmod|fsize)\b'
+          in: [query, body, headers, cookies]
+      # CVE-2026-149613 (Symfony Serializer, 8.4): a DTO with an UploadedFile
+      # property lets JSON choose the path of the SplFileInfo. The object shape
+      # combines an absolute path or stream scheme with a file metadata key.
+      - name: symfony-uploadedfile-json-path
+        match:
+          regex: '(?i)\{[^{}]*"path"\s*:\s*"(?:/|[a-z][a-z0-9+.-]*:)[^"]*"[^{}]*(?:"originalName"|"test"|"mode")\s*:'
+          in: [body]
+      - name: symfony-uploadedfile-json-metadata-first
+        match:
+          regex: '(?i)\{[^{}]*(?:"originalName"|"test"|"mode")\s*:[^{}]*"path"\s*:\s*"(?:/|[a-z][a-z0-9+.-]*:)[^"]*"'
+          in: [body]
+      # CVE-2026-149609 (Symfony Serializer CsvEncoder, 8.7): overlapping flat
+      # and nested CSV headers with a large numeric index pad strings per row.
+      # Direct text/csv bodies, form/multipart fields, and text/csv file parts
+      # are inspected; only verified binary file payloads are masked.
+      - name: symfony-csv-numeric-header
+        match:
+          headers:
+            Content-Type: '(?i)^text/csv\b'
+          regex: '(?i)(?:^|[\r\n])[^\r\n]{0,400}\.\d{4,}"?(?:,|\r?\n|$)'
+          in: [body]
+      - name: symfony-csv-form-numeric-header
+        match:
+          headers:
+            Content-Type: '(?i)^(?:application/x-www-form-urlencoded|multipart/form-data)\b'
+          regex: '(?i)(?:^|[\r\n])[^\r\n]{0,400}\.\d{4,}"?(?:,|\r?\n|$)'
+          in: [body]
+      # CVE-2026-152723 (Symfony UX Upload, 7.2): a NUL truncates parse_str()
+      # while UriSigner::check() uses the full token. Only /_ux/ token/policy
+      # fields are inspected; the multipart form guard already rejects the
+      # binary NUL field shape.
+      - name: symfony-ux-upload-nul-token
+        match:
+          path: '(?i)^/_ux/'
+          regex: '(?i)(?:^|[?&"\x27\s])(?:[a-z0-9_-]*(?:token|policy))["\x27]?\s*[:=]\s*["\x27]?[^"&\s]*?(?:%00|\\u0000|\x00)'
+          in: [query, body]
+      # CVE-2026-151736 (Symfony HtmlSanitizer, 8.7): the HTML5 parser recreates
+      # unclosed formatting elements with distinct attributes for each later
+      # block. A long run of formatting start tags without intervening content
+      # is not normal input.
+      - name: symfony-htmlsanitizer-formatting-chain
+        match: { regex: '(?i)(?:<(?:b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)\b[^>]*>\s*){64,}', in: [body] }
+      # CVE-2026-149849 (TYPO3 CMS, 7.5): HTTP_TYPO3_CONTEXT is populated from
+      # the TYPO3-Context header when TYPO3_CONTEXT is not set explicitly.
+      # Clients must not select the server application context.
+      - name: typo3-client-context-header
+        match:
+          headers:
+            TYPO3-Context: '.*'
+      # CVE-2026-149986 (Mailu, 8.7): an unanchored Nginx `/api` location lets
+      # an external request reach the internal rspamd DKIM vault. The vault is
+      # an internal route and has no legitimate public peer.
+      - name: mailu-internal-dkim-vault
+        match:
+          path: '(?i)^/internal/rspamd/vault/v1/dkim(?:/|$)'
+      # CVE-2026-149952 (Pangolin, 8.7): the browser gateway pages trust a
+      # client-supplied p-host header to select a resource's target.
+      - name: pangolin-client-p-host
+        match:
+          path: '(?i)^/(?:rdp|ssh|vnc)(?:/|$)'
+          headers:
+            p-host: '.*'
+      # CVE-2026-119380 (pulpcore, 7.1): the group users API expands the full
+      # request body into a Django ORM lookup, so field names with a lookup
+      # suffix expose user fields. Restrict the documented endpoint.
+      - name: pulpcore-orm-lookup-json
+        match:
+          method: POST
+          path: '(?i)^/pulp/api/v3/groups/[^/]+/users/?$'
+          regex: '(?i)"[a-z_][a-z0-9_]{0,40}__[a-z0-9_]{1,40}"\s*:'
+          in: [body]
+      - name: pulpcore-orm-lookup-form
+        match:
+          method: POST
+          path: '(?i)^/pulp/api/v3/groups/[^/]+/users/?$'
+          regex: '(?i)(^|[&])(?:[a-z_][a-z0-9_]{0,40}__[a-z0-9_]{1,40})\s*='
+          in: [body]
+      # CVE-2026-152762 / CVE-2026-154961 and XWiki Pro Macros CVE-2026-151563 /
+      # CVE-2026-151668 (9.3): nested code macros in preview content reach the
+      # server-side macro execution path from a guest request.
+      - name: xwiki-nested-code-macro
+        match:
+          path: '(?i)(^|/)bin/(?:get|view)/'
+          regex: '(?is)\{\{[^{}]{0,800}\{\{\s*(?:async|groovy|velocity|script)\b'
+          in: [query, body]
+      # CVE-2026-152679 (XWiki, 9.3): WikiManager pages receive a code macro in
+      # their page parameters.
+      - name: xwiki-wikimanager-macro-param
+        match:
+          path: '(?i)(^|/)bin/(?:get|view)/WikiManager/(?:JoinWiki|LeaveWiki|WikiActivityServiceCode)$'
+          regex: '(?i)\{\{\s*(?:async|groovy|velocity|script)\b'
+          in: [query, body]
+      # CVE-2026-151292 (MediaWiki core, 8.7): wikitext in the request path is
+      # rendered by the HTML formatter. This catches variants without `..`,
+      # which the path-traversal rules do not see.
+      - name: mediawiki-path-wikitext
+        match: { regex: '(?i)(?:\{\{|\[\[).*api\.php', in: [path] }
+      # CVE-2026-151293 (MediaWiki OAuth, 8.7): an OAuth header value carries
+      # private-page wikitext.
+      - name: mediawiki-oauth-header-wikitext
+        match:
+          headers:
+            Authorization: '(?i)\boauth_version\s*=\s*["\x27]?[^"\x27\r\n]{0,300}\{\{'
+      # CVE-2026-151298 (MediaWiki ExternalData, 8.7): #get_db_data accepts a
+      # caller-selected directory.
+      - name: mediawiki-externaldata-getdb-directory
+        match: { regex: '(?is)#get_db_data.{0,400}\bdirectory\s*=', in: [query, body] }
+      # CVE-2026-153354 (MediaWiki ExternalData + Scribunto, 9.3): a NUL in
+      # the preprocess argument bypasses the parser-function argument check.
+      - name: mediawiki-externaldata-scribunto-nul
+        match: { regex: '(?i)preprocess(?:\\0|%5[cC]0|%00|\\u0000|\x00)\s*=', in: [query, body] }
+      # CVE-2026-150091 (Eclipse Vert.x Web, 8.7): a raw backslash in the path
+      # bypasses route matching before the static handler decodes it.
+      - name: vertx-raw-backslash-path
+        match: { regex: '\\', in: [path] }
+      # CVE-2026-154630 (Apache Grails, CVSS n/a): layout, view, and template
+      # resolution concatenates the client Accept-Version header into a path.
+      - name: grails-accept-version-traversal
+        match:
+          headers:
+            Accept-Version: '(?i)(?:\.\.|%2e|%252e|%2f|%252f|%5c|%255c|file:|classpath:)'
+      # CVE-2026-151423 (Wiredoor, 8.6): the vulnerable skipAuthRoutes
+      # validator accepts curly braces, allowing nginx location injection on
+      # the node service-exposure API. The fixed validator forbids braces.
+      - name: wiredoor-skip-auth-routes-injection
+        match:
+          method: [POST]
+          path: '(?i)^/api/cli/expose/http/?$'
+          regex: '(?is)"skipAuthRoutes"\s*:\s*"(?:[^"\\]|\\.)*(?:[\{\}]|\\u007[bBdD])(?:[^"\\]|\\.)*"'
+          in: [body]
+      # CVE-2026-151297 (MediaWiki Cargo, 7.1): the CargoExport where
+      # parameter reaches SQL; the Special:CargoExport path form.
+      - name: mediawiki-cargo-export-where-sqli
+        match:
+          path: '(?i)(^|/)index\.php/Special:CargoExport/?$'
+          regex: '(?i)(^|[?&])where=[^&]*(?:\b(?:select|union|table|sleep|benchmark|load_file|updatexml|extractvalue|if)\b|into\s+(?:out|dump)file|%60|`)'
+          in: [query, body]
+      # CVE-2026-151297 (MediaWiki Cargo, 7.1): the same CargoExport where
+      # injection reached through index.php?title=Special:CargoExport.
+      - name: mediawiki-cargo-export-where-sqli-query
+        match:
+          path: '(?i)(^|/)index\.php/?$'
+          regex: '(?is)(?:(?:^|[?&])title=Special(?::|%3A)CargoExport(?:&|$).*?(?:^|[?&])where=[^&]*(?:\b(?:select|union|table|sleep|benchmark|load_file|updatexml|extractvalue|if)\b|into\s+(?:out|dump)file|%60|`)|(?:^|[?&])where=[^&]*(?:\b(?:select|union|table|sleep|benchmark|load_file|updatexml|extractvalue|if)\b|into\s+(?:out|dump)file|%60|`).*?(?:^|[?&])title=Special(?::|%3A)CargoExport(?:&|$))'
+          in: [query]
+      # CVE-2026-113467 (Apache Grails, 7.5): a Host whose first label is
+      # DEFAULT resolves to the default connection source and disables tenant
+      # isolation; the dotless variant is closed by an FQDN-only allowlist.
+      - name: grails-default-tenant-host
+        match:
+          headers:
+            Host: '(?i)^default(?:\.[^:]*)?(?::[0-9]+)?\.?$'
+      # CVE-2026-155102 (XWiki File Manager, 8.7): a saved title with nested
+      # macros is re-evaluated when the folder listing renders it.
+      - name: xwiki-filemanager-name-macro
+        match:
+          path: '(?i)(^|/)bin/(?:save|get)/FileManager/'
+          regex: '(?i)(?:^|[?&])(?:title|name|fileName|filename)=[^&]{0,500}\{\{\s*(?:async|groovy|velocity|script)\b'
+          in: [query, body]
+      # CVE-2026-151291 (MediaWiki CentralAutoLogin, 8.5): a wikiid containing
+      # a host name redirects the one-time login token to that host.
+      - name: mediawiki-centralautologin-wikiid
+        match:
+          path: '(?i)/Special:CentralAutoLogin/checkLoggedIn/?$'
+          regex: '(?i)(^|[?&])wikiid=[^&]*(?:\.|%2e|/|%2f|\\|%5c)'
+          in: [query]
+      # CVE-2026-150218 (Nagios XI, 8.7): the unauthenticated legacy dashlet
+      # wrapper accepts a base64-JSON args value whose url1 drives an SSRF.
+      - name: nagios-classic-dashlet-wrapper-ssrf
+        match:
+          path: '(?i)(^|/)classic-dashlet-wrapper\.php$'
+          regex: '(?i)(^|[?&])args='
+          in: [query, body]
+      # CVE-2026-84976 (Hestia Control Panel, 9.8): pass-through client-IP
+      # headers carrying a PHP session-serialization marker can override the
+      # session user; the engine also strips Forwarded/CF-Connecting-IP and
+      # overwrites X-Forwarded-For.
+      - name: hestia-session-header-injection
+        match:
+          regex: '(?i)\|[a-z]:[0-9]+:"'
+          in: [headers]
+      # CVE-2026-84979 (Hestia Control Panel, 9.9): cron v_cmd accepts -e and
+      # newline-injected job fields on the cron add/edit endpoints.
+      - name: hestia-cron-command-injection
+        match:
+          path: '(?i)^/(?:add|edit)/cron/?$'
+          regex: '(?i)(?:^|[?&])v_cmd=(?:-e|[^&]*(?:%0[aAdD]|\r|\n))'
+          in: [query, body]
+      # CVE-2026-149628 (Symfony UriSigner, 8.3): parse_str normalizes dots and
+      # spaces in parameter names to underscores, so a .hash alias can shadow
+      # the signed _hash parameter.
+      - name: hash-parameter-alias
+        match: { regex: '(?i)(?:^|[?&])(?:\.|%2e|%20|\+|\x20|%5b|\[)hash=', in: [query] }
+      # A dot/space alias of another signed parameter beside _hash is the
+      # parser-differential shape; bracket and percent aliases stay conservative.
+      - name: ambiguous-signed-parameter
+        match: { regex: '(?i)(?:(?:^|[?&])[^=&\s%\[]*(?:\.|%2e|%20|\+|\x20)[^=&\s]*=[^&]*(?:&[^&]*)*&_hash=|(?:^|[?&])_hash=[^&]*(?:&[^&]*)*&[^=&\s%\[]*(?:\.|%2e|%20|\+|\x20)[^=&\s]*=)', in: [query] }
+
   # Response inspection runs after the upstream response arrives. Response
   # bodies are inspected up to limits.max_response_body_bytes; gzip, deflate,
   # br, and zstd bodies are decompressed for matching first. When the limit is
@@ -2605,6 +2937,12 @@ limits:
   # `application/octet-stream` is a 403. Use `mismatch` (safe claims only) when
   # the application legitimately stores downloads, firmware, or source archives.
   upload_inspection: strict
+  # Declared image dimensions accepted by upload inspection. Set a bound to 0
+  # to disable that bound.
+  upload_image:
+    max_width: 16384
+    max_height: 16384
+    max_pixels: 64000000
   max_concurrent_streams: 100
   form:
     enabled: true
@@ -2616,6 +2954,9 @@ limits:
     max_fields: 1000
     max_empty_files: 16
     max_complexity: 4096
+  # Maximum member keys in any JSON object; 0 disables the check.
+  json:
+    max_keys: 256
   graphql:
     enabled: true
     max_depth: 20
@@ -2640,11 +2981,15 @@ limits:
       internal_suffixes: []
     duplicate_parameters:
       enabled: true
-      # false checks only privilege, identity, and redirect names, so ordinary
-      # repeated array parameters are not rejected. Set true to check all names.
+      # false checks only privilege, identity, redirect, and _hash names, so
+      # ordinary repeated array parameters are not rejected. Set true to check
+      # all names. signing_parameters names the parameters that mark a signed
+      # query; PHP-normalized aliases, conflicting duplicate scalar names,
+      # empty names, and forms over 1000 pairs are rejected when one is present.
       strict: false
       json_keys: true
       allow_parameters: []
+      signing_parameters: [_hash]
     cache_deception:
       enabled: true
       # Empty lists use the built-in static suffixes and authentication cookies.

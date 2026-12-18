@@ -36,6 +36,9 @@ pub struct RequestView<'a> {
     /// multipart body declares several boundaries. Evaluation must fail closed
     /// instead of matching against a partial form set.
     pub body_forms_complete: bool,
+    /// An embedded XML declaration or EBCDIC signature selected an encoding
+    /// the body-form inspection cannot read. The request must fail closed.
+    pub body_uninspectable_xml: Option<String>,
     /// True when the inspected body is only a prefix of the message (either
     /// because the raw body exceeded the limit or because decoding could not
     /// finish). ALLOW rules must not trust an incomplete body.
@@ -76,9 +79,9 @@ impl<'a> RequestView<'a> {
         } else {
             None
         };
-        let (body_forms, body_forms_complete) = match decoded {
-            Some(decoded) => (decoded.forms, decoded.complete),
-            None => (Vec::new(), true),
+        let (body_forms, body_forms_complete, body_uninspectable_xml) = match decoded {
+            Some(decoded) => (decoded.forms, decoded.complete, decoded.uninspectable_xml),
+            None => (Vec::new(), true, None),
         };
         let authority = uri.authority().cloned().or_else(|| {
             headers
@@ -104,6 +107,7 @@ impl<'a> RequestView<'a> {
             },
             body_forms,
             body_forms_complete,
+            body_uninspectable_xml,
             body_truncated: false,
             body_rules_exempt: false,
             source_ip: normalize_ip(source_ip),

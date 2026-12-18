@@ -45,6 +45,8 @@ const MAX_HEADERS_LIMIT: usize = 1000;
 const MAX_BODY_BYTES_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_EXPANSION_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_UPLOAD_EXPANSION_ENTRIES: usize = 65_536;
+const MAX_UPLOAD_IMAGE_DIMENSION: usize = 1_000_000;
+const MAX_UPLOAD_IMAGE_PIXELS: u64 = 1_000_000_000_000;
 const MAX_SAML_DECODED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GRAPHQL_DEPTH_LIMIT: usize = 1000;
 const MAX_GRAPHQL_FIELDS_LIMIT: usize = 10_000;
@@ -52,6 +54,8 @@ const MAX_GRAPHQL_PATHS: usize = 16;
 const MAX_GRAPHQL_PATH_BYTES: usize = 1024;
 const DEFAULT_GRAPHQL_MAX_DEPTH: usize = 20;
 const DEFAULT_GRAPHQL_MAX_FIELDS: usize = 1000;
+const DEFAULT_JSON_MAX_KEYS: usize = 256;
+const MAX_JSON_KEYS_LIMIT: usize = 1_000_000;
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024;
 const MAX_RESPONSE_HEADER_ENTRIES: usize = 64;
 const MAX_RESPONSE_HEADER_VALUE_BYTES: usize = 1024;
@@ -71,7 +75,7 @@ const MAX_AUTH_SUCCESS_METHODS: usize = 8;
 const MAX_AUTH_SUCCESS_STATUSES: usize = 16;
 const MAX_HTTP_METHOD_BYTES: usize = 32;
 const DEFAULT_AUTH_PATHS: &[&str] = &[
-    r"(?i)^/(wp-login\.php|xmlrpc\.php|login|logon|signin|sign_in|sign-in|session)(\.(php|do|jsp|aspx|html))?/?$",
+    r"(?i)^/(wp-login\.php|xmlrpc\.php|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$",
     r"(?i)^/(users/sign_in|admin/login|api(/v[0-9]+)?/(auth|login|token|session|oauth|mfa|otp)|oauth|saml|auth|realms|openid-connect)(/|$)",
 ];
 
@@ -827,6 +831,8 @@ pub struct LimitsSpec {
     pub upload_inspection: UploadInspection,
     #[serde(default)]
     pub upload_expansion: UploadExpansion,
+    #[serde(default)]
+    pub upload_image: UploadImageLimits,
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
     #[serde(default)]
@@ -837,6 +843,8 @@ pub struct LimitsSpec {
     pub hardening: HardeningSpec,
     #[serde(default)]
     pub form: FormLimits,
+    #[serde(default)]
+    pub json: JsonLimits,
     #[serde(default)]
     pub saml: SamlLimits,
 }
@@ -853,11 +861,13 @@ impl Default for LimitsSpec {
             body_inspection: BodyInspection::default(),
             upload_inspection: UploadInspection::default(),
             upload_expansion: UploadExpansion::default(),
+            upload_image: UploadImageLimits::default(),
             max_concurrent_streams: default_max_concurrent_streams(),
             graphql: GraphqlSpec::default(),
             jwt: JwtSpec::default(),
             hardening: HardeningSpec::default(),
             form: FormLimits::default(),
+            json: JsonLimits::default(),
             saml: SamlLimits::default(),
         }
     }
@@ -897,6 +907,25 @@ impl UploadExpansion {
     }
 }
 
+/// Declared image dimensions accepted from multipart uploads.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadImageLimits {
+    pub max_width: usize,
+    pub max_height: usize,
+    pub max_pixels: u64,
+}
+
+impl Default for UploadImageLimits {
+    fn default() -> Self {
+        Self {
+            max_width: 16_384,
+            max_height: 16_384,
+            max_pixels: 64_000_000,
+        }
+    }
+}
+
 /// Origin-facing form resource limits, independent of rule actions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -924,6 +953,22 @@ impl Default for FormLimits {
             max_fields: 1000,
             max_empty_files: 16,
             max_complexity: 4096,
+        }
+    }
+}
+
+/// Limits for JSON request bodies. A JSON object with more member keys than
+/// `max_keys` is rejected before rule evaluation; `0` disables the limit.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JsonLimits {
+    pub max_keys: usize,
+}
+
+impl Default for JsonLimits {
+    fn default() -> Self {
+        Self {
+            max_keys: DEFAULT_JSON_MAX_KEYS,
         }
     }
 }
@@ -1842,11 +1887,13 @@ pub struct Limits {
     pub body_inspection: BodyInspection,
     pub upload_inspection: UploadInspection,
     pub upload_expansion: UploadExpansion,
+    pub upload_image: UploadImageLimits,
     pub max_concurrent_streams: u32,
     pub graphql: Graphql,
     pub jwt: Jwt,
     pub hardening: Hardening,
     pub form: FormLimits,
+    pub json: JsonLimits,
     pub saml: SamlLimits,
 }
 
@@ -1862,11 +1909,13 @@ impl From<&LimitsSpec> for Limits {
             body_inspection: spec.body_inspection,
             upload_inspection: spec.upload_inspection,
             upload_expansion: spec.upload_expansion,
+            upload_image: spec.upload_image,
             max_concurrent_streams: spec.max_concurrent_streams,
             graphql: Graphql::from(&spec.graphql),
             jwt: Jwt::from(&spec.jwt),
             hardening: Hardening::from(&spec.hardening),
             form: spec.form.clone(),
+            json: spec.json,
             saml: spec.saml,
         }
     }
@@ -2023,11 +2072,13 @@ pub struct SsrfSpec {
 pub struct DuplicateSpec {
     pub enabled: bool,
     /// Check every conflicting parameter name. The default checks only
-    /// privilege, identity, and redirect names so ordinary array parameters
-    /// are not rejected.
+    /// privilege, identity, redirect, and signed-hash names so ordinary array
+    /// parameters are not rejected.
     pub strict: bool,
     pub json_keys: bool,
     pub allow_parameters: Vec<String>,
+    #[serde(default = "default_signing_parameters")]
+    pub signing_parameters: Vec<String>,
 }
 
 impl Default for DuplicateSpec {
@@ -2037,8 +2088,13 @@ impl Default for DuplicateSpec {
             strict: false,
             json_keys: true,
             allow_parameters: Vec::new(),
+            signing_parameters: default_signing_parameters(),
         }
     }
+}
+
+fn default_signing_parameters() -> Vec<String> {
+    vec!["_hash".to_owned()]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2091,6 +2147,7 @@ pub struct DuplicatePolicy {
     pub strict: bool,
     pub json_keys: bool,
     pub allow_parameters: Vec<String>,
+    pub signing_parameters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2144,6 +2201,7 @@ impl From<&HardeningSpec> for Hardening {
                     .iter()
                     .map(|name| name.to_ascii_lowercase())
                     .collect(),
+                signing_parameters: spec.duplicate_parameters.signing_parameters.clone(),
             },
             redirects: RedirectPolicy {
                 enabled: redirects_enabled(&spec.redirects),
@@ -4404,6 +4462,21 @@ fn validate_limits(limits: &LimitsSpec, issues: &mut Vec<String>) {
              {MAX_UPLOAD_EXPANSION_ENTRIES}"
         ));
     }
+    if limits.upload_image.max_width > MAX_UPLOAD_IMAGE_DIMENSION {
+        issues.push(format!(
+            "limits.upload_image.max_width must be 0 (disabled) or at most {MAX_UPLOAD_IMAGE_DIMENSION}"
+        ));
+    }
+    if limits.upload_image.max_height > MAX_UPLOAD_IMAGE_DIMENSION {
+        issues.push(format!(
+            "limits.upload_image.max_height must be 0 (disabled) or at most {MAX_UPLOAD_IMAGE_DIMENSION}"
+        ));
+    }
+    if limits.upload_image.max_pixels > MAX_UPLOAD_IMAGE_PIXELS {
+        issues.push(format!(
+            "limits.upload_image.max_pixels must be 0 (disabled) or at most {MAX_UPLOAD_IMAGE_PIXELS}"
+        ));
+    }
     if limits.saml.max_decoded_bytes == 0 || limits.saml.max_decoded_bytes > MAX_SAML_DECODED_BYTES
     {
         issues.push(format!(
@@ -4438,6 +4511,11 @@ fn validate_limits(limits: &LimitsSpec, issues: &mut Vec<String>) {
         if value == 0 || value > max {
             issues.push(format!("limits.form.{name} must be between 1 and {max}"));
         }
+    }
+    if limits.json.max_keys > MAX_JSON_KEYS_LIMIT {
+        issues.push(format!(
+            "limits.json.max_keys must be 0 (disabled) or between 1 and {MAX_JSON_KEYS_LIMIT}"
+        ));
     }
 }
 
@@ -4580,6 +4658,24 @@ fn validate_hardening(spec: &HardeningSpec, issues: &mut Vec<String>) {
         {
             issues.push(format!(
                 "limits.hardening.duplicate_parameters allow entry `{name}` is not a valid parameter name"
+            ));
+        }
+    }
+    if spec.duplicate_parameters.signing_parameters.len() > 64 {
+        issues.push(
+            "limits.hardening.duplicate_parameters.signing_parameters accepts at most 64 entries"
+                .to_owned(),
+        );
+    }
+    for name in &spec.duplicate_parameters.signing_parameters {
+        if name.is_empty()
+            || name.len() > 128
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'[' | b']')
+            })
+        {
+            issues.push(format!(
+                "limits.hardening.duplicate_parameters signing_parameters entry `{name}` is not a valid parameter name"
             ));
         }
     }
@@ -7734,6 +7830,32 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     }
 
     #[test]
+    fn parses_and_validates_json_key_limit() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        assert_eq!(config.limits.json.max_keys, 256);
+
+        let config =
+            parse_with(BASE, "limits:\n  json:\n    max_keys: 100\n").expect("valid config");
+        assert_eq!(config.limits.json.max_keys, 100);
+
+        let config = parse_with(BASE, "limits:\n  json:\n    max_keys: 0\n").expect("valid config");
+        assert_eq!(config.limits.json.max_keys, 0);
+
+        let error = parse_with(
+            BASE,
+            &format!(
+                "limits:\n  json:\n    max_keys: {}\n",
+                MAX_JSON_KEYS_LIMIT + 1
+            ),
+        )
+        .expect_err("must fail");
+        assert!(
+            error.to_string().contains("limits.json.max_keys"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_lowercase_standard_methods() {
         let error = parse_with(
             BASE,
@@ -7808,6 +7930,7 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
         assert_eq!(behavior.auth.action, BehaviorAction::Block);
         assert_eq!(behavior.auth.min_failures, 20);
         assert!(behavior.auth.paths.is_match("/login"));
+        assert!(behavior.auth.paths.is_match("/j_security_check"));
         assert!(behavior.auth.paths.is_match("/api/v1/token"));
         assert!(!behavior.auth.paths.is_match("/api/v1/users"));
         assert!(behavior.global_auth.enabled);
@@ -8890,6 +9013,50 @@ http3: { enabled: true, listen: 127.0.0.1:8443 }
     }
 
     #[test]
+    fn parses_and_validates_upload_image_limits() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        assert_eq!(config.limits.upload_image.max_width, 16_384);
+        assert_eq!(config.limits.upload_image.max_height, 16_384);
+        assert_eq!(config.limits.upload_image.max_pixels, 64_000_000);
+
+        let config = parse_with(
+            BASE,
+            "limits:\n  upload_image:\n    max_width: 100\n    max_height: 200\n    max_pixels: 300\n",
+        )
+        .expect("valid config");
+        assert_eq!(config.limits.upload_image.max_width, 100);
+        assert_eq!(config.limits.upload_image.max_height, 200);
+        assert_eq!(config.limits.upload_image.max_pixels, 300);
+
+        let config = parse_with(
+            BASE,
+            "limits:\n  upload_image:\n    max_width: 0\n    max_height: 0\n    max_pixels: 0\n",
+        )
+        .expect("zero limits disable the checks");
+        assert_eq!(config.limits.upload_image.max_width, 0);
+
+        let error = parse_with(
+            BASE,
+            &format!(
+                "limits:\n  upload_image:\n    max_width: {}\n",
+                MAX_UPLOAD_IMAGE_DIMENSION + 1
+            ),
+        )
+        .expect_err("oversized width must fail");
+        assert!(error.to_string().contains("upload_image.max_width"));
+
+        let error = parse_with(
+            BASE,
+            &format!(
+                "limits:\n  upload_image:\n    max_pixels: {}\n",
+                MAX_UPLOAD_IMAGE_PIXELS + 1
+            ),
+        )
+        .expect_err("oversized pixel budget must fail");
+        assert!(error.to_string().contains("upload_image.max_pixels"));
+    }
+
+    #[test]
     fn stream_mode_warns_for_body_rules_and_uploads() {
         let config =
             parse_with(BASE, "limits: { body_inspection: stream }\n").expect("valid config");
@@ -9881,6 +10048,28 @@ categories:
     }
 
     #[test]
+    fn duplicate_signing_parameters_default_and_custom() {
+        let default = parse_with(
+            BASE,
+            "limits: { hardening: { duplicate_parameters: {} } }\n",
+        )
+        .expect("valid config");
+        assert_eq!(
+            default.limits.hardening.duplicates.signing_parameters,
+            vec!["_hash".to_owned()]
+        );
+        let custom = parse_with(
+            BASE,
+            "limits: { hardening: { duplicate_parameters: { signing_parameters: [Custom_Sig] } } }\n",
+        )
+        .expect("valid config");
+        assert_eq!(
+            custom.limits.hardening.duplicates.signing_parameters,
+            vec!["Custom_Sig".to_owned()]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_hardening_policies() {
         for (body, expected) in [
             (
@@ -9894,6 +10083,10 @@ categories:
             (
                 "limits: { hardening: { cache_deception: { enabled: true, static_suffixes: ['bad suffix'] } } }\n",
                 "not a valid suffix",
+            ),
+            (
+                "limits: { hardening: { duplicate_parameters: { signing_parameters: ['bad name'] } } }\n",
+                "not a valid parameter name",
             ),
         ] {
             let error = parse_with(BASE, body).expect_err("invalid hardening policy must fail");

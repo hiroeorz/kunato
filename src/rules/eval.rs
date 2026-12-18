@@ -1429,6 +1429,9 @@ categories:
             "/redirect?next=https:evil.example",
             "/redirect?next=http:172.23.0.3:9999/victim",
             "/redirect?goto=ftps:files.attacker.test/payload",
+            "/login?FORWARD_URL=https://evil.example",
+            "/login?noSuchEntryRedirect=%2F%2Fevil.example",
+            "/login?forward_url=https:evil.example",
         ] {
             assert_eq!(
                 bundled_rule(uri).as_deref(),
@@ -1518,9 +1521,44 @@ categories:
                 json,
                 br#"{"text":"see https:evil.example in docs"}"#.as_slice(),
             ),
+            (
+                Method::GET,
+                "/login?forward_url=/dashboard",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/login?noSuchEntryRedirect=/home",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
         ] {
             let outcome = evaluate_bundled_request(method, uri, &headers, body);
             assert!(outcome.blocked.is_none(), "{uri} must keep passing");
+        }
+    }
+
+    #[test]
+    fn bundled_grails_accept_version_traversal_is_blocked() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-version", "1.0".parse().expect("header value"));
+        let outcome = evaluate_bundled_request(Method::GET, "/book/1", &headers, b"");
+        assert!(outcome.blocked.is_none(), "normal Accept-Version must pass");
+
+        for value in [
+            "../../../../etc/passwd",
+            "%2e%2e%2fviews%2fsecret",
+            "classpath:secret",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept-version", value.parse().expect("header value"));
+            let outcome = evaluate_bundled_request(Method::GET, "/book/1", &headers, b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("grails-accept-version-traversal"),
+                "{value}"
+            );
         }
     }
 

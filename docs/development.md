@@ -863,18 +863,21 @@ once. A quoted boundary that contains spaces is legal and is
 inspected in every interpretation.
 
 A body that declares a charset the inspection cannot read (`utf-16`, `utf-32`,
-`utf-7`, or an EBCDIC code page) is rejected with `415` when body inspection is
-active: decoding it as UTF-8 would show bytes, not the text the origin executes.
-The check runs on the decoded body as well, so `Content-Encoding` cannot hide a
-wide charset, and it recognizes a UTF-16/UTF-32 byte-order mark, the BOM-less
-UTF-16/UTF-32 XML signatures, a NUL byte in a textual body, and an XML
-declaration whose `encoding` names an uninspectable charset. Multipart part
-charsets and `_charset_` fields are checked after decompression. Response bodies
-with response-body rules are checked the same way and replaced with `502` when
-they cannot be inspected. ASCII-compatible encodings such as `shift_jis` stay
-accepted. No other normalization (Unicode folding, HTML entity decoding) is
-performed. Body targets are skipped entirely on configured
-[content routes](#content-routes).
+`utf-7`, `iso-2022`, or an EBCDIC code page) is rejected with `415` when body
+inspection is active: decoding it as UTF-8 would show bytes, not the text the
+origin executes. The check runs on the decoded body as well, so
+`Content-Encoding` cannot hide a wide charset, and it recognizes a UTF-16/UTF-32
+byte-order mark, the BOM-less UTF-16/UTF-32 XML signatures, a NUL byte in a
+textual body, and an XML declaration whose `encoding` names an uninspectable
+charset. The decoded JSON/form/multipart request body forms are checked for
+embedded XML declarations naming UTF-7, ISO-2022, or an EBCDIC code page, and
+for EBCDIC XML signatures; those are rejected with `415` even when the outer
+body is UTF-8. Multipart part charsets and `_charset_` fields are checked after
+decompression. Response bodies with response-body rules are checked the same way
+and replaced with `502` when they cannot be inspected. ASCII-compatible
+encodings such as `shift_jis` stay accepted. No other normalization (Unicode
+folding, HTML entity decoding) is performed. Body targets are skipped entirely
+on configured [content routes](#content-routes).
 
 | Field              | Description                                                                                                             |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------- |
@@ -1520,13 +1523,14 @@ while its content contains any of:
   whitespace).
 
 A part that claims a safe type must also start with that format's signature:
-JPEG (`FF D8 FF`), PNG, GIF, WebP/WAV/AVI (RIFF sub-type), BMP, TIFF, ICO, PDF
-(`%PDF-` within the first 1 KiB), ZIP containers (OOXML and ODF documents), OLE
-or RTF (legacy Office), MP3, MP4/MOV, Ogg, FLAC, Matroska/WebM, WOFF, WOFF2, and
-SFNT fonts. Text or source code renamed to `.jpg` or `.pdf` is therefore
-rejected even when it contains no script marker. A claim whose format the check
-cannot verify (for example `image/heic`) still verifies the filename extension's
-format; generic claims in `mismatch` mode and active-web claims are not
+JPEG (`FF D8 FF`), PNG, GIF, WebP/WAV/AVI (RIFF sub-type), AVIF/HEIC (ISOBMFF
+`ftyp` brand), BMP, TIFF, ICO, PDF (`%PDF-` within the first 1 KiB), ZIP
+containers (OOXML and ODF documents), OLE or RTF (legacy Office), MP3, MP4/MOV,
+Ogg, FLAC, Matroska/WebM, WOFF, WOFF2, and SFNT fonts. Text or source code
+renamed to `.jpg` or `.pdf` is therefore rejected even when it contains no
+script marker. A claim whose format the check cannot verify (for example
+`image/jxl`) still verifies the filename extension's format; generic claims in
+`mismatch` mode and active-web claims are not
 signature-checked, and only the leading bytes are compared, so a valid signature
 followed by script code still passes.
 
@@ -1827,10 +1831,16 @@ resolved, so `2852039166`, `0xA9FEA9FE`, `0251.0376.0251.0376`, `127.1`, and
 `duplicate_parameters`
 rejects conflicting duplicate query, form, multipart, and JSON fields or keys
 (`+` decodes to a space in parameter names and values, matching form parsers).
-The default `strict: false` checks only privilege, identity, and redirect names,
-so ordinary repeated array parameters such as `?ids=1&ids=2` are not rejected;
-set `strict: true` to check every name. `allow_parameters` exempts intentional
-list parameters, and multipart file parts are not compared. Truncated bodies
+The default `strict: false` checks only privilege, identity, redirect, and
+`_hash` names, so ordinary repeated array parameters such as `?ids=1&ids=2` are
+not rejected; set `strict: true` to check every name. `signing_parameters`
+(default `[_hash]`) names the parameters that mark a signed query; when one is
+present, PHP-normalized name aliases, conflicting duplicate scalar names, empty
+parameter names, and forms with more than 1000 pairs are rejected, even when
+duplicate-parameter checking is disabled. Array-style names may repeat, and
+custom UriSigner hash parameter names can be listed in `signing_parameters`.
+`allow_parameters` exempts intentional list parameters, and multipart file parts
+are not compared. Truncated bodies
 skip the body-shape checks; the form guard, GraphQL, JWT, and body rules decide
 whether the request may stream. A JSON or text body over `max_body_bytes`
 remains a strict-mode `413` because it is an inspection consumer; use

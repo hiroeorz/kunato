@@ -1,0 +1,1 @@
+{"name":"poc","domain":"poc.example.test","backendHost":"backend","backendPort":80,"requireAuth":true,"skipAuthRoutes":"^/health{1}"}

@@ -1248,3 +1248,157 @@ GET /index.php?q=%3Cstrong%3Ehello%3C%2Fstrong%3E
 GET /baser/api/admin/bc-blog/blog_tags/index.json?limit=20&sort=name&direction=asc
 GET /baser/api/admin/bc-uploader/uploader_files/index.json?limit=20&uploader_category_id=1
 GET /baser/api/admin/bc-blog/blog_tags/index.json?conditions%5Bblog_tag_id%5D=1
+
+# --- Near-miss guards for the session-cookie traversal rules ---
+# Normal session ids and two dots without a path separator are not traversal.
+GET / header="Cookie: sid=abc123def456"
+GET / header="Cookie: sid=abc..def"
+GET / header="Cookie: PHPSESSID=abc123def456"
+
+# --- Near-miss guards for the lighttpd WebDAV lock timeout rule ---
+# A Timeout list that begins with Second- is safe in mod_webdav_lock().
+LOCK /webdav/file.txt header="Timeout: Second-600"
+LOCK /webdav/file.txt header="Timeout: Second-600, Second-300"
+
+# --- Near-miss guards for the Hono method override rule ---
+# Ordinary method overrides and text mentioning the prototype property are
+# not the `__proto__` method token.
+GET /posts header="X-HTTP-Method-Override: PATCH"
+GET /posts header="X-Method-Override: PATCH"
+GET /docs header="X-Debug: Object.prototype.hasOwnProperty"
+POST /posts header="Content-Type: application/x-www-form-urlencoded" body="_method=PATCH"
+
+# --- Near-miss guards for the ONLYOFFICE ViewState rule ---
+# A normal login ViewState is not a TypeConfuseDelegateMono gadget.
+POST /Auth.aspx header="Content-Type: application/x-www-form-urlencoded" body="__VIEWSTATE=/wEBFUNWRS0yMDI2LTE0MjExOS1wcm9iZQ%3D%3D&username=admin&password=wrong"
+POST /Default.aspx header="Content-Type: application/x-www-form-urlencoded" body="__VIEWSTATE=/wEBFUNWRS0yMDI2LTE0MjExOS1wcm9iZQ%3D%3D&ctl00%24ContentPlaceHolder1%24Submit=1"
+
+# --- Near-miss guards for the FileMaker and Directus rules ---
+GET /fmi/xml/fmresultset.xml?-dbnames
+GET /items/articles?deep=%7B%22author%22%3A%7B%22_limit%22%3A1%7D%7D
+POST /utils/hash/verify header="Content-Type: application/json" body="{\"string\":\"x\",\"hash\":\"$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$c29tZWRpZ2VzdA\"}"
+GET /assets/1?width=800&height=600
+
+# --- Near-miss guards for the numeric amplification rules ---
+GET /api/items?a%5B42%5D=1
+POST /api/items header="Content-Type: application/json" body="{\"qty\":1e6,\"id\":1234567890}"
+POST /api/items header="Content-Type: application/json" body="{\"amount\":\"12345678901234567890\"}"
+
+# --- Near-miss guards for the auth and mail rules ---
+POST /login header="Content-Type: application/x-www-form-urlencoded" body="username=admin&password=secret"
+POST /login header="Content-Type: application/json" body="{\"username\":\"admin\",\"password\":\"secret\"}"
+POST /contact header="Content-Type: application/x-www-form-urlencoded" body="name=Alice+Smith&email=alice%40example.com&message=Hello%0AWorld"
+POST /contact header="Content-Type: application/x-www-form-urlencoded" body="name=Alice+Smith&email=alice%40example.com&message=hello"
+
+# --- Near-miss guards for the Symfony P1 rules ---
+GET /search?q=esi%3Ainclude+documentation
+POST /api/notes header="Content-Type: application/json" body="{\"note\":\"the esi:include tag is documented here\"}"
+POST /api/upload header="Content-Type: application/json" body="{\"file\":{\"path\":\"uploads/a.txt\",\"originalName\":\"a.txt\",\"test\":true}}"
+POST /api/upload header="Content-Type: application/json" body="{\"path\":\"/api/users\"}"
+POST /api/import header="Content-Type: text/csv" body_file=payloads/symfony-csv-normal.csv
+POST /api/import header="Content-Type: application/x-www-form-urlencoded" body="csv=user.name%2Cuser.email%0AAlice%2Calice%40example.com"
+POST /api/import header="Content-Type: multipart/form-data; boundary=X" body_file=payloads/symfony-csv-multipart-normal.txt
+POST /api/config header="Content-Type: application/json" body="{\"version\":1.1234}"
+POST /api/sanitize header="Content-Type: application/json" body="{\"html\":\"<p><b>bold</b></p><p>text</p>\"}"
+POST /_ux/upload header="Content-Type: application/json" body="{\"token\":\"abc-def\"}"
+POST /_ux/upload header="Content-Type: application/x-www-form-urlencoded" body="token=abc-def"
+
+# --- Near-miss guards for the Grafana and FortiWeb KEV requests ---
+GET /public/plugins/grafana-clock-panel/module.js
+GET /api/v2.0/system/status.systemstatus
+
+# --- Near-miss guards for the TYPO3 and GoDoxy header rules ---
+GET /typo3/
+GET /typo3/ header="X-Context: Development"
+GET / header="X_Trace_Id: 1234"
+
+# --- Near-miss guards for the Mailu and Pangolin rules ---
+GET /api/v1/user
+GET /rdp
+GET /api/v1/user header="p-host: resource.example"
+GET /ssh
+
+# --- Near-miss guard for the CXF multipart boundary limit ---
+POST /soap header="Content-Type: multipart/related; boundary=short" body="--short--"
+
+# --- Near-miss guards for the GoDoxy X_Role and web-stack residual rules ---
+GET / header="X_Request_Id: abc"
+GET / header="X-Forwarded-For: 203.0.113.10"
+POST /soap header="Content-Type: text/xml" body="<x arrayType=\"xsd:string[10]\"/>"
+POST /pulp/api/v3/groups/123/users/ header="Content-Type: application/json" body="{\"username\":\"alice\"}"
+POST /pulp/api/v3/groups/123/users/ header="Content-Type: application/x-www-form-urlencoded" body="username=alice"
+POST /xwiki/bin/get/Main/WebHome header="Content-Type: application/x-www-form-urlencoded" body="sheet=CKEditor.HTMLConverter&toHTML=true&formToken=x&xpage=get&text=%7B%7Binfo%7D%7DHello%7B%7B%2Finfo%7D%7D"
+GET /xwiki/bin/view/WikiManager/JoinWiki?wikiId=Main
+POST /w/api.php header="Content-Type: application/x-www-form-urlencoded" body="action=parse&format=json&text=%7B%7BHello%7D%7D"
+GET /w/api.php?action=query&meta=siteinfo&format=json header="Authorization: OAuth oauth_version=\"1.0\""
+POST /w/api.php header="Content-Type: application/x-www-form-urlencoded" body="action=parse&format=json&text=%7B%7B%23get_external_data%3Ahttps%3A%2F%2Fexample.com%2Fdata.tar%7Cmwrarpoc1%7D%7D"
+POST /w/api.php header="Content-Type: application/x-www-form-urlencoded" body="action=scribunto-console&format=json&question=preprocess%3Dexec"
+GET /private/secret.txt
+
+# --- Near-miss guard for the Grails Accept-Version traversal rule ---
+GET /book/1 header="Accept-Version: 1.0"
+
+# --- Near-miss guard for the JSON key-count limit ---
+POST /users header="Content-Type: application/json" body="{\"username\":\"alice\",\"password\":\"secret\"}"
+
+# --- Near-miss guard for the Wiredoor skipAuthRoutes rule ---
+POST /api/cli/expose/http header="Content-Type: application/json" body_file=payloads/wiredoor-skip-auth-routes-safe.json
+
+# --- Near-miss guards for the ProcessWire and Nagios XI requests ---
+POST /processwire/page/edit/ header="Content-Type: application/x-www-form-urlencoded" body="id=1&title=Product%20Guide"
+GET /nagiosxi/api/v2/dashboards_v2/index.php?id=1
+
+# --- Near-miss guards for the Cargo, Grails, XWiki, and CentralAutoLogin rules ---
+GET /wiki/index.php/Special:CargoExport?format=json&tables=Ratings&fields=_pageName&where=_pageName%3D%27Main%20Page%27&limit=1
+GET /wiki/index.php?title=Special:CargoExport&format=json&tables=Ratings&fields=_pageName&where=_pageName%3D%27Main%20Page%27&limit=1
+GET / header="Host: app.example.com"
+GET / header="Host: defaultish.example.com"
+POST /xwiki/bin/save/FileManager/POCFILE header="Content-Type: application/x-www-form-urlencoded" body="form_token=x&title=POCFILE&FileManagerCode.FileClass_0_description=poc"
+GET /metawiki/wiki/Special:CentralAutoLogin/checkLoggedIn?type=script&wikiid=enwiki
+
+# --- Near-miss guards for the Node, Axios, Tinyhttp, and Grails NoSQL regressions ---
+POST /json header="Content-Type: application/json" body_file=payloads/node-shallow-json.txt
+POST /api header="Content-Type: application/json" body_file=payloads/axios-shallow-json.txt
+GET /dl?name=report.txt
+GET /search?token=abc
+
+# --- Near-miss guards for the TYPO3 and Nagios XI items ---
+POST /typo3/ajax/contentblocks/gui/cb/save header="Content-Type: application/json" body="{\"vendor\":\"acme\",\"name\":\"content-element\",\"extension\":\"acme_sitepackage\",\"contentType\":\"content-element\"}"
+GET /nagiosxi/includes/dashlets/classic-dashlet-wrapper.php
+
+# --- Near-miss guards for the Hestia Control Panel items ---
+GET /schedule/restore/incremental/?snapshot=latest&type=web&object=web&token=x
+GET / header="Client-IP: 203.0.113.7"
+POST /generate/ssl/?domain=example.com header="Content-Type: application/x-www-form-urlencoded" body="generate=generate&v_domain=example.com&v_org=Example%20Org"
+POST /add/cron/ header="Content-Type: application/x-www-form-urlencoded" body="v_cmd=echo%20hello"
+GET /schedule/restore/?type=web&backup=backup1&object=web&token=x
+POST /add/db/ header="Content-Type: application/x-www-form-urlencoded" body="v_database=testdb&v_dbuser=testuser&v_password=Password123&v_type=mysql&v_host=localhost&v_charset=utf8mb4&ok=1"
+POST /edit/web/?domain=example.com header="Content-Type: application/x-www-form-urlencoded" body="v-custom-doc-domain=example.com&v-custom-doc-folder=docs&v_custom_doc_root_check=on&v_proxy=on&v_proxy_template=default&v_proxy_ext=x"
+
+# --- Near-miss guard for the image dimension limit ---
+POST /upload header="Content-Type: multipart/form-data; boundary=KunatoImageBoundary" body_file=payloads/symfony-image-normal.txt
+
+# --- Near-miss guards for AVIF/HEIC image dimensions ---
+POST /upload header="Content-Type: multipart/form-data; boundary=KunatoImageBoundary" body_file=payloads/symfony-image-normal-avif.txt
+POST /upload header="Content-Type: multipart/form-data; boundary=KunatoImageBoundary" body_file=payloads/symfony-image-normal-heic.txt
+
+# --- Near-miss guard for the CSV file-part header rule ---
+POST /upload header="Content-Type: multipart/form-data; boundary=X" body_file=payloads/symfony-csv-file-normal.txt
+
+# --- Near-miss guards for the wide-encoded XML request ---
+POST /api/xml header="Content-Type: application/json" body_file=payloads/symfony-xml-utf16-json-normal.txt
+POST /api/xml header="Content-Type: application/x-www-form-urlencoded" body_file=payloads/symfony-xml-utf16-form-normal.txt
+
+# --- Near-miss guards for the BOM-bearing wide XML request ---
+POST /api/validate header="Content-Type: application/x-www-form-urlencoded" body_file=payloads/symfony-xml-bom-form-normal.txt
+
+# --- Near-miss guards for the UriSigner alias rules ---
+GET /unsubscribe?user_id=1&_hash=H
+GET /foo?a%5Bb.c%5D=1&_hash=H
+
+# --- Near-miss guards for signed query duplicate/empty checks ---
+GET /foo?a%5B%5D=1&a%5B%5D=2&_hash=H
+GET /foo?user_id=1&user_id=2
+
+# --- Near-miss guard for the embedded XML declaration check ---
+POST /api/xml header="Content-Type: application/json" body_file=payloads/symfony-xml-utf8-json-normal.txt

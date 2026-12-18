@@ -1,0 +1,7 @@
+--X
+Content-Disposition: form-data; name="file"; filename="data.csv"
+Content-Type: text/csv
+
+title,description
+alice,bob
+--X--

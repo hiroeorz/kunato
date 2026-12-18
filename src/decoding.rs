@@ -116,7 +116,7 @@ const WIDE_ENCODING_SIGNATURES: &[&[u8]] = &[
     &[0x3C, 0x00, 0x00, 0x00],
     &[0x00, 0x3C, 0x00, 0x3F],
     &[0x3C, 0x00, 0x3F, 0x00],
-    &[0x4C, 0x6F, 0xA7, 0x94],
+    EBCDIC_XML_SIGNATURE,
 ];
 
 fn uninspectable_text_body(media_type: &str, body: &[u8], check_nul: bool) -> Option<String> {
@@ -142,14 +142,18 @@ fn uninspectable_text_body(media_type: &str, body: &[u8], check_nul: bool) -> Op
 /// when the rest of the document is UTF-7, so a declaration that names an
 /// encoding the inspection cannot read lets the origin see markup that the
 /// regex rules do not.
-fn uninspectable_xml_declaration(body: &[u8]) -> Option<String> {
-    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
-    let body = body.trim_ascii_start();
-    if body.len() < 5 || !body[..5].eq_ignore_ascii_case(b"<?xml") {
+fn xml_declaration_encoding(declaration: &[u8]) -> Option<String> {
+    if declaration.len() < 5 || !declaration[..5].eq_ignore_ascii_case(b"<?xml") {
         return None;
     }
-    let end = body.windows(2).position(|window| window == b"?>")?;
-    let declaration = &body[..end];
+    if !matches!(
+        declaration.get(5).copied(),
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b'?')
+    ) {
+        return None;
+    }
+    let end = declaration.windows(2).position(|window| window == b"?>")?;
+    let declaration = &declaration[..end];
     let mut index = 5;
     while index < declaration.len() {
         while index < declaration.len() && declaration[index].is_ascii_whitespace() {
@@ -193,7 +197,7 @@ fn uninspectable_xml_declaration(body: &[u8]) -> Option<String> {
         let value = String::from_utf8_lossy(&declaration[value_start..index])
             .trim()
             .to_ascii_lowercase();
-        if name.eq_ignore_ascii_case(b"encoding") && is_uninspectable_charset_name(&value) {
+        if name.eq_ignore_ascii_case(b"encoding") {
             return Some(value);
         }
         if index < declaration.len() {
@@ -201,6 +205,68 @@ fn uninspectable_xml_declaration(body: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+fn uninspectable_xml_declaration(body: &[u8]) -> Option<String> {
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    let body = body.trim_ascii_start();
+    let encoding = xml_declaration_encoding(body)?;
+    is_uninspectable_charset_name(&encoding).then_some(encoding)
+}
+
+fn is_uninspectable_embedded_xml_charset(charset: &str) -> bool {
+    is_uninspectable_charset_name(charset) && !is_wide_inspectable_charset(charset)
+}
+
+fn is_wide_inspectable_charset(charset: &str) -> bool {
+    let compact: String = charset
+        .trim()
+        .trim_matches(|ch| ch == '"' || ch == '\'')
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    compact.starts_with("utf16")
+        || compact.starts_with("utf32")
+        || compact.starts_with("xutf16")
+        || compact.starts_with("xutf32")
+        || compact.starts_with("ucs2")
+        || compact.starts_with("ucs4")
+        || compact.starts_with("iso10646ucs")
+        || compact == "csunicode"
+        || compact.starts_with("unicodefeff")
+        || compact.starts_with("unicodefffe")
+}
+
+fn embedded_xml_declaration_charset(form: &str) -> Option<String> {
+    let bytes = form.as_bytes();
+    let mut search_from = 0;
+    while search_from + 5 <= bytes.len() {
+        let offset = bytes[search_from..]
+            .windows(5)
+            .position(|window| window.eq_ignore_ascii_case(b"<?xml"))?;
+        let start = search_from + offset;
+        let end_offset = bytes[start..]
+            .windows(2)
+            .position(|window| window == b"?>")?;
+        let end = start + end_offset + 2;
+        if let Some(encoding) = xml_declaration_encoding(&bytes[start..end])
+            && is_uninspectable_embedded_xml_charset(&encoding)
+        {
+            return Some(encoding);
+        }
+        search_from = end;
+    }
+    None
+}
+
+const EBCDIC_XML_SIGNATURE: &[u8] = &[0x4C, 0x6F, 0xA7, 0x94];
+
+fn contains_ebcdic_xml_signature(bytes: &[u8]) -> bool {
+    bytes
+        .windows(EBCDIC_XML_SIGNATURE.len())
+        .any(|window| window == EBCDIC_XML_SIGNATURE)
 }
 
 fn is_textual_media_type(media_type: &str) -> bool {
@@ -252,6 +318,7 @@ fn is_uninspectable_charset_name(charset: &str) -> bool {
         || compact == "csunicode"
         || compact.starts_with("unicodefeff")
         || compact.starts_with("unicodefffe")
+        || compact.contains("iso2022")
         || compact.contains("ebcdic")
         || matches!(
             compact.as_str(),
@@ -616,6 +683,93 @@ fn json_depth_exceeds(body: &[u8], limit: usize) -> bool {
     false
 }
 
+/// Return a description when a JSON body contains an object with more than
+/// `max_keys` member keys. A limit of zero disables the check.
+pub(crate) fn structured_body_key_limit_error(
+    headers: &HeaderMap,
+    body: &[u8],
+    max_keys: usize,
+) -> Option<&'static str> {
+    if max_keys == 0 {
+        return None;
+    }
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    let body = body.trim_ascii_start();
+    if body.is_empty() {
+        return None;
+    }
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase())
+        .unwrap_or_default();
+    let json = content_type.contains("json") || matches!(body.first(), Some(b'{' | b'['));
+    if json && json_object_key_limit_exceeded(body, max_keys) {
+        Some("json")
+    } else {
+        None
+    }
+}
+
+fn json_object_key_limit_exceeded(body: &[u8], max_keys: usize) -> bool {
+    struct Container {
+        object: bool,
+        keys: usize,
+    }
+
+    let mut stack: Vec<Container> = Vec::new();
+    let mut index = 0;
+    while index < body.len() {
+        let byte = body[index];
+        if byte == b'"' {
+            index += 1;
+            let mut escaped = false;
+            while index < body.len() {
+                let inner = body[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                } else if inner == b'\\' {
+                    escaped = true;
+                } else if inner == b'"' {
+                    break;
+                }
+            }
+            if let Some(container) = stack.last_mut()
+                && container.object
+            {
+                let mut look = index;
+                while look < body.len() && body[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look < body.len() && body[look] == b':' {
+                    container.keys += 1;
+                    if container.keys > max_keys {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        match byte {
+            b'{' | b'[' => {
+                if stack.len() >= MAX_STRUCTURED_DEPTH {
+                    return false;
+                }
+                stack.push(Container {
+                    object: byte == b'{',
+                    keys: 0,
+                });
+            }
+            b'}' | b']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 fn xml_depth_exceeds(body: &[u8], limit: usize) -> bool {
     let mut depth = 0usize;
     let mut index = 0usize;
@@ -751,6 +905,7 @@ pub fn decoded_body_forms(body: &[u8], headers: &HeaderMap) -> DecodedBodyForms 
     let mut result = DecodedBodyForms {
         forms: Vec::new(),
         complete: true,
+        uninspectable_xml: None,
     };
     let content_type = headers
         .get(CONTENT_TYPE)
@@ -791,22 +946,35 @@ pub fn decoded_body_forms(body: &[u8], headers: &HeaderMap) -> DecodedBodyForms 
         if let Ok(text) = std::str::from_utf8(body) {
             push_text_decode_passes(text, &mut result, budget);
         }
+        result.uninspectable_xml = result
+            .forms
+            .iter()
+            .find_map(|form| embedded_xml_declaration_charset(form));
         return result;
     }
     for formatted in decoded {
         if formatted.is_empty() {
             continue;
         }
+        if result.uninspectable_xml.is_none() && contains_ebcdic_xml_signature(&formatted) {
+            result.uninspectable_xml = Some("ebcdic".to_owned());
+        }
         if std::str::from_utf8(&formatted).is_err() {
             // The flattened form is not text. Keep one lossy representation so
             // a textual signature that survived the flattening is still
             // visible, but skip the decode passes that would each retain
-            // another 3x copy.
+            // another 3x copy. Its control-stripped variant is still needed:
+            // a wide-encoded XML payload with a BOM puts replacement bytes in
+            // front of NUL-interleaved ASCII tags, and stripping the NULs is
+            // what makes an embedded DOCTYPE visible to the XXE rule.
             let lossy = String::from_utf8_lossy(&formatted).into_owned();
-            if lossy.as_bytes() == body {
-                continue;
+            let stripped = strip_non_whitespace_controls(&lossy);
+            if lossy.as_bytes() != body && !push_owned(&mut result, lossy, budget) {
+                return result;
             }
-            if !push_owned(&mut result, lossy, budget) {
+            if let Some(stripped) = stripped
+                && !push_owned(&mut result, stripped, budget)
+            {
                 return result;
             }
             continue;
@@ -820,6 +988,12 @@ pub fn decoded_body_forms(body: &[u8], headers: &HeaderMap) -> DecodedBodyForms 
         if !push_text_decode_passes(text, &mut result, budget) {
             return result;
         }
+    }
+    if result.uninspectable_xml.is_none() {
+        result.uninspectable_xml = result
+            .forms
+            .iter()
+            .find_map(|form| embedded_xml_declaration_charset(form));
     }
     result
 }
@@ -839,6 +1013,7 @@ fn decoded_form_budget(body_len: usize) -> usize {
 pub struct DecodedBodyForms {
     pub forms: Vec<String>,
     pub complete: bool,
+    pub uninspectable_xml: Option<String>,
 }
 
 /// Add percent- and HTML/XML-entity-decoded variants. Applications routinely
@@ -1482,13 +1657,13 @@ impl MultipartPart<'_> {
     }
 }
 
-/// Every valid `boundary` parameter of a `multipart/form-data` Content-Type,
+/// Every valid `boundary` parameter of a multipart Content-Type,
 /// in declaration order and deduplicated. A message may declare several
 /// boundaries and different parsers pick different ones (Rack parses the last,
 /// most servers the first), so each interpretation has to be inspected.
 /// Callers treat more than [`MAX_MULTIPART_BOUNDARIES`] candidates as
 /// uninspectable.
-/// Boundary parameters declared by a `multipart/form-data` content type.
+/// Boundary parameters declared by a multipart content type.
 ///
 /// Parsing is strict on purpose: a declaration this parser cannot read (an
 /// unterminated quote, a control or non-ASCII byte, a value over 70 bytes, a
@@ -2181,6 +2356,39 @@ mod tests {
     }
 
     #[test]
+    fn json_object_key_limits_are_enforced() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let two = b"{\"a\":1,\"b\":2}";
+        assert_eq!(
+            structured_body_key_limit_error(&headers, two, 1),
+            Some("json")
+        );
+        assert_eq!(structured_body_key_limit_error(&headers, two, 2), None);
+        assert_eq!(structured_body_key_limit_error(&headers, two, 0), None);
+
+        let nested = b"{\"outer\":{\"a\":1,\"b\":2}}";
+        assert_eq!(
+            structured_body_key_limit_error(&headers, nested, 1),
+            Some("json")
+        );
+
+        let array = b"[{\"a\":1},{\"b\":2}]";
+        assert_eq!(structured_body_key_limit_error(&headers, array, 1), None);
+
+        let string_value = b"{\"v\":\"{\\\"a\\\":1,\\\"b\\\":2}\"}";
+        assert_eq!(
+            structured_body_key_limit_error(&headers, string_value, 1),
+            None
+        );
+
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        let xml = b"<r><a x=\"1\"/><b x=\"2\"/></r>";
+        assert_eq!(structured_body_key_limit_error(&headers, xml, 1), None);
+    }
+
+    #[test]
     fn gzip_body_is_decoded() {
         let payload = b"q=1 union select password";
         let decoded = decode_content_encoding(
@@ -2776,6 +2984,81 @@ mod tests {
     }
 
     #[test]
+    fn flags_stateful_xml_declarations() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+        for (body, expected) in [
+            (
+                br#"<?xml version="1.0" encoding="ISO-2022-JP"?><root/>"# as &[u8],
+                "iso-2022-jp",
+            ),
+            (
+                br#"<?xml version="1.0" encoding="IBM037"?><root/>"# as &[u8],
+                "ibm037",
+            ),
+            (
+                br#"<?xml version="1.0" encoding="UTF-7"?><root/>"# as &[u8],
+                "utf-7",
+            ),
+        ] {
+            assert_eq!(
+                uninspectable_charset(&headers, body).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            uninspectable_charset(
+                &headers,
+                br#"<?xml version="1.0" encoding="UTF-8"?><root/>"#
+            ),
+            None
+        );
+        assert_eq!(
+            uninspectable_charset(&headers, br#"<?xml-stylesheet encoding="UTF-7"?><root/>"#),
+            None
+        );
+    }
+
+    #[test]
+    fn flags_embedded_xml_declarations_and_ebcdic_signatures() {
+        let json = headers(CONTENT_TYPE, "application/json");
+        for (body, expected) in [
+            (
+                r#"{"xml":"<?xml version=\"1.0\" encoding=\"UTF-7\"?><root/>"}"#,
+                "utf-7",
+            ),
+            (
+                r#"{"xml":"<?xml version=\"1.0\" encoding=\"ISO-2022-JP\"?><root/>"}"#,
+                "iso-2022-jp",
+            ),
+        ] {
+            assert_eq!(
+                decoded_body_forms(body.as_bytes(), &json)
+                    .uninspectable_xml
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        for allowed in [
+            r#"{"xml":"<?xml version=\"1.0\" encoding=\"UTF-8\"?><root/>"}"#,
+            r#"{"xml":"<?xml version=\"1.0\" encoding=\"UTF-16\"?><root/>"}"#,
+        ] {
+            assert_eq!(
+                decoded_body_forms(allowed.as_bytes(), &json).uninspectable_xml,
+                None
+            );
+        }
+        let form = headers(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let ebcdic = b"xml=%4c%6f%a7%94";
+        assert_eq!(
+            decoded_body_forms(ebcdic, &form)
+                .uninspectable_xml
+                .as_deref(),
+            Some("ebcdic")
+        );
+    }
+
+    #[test]
     fn normalize_path_removes_dot_segments_and_merges_slashes() {
         assert_eq!(normalize_path("/admin").as_deref(), Some("/admin"));
         assert_eq!(normalize_path("//admin").as_deref(), Some("/admin"));
@@ -2964,6 +3247,7 @@ mod tests {
         let mut result = DecodedBodyForms {
             forms: Vec::new(),
             complete: true,
+            uninspectable_xml: None,
         };
         assert!(!push_unique(&mut result, &"a".repeat(64), 32));
         assert!(!result.complete);
@@ -2980,6 +3264,26 @@ mod tests {
             decoded.forms.is_empty(),
             "a binary body is matched raw and must not retain lossy copies"
         );
+    }
+
+    #[test]
+    fn invalid_utf8_decoded_forms_keep_control_stripped_candidates() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><!DOCTYPE test [<!ENTITY x \"x\">]><test>&x;</test>";
+        let mut wide = vec![0xff, 0xfe];
+        for character in xml.chars() {
+            wide.extend_from_slice(&(character as u16).to_le_bytes());
+        }
+        let mut body = b"xml=".to_vec();
+        for byte in wide {
+            body.extend_from_slice(format!("%{byte:02x}").as_bytes());
+        }
+        let decoded = decoded_body_forms(
+            &body,
+            &headers(CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        );
+        assert!(decoded.complete);
+        assert!(decoded.forms.iter().any(|form| form.contains("<!DOCTYPE")));
+        assert!(decoded.forms.iter().any(|form| form.contains("<!ENTITY")));
     }
 
     #[test]

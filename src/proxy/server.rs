@@ -2357,6 +2357,21 @@ pub(crate) fn request_head_error(
             "ambiguous request header name",
         ));
     }
+    // The same CGI/PHP aliasing applies to `_`: a client can supply
+    // `Remote_User` or `X_Forwarded_For` to reach an origin as the hyphenated
+    // identity or proxy header that the proxy did not strip (GoDoxy
+    // CVE-2026-152637). Reject underscore spellings of trusted headers while
+    // leaving ordinary underscore headers alone.
+    if parts
+        .headers
+        .keys()
+        .any(|name| forward::is_ambiguous_trusted_header_alias(name.as_str()))
+    {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "ambiguous request header name",
+        ));
+    }
     if parts.headers.get_all(HOST).iter().count() > 1 {
         return Some(HttpError::new(
             StatusCode::BAD_REQUEST,
@@ -2413,10 +2428,8 @@ pub(crate) fn request_head_error(
                 "malformed Content-Type header",
             ));
         };
-        if value
-            .split(';')
-            .next()
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+        let media = value.split(';').next().unwrap_or_default().trim();
+        if media.to_ascii_lowercase().starts_with("multipart/")
             && !crate::decoding::multipart_boundaries(value)
                 .is_ok_and(|boundaries| !boundaries.is_empty())
         {
@@ -3491,6 +3504,25 @@ async fn process_inner(
             "structured request body nesting too deep",
         ));
     }
+    if (inspect_body || inspect_uploads || inspect_form)
+        && let Some(kind) = crate::decoding::structured_body_key_limit_error(
+            &parts.headers,
+            inspected_body.as_ref(),
+            config.limits.json.max_keys,
+        )
+    {
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            kind,
+            limit = config.limits.json.max_keys,
+            path = %crate::decoy::log_path(parts.uri.path()),
+            "structured request body has too many keys; rejecting"
+        );
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "structured request body has too many keys",
+        ));
+    }
     let saml_inspection = if saml_body {
         if body_truncated {
             crate::saml::inspect_truncated(
@@ -3651,13 +3683,20 @@ async fn process_inner(
         let metrics = Arc::clone(&context.metrics);
         let mode = config.limits.upload_inspection;
         let expansion = config.limits.upload_expansion;
+        let image = config.limits.upload_image;
         let rejection = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
             metrics
                 .upload_inspection_active
                 .fetch_add(1, Ordering::Relaxed);
             let _active = UploadInspectionActive(metrics);
-            crate::upload::inspect(&upload_headers, upload_body.as_ref(), mode, expansion)
+            crate::upload::inspect_with_limits(
+                &upload_headers,
+                upload_body.as_ref(),
+                mode,
+                expansion,
+                image,
+            )
         })
         .await
         {
@@ -3807,6 +3846,18 @@ async fn process_inner(
     .with_body_truncated(body_truncated)
     .with_body_rules_exempt(body_rules_exempt)
     .with_country(config.geoip.lookup(source.client_ip));
+    if let Some(charset) = &view.body_uninspectable_xml {
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            charset = %charset,
+            path = %crate::decoy::log_path(parts.uri.path()),
+            "decoded request body XML encoding cannot be inspected; rejecting"
+        );
+        return Err(HttpError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported request body charset",
+        ));
+    }
     if !view.body_forms_complete {
         context
             .metrics
@@ -4680,6 +4731,99 @@ categories: []
             .uri("/")
             .header(HOST, "example.test")
             .header("x-authenticated-user", "administrator")
+            .body(())
+            .expect("request");
+        let (parts, ()) = request.into_parts();
+        assert!(request_head_error(&config, &parts).is_none());
+    }
+
+    #[test]
+    fn underscore_aliases_of_trusted_headers_are_rejected() {
+        let config =
+            crate::config::parse("listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n")
+                .expect("valid config");
+        for name in [
+            "remote_user",
+            "x_forwarded_for",
+            "x_forwarded_host",
+            "x_original_url",
+            "x_auth_request_user",
+            "x_authenticated_user",
+            "x_role",
+            "x_real_ip",
+            "cf_connecting_ip",
+        ] {
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, "example.test")
+                .header(name, "administrator")
+                .body(())
+                .expect("request");
+            let (parts, ()) = request.into_parts();
+            let error = request_head_error(&config, &parts)
+                .unwrap_or_else(|| panic!("{name} must be rejected"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.message, "ambiguous request header name");
+        }
+
+        for name in ["x_custom_trace", "x_trace_id"] {
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, "example.test")
+                .header(name, "trace")
+                .body(())
+                .expect("request");
+            let (parts, ()) = request.into_parts();
+            assert!(
+                request_head_error(&config, &parts).is_none(),
+                "{name} must keep passing"
+            );
+        }
+
+        for name in ["remote-user", "x-forwarded-for", "x-original-url", "x-role"] {
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, "example.test")
+                .header(name, "example")
+                .body(())
+                .expect("request");
+            let (parts, ()) = request.into_parts();
+            assert!(
+                request_head_error(&config, &parts).is_none(),
+                "{name} must keep passing"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_boundaries_are_bounded_for_all_multipart_types() {
+        let config =
+            crate::config::parse("listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n")
+                .expect("valid config");
+        let long = "a".repeat(71);
+        for content_type in [
+            format!("multipart/related; boundary={long}"),
+            format!("multipart/form-data; boundary={long}"),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/soap")
+                .header(HOST, "example.test")
+                .header(CONTENT_TYPE, content_type)
+                .body(())
+                .expect("request");
+            let (parts, ()) = request.into_parts();
+            let error =
+                request_head_error(&config, &parts).expect("long boundary must be rejected");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.message, "malformed multipart boundary");
+        }
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/soap")
+            .header(HOST, "example.test")
+            .header(CONTENT_TYPE, "multipart/related; boundary=short")
             .body(())
             .expect("request");
         let (parts, ()) = request.into_parts();

@@ -1,0 +1,7 @@
+--X
+Content-Disposition: form-data; name="csv"
+
+a,a.1000000,a
+x,x,x
+
+--X--

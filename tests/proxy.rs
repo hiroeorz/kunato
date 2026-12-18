@@ -1797,6 +1797,54 @@ async fn authority_form_request_target_is_rejected_before_forwarding() {
 }
 
 #[tokio::test]
+async fn fragment_suffix_is_dropped_before_forwarding() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream = listener.local_addr().expect("upstream address");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept upstream");
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.expect("read request");
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        let request_line = head.lines().next().unwrap_or_default().to_owned();
+        let _ = tx.send(request_line);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("write response");
+    });
+
+    let running = start_kunato(&config_with_allowed_hosts(upstream, "kunato.test")).await;
+
+    // CVE-2026-149647 (Symfony PSR-7 bridge): PHP's parse_str() sees query
+    // parameters after `#`, while UriSigner and HttpCache read the URI query
+    // before it. The fragment must not reach the upstream request line.
+    let status = send_raw_request(
+        running.addr,
+        "GET /_fragment?id=1#&_path=/admin HTTP/1.1\r\nHost: kunato.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let request_line = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("upstream request timeout")
+        .expect("upstream request line");
+    assert_eq!(request_line, "GET /_fragment?id=1 HTTP/1.1");
+
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn pass_through_forwards_to_upstream() {
     let upstream = spawn_upstream(StatusCode::OK, "hello").await;
     let running = start_kunato(&format!(

@@ -232,8 +232,8 @@ rule-set updates.
   checked against their declared type (or safe filename extension) and rejected
   with `403` when executable, script, or markup content hides behind an image,
   PDF, office, media, or font claim, or when the part does not start with the
-  claimed format's signature (JPEG, PNG, GIF, PDF, ZIP/OOXML/ODF, OLE/RTF,
-  media containers, and fonts; unverifiable types such as `image/heic` are not
+  claimed format's signature (JPEG, PNG, GIF, AVIF/HEIC, PDF, ZIP/OOXML/ODF, OLE/RTF,
+  media containers, and fonts; unverifiable types such as `image/jxl` are not
   signature-checked) or contains a PHP short tag that looks like code.
   Non-multipart `POST`/`PUT`/`PATCH` requests whose `Content-Type` or path names
   an executable or script have their raw body scanned for the same markers.
@@ -259,7 +259,10 @@ rule-set updates.
   security updates.
 - `limits.graphql.block_introspection` defaults to enabled.
   `limits.hardening.duplicate_parameters` (sensitive names only until `strict:
-  true`) and `limits.hardening.cache_deception` are enabled by default; SSRF
+  true`) and `limits.hardening.cache_deception` are enabled by default;
+  `duplicate_parameters.signing_parameters` (default `_hash`) marks signed
+  queries whose aliases, duplicate scalars, empty names, or forms over 1000
+  pairs are rejected. SSRF
   and redirect policies stay opt-in because they need deployment-specific host
   lists. Truncated bodies skip body-shape hardening, so `max_body_bytes` does
   not become an upload limit.
