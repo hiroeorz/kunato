@@ -1232,3 +1232,19 @@ GET /search?q=document%5B%60title%60%5D
 GET /search?q=hello%09world&status=online%3Dtrue
 GET /search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%E6%A4%9C%E7%B4%A2
 POST /search header="Content-Type: application/json" bodyhex=7b0a092271223a20226e6f726d616c20736561726368220a7d
+
+# --- Near-miss guards for the PHP December 2026 release ---
+# Valid gb18030 text with the same lead byte, an ordinary apostrophe, a valid
+# multibyte character, a GBK character whose trail byte is ASCII `|` followed
+# by prose rather than a command, and harmless markup in a query string.
+GET /search?q=%81%40
+GET /search?q=O%27Brien
+POST /search header="Content-Type: application/x-www-form-urlencoded" body="q=%B0%A1"
+GET /contact?subject=%B5%7Chello
+GET /index.php?q=%3Cstrong%3Ehello%3C%2Fstrong%3E
+
+# --- Near-miss guards for the baserCMS Admin API advisory ---
+# Ordinary Admin API listing parameters and a benign array-shaped filter.
+GET /baser/api/admin/bc-blog/blog_tags/index.json?limit=20&sort=name&direction=asc
+GET /baser/api/admin/bc-uploader/uploader_files/index.json?limit=20&uploader_category_id=1
+GET /baser/api/admin/bc-blog/blog_tags/index.json?conditions%5Bblog_tag_id%5D=1

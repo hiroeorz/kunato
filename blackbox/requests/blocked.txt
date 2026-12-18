@@ -6175,3 +6175,54 @@ GET /search?q=plain%26%231%3Bprobe
 POST /search header="Content-Type: application/json" body="{\"q\":\"<img src=x onerror\\u0001=alert(1)>\"}"
 POST /search header="Content-Type: application/json" body="{\"q\":\"<scr\\u0002ipt>alert(1)</script>\"}"
 GET /search header="Cookie: q=%3Cimg%20src%3Dx%20onerror%01%3Dalert(1)%3E"
+
+# --- CVE-2026-151070 (PHP mysqlnd, 9.3): on a gb18030 connection an invalid
+#     lead byte before a quote survives mysqli_real_escape_string(),
+#     PDO::quote(), and PDO's default emulated prepares. The SQL syntax after
+#     the byte is still visible to the class rules. Patch 8.2.37/8.3.38/8.4.29/
+#     8.5.14/8.6.1 and prefer utf8mb4 or server-side prepares. ---
+GET /search?q=%81%27%20OR%20%271%27%3D%271--%20
+POST /login header="Content-Type: application/x-www-form-urlencoded" body="username=admin%81%27%20OR%20%271%27%3D%271--%20&password=x"
+GET /search?q=%81%27%20UNION%20SELECT%20username,password%20FROM%20users--%20
+
+# --- CVE-2026-128988 (PHP shell escaping, 9.2): with a GBK, GB18030, Big5,
+#     Shift_JIS, or double-byte Windows code page on either side of the
+#     escaping boundary, an ASCII metacharacter can ride as a trail byte.
+#     The metacharacter and following command stay visible to the class
+#     rules. Keep a C or UTF-8 locale for PHP and the shell, and patch PHP. ---
+GET /contact?email=%B5%7Cid
+POST /contact header="Content-Type: application/x-www-form-urlencoded" body="email=user%40example.com&extra=%B5%7Cid%3E%2Ftmp%2Fphp_shell&subject=hello"
+
+# --- CVE-2026-150387 (PHP-FPM status page, 5.3): the sample status.html
+#     inserts status JSON as HTML, so query-string markup stored in a worker
+#     entry runs in the operator's browser. The generic XSS rules stop the
+#     markup shapes; patch PHP and serve a fixed status page. ---
+GET /index.php?name=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E
+
+# --- CVE-2026-151113 (PHP mod_php, 9.2): a malformed chunk-size line makes
+#     Apache start a nested PHP request for a PHP-backed ErrorDocument 400
+#     while the first request is still reading its body. Chunked multipart
+#     uploads are rejected by rack-chunked-multipart-upload, and the parser
+#     rejects this malformed chunk framing before the origin sees it. ---
+POST /index.php header="Transfer-Encoding: chunked" header="Content-Type: multipart/form-data; boundary=X" bodyhex=350d0a2d2d580d0a5a0d0a
+
+# --- PHP December 2026 runtime CVEs with no single request signature:
+#     CVE-2026-150630 (mod_php virtual()/SSI include abort, 9.2),
+#     CVE-2026-150691 (OPcache JIT stale pointers after a killed compile, 9.2),
+#     CVE-2024-8928 (multipart startup failure leaves temp files, 8.7; the
+#     form guard and the php2shell corpus bound the amplifier shapes above),
+#     CVE-2026-150185 (stale ZTS shell-escaping state hangs later calls, 8.7),
+#     CVE-2026-150739 (DateTimeZone::getTransitions() unbounded loop, 8.2),
+#     CVE-2026-151083 / CVE-2026-151112 (malicious MySQL / Firebird server
+#     over-reads, 6.9), CVE-2026-151055 / CVE-2026-151056 (recursive WSDL
+#     schema, 6.9), CVE-2026-150728 (strict-mode session path probe, 6.3),
+#     and CVE-2026-150690 (OPcache type confusion, 6.3) need the PHP fix.
+
+# --- CVE-2026-59872 (baserCMS, 8.6): the Admin API passes the raw
+#     `conditions` query array into CakePHP's Query::where(); the published
+#     time-based and UNION/OUTFILE PoCs need an admin JWT, and the class rules
+#     stop both SQL shapes. Originally announced 2026-07-30; GitHub advisory
+#     entry 2026-12-17. Update baserCMS to the latest release. ---
+GET /baser/api/admin/bc-blog/blog_tags/index.json?conditions%5B%5D=1%3DIF(1%3D1%2CSLEEP(5)%2C0)
+GET /baser/api/admin/bc-blog/blog_tags/index.json?conditions%5B%5D=1%3D0+UNION+SELECT+id%2CCONCAT(name%2C0x7c%2Cemail%2C0x7c%2Cpassword)%2CNULL%2CNULL+FROM+users+INTO+OUTFILE+%27%2Fvar%2Flib%2Fmysql-files%2Fbc_users_dump.txt%27--+-
+GET /baser/api/admin/bc-uploader/uploader_files/index.json?conditions%5B%5D=1%3DIF(1%3D1%2CSLEEP(5)%2C0)
