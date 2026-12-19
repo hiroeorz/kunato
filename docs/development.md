@@ -2096,7 +2096,7 @@ a new build, point `console.ip_info.asn_database` at a newer `.mmdb` or
 ```yaml
 console:
   ip_info:
-    asn_database: /var/lib/kunato/dbip-asn-lite-2026-11.mmdb.gz
+    asn_database: /var/lib/kunato/dbip-asn-lite-2026-12.mmdb.gz
 ```
 
 The external file is read when `kunato console` starts, so restart the console
@@ -3675,6 +3675,9 @@ Limitations:
 ## Contributing
 
 This is a personal project, but issues and pull requests are welcome. Please keep
-all code, comments, and documentation in English. Before opening a pull request,
-run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo deny check`
-(or `./scripts/check-deny.sh` in a read-only environment), and `cargo test`.
+all code, comments, and documentation in English. The repository pins its Rust
+version in `rust-toolchain.toml` so local runs match CI, and provides optional
+git hooks under `.githooks/` (`git config core.hooksPath .githooks`). Before
+opening a pull request, run `cargo fmt`,
+`cargo clippy --all-targets -- -D warnings`, `cargo deny check` (or
+`./scripts/check-deny.sh` in a read-only environment), and `cargo test`.

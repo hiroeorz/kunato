@@ -1,0 +1,11 @@
+#!/bin/sh
+# Full local verification gate before pushing to a remote.
+# Enable locally with: git config core.hooksPath .githooks
+set -eu
+
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --manifest-path blackbox/Cargo.toml --check
+cargo clippy --manifest-path blackbox/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --locked
+scripts/check-rules-compat.sh

@@ -481,7 +481,9 @@ cargo clippy --manifest-path blackbox/Cargo.toml --all-targets -- -D warnings
 ./scripts/security-lab.sh shell                        # Persistent manual attack shell
 ./scripts/security-lab.sh pentest                      # Receipt fixture behind Kunato for an external attacker
 ./scripts/check-rules-compat.sh  # Published rules vs. the newest release binary
+./scripts/check-dbip-freshness.sh # Embedded DB-IP Lite freshness check (<= 45 days)
 ./scripts/ui-smoke.sh            # Console UI module load-order and namespace check
+git config core.hooksPath .githooks # Enable repository pre-commit and pre-push hooks
 ./scripts/release.sh X.Y.Z       # Cut a release: bump, commit, tag, and push
 ./scripts/generate-signing-keys.sh  # Create the release and rules signing keys
 ./scripts/sign-artifact.sh KEY FILE # Detached minisign signature (FILE.minisig)
@@ -514,6 +516,9 @@ Before finishing any task, always run `cargo fmt`, `cargo clippy --all-targets -
 `cargo deny check` with a writable temporary advisory database, so it also works when
 `$CARGO_HOME` is read-only; use it instead of invoking `cargo deny check` directly.
 When touching `blackbox/`, run its `cargo fmt` and `cargo clippy` variants as well.
+The repository pins its Rust version in `rust-toolchain.toml` (shared with GitHub
+Actions workflows) and ships `.githooks/pre-commit` and `.githooks/pre-push`
+(`git config core.hooksPath .githooks`).
 If a command is unavailable or fails for environmental reasons, report it instead of
 ignoring it. The dependency policy lives in `deny.toml`; do not loosen it without an
 explicit reason.
