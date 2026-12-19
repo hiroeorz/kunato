@@ -17,7 +17,7 @@ use maxminddb::Reader;
 use serde::Serialize;
 use tracing::{info, warn};
 
-const EMBEDDED_DATABASE: &[u8] = include_bytes!("../../data/dbip-asn-lite-2026-11.mmdb.gz");
+const EMBEDDED_DATABASE: &[u8] = include_bytes!("../../data/dbip-asn-lite-2026-12.mmdb.gz");
 const MAX_DATABASE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXTERNAL_DATABASE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_BUILD_EPOCH: u64 = 946_684_800;
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn external_database_overrides_the_embedded_copy() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/dbip-asn-lite-2026-11.mmdb.gz");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/dbip-asn-lite-2026-12.mmdb.gz");
         let database = AsnDb::load(Some(&path));
         assert!(database.available());
         let lookup = database.lookup(ip("8.8.8.8"));

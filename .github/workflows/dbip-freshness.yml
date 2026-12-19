@@ -1,0 +1,22 @@
+name: DB-IP Freshness
+
+on:
+  schedule:
+    # Check twice monthly after DB-IP publishes its monthly Lite releases so
+    # embedded Country and ASN databases are refreshed before the 45-day stale
+    # threshold elapses.
+    - cron: "0 4 5,20 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check embedded DB-IP freshness
+        run: scripts/check-dbip-freshness.sh --max-age-days 45
