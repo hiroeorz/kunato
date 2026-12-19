@@ -30,6 +30,9 @@ pub const MAX_IP_INFO_BYTES: usize = 4 * 1024;
 pub const MAX_RDAP_BYTES: usize = 16 * 1024;
 /// Maximum age before an embedded or external ASN database is reported as stale.
 pub const ASN_STALE_MS: u64 = 45 * 24 * 60 * 60 * 1000;
+/// Maximum forward clock skew tolerated before a future ASN build timestamp is
+/// reported as stale rather than silently trusted indefinitely.
+const ASN_MAX_FUTURE_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub fn health(
     console: &Console,
@@ -119,9 +122,10 @@ pub fn ip_info(
     lookup: &AsnLookup,
     now_ms: u64,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let stale = lookup
-        .built_at_ms
-        .is_some_and(|built| now_ms.saturating_sub(built) > ASN_STALE_MS);
+    let stale = lookup.built_at_ms.is_some_and(|built| {
+        now_ms.saturating_sub(built) > ASN_STALE_MS
+            || built.saturating_sub(now_ms) > ASN_MAX_FUTURE_SKEW_MS
+    });
     serde_json::to_vec(&json!({
         "version": 1,
         "now_ms": now_ms,
@@ -465,23 +469,38 @@ mod tests {
     use crate::console::history::{Grain, HistoryBucket};
 
     #[test]
-    fn ip_info_marks_stale_asn_data() {
+    fn ip_info_evaluates_asn_staleness() {
+        let built = 100_000_000;
         let lookup = crate::console::asn::AsnLookup {
             state: crate::console::asn::AsnState::Ok,
             asn: Some(15169),
             organization: Some("Google LLC".to_owned()),
             database: Some("DB-IP ASN Lite".to_owned()),
             source: Some("embedded"),
-            built_at_ms: Some(1_000),
+            built_at_ms: Some(built),
         };
-        let rollback_json = ip_info("8.8.8.8".parse().expect("ip"), &lookup, 500).expect("encode");
-        let rollback_value: Value = serde_json::from_slice(&rollback_json).expect("json");
-        assert_eq!(rollback_value["stale"], false);
+        let skew_ok_json = ip_info(
+            "8.8.8.8".parse().expect("ip"),
+            &lookup,
+            built - ASN_MAX_FUTURE_SKEW_MS,
+        )
+        .expect("encode");
+        let skew_ok_value: Value = serde_json::from_slice(&skew_ok_json).expect("json");
+        assert_eq!(skew_ok_value["stale"], false);
+
+        let future_stale_json = ip_info(
+            "8.8.8.8".parse().expect("ip"),
+            &lookup,
+            built - ASN_MAX_FUTURE_SKEW_MS - 1,
+        )
+        .expect("encode");
+        let future_stale_value: Value = serde_json::from_slice(&future_stale_json).expect("json");
+        assert_eq!(future_stale_value["stale"], true);
 
         let fresh_json = ip_info(
             "8.8.8.8".parse().expect("ip"),
             &lookup,
-            1_000 + ASN_STALE_MS,
+            built + ASN_STALE_MS,
         )
         .expect("encode");
         let fresh_value: Value = serde_json::from_slice(&fresh_json).expect("json");
@@ -490,7 +509,7 @@ mod tests {
         let json = ip_info(
             "8.8.8.8".parse().expect("ip"),
             &lookup,
-            1_000 + ASN_STALE_MS + 1,
+            built + ASN_STALE_MS + 1,
         )
         .expect("encode");
         let value: Value = serde_json::from_slice(&json).expect("json");
@@ -509,7 +528,7 @@ mod tests {
         let bare_json = ip_info(
             "203.0.113.1".parse().expect("ip"),
             &bare,
-            1_000 + ASN_STALE_MS + 1,
+            built + ASN_STALE_MS + 1,
         )
         .expect("encode");
         let bare_value: Value = serde_json::from_slice(&bare_json).expect("json");
