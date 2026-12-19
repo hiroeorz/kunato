@@ -473,6 +473,15 @@ mod tests {
             source: Some("embedded"),
             built_at_ms: Some(1_000),
         };
+        let fresh_json = ip_info(
+            "8.8.8.8".parse().expect("ip"),
+            &lookup,
+            1_000 + ASN_STALE_MS,
+        )
+        .expect("encode");
+        let fresh_value: Value = serde_json::from_slice(&fresh_json).expect("json");
+        assert_eq!(fresh_value["stale"], false);
+
         let json = ip_info(
             "8.8.8.8".parse().expect("ip"),
             &lookup,

@@ -1071,8 +1071,12 @@ async fn ip_info_serves_embedded_asn_and_rejects_invalid_addresses() {
     assert_eq!(value["asn"], 15169);
     assert_eq!(value["source"], "embedded");
     assert_eq!(value["database"], "DB-IP ASN Lite");
-    assert!(value["built_at_ms"].is_u64());
-    assert_eq!(value["stale"], false);
+    let now_ms = value["now_ms"].as_u64().expect("now_ms");
+    let built_at_ms = value["built_at_ms"].as_u64().expect("built_at_ms");
+    assert_eq!(
+        value["stale"],
+        now_ms.saturating_sub(built_at_ms) > 45 * 24 * 60 * 60 * 1000
+    );
 
     let (status, body, _) = request(
         &client,
