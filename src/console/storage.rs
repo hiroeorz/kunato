@@ -22,6 +22,10 @@ const APPLICATION_ID: i64 = 0x4b55_4e43;
 const SCHEMA_VERSION: i64 = 5;
 const PAGE_BYTES: u64 = 4096;
 const JOURNAL_RESERVE: u64 = 65_536;
+/// Initialization budget shared with `Writer::start` and `HistoryReader::start`
+/// so schema creation and migrations under `PRAGMA synchronous = EXTRA` are not
+/// aborted by the per-query `operation_timeout` (default 250 ms).
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
 CREATE TABLE events (
  source TEXT NOT NULL, generation TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -195,7 +199,7 @@ impl Store {
             config,
             cancel,
         };
-        store.guarded(|store| store.initialize())?;
+        store.guarded_with(STARTUP_TIMEOUT, |store| store.initialize())?;
         Ok(store)
     }
 
@@ -445,10 +449,18 @@ impl Store {
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.guarded_with(self.config.operation_timeout, operation)
+    }
+
+    fn guarded_with<T>(
+        &mut self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let deadline = Instant::now() + self.config.operation_timeout;
+        let deadline = Instant::now() + timeout;
         let cancel = self.cancel.clone();
         self.connection.progress_handler(
             1000,

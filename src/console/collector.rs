@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -126,46 +130,50 @@ pub struct HistoryReader {
 }
 
 impl HistoryReader {
-    fn start(config: StorageConfig) -> Result<Self, Error> {
+    async fn start(config: StorageConfig) -> Result<Self, Error> {
         let (requests, incoming) = mpsc::sync_channel::<ReadRequest>(4);
+        let (started_tx, started_rx) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         std::thread::Builder::new()
             .name("kunato-history-read".into())
-            .spawn(move || {
-                let mut store = Store::open(config);
-                while let Ok(request) = incoming.recv() {
-                    match request {
-                        ReadRequest::Checkpoint { source, reply } => {
-                            let result = match &mut store {
-                                Ok(store) => store.checkpoint(&source),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = reply.send(result);
+            .spawn(
+                move || match Store::open_cancellable(config, worker_cancel) {
+                    Ok(mut store) => {
+                        if started_tx.send(Ok(())).is_err() {
+                            return;
                         }
-                        ReadRequest::History { query, reply } => {
-                            let result = match &mut store {
-                                Ok(store) => store.history(&query),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = reply.send(result);
-                        }
-                        ReadRequest::Correlations { query, reply } => {
-                            let result = match &mut store {
-                                Ok(store) => store.correlations(&query),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = reply.send(result);
-                        }
-                        ReadRequest::Sessions { query, reply } => {
-                            let result = match &mut store {
-                                Ok(store) => store.sessions(&query),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = reply.send(result);
+                        while let Ok(request) = incoming.recv() {
+                            match request {
+                                ReadRequest::Checkpoint { source, reply } => {
+                                    let _ = reply.send(store.checkpoint(&source));
+                                }
+                                ReadRequest::History { query, reply } => {
+                                    let _ = reply.send(store.history(&query));
+                                }
+                                ReadRequest::Correlations { query, reply } => {
+                                    let _ = reply.send(store.correlations(&query));
+                                }
+                                ReadRequest::Sessions { query, reply } => {
+                                    let _ = reply.send(store.sessions(&query));
+                                }
+                            }
                         }
                     }
-                }
-            })?;
-        Ok(Self { requests })
+                    Err(error) => {
+                        let _ = started_tx.send(Err(error));
+                    }
+                },
+            )?;
+        match tokio::time::timeout(Duration::from_secs(5), started_rx).await {
+            Ok(Ok(Ok(()))) => Ok(Self { requests }),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err(Error::WorkerStopped),
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                Err(Error::StartupTimeout)
+            }
+        }
     }
     async fn checkpoint(&self, source: SourceIdentity) -> Result<Option<Checkpoint>, Error> {
         tokio::time::timeout(Duration::from_millis(750), async {
@@ -320,13 +328,7 @@ impl Collector {
             ));
         }
         // Open the migration-capable reader before opening the writer connection.
-        let reader = HistoryReader::start(storage.clone())?;
-        reader
-            .checkpoint(SourceIdentity {
-                instance: config.instance.clone(),
-                generation: "initialization".into(),
-            })
-            .await?;
+        let reader = HistoryReader::start(storage.clone()).await?;
         let max_batch_records = writer_config.max_batch_records;
         let max_batch_bytes = writer_config.max_batch_bytes;
         let writer = Writer::start(storage, writer_config).await?;
