@@ -28,7 +28,8 @@ pub const MAX_EDR_BYTES: usize = 1024 * 1024;
 pub const MAX_IP_INFO_BYTES: usize = 4 * 1024;
 /// Bound for the optional RDAP response.
 pub const MAX_RDAP_BYTES: usize = 16 * 1024;
-const ASN_STALE_MS: u64 = 45 * 24 * 60 * 60 * 1000;
+/// Maximum age before an embedded or external ASN database is reported as stale.
+pub const ASN_STALE_MS: u64 = 45 * 24 * 60 * 60 * 1000;
 
 pub fn health(
     console: &Console,
@@ -473,6 +474,10 @@ mod tests {
             source: Some("embedded"),
             built_at_ms: Some(1_000),
         };
+        let rollback_json = ip_info("8.8.8.8".parse().expect("ip"), &lookup, 500).expect("encode");
+        let rollback_value: Value = serde_json::from_slice(&rollback_json).expect("json");
+        assert_eq!(rollback_value["stale"], false);
+
         let fresh_json = ip_info(
             "8.8.8.8".parse().expect("ip"),
             &lookup,
@@ -492,6 +497,23 @@ mod tests {
         assert_eq!(value["stale"], true);
         assert_eq!(value["asn"], 15169);
         assert_eq!(value["state"], "ok");
+
+        let bare = crate::console::asn::AsnLookup {
+            state: crate::console::asn::AsnState::NotGlobal,
+            asn: None,
+            organization: None,
+            database: None,
+            source: None,
+            built_at_ms: None,
+        };
+        let bare_json = ip_info(
+            "203.0.113.1".parse().expect("ip"),
+            &bare,
+            1_000 + ASN_STALE_MS + 1,
+        )
+        .expect("encode");
+        let bare_value: Value = serde_json::from_slice(&bare_json).expect("json");
+        assert_eq!(bare_value["stale"], false);
     }
 
     #[test]

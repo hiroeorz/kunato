@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -8,7 +8,7 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use kunato::console::collector::{Collector, CollectorConfig, CollectorHealth};
 use kunato::console::runtime::{ConsoleRuntime, LiveState};
-use kunato::console::server::ConsoleServer;
+use kunato::console::server::{ASN_STALE_MS, ConsoleServer};
 use kunato::console::{StorageConfig, WriterConfig};
 use kunato::observations::{self, Observations};
 use kunato::proxy::{BodyExt, Full};
@@ -1054,6 +1054,10 @@ async fn ip_info_serves_embedded_asn_and_rejects_invalid_addresses() {
     let running = start(&console_yaml(temp.path(), ""), live_rx, reader).await;
     let client = client();
 
+    let before_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_millis() as u64;
     let (status, body, _) = request(
         &client,
         running.address,
@@ -1063,6 +1067,10 @@ async fn ip_info_serves_embedded_asn_and_rejects_invalid_addresses() {
         None,
     )
     .await;
+    let after_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_millis() as u64;
     assert_eq!(status, StatusCode::OK, "{body}");
     let value: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(value["version"], 1);
@@ -1071,11 +1079,27 @@ async fn ip_info_serves_embedded_asn_and_rejects_invalid_addresses() {
     assert_eq!(value["asn"], 15169);
     assert_eq!(value["source"], "embedded");
     assert_eq!(value["database"], "DB-IP ASN Lite");
-    let now_ms = value["now_ms"].as_u64().expect("now_ms");
-    let built_at_ms = value["built_at_ms"].as_u64().expect("built_at_ms");
+    let now_ms = value["now_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing now_ms: {body}"));
+    let built_at_ms = value["built_at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing built_at_ms: {body}"));
+    assert!(
+        (before_ms.saturating_sub(1_000)..=after_ms.saturating_add(1_000)).contains(&now_ms),
+        "now_ms {now_ms} outside [{before_ms}, {after_ms}]: {body}"
+    );
+    assert!(
+        built_at_ms > 0 && built_at_ms <= now_ms,
+        "unexpected built_at_ms {built_at_ms} relative to {now_ms}: {body}"
+    );
+    // Keep this integration test independent of the wall clock relative to the
+    // monthly embedded DB-IP release; exact boundary transitions are covered by
+    // unit tests in `console::server::dto`.
     assert_eq!(
         value["stale"],
-        now_ms.saturating_sub(built_at_ms) > 45 * 24 * 60 * 60 * 1000
+        now_ms.saturating_sub(built_at_ms) > ASN_STALE_MS,
+        "{body}"
     );
 
     let (status, body, _) = request(

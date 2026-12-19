@@ -6173,6 +6173,7 @@ async fn dual_layer_challenge_and_cheat_to_phantom_oracle_bridge() {
     );
 
     // 4. Verify all 7 dual-layer challenge/cheat Prometheus counters fired and 0 upstream hits occurred.
+    assert_eq!(running.metrics.decoys.challenge.len(), 7);
     for (idx, counter) in running.metrics.decoys.challenge.iter().enumerate() {
         assert!(
             counter.load(Ordering::Relaxed) >= 1,
