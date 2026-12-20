@@ -126,24 +126,34 @@ Exit the shell or press Ctrl-C to remove the containers, networks, and volumes.
 run. Treat manual results as exploration: promote a finding to `lab/cases/` or
 the black-box corpus before relying on it as regression coverage.
 
-## Pentest lane
+## Pentest lane and Strix runner
 
-`pentest` starts the receipt fixture (`lab/fixtures/posture`) behind Kunato,
-publishes it on a Docker bridge gateway, and leaves it running for an external
-attacker such as Shannon. Every request that reaches the origin is recorded, so
-the origin log is the ground truth for "did the request pass the WAF". Ctrl-C
-collects the logs and writes `breach.md` under `target/security-lab/<run-id>/`.
+`pentest` starts the receipt fixture (`lab/fixtures/posture`, or `dvwa` with
+`--fixture dvwa`) behind Kunato, publishes it on a Docker bridge gateway, and
+leaves it running for an external attacker such as Shannon or Strix. `strix`
+manages the same lab lifecycle automatically for Strix (`usestrix/strix`),
+streaming logs and keeping `strix_runs/` inside `target/security-lab/<run-id>/manual/`.
+Every request that reaches `posture` is recorded, so the origin log is the
+ground truth for "did the request pass the WAF". Stopping the run collects the
+logs and writes `breach.md` and `breach.json` under `target/security-lab/<run-id>/manual/`.
 
 ```sh
 scripts/security-lab.sh pentest
 scripts/security-lab.sh pentest --port 9090 --protection
+scripts/security-lab.sh strix --dry-run
+scripts/security-lab.sh strix --scan-mode quick
+scripts/security-lab.sh strix --fixture dvwa --scan-mode standard --protection
 ```
 
 The relay accepts `127.0.0.1` or a local Docker bridge gateway, never `0.0.0.0`
-or a LAN address. The fixture has no state, no execution, and no outbound
-network access; the apparent vulnerability surfaces only produce canned
-responses. See [PENTEST.md](PENTEST.md) for the attacker wiring, the evidence
-layout, and the receipt-to-fix loop.
+or a LAN address (`strix` refuses `127.0.0.1` unless `--allow-loopback` is
+passed, because Strix runs inside a Docker sandbox). The `posture` fixture has
+no state, no execution, and no outbound network access; the apparent
+vulnerability surfaces only produce canned responses. See
+[PENTEST.md](PENTEST.md) for attacker wiring, Strix options, the evidence
+layout, and the receipt-to-fix loop, and
+[docs/ai-pentest-tools.md](../docs/ai-pentest-tools.md) for the AI pentest tool
+matrix and readiness status.
 
 ## Isolation and fixtures
 

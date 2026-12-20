@@ -92,6 +92,7 @@ scripts/           # curl installer, dist-rules regeneration, NVD delta fetch, b
 tests/             # Integration tests (mock upstream, reload scenarios, rules update)
 docs/
   DESIGN.md           # Overall design
+  ai-pentest-tools.md # Recommended AI pentesting tools and lab readiness status
   attack-coverage.md  # Attack-coverage tracker (covered / partial / gap per attack class)
   attack-session-timeline.md     # Reconstructed AI-attack session example (English, authoritative)
   attack-session-timeline.ja.md  # Japanese version of the same record

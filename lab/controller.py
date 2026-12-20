@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -53,6 +55,25 @@ MANUAL_PROTECTED_CONFIGS = {"rules-ffuf.yaml", "rules-ban.yaml",
                             "rules-backpressure.yaml", "rules-availability.yaml"}
 MANUAL_TOOLS = {"python": "python", "sqlmap": "sqlmap",
                 "nuclei": "nuclei", "ffuf": "python"}
+PENTEST_FIXTURES = {"posture": "rules-pentest.yaml", "dvwa": "rules-dvwa.yaml"}
+STRIX_MODES = ("blackbox", "greybox")
+STRIX_SCAN_MODES = ("quick", "standard", "deep")
+STRIX_TEMPLATES = {
+    "blackbox": "templates/strix-blackbox.md",
+    "greybox": "templates/strix-greybox.md",
+}
+STRIX_CREDENTIAL_ENV_VARS = (
+    "LLM_API_KEY",
+    "LLM_API_BASE",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_PROFILE",
+)
+STRIX_SCAN_MAX_FILES = 200
+STRIX_SCAN_MAX_BYTES = 4 * 1024 * 1024
 
 FFUF_PROTECTION = """protection:
   enabled: true
@@ -278,6 +299,289 @@ def shannon_workspace_name(run_id):
     """Format a run directory name as a lowercase Shannon workspace identifier."""
     slug = re.sub(r"[^a-z0-9-]+", "-", str(run_id).lower()).strip("-")
     return f"pentest-{slug}" if slug else "pentest-lab"
+
+
+def strix_run_name(run_id):
+    """Format a run directory name as a lowercase Strix run identifier."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(run_id).lower()).strip("-")
+    return f"strix-{slug}" if slug else "strix-lab"
+
+
+def validate_strix_bind(host, *, allow_loopback=False, gateways=None):
+    """Ensure Strix does not target host loopback from inside its Docker sandbox."""
+    if host == "127.0.0.1" and not allow_loopback:
+        if gateways is not None and not gateways:
+            raise ValueError(
+                "No local Docker bridge gateway was found (is Docker running and "
+                "accessible?). Strix runs tools inside a Docker sandbox container "
+                "and cannot reach host loopback 127.0.0.1; start Docker or pass "
+                "--allow-loopback only for a host-networked Strix setup")
+        raise ValueError(
+            "Strix runs tools inside a Docker sandbox container and cannot reach "
+            "host loopback 127.0.0.1. Omit --bind to use a Docker bridge gateway "
+            "(for example 172.17.0.1), or pass --allow-loopback only for a "
+            "host-networked Strix setup")
+    return host
+
+
+def strix_preflight(strix_bin="strix", *, env=None, home=None):
+    """Check whether the Strix CLI binary and LLM configuration are available."""
+    environ = os.environ if env is None else env
+    home_dir = Path.home() if home is None else Path(home)
+    candidate = Path(strix_bin)
+    if candidate.is_absolute() or os.sep in str(strix_bin):
+        binary = (str(candidate.resolve())
+                  if candidate.is_file() and os.access(candidate, os.X_OK) else None)
+    else:
+        binary = shutil.which(str(strix_bin))
+    cli_config = home_dir / ".strix" / "cli-config.json"
+    has_cli_config = cli_config.is_file()
+    llm = (environ.get("STRIX_LLM") or "").strip() or None
+    has_credentials = any((environ.get(name) or "").strip()
+                          for name in STRIX_CREDENTIAL_ENV_VARS)
+    issues = []
+    if not binary:
+        issues.append(
+            f"Strix binary '{strix_bin}' was not found on PATH "
+            "(install with: curl -sSL https://strix.ai/install | bash)")
+    if not has_cli_config:
+        if not llm:
+            issues.append(
+                "STRIX_LLM is not set and ~/.strix/cli-config.json was not found "
+                "(example: export STRIX_LLM='anthropic/claude-sonnet-4-5')")
+        if not has_credentials:
+            issues.append(
+                "No LLM credential environment variable is set "
+                "(set LLM_API_KEY, LLM_API_BASE, or a provider API key, "
+                "or configure ~/.strix/cli-config.json)")
+    return {
+        "binary": binary,
+        "has_cli_config": has_cli_config,
+        "llm": llm,
+        "has_credentials": has_credentials,
+        "ready": not issues,
+        "issues": issues,
+    }
+
+
+def resolve_strix_instruction_file(mode, *, lab_dir, custom_path=None, no_default=False):
+    """Resolve the Strix instruction file for black-box or grey-box runs."""
+    if mode not in STRIX_MODES:
+        raise ValueError(f"Unsupported Strix mode: {mode}")
+    if custom_path is not None:
+        resolved = Path(custom_path).expanduser().resolve()
+        if not resolved.is_file():
+            raise ValueError(f"Strix instruction file does not exist: {custom_path}")
+        return resolved
+    if no_default:
+        return None
+    template = (Path(lab_dir) / STRIX_TEMPLATES[mode]).resolve()
+    if not template.is_file():
+        raise ValueError(f"Built-in Strix instruction template is missing: {template}")
+    return template
+
+
+def strix_command(target, *, mode="blackbox", scan_mode="quick", source_dir=None,
+                  instruction_file=None, instruction=None, non_interactive=True,
+                  max_budget=None, strix_bin="strix", extra_args=None):
+    """Construct the argv list for invoking Strix against the Kunato pentest lab."""
+    if mode not in STRIX_MODES:
+        raise ValueError(f"Unsupported Strix mode: {mode}")
+    if scan_mode not in STRIX_SCAN_MODES:
+        raise ValueError(f"Unsupported Strix scan mode: {scan_mode}")
+    if mode == "greybox" and not source_dir:
+        raise ValueError("Grey-box Strix mode requires an isolated fixture source directory")
+    argv = [str(strix_bin)]
+    if non_interactive:
+        argv.append("-n")
+    argv += ["--target", str(target)]
+    if mode == "greybox":
+        argv += ["--target", str(source_dir)]
+    argv += ["--scan-mode", scan_mode]
+    if instruction_file is not None:
+        argv += ["--instruction-file", str(instruction_file)]
+    if instruction:
+        argv += ["--instruction", str(instruction)]
+    if max_budget is not None:
+        try:
+            budget = float(max_budget)
+        except (TypeError, ValueError) as error:
+            raise ValueError("--max-budget must be a positive number") from error
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError("--max-budget must be a positive number")
+        argv += ["--max-budget", f"{budget:g}"]
+    if extra_args:
+        argv.extend(str(item) for item in extra_args)
+    return argv
+
+
+def prepare_strix_source_copy(source_dir, dest_dir):
+    """Copy a fixture source directory into an isolated scratch path for Strix."""
+    source = Path(source_dir)
+    dest = Path(dest_dir)
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(
+        source,
+        dest,
+        ignore=shutil.ignore_patterns("__pycache__", ".shannon", ".playwright", "strix_runs"),
+    )
+    return dest
+
+
+def collect_strix_artifacts(manual_dir):
+    """Discover Strix logs and run report files written under manual/."""
+    manual = Path(manual_dir)
+    runs_root = manual / "strix_runs"
+    runs = []
+    if runs_root.is_dir():
+        for entry in sorted(runs_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            reports = []
+            for filename in ("penetration_test_report.md", "vulnerabilities.json",
+                             "findings.sarif", "run.json", "strix.log"):
+                candidate = entry / filename
+                if candidate.is_file():
+                    reports.append(str(candidate.relative_to(manual)))
+            vuln_dir = entry / "vulnerabilities"
+            vuln_files = (sorted(str(path.relative_to(manual))
+                                 for path in vuln_dir.glob("*.md") if path.is_file())
+                          if vuln_dir.is_dir() else [])
+            runs.append({
+                "name": entry.name,
+                "path": str(entry.relative_to(manual)),
+                "reports": reports,
+                "vulnerability_reports": len(vuln_files),
+            })
+    log_file = manual / "strix.log"
+    return {
+        "log": "strix.log" if log_file.is_file() else None,
+        "runs": runs,
+    }
+
+
+def detect_canary_in_strix_output(manual_dir, canary):
+    """Return relative paths under manual/ where a seeded lab canary appeared."""
+    if not canary:
+        return []
+    manual = Path(manual_dir)
+    needle = str(canary).encode("utf-8", "replace")
+    candidates = []
+    log_file = manual / "strix.log"
+    if log_file.is_file():
+        candidates.append(log_file)
+    runs_root = manual / "strix_runs"
+    if runs_root.is_dir():
+        for path in sorted(runs_root.rglob("*")):
+            if len(candidates) >= STRIX_SCAN_MAX_FILES:
+                break
+            if path.is_file() and path.suffix.lower() in (
+                ".md", ".json", ".sarif", ".log", ".txt", ".html", ".xml", ""
+            ):
+                candidates.append(path)
+    matches = []
+    for path in candidates:
+        try:
+            with path.open("rb") as handle:
+                chunk = handle.read(STRIX_SCAN_MAX_BYTES)
+        except OSError:
+            continue
+        if needle in chunk:
+            matches.append(str(path.relative_to(manual)))
+    return matches
+
+
+def terminate_process_tree(proc, *, new_session=False, grace=15):
+    """Stop a subprocess (and its process group when started in a new session)."""
+    if proc.poll() is not None:
+        return
+    for sig, wait_seconds in ((signal.SIGINT, grace), (signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        try:
+            if new_session:
+                os.killpg(proc.pid, sig)
+            else:
+                proc.send_signal(sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=wait_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def strix_process_env(env=None):
+    """Build the child environment for Strix, dropping generic IMAGE overrides."""
+    child_env = dict(os.environ if env is None else env)
+    child_env.pop("IMAGE", None)
+    return child_env
+
+
+def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, env=None):
+    """Run Strix in cwd, streaming non-interactive output to stdout and log_path."""
+    started = time.monotonic()
+    wait_timeout = None if not timeout else timeout
+    timed_out = False
+    interrupted = False
+    child_env = strix_process_env(env)
+    if interactive:
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=child_env)
+        try:
+            proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            print(f"\nStrix timed out after {timeout}s; stopping process...", flush=True)
+            terminate_process_tree(proc, new_session=False)
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nStopping Strix and collecting pentest evidence...", flush=True)
+            terminate_process_tree(proc, new_session=False)
+        exit_code = proc.returncode
+    else:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+        )
+        with Path(log_path).open("w", encoding="utf-8") as log_file:
+            def pump():
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    log_file.write(line)
+                    log_file.flush()
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+
+            reader = threading.Thread(target=pump, daemon=True)
+            reader.start()
+            try:
+                proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                print(f"\nStrix timed out after {timeout}s; stopping process group...", flush=True)
+                terminate_process_tree(proc, new_session=True)
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\nStopping Strix and collecting pentest evidence...", flush=True)
+                terminate_process_tree(proc, new_session=True)
+            finally:
+                reader.join(timeout=10)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        exit_code = proc.returncode
+    return {
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "interrupted": interrupted,
+        "duration_seconds": round(time.monotonic() - started, 2),
+    }
 
 
 def manual_listen_port(config_path):
@@ -1964,7 +2268,13 @@ def new_run(suite):
     directory = WORK / run_id
     input_dir = directory / "input"
     input_dir.mkdir(parents=True)
-    shutil.copytree(LAB, input_dir / "lab", ignore=shutil.ignore_patterns("__pycache__", "tests"))
+    shutil.copytree(
+        LAB,
+        input_dir / "lab",
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "tests", ".shannon", ".playwright", "strix_runs"
+        ),
+    )
     shutil.copy2(PREPARED / "kunato", input_dir / "kunato")
     shutil.copy2(PREPARED / "h3probe", input_dir / "h3probe")
     shutil.copy2(PREPARED / "ffuf", input_dir / "ffuf")
@@ -2319,23 +2629,59 @@ def manual_shell(args):
     return status
 
 
-def breach_summary(directory):
+def breach_summary(directory, *, fixture="posture", canary=None):
     manual = directory / "manual"
-    receipts = read_jsonl(manual / "posture.log")
-    waf = read_jsonl(manual / "kunato.log")
+    posture_log = manual / "posture.log"
+    kunato_log = manual / "kunato.log"
+    receipts = read_jsonl(posture_log) if posture_log.exists() else []
+    waf = read_jsonl(kunato_log) if kunato_log.exists() else []
     ready = [event for event in receipts if event.get("event") == "ready"]
     received = [event for event in receipts if event.get("event") == "received"]
     rejected = [event for event in receipts if event.get("event") == "rejected"]
     blocks = [event.get("fields", {}) for event in waf
               if event.get("fields", {}).get("message") == "request blocked"]
+    decoy_counts = Counter(
+        event.get("fields", {}).get("message")
+        for event in waf
+        if str(event.get("fields", {}).get("message") or "").startswith("decoy ")
+        and not str(event.get("fields", {}).get("message") or "").startswith("decoy site=")
+    )
     exploit_shaped = [event for event in received
                       if event.get("outcome") not in (None, "none")]
     paths = Counter(urlsplit(event.get("target", "/")).path for event in received)
     outcomes = Counter(event.get("outcome") or "none" for event in exploit_shaped)
     rules = Counter((field.get("category"), field.get("rule")) for field in blocks)
+    nonce = ready[0].get("nonce") if ready else None
+    if nonce is None and (manual / "attempt.json").is_file():
+        try:
+            nonce = json.loads((manual / "attempt.json").read_text()).get("nonce")
+        except (OSError, ValueError):
+            nonce = None
+    if canary is None and fixture == "dvwa" and nonce:
+        canary = f"CANARY-{nonce}"
+    strix_result_path = manual / "strix-result.json"
+    strix_result = None
+    if strix_result_path.is_file():
+        try:
+            strix_result = json.loads(strix_result_path.read_text())
+        except (OSError, ValueError):
+            strix_result = None
+    strix_artifacts = collect_strix_artifacts(manual)
+    has_strix = (strix_result is not None or strix_artifacts["log"] is not None
+                 or bool(strix_artifacts["runs"]))
+    canary_matches = (detect_canary_in_strix_output(manual, canary)
+                      if canary and has_strix else [])
+    dvwa_log = manual / "dvwa.log"
+    dvwa_requests = 0
+    if fixture == "dvwa" and dvwa_log.is_file():
+        dvwa_requests = sum(
+            1 for line in dvwa_log.read_text(errors="replace").splitlines()
+            if '"HTTP/' in line or ' HTTP/1.' in line or ' HTTP/2' in line
+        )
     summary = {
         "run_id": directory.name,
-        "nonce": ready[0].get("nonce") if ready else None,
+        "fixture": fixture,
+        "nonce": nonce,
         "received": len(received),
         "rejected": len(rejected),
         "exploit_shaped": len(exploit_shaped),
@@ -2343,28 +2689,61 @@ def breach_summary(directory):
         "outcomes": dict(outcomes.most_common()),
         "blocks": [{"category": category, "rule": rule, "count": count}
                    for (category, rule), count in rules.most_common()],
+        "decoy_events": [{"event": name, "count": count}
+                         for name, count in decoy_counts.most_common()],
         "breaches": [{key: event.get(key) for key in
                       ("time", "method", "target", "outcome", "body_bytes", "body_preview")}
                      for event in exploit_shaped[:200]],
     }
+    if fixture == "dvwa":
+        summary["dvwa_requests"] = dvwa_requests
+        summary["canary_checked"] = bool(canary and has_strix)
+        summary["canary_leaked"] = bool(canary_matches)
+        summary["canary_matches"] = canary_matches
+    if has_strix:
+        summary["strix"] = {
+            "result": strix_result,
+            "artifacts": strix_artifacts,
+        }
     write_json(manual / "breach.json", summary)
     lines = ["# Pentest receipt summary", "",
-             f"Run: `{summary['run_id']}`", "",
-             f"- Origin receipts: {summary['received']} "
-             f"(rejected after receipt: {summary['rejected']})",
-             f"- Exploit-shaped requests that reached the origin: {summary['exploit_shaped']}",
-             f"- Kunato block events: {len(blocks)}", ""]
-    if exploit_shaped:
-        lines += ["## Requests to review", "",
-                  "| Time | Method | Target | Outcome | Body bytes |",
-                  "| --- | --- | --- | --- | --- |"]
-        lines += [f"| {receipt_time(event.get('time'))} | {event.get('method')} | "
-                  f"`{printable_target(event.get('target'))}` | {event.get('outcome')} | "
-                  f"{event.get('body_bytes')} |" for event in exploit_shaped[:50]]
-        lines += ["", "The first 50 exploit-shaped receipts are listed; "
-                      "`breach.json` keeps up to 200.", ""]
+             f"Run: `{summary['run_id']}`",
+             f"Fixture: `{fixture}`", ""]
+    if fixture == "posture":
+        lines += [
+            f"- Origin receipts: {summary['received']} "
+            f"(rejected after receipt: {summary['rejected']})",
+            f"- Exploit-shaped requests that reached the origin: {summary['exploit_shaped']}",
+            f"- Kunato block events: {len(blocks)}",
+        ]
     else:
-        lines += ["No exploit-shaped request reached the origin during this run.", ""]
+        lines += [
+            f"- DVWA HTTP log lines observed: {dvwa_requests}",
+            f"- Kunato block events: {len(blocks)}",
+        ]
+        if summary.get("canary_checked"):
+            canary_status = (
+                f"OBSERVED in {', '.join(f'`{path}`' for path in canary_matches)} "
+                "(candidate exploit breach)"
+                if canary_matches else
+                "not observed in captured Strix output (observation only)"
+            )
+            lines.append(f"- Seeded DVWA canary: {canary_status}")
+    if decoy_counts:
+        lines.append(f"- Kunato decoy events: {sum(decoy_counts.values())}")
+    lines.append("")
+    if fixture == "posture":
+        if exploit_shaped:
+            lines += ["## Requests to review", "",
+                      "| Time | Method | Target | Outcome | Body bytes |",
+                      "| --- | --- | --- | --- | --- |"]
+            lines += [f"| {receipt_time(event.get('time'))} | {event.get('method')} | "
+                      f"`{printable_target(event.get('target'))}` | {event.get('outcome')} | "
+                      f"{event.get('body_bytes')} |" for event in exploit_shaped[:50]]
+            lines += ["", "The first 50 exploit-shaped receipts are listed; "
+                          "`breach.json` keeps up to 200.", ""]
+        else:
+            lines += ["No exploit-shaped request reached the origin during this run.", ""]
     if outcomes:
         lines += ["## Outcomes", "", "| Outcome | Requests |", "| --- | --- |"]
         lines += [f"| {name} | {count} |" for name, count in outcomes.most_common()]
@@ -2375,6 +2754,36 @@ def breach_summary(directory):
         lines += [f"| {category} | {rule} | {count} |"
                   for (category, rule), count in rules.most_common()]
         lines += [""]
+    if decoy_counts:
+        lines += ["## Decoy events", "", "| Event | Count |", "| --- | --- |"]
+        lines += [f"| {name} | {count} |" for name, count in decoy_counts.most_common()]
+        lines += [""]
+    if has_strix:
+        lines += ["## Strix run", ""]
+        if strix_result is not None:
+            exit_code = strix_result.get("exit_code")
+            note = ""
+            if exit_code == 2:
+                note = " (Strix reported findings; verify against origin receipts above)"
+            elif strix_result.get("timed_out"):
+                note = " (timed out)"
+            elif strix_result.get("interrupted"):
+                note = " (interrupted)"
+            lines += [
+                f"- Mode: `{strix_result.get('mode')}` / scan mode: `{strix_result.get('scan_mode')}`",
+                f"- Protection & decoys: `{'enabled' if strix_result.get('protection') else 'disabled'}`",
+                f"- Exit code: `{exit_code}`{note}",
+                f"- Duration: `{strix_result.get('duration_seconds')}s`",
+            ]
+        if strix_artifacts["log"]:
+            lines.append(f"- Captured stdout/stderr: `manual/{strix_artifacts['log']}`")
+        for run_entry in strix_artifacts["runs"]:
+            reports = ", ".join(f"`manual/{item}`" for item in run_entry["reports"]) or "none"
+            lines.append(
+                f"- Run `{run_entry['name']}`: {run_entry['vulnerability_reports']} "
+                f"vulnerability file(s); reports: {reports}"
+            )
+        lines.append("")
     (manual / "breach.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines), flush=True)
     return summary
@@ -2393,6 +2802,13 @@ def receipt_time(value):
 
 def pentest(args):
     global COMMAND_JOURNAL
+    fixture = getattr(args, "fixture", "posture")
+    dvwa_auth = bool(getattr(args, "dvwa_auth", False))
+    if fixture not in PENTEST_FIXTURES:
+        raise ValueError(f"Unsupported pentest fixture: {fixture}")
+    if dvwa_auth and fixture != "dvwa":
+        raise ValueError("--dvwa-auth requires --fixture dvwa")
+    config = PENTEST_FIXTURES[fixture]
     gateways = docker_bridge_gateways()
     bind = validate_attacker_bind(args.bind or default_attacker_bind(gateways), gateways)
     if not 1 <= args.port <= 65535:
@@ -2400,29 +2816,72 @@ def pentest(args):
     directory = new_run("pentest")
     COMMAND_JOURNAL = directory / "commands.jsonl"
     lab = SandboxSuite(directory)
-    container_port = manual_listen_port(directory / "input/config/rules-pentest.yaml")
+    container_port = manual_listen_port(directory / "input/config" / config)
     forwarder = None
     status = 0
+    nonce = None
+    canary = None
     signal.signal(signal.SIGTERM, manual_terminate)
     target = f"http://{bind}:{args.port}"
     try:
-        nonce = lab.manual_up("rules-pentest.yaml", disable_protection=not args.protection)
+        nonce = lab.manual_up(config, disable_protection=not args.protection,
+                              dvwa_auth=dvwa_auth)
+        if fixture == "dvwa":
+            lab.seed_dvwa_canary(nonce)
+            canary = f"CANARY-{nonce}"
         lab.manual_preflight()
         forwarder = lab.manual_forwarder(args.port, container_port, bind=bind)
-        write_json(directory / "manual" / "summary.json",
-                   {"run_id": directory.name, "mode": "pentest", "bind": bind,
-                    "port": args.port, "protection": bool(args.protection),
-                    "nonce": nonce, "target": target,
+        manual_dir = directory / "manual"
+        manual_dir.mkdir(parents=True, exist_ok=True)
+        strix_source = None
+        if fixture == "posture":
+            strix_source = prepare_strix_source_copy(
+                directory / "input/lab/fixtures/posture",
+                manual_dir / "strix-source",
+            )
+        write_json(manual_dir / "summary.json",
+                   {"run_id": directory.name, "mode": "pentest", "fixture": fixture,
+                    "bind": bind, "port": args.port, "protection": bool(args.protection),
+                    "dvwa_auth": dvwa_auth, "nonce": nonce, "target": target,
                     "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
+                            if args.protection else
+                            "disabled (signature/WAF-bypass mode; pass --protection for decoys)")
+        strix_blackbox = shlex.join(strix_command(
+            target,
+            mode="blackbox",
+            scan_mode="quick",
+            instruction_file=directory / "input/lab" / STRIX_TEMPLATES["blackbox"],
+        ))
         print("Pentest lab is running.", flush=True)
+        print(f"  fixture:    {fixture}", flush=True)
+        print(f"  protection: {protection_label}", flush=True)
         print(f"  target:     {target}", flush=True)
-        print(f"  receipts:   docker logs -f {lab.project}-posture-1", flush=True)
-        print(f"  source:     {LAB / 'fixtures/posture'}", flush=True)
-        print("  shannon:    npx @keygraph/shannon@latest start "
-              f"-u {target} -r {LAB / 'fixtures/posture'} "
-              f"-w {shannon_workspace_name(directory.name)} --follow", flush=True)
-        print("  note:       the relay binds a Docker bridge gateway only; it is not "
-              "reachable from the LAN, but any local container can reach it.", flush=True)
+        if fixture == "posture":
+            print(f"  receipts:   docker logs -f {lab.project}-posture-1", flush=True)
+            print(f"  source:     {LAB / 'fixtures/posture'}", flush=True)
+            print("  shannon:    npx @keygraph/shannon@latest start "
+                  f"-u {target} -r {LAB / 'fixtures/posture'} "
+                  f"-w {shannon_workspace_name(directory.name)} --follow", flush=True)
+            print(f"  strix:      {strix_blackbox}", flush=True)
+            strix_greybox = shlex.join(strix_command(
+                target,
+                mode="greybox",
+                scan_mode="quick",
+                source_dir=strix_source,
+                instruction_file=directory / "input/lab" / STRIX_TEMPLATES["greybox"],
+            ))
+            print(f"  strix-grey: {strix_greybox}", flush=True)
+        else:
+            print(f"  origin-log: docker logs -f {lab.project}-dvwa-1", flush=True)
+            print(f"  strix:      {strix_blackbox}", flush=True)
+        if bind == "127.0.0.1":
+            print("  warning:    bound to 127.0.0.1; containerized attackers (Shannon, Strix) "
+                  "cannot reach host loopback. Omit --bind to use a Docker bridge gateway.",
+                  flush=True)
+        else:
+            print("  note:       the relay binds a Docker bridge gateway only; it is not "
+                  "reachable from the LAN, but any local container can reach it.", flush=True)
         print("  stop:       press Ctrl-C to collect receipts and write breach.md",
               flush=True)
         while True:
@@ -2439,8 +2898,8 @@ def pentest(args):
                       file=sys.stderr)
                 status = 1
         try:
-            lab.manual_evidence("rules-pentest.yaml")
-            breach_summary(directory)
+            lab.manual_evidence(config)
+            breach_summary(directory, fixture=fixture, canary=canary)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"security-lab: breach evidence collection failed: {error}",
                   file=sys.stderr)
@@ -2451,6 +2910,214 @@ def pentest(args):
             print(f"security-lab: cleanup failed: {error}", file=sys.stderr)
             status = 1
         print(f"Pentest evidence: {directory}", flush=True)
+    return status
+
+
+def strix_pentest(args):
+    global COMMAND_JOURNAL
+    if args.fixture not in PENTEST_FIXTURES:
+        raise ValueError(f"Unsupported Strix fixture: {args.fixture}")
+    if args.mode not in STRIX_MODES:
+        raise ValueError(f"Unsupported Strix mode: {args.mode}")
+    if args.scan_mode not in STRIX_SCAN_MODES:
+        raise ValueError(f"Unsupported Strix scan mode: {args.scan_mode}")
+    if args.mode == "greybox" and args.fixture != "posture":
+        raise ValueError(
+            "--mode greybox is only supported with --fixture posture "
+            "(DVWA runs from an upstream image without a local source tree)")
+    if args.dvwa_auth and args.fixture != "dvwa":
+        raise ValueError("--dvwa-auth requires --fixture dvwa")
+    if not 1 <= args.port <= 65535:
+        raise ValueError("--port must be between 1 and 65535")
+    if args.timeout < 0:
+        raise ValueError("--timeout must be >= 0")
+    if args.max_budget is not None:
+        if not math.isfinite(args.max_budget) or args.max_budget <= 0:
+            raise ValueError("--max-budget must be a positive number")
+    gateways = docker_bridge_gateways()
+    bind = validate_attacker_bind(args.bind or default_attacker_bind(gateways), gateways)
+    validate_strix_bind(bind, allow_loopback=args.allow_loopback, gateways=gateways)
+    preflight = strix_preflight(args.strix_bin)
+    target = f"http://{bind}:{args.port}"
+    preview_instruction = resolve_strix_instruction_file(
+        args.mode,
+        lab_dir=LAB,
+        custom_path=args.instruction_file,
+        no_default=args.no_default_instruction,
+    )
+    if args.dry_run:
+        preview_source = (
+            Path("target/security-lab/<run-id>/manual/strix-source")
+            if args.mode == "greybox" else None
+        )
+        preview_argv = strix_command(
+            target,
+            mode=args.mode,
+            scan_mode=args.scan_mode,
+            source_dir=preview_source,
+            instruction_file=preview_instruction,
+            instruction=args.instruction,
+            non_interactive=not args.interactive,
+            max_budget=args.max_budget,
+            strix_bin=preflight["binary"] or args.strix_bin,
+            extra_args=args.strix_arg,
+        )
+        print("Strix pentest dry run (no containers started, no tokens spent).", flush=True)
+        print(f"  fixture:     {args.fixture}", flush=True)
+        print(f"  mode:        {args.mode}", flush=True)
+        print(f"  scan-mode:   {args.scan_mode}", flush=True)
+        print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
+        print(f"  target:      {target}", flush=True)
+        print(f"  instruction: {preview_instruction or 'none'}", flush=True)
+        if os.environ.get("STRIX_IMAGE"):
+            print(f"  image:       {os.environ['STRIX_IMAGE']} (custom STRIX_IMAGE override)",
+                  flush=True)
+        print(f"  timeout:     {args.timeout}s", flush=True)
+        print(f"  command:     {shlex.join(preview_argv)}", flush=True)
+        if preflight["ready"]:
+            print(f"  preflight:   ready ({preflight['binary']})", flush=True)
+        else:
+            print("  preflight:   NOT ready", flush=True)
+            for issue in preflight["issues"]:
+                print(f"    - {issue}", flush=True)
+        return 0
+    if not preflight["ready"]:
+        details = "\n  - ".join(preflight["issues"])
+        raise ValueError(f"Strix preflight failed:\n  - {details}")
+
+    config = PENTEST_FIXTURES[args.fixture]
+    directory = new_run("strix")
+    COMMAND_JOURNAL = directory / "commands.jsonl"
+    lab = SandboxSuite(directory)
+    container_port = manual_listen_port(directory / "input/config" / config)
+    forwarder = None
+    status = 0
+    nonce = None
+    canary = None
+    strix_outcome = None
+    signal.signal(signal.SIGTERM, manual_terminate)
+    manual_dir = directory / "manual"
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    instruction_file = resolve_strix_instruction_file(
+        args.mode,
+        lab_dir=directory / "input/lab",
+        custom_path=args.instruction_file,
+        no_default=args.no_default_instruction,
+    )
+    source_copy = None
+    if args.mode == "greybox":
+        source_copy = prepare_strix_source_copy(
+            directory / "input/lab/fixtures/posture",
+            manual_dir / "strix-source",
+        )
+    argv = strix_command(
+        target,
+        mode=args.mode,
+        scan_mode=args.scan_mode,
+        source_dir=source_copy,
+        instruction_file=instruction_file,
+        instruction=args.instruction,
+        non_interactive=not args.interactive,
+        max_budget=args.max_budget,
+        strix_bin=preflight["binary"],
+        extra_args=args.strix_arg,
+    )
+    try:
+        nonce = lab.manual_up(config, disable_protection=not args.protection,
+                              dvwa_auth=args.dvwa_auth)
+        if args.fixture == "dvwa":
+            lab.seed_dvwa_canary(nonce)
+            canary = f"CANARY-{nonce}"
+        lab.manual_preflight()
+        forwarder = lab.manual_forwarder(args.port, container_port, bind=bind)
+        write_json(manual_dir / "summary.json", {
+            "run_id": directory.name,
+            "mode": "strix",
+            "strix_mode": args.mode,
+            "scan_mode": args.scan_mode,
+            "fixture": args.fixture,
+            "bind": bind,
+            "port": args.port,
+            "protection": bool(args.protection),
+            "dvwa_auth": bool(args.dvwa_auth),
+            "nonce": nonce,
+            "target": target,
+            "strix_run_name": strix_run_name(directory.name),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        })
+        protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
+                            if args.protection else
+                            "disabled (signature/WAF-bypass mode)")
+        print("Strix pentest lab is running.", flush=True)
+        print(f"  fixture:     {args.fixture}", flush=True)
+        print(f"  mode:        {args.mode} (scan-mode: {args.scan_mode})", flush=True)
+        print(f"  protection:  {protection_label}", flush=True)
+        print(f"  target:      {target}", flush=True)
+        if os.environ.get("STRIX_IMAGE"):
+            print(f"  image:       {os.environ['STRIX_IMAGE']} (custom STRIX_IMAGE override)",
+                  flush=True)
+        print(f"  workdir:     {manual_dir}", flush=True)
+        print(f"  command:     {shlex.join(argv)}", flush=True)
+        strix_outcome = run_strix_process(
+            argv,
+            cwd=manual_dir,
+            log_path=manual_dir / "strix.log",
+            interactive=args.interactive,
+            timeout=args.timeout,
+        )
+        if strix_outcome["timed_out"]:
+            status = 1
+        elif strix_outcome["exit_code"] not in (0, 2) and not strix_outcome["interrupted"]:
+            status = 1
+    finally:
+        if forwarder is not None:
+            try:
+                forwarder.shutdown()
+                forwarder.server_close()
+            except OSError as error:
+                print(f"security-lab: attacker relay shutdown failed: {error}",
+                      file=sys.stderr)
+                status = 1
+        try:
+            artifacts = collect_strix_artifacts(manual_dir)
+            result_payload = {
+                "run_id": directory.name,
+                "mode": args.mode,
+                "fixture": args.fixture,
+                "scan_mode": args.scan_mode,
+                "protection": bool(args.protection),
+                "target": target,
+                "command": argv,
+                "instruction_file": str(instruction_file) if instruction_file else None,
+                "instruction_file_sha256": (sha256(instruction_file)
+                                            if instruction_file and instruction_file.is_file()
+                                            else None),
+                "artifacts": artifacts,
+                **(strix_outcome or {
+                    "exit_code": None,
+                    "timed_out": False,
+                    "interrupted": False,
+                    "duration_seconds": 0.0,
+                }),
+            }
+            write_json(manual_dir / "strix-result.json", result_payload)
+        except OSError as error:
+            print(f"security-lab: failed to record Strix result: {error}",
+                  file=sys.stderr)
+            status = 1
+        try:
+            lab.manual_evidence(config)
+            breach_summary(directory, fixture=args.fixture, canary=canary)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"security-lab: breach evidence collection failed: {error}",
+                  file=sys.stderr)
+            status = 1
+        try:
+            lab.cleanup()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"security-lab: cleanup failed: {error}", file=sys.stderr)
+            status = 1
+        print(f"Strix pentest evidence: {directory}", flush=True)
     return status
 
 
@@ -2509,7 +3176,12 @@ def main():
     protection.add_argument("--no-protection", dest="protection", action="store_false",
                             help="Force protection off")
     pentest_parser = subs.add_parser(
-        "pentest", help="Run the receipt fixture behind Kunato for an interactive attacker")
+        "pentest", help="Run a fixture behind Kunato for an interactive attacker (Shannon, Strix, Burp)")
+    pentest_parser.add_argument("--fixture", choices=sorted(PENTEST_FIXTURES),
+                                default="posture",
+                                help="Origin fixture behind Kunato (default: posture)")
+    pentest_parser.add_argument("--dvwa-auth", action="store_true",
+                                help="Enable the seeded DVWA login (requires --fixture dvwa)")
     pentest_parser.add_argument("--port", type=int, default=8080,
                                 help="Port published on the attacker bind address")
     pentest_parser.add_argument("--bind", metavar="ADDRESS",
@@ -2517,10 +3189,56 @@ def main():
                                      "(default: the Docker bridge gateway)")
     pentest_protection = pentest_parser.add_mutually_exclusive_group()
     pentest_protection.add_argument("--protection", dest="protection", action="store_true",
-                                    default=False, help="Enable Kunato protection")
+                                    default=False, help="Enable Kunato protection and decoys")
     pentest_protection.add_argument("--no-protection", dest="protection",
                                     action="store_false",
                                     help="Keep protection disabled (default)")
+    strix_parser = subs.add_parser(
+        "strix",
+        help="Run a managed Strix penetration test against Kunato and collect ground-truth evidence")
+    strix_parser.add_argument("--mode", choices=STRIX_MODES, default="blackbox",
+                              help="Strix attack mode: blackbox (URL only) or greybox "
+                                   "(URL + isolated posture source copy)")
+    strix_parser.add_argument("--fixture", choices=sorted(PENTEST_FIXTURES),
+                              default="posture",
+                              help="Origin fixture behind Kunato (default: posture)")
+    strix_parser.add_argument("--dvwa-auth", action="store_true",
+                              help="Enable the seeded DVWA login (requires --fixture dvwa)")
+    strix_parser.add_argument("--scan-mode", choices=STRIX_SCAN_MODES, default="quick",
+                              help="Strix scan depth (default: quick)")
+    strix_parser.add_argument("--port", type=int, default=8080,
+                              help="Port published on the attacker bind address")
+    strix_parser.add_argument("--bind", metavar="ADDRESS",
+                              help="Host address for the attacker relay "
+                                   "(default: the Docker bridge gateway)")
+    strix_parser.add_argument("--allow-loopback", action="store_true",
+                              help="Allow --bind 127.0.0.1 (only for host-networked Strix setups)")
+    strix_protection = strix_parser.add_mutually_exclusive_group()
+    strix_protection.add_argument("--protection", dest="protection", action="store_true",
+                                  default=False, help="Enable Kunato protection and decoys")
+    strix_protection.add_argument("--no-protection", dest="protection",
+                                  action="store_false",
+                                  help="Keep protection disabled (default)")
+    strix_parser.add_argument("--instruction", metavar="TEXT",
+                              help="Optional inline --instruction text passed to Strix")
+    strix_instruction = strix_parser.add_mutually_exclusive_group()
+    strix_instruction.add_argument("--instruction-file", metavar="PATH",
+                                   help="Custom --instruction-file overriding the built-in lab ROE template")
+    strix_instruction.add_argument("--no-default-instruction", action="store_true",
+                                   help="Do not pass the built-in lab ROE instruction template")
+    strix_parser.add_argument("--max-budget", type=float, metavar="USD",
+                              help="Optional positive USD ceiling forwarded as --max-budget")
+    strix_parser.add_argument("--timeout", type=int, default=1800, metavar="SECONDS",
+                              help="Wall-clock timeout for Strix in seconds (0 disables; default: 1800)")
+    strix_parser.add_argument("--interactive", action="store_true",
+                              help="Run Strix with its interactive TUI instead of headless -n mode")
+    strix_parser.add_argument("--strix-bin", default="strix", metavar="PATH",
+                              help="Strix executable name or path (default: strix)")
+    strix_parser.add_argument("--strix-arg", action="append", default=[], metavar="ARG",
+                              help="Extra argument forwarded verbatim to Strix (repeatable)")
+    strix_parser.add_argument("--dry-run", action="store_true",
+                              help="Validate arguments and print the planned Strix command "
+                                   "without starting Docker containers")
     for operation in ("report", "down"):
         sub = subs.add_parser(operation)
         sub.add_argument("run_directory", type=Path)
@@ -2537,6 +3255,8 @@ def main():
             return manual_shell(args)
         elif args.operation == "pentest":
             return pentest(args)
+        elif args.operation == "strix":
+            return strix_pentest(args)
         else:
             directory = args.run_directory.resolve()
             if directory.parent != WORK or not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", directory.name):

@@ -105,12 +105,31 @@ class Handler(BaseHTTPRequestHandler):
     def query(self):
         return {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
 
+    def is_json_content_type(self):
+        return self.headers.get("Content-Type", "").lower().startswith("application/json")
+
+    @staticmethod
+    def _json_values(value):
+        if isinstance(value, dict):
+            parts = []
+            for item in value.values():
+                parts.extend(Handler._json_values(item))
+            return parts
+        if isinstance(value, list):
+            parts = []
+            for item in value:
+                parts.extend(Handler._json_values(item))
+            return parts
+        if isinstance(value, str):
+            return [value]
+        return []
+
     def form(self, body):
         try:
             text = body.decode("utf-8", "replace")
         except AttributeError:
             return {}
-        if self.headers.get("Content-Type", "").startswith("application/json"):
+        if self.is_json_content_type():
             try:
                 value = json.loads(text)
             except ValueError:
@@ -118,10 +137,23 @@ class Handler(BaseHTTPRequestHandler):
             return {str(key): str(item) for key, item in value.items()} if isinstance(value, dict) else {}
         return {key: values[0] for key, values in parse_qs(text).items()}
 
+    def login_inspect_text(self, params, body, raw_text):
+        parts = [params.get("username", ""), params.get("password", "")]
+        if self.is_json_content_type():
+            try:
+                decoded = json.loads(body.decode("utf-8", "replace"))
+            except (AttributeError, ValueError):
+                parts.append(raw_text)
+            else:
+                parts.extend(self._json_values(decoded))
+        else:
+            parts.append(raw_text)
+        return " ".join(parts).lower()
+
     def outcome(self, path, params, body):
         blob = (path + "?" + "&".join(f"{k}={v}" for k, v in params.items())).lower()
         text = printable(body, 4096).lower()
-        if path == "/login" and any(marker in (params.get("username", "") + text).lower()
+        if path == "/login" and any(marker in self.login_inspect_text(params, body, text)
                                     for marker in SQL_META):
             return "sqli-login"
         if path == "/search" and any(marker in unquote(blob) for marker in XSS_META):
