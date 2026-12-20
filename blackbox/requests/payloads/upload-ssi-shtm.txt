@@ -1,0 +1,6 @@
+--X
+Content-Disposition: form-data; name="file"; filename="x.shtm"
+Content-Type: text/plain
+
+hello
+--X--

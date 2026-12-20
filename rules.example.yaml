@@ -1058,14 +1058,28 @@ categories:
       # names, so the command-name list above misses them. A separator
       # followed by one of these still hands the request to a shell.
       - name: shell-utilities
-        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\r|\n|%0a|%0d)\s*(date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b', in: [query, body] }
+        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\r|\n|%0a|%0d)\s*(date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac)\b', in: [query, body] }
       # POSIX shells and cmd.exe accept `&` without a following space. The
       # suffix class keeps parameters such as `&id=5` out while matching
       # `&whoami` and `&id;whoami`.
       - name: ampersand-command
-        match: { regex: '(?i)&\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b(?:[\s;&|<>#$"\x27\x60]|$)', in: [query, body] }
+        match: { regex: '(?i)&\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b(?:[\s;&|<>#$"\x27\x60]|$)', in: [query, body] }
       - name: command-substitution
-        match: { regex: '(?i)(\$\(|`)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|awk|sed|cut|head|tail|find|grep|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|powershell|pwsh|certutil|wmic|schtasks)\b', in: [query, body] }
+        match: { regex: '(?i)(\$\(|`)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|awk|sed|cut|head|tail|find|grep|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|powershell|pwsh|certutil|wmic|schtasks)\b', in: [query, body] }
+      # Shell path globbing (`;/usr/bin/i?`, `;/usr/bin/wh*ami`, `;/???/c?t`)
+      # expands directly to system binaries without naming them literally.
+      # Requiring a shell separator before the leading slash keeps ordinary
+      # URLs such as `https://example.com/bin/item?id=1` allowed.
+      - name: shell-path-glob-execution
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:/(?:usr/(?:local/)?)?s?bin/[a-z0-9_.?*\[][a-z0-9_.?*\[\]-]*|/[a-z0-9_.-]*[?*\[][a-z0-9_.*?\[\]-]*/[a-z0-9_.*?\[\]-]+)', in: [query, body] }
+      # `which <binary>` after a shell separator enumerates installed
+      # interpreters and tools while avoiding prose such as `hello; which one?`.
+      - name: shell-which-probe
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*which\s+(?:sh|bash|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|curl|wget|nc|ncat|netcat|gcc|cc|socat|openssl|base64|busybox|awk|sed|tar|gzip|find|id|cat|whoami)\b', in: [query, body] }
+      # `$IFS` / `${IFS}` substitutes shell whitespace to evade space-separated
+      # signatures (`;c'a't$IFS/etc/passwd`).
+      - name: shell-ifs-evasion
+        match: { regex: '(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)[^&\r\n]{0,64}\$\{?IFS\}?', in: [query, body] }
       # A newline is a command separator in POSIX shells. Require a following
       # command binary so ordinary multiline prose is not blocked.
       - name: newline-command
@@ -1227,18 +1241,25 @@ categories:
       - name: script-tags
         match: { regex: '(?i)<[\s\x00-\x1f\x7f]*/?[\s\x00-\x1f\x7f]*(script|iframe|object|embed|applet)\b', in: [query, body, headers, cookies] }
       - name: event-handlers
-        match: { regex: '(?i)\bon(error|load|loadstart|progress|canplay|canplaythrough|play|playing|pause|seeking|seeked|ended|volumechange|ratechange|durationchange|timeupdate|suspend|waiting|stalled|emptied|abort|click|dblclick|mousedown|mouseup|mouseover|mouseout|mousemove|focusin|focusout|focus|blur|change|submit|reset|keydown|keyup|keypress|input|start|begin|end|repeat|animationstart|animationend|animationiteration|transitionend|transitionrun|transitionstart|transitioncancel|toggle|beforetoggle|pageshow|scroll|wheel|drag|drop|copy|cut|paste|pointerdown|pointerup|pointermove|pointerover|pointerout|pointerenter|pointerleave|pointercancel|touchstart|touchend|touchmove|touchcancel|contentvisibilityautostatechange)[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)\bon(error|load|loadstart|progress|canplay|canplaythrough|play|playing|pause|seeking|seeked|ended|volumechange|ratechange|durationchange|timeupdate|suspend|waiting|stalled|emptied|abort|click|dblclick|mousedown|mouseup|mouseover|mouseout|mousemove|focusin|focusout|focus|blur|change|submit|reset|keydown|keyup|keypress|input|start|begin|end|repeat|animationstart|animationend|animationiteration|transitionend|transitionrun|transitionstart|transitioncancel|toggle|beforetoggle|pageshow|pagehide|hashchange|popstate|beforeunload|unload|afterprint|beforeprint|securitypolicyviolation|unhandledrejection|scroll|wheel|drag|drop|copy|cut|paste|pointerdown|pointerup|pointermove|pointerover|pointerout|pointerenter|pointerleave|pointercancel|touchstart|touchend|touchmove|touchcancel|contentvisibilityautostatechange)[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
       # The handler list is not exhaustive: media and newer DOM events keep
       # appearing (`onloadstart`, for example). Match any `on...=` attribute
-      # inside a tag so a new handler cannot bypass the list, while leaving
-      # plain text such as `online=true` outside tags alone.
+      # inside a tag so a new handler cannot bypass the list, while respecting
+      # HTML5 quoted attribute values (`title=">"`) that may contain `<` or `>`
+      # without closing the tag, and leaving plain text such as `online=true`
+      # outside tags alone.
       - name: tag-event-handlers
-        match: { regex: '(?i)<[a-z][a-z0-9]*\b[^<>]{0,300}[\s\x00-\x1f\x7f/"\x27]on[a-z]{4,}[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[a-z][a-z0-9]*\b(?:[^<>"\x27]|=[\s\x00-\x1f\x7f]*(?:"[^"]*"|\x27[^\x27]*\x27))*(?:[\s\x00-\x1f\x7f/]|=[\s\x00-\x1f\x7f]*(?:"[^"]*"|\x27[^\x27]*\x27))on[a-z]{4,}[\s\x00-\x1f\x7f]*=', in: [query, body, headers, cookies] }
+      # `<meta http-equiv="refresh">` performs automatic navigation or fragment
+      # jumps that trigger window handlers (such as `onhashchange`) without user
+      # interaction.
+      - name: meta-refresh-tag
+        match: { regex: '(?i)<[\s\x00-\x1f\x7f]*meta\b(?:[^<>"\x27]|=[\s\x00-\x1f\x7f]*(?:"[^"]*"|\x27[^\x27]*\x27))*(?:[\s\x00-\x1f\x7f/]|=[\s\x00-\x1f\x7f]*(?:"[^"]*"|\x27[^\x27]*\x27))http-equiv[\s\x00-\x1f\x7f]*=[\s\x00-\x1f\x7f]*[\x27"]?[\s\x00-\x1f\x7f]*refresh\b', in: [query, body, headers, cookies] }
       # SMIL SVG animation elements (`<set>`, `<animate>`) assign DOM event
       # handlers (`attributeName=onmouseover to=alert(1)`) or URL attributes
       # without using an `on...=` attribute directly.
       - name: svg-smil-event-handlers
-        match: { regex: '(?i)<[\s\x00-\x1f\x7f]*(set|animate|animatemotion|animatetransform)\b[^<>]{0,300}\battributename[\s\x00-\x1f\x7f]*=[\s\x00-\x1f\x7f]*[\x27"]?[\s\x00-\x1f\x7f]*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)<[\s\x00-\x1f\x7f]*(set|animate|animatemotion|animatetransform)\b(?:[^<>"\x27]|=[\s\x00-\x1f\x7f]*(?:"[^"]*"|\x27[^\x27]*\x27))*\battributename[\s\x00-\x1f\x7f]*=[\s\x00-\x1f\x7f]*[\x27"]?[\s\x00-\x1f\x7f]*(on[a-z]{3,}|(?:xlink:)?href|src|action|formaction)\b', in: [query, body, headers, cookies] }
       # Browsers strip ASCII control bytes (TAB, LF, CR) and HTML character
       # references for them inside URL schemes (`java&#9;script:`,
       # `java%09script:`, `java&#9script:`, `java&Tab;script:`), while leaving
@@ -1339,6 +1360,18 @@ categories:
       # ENCRYPTED;/.. to escape the document working directory.
       - name: onlyoffice-encrypted-upload-traversal
         match: { regex: '^ENCRYPTED;/\.\.', in: [body] }
+      # Overlong UTF-8 encodings of `/`, `\`, and `.` (`%c0%af`, `%c1%9c`,
+      # `%c0%ae`, and 3/4-byte equivalents) are invalid UTF-8 and therefore
+      # bypass decoded ASCII traversal rules while legacy decoders still honor
+      # them.
+      - name: overlong-utf8-traversal
+        match: { regex: '(?i)(?:(?:\.\.|%2e%2e)(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)|(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)(?:\.\.|%2e%2e)|(?:%c0%ae|%e0%80%ae|%f0%80%80%ae){2})', in: [path, query, body] }
+      # Unicode slash and fullwidth-dot lookalikes (U+FF0F, U+FF3C, U+2215,
+      # U+2044, U+29F8, U+29F9, U+FE68, U+FF0E) paired with parent-directory
+      # dots bypass ASCII separator checks on origins that NFKC-normalize paths,
+      # while ordinary fullwidth slashes without `..` keep passing.
+      - name: unicode-slash-traversal
+        match: { regex: '(?i)(?:(?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}]|[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}](?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)|\u{ff0e}{2}[/\\]|[/\\]\u{ff0e}{2})', in: [path, query, body] }
 
   # Encoded separators and matrix parameters used to desynchronize path-based
   # authorization (CVE-2026-50559, CVE-2026-73551).
@@ -1379,7 +1412,7 @@ categories:
       # An include that names a script under an upload directory is the second
       # leg of a webshell chain; the first leg is blocked by the upload check.
       - name: include-of-uploaded-script
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jspx?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
 
   # XML external entity payloads.
   - name: xxe
@@ -1414,7 +1447,7 @@ categories:
       - name: protocol-relative-internal
         match: { regex: '(?i)[\\/][\x00-\x1f]*[\\/](127\.[0-9]|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|\[::1\])', in: [query, body, headers, cookies] }
       - name: file-scheme
-        match: { regex: '(?i)(^|[^a-z0-9+.-])f[\x00-\x1f]*i[\x00-\x1f]*l[\x00-\x1f]*e[\x00-\x1f]*:[\x00-\x1f]*[\\/]', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(^|[^a-z0-9+.-])f[\x00-\x1f]*i[\x00-\x1f]*l[\x00-\x1f]*e[\x00-\x1f]*:[\x00-\x1f]*(?:[\\/\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}]|%c0%af|%c1%9c|%e0%80%af|%e0%81%9c)', in: [query, body, headers, cookies] }
       # Legacy raw-TCP and port-probing URI schemes (`gopher://`, `dict://`,
       # `tftp://`) are used for SSRF protocol smuggling against multi-label
       # internal hostnames (`gopher://redis.internal:6379/_INFO`) that do not
@@ -1425,11 +1458,11 @@ categories:
       # so a bare internal host, IP, or scheme in a URL-like query, form, or
       # JSON string parameter is already an SSRF attempt even without `://`.
       - name: bare-internal-host-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([\\/:?#&;"\x27\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)(?:\[\])?=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(localhost|127\.[0-9]{1,3}(\.[0-9]{1,3}){2}|0\.0\.0\.0|10\.[0-9]{1,3}(\.[0-9]{1,3}){2}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])([\\/:?#&;"\x27\s]|$)', in: [query, body] }
       - name: bare-internal-scheme-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(file|gopher|dict|ftp|sftp|tftp|ldap|ldaps):', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)(?:\[\])?=[\x00-\x20]*|["\x27](url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)["\x27]\s*:\s*["\x27][\x00-\x20]*)(file|gopher|dict|ftp|sftp|tftp|ldap|ldaps):', in: [query, body] }
       - name: bare-encoded-address-value
-        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)=[\x00-\x20]*|["\x27](url|uri|link|img|image|host|hostname|dest|destination|fetch|proxy|endpoint|callback|webhook)["\x27]\s*:\s*["\x27][\x00-\x20]*)(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&;"\x27\s]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:(^|[?&;])(url|uri|u|a|link|img|image|host|hostname|target|dest|destination|src|source|fetch|proxy|endpoint|callback|webhook|next|redirect|return|continue)(?:\[\])?=[\x00-\x20]*|["\x27](url|uri|link|img|image|host|hostname|dest|destination|fetch|proxy|endpoint|callback|webhook)["\x27]\s*:\s*["\x27][\x00-\x20]*)(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&;"\x27\s]|$)', in: [query, body] }
 
   # Ruby deserialization payloads: base64 Marshal blobs (BAh7 is the base64 of
   # the "\x04\x08" Marshal header), percent-encoded raw Marshal bytes, and the
@@ -1559,7 +1592,7 @@ categories:
     action: BLOCK
     rules:
       - name: executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
       # Ruby, extra shells, and Windows script hosts are not executable names
       # for the upload check, so the rule set carries them.
       - name: script-filenames
@@ -1578,12 +1611,12 @@ categories:
       # query string (`POST /upload?filename=shell.php`) rather than inside a
       # multipart Content-Disposition header.
       - name: query-executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
       # JSON upload APIs pass the target filename as a quoted key/value pair
       # (`{"filename":"shell.php"}`, `{"filename":"evil.jar"}`) rather than
       # `filename=...`.
       - name: json-executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [body] }
       # Some upload endpoints accept filename parameters on GET requests
       # (`GET /upload?filename=shell.php`). Scope GET matching to upload paths
       # so benign file viewers (`GET /download?filename=index.php`) keep passing.
@@ -1591,7 +1624,7 @@ categories:
         match:
           method: GET
           path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?)(/|$)'
-          regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jspx?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b'
+          regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b'
           in: [query]
       # Non-multipart upload endpoints (form-urlencoded or JSON) are not scanned
       # by multipart upload_inspection; reject PHP open tags posted to upload

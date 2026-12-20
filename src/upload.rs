@@ -36,7 +36,8 @@ const SAFE_EXTENSIONS: &[&str] = &[
     "mp4", "m4a", "wav", "ogg", "flac", "webm", "mov", "avi", "mkv", "woff", "woff2", "ttf", "otf",
 ];
 
-const ACTIVE_WEB_EXTENSIONS: &[&str] = &["html", "htm", "xhtml", "shtml", "svg", "js", "mjs"];
+const ACTIVE_WEB_EXTENSIONS: &[&str] =
+    &["html", "htm", "xhtml", "shtml", "shtm", "svg", "js", "mjs"];
 
 /// Extensions that explicitly name executable or server-side script content.
 /// A file with one of these names is not treated as a safe claim: the
@@ -44,8 +45,8 @@ const ACTIVE_WEB_EXTENSIONS: &[&str] = &["html", "htm", "xhtml", "shtml", "svg",
 const EXPLICIT_DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "dll", "so", "dylib", "elf", "bin", "sh", "bash", "zsh", "ps1", "bat", "cmd", "vbs",
     "wsf", "hta", "php", "php3", "php4", "php5", "php7", "php8", "pht", "phtml", "phps", "pgif",
-    "phar", "inc", "htaccess", "ini", "jsp", "jspx", "asp", "aspx", "ashx", "asmx", "cgi", "pl",
-    "py", "rb", "war", "jar",
+    "phar", "inc", "htaccess", "ini", "jsp", "jspx", "jspf", "asp", "aspx", "ashx", "asmx", "cgi",
+    "pl", "py", "rb", "war", "jar",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1150,8 +1151,9 @@ fn extension(filename: &str) -> Option<String> {
         .chars()
         .filter(|character| *character != '\0')
         .collect();
-    let basename = cleaned
-        .trim_end_matches(|character: char| character == '.' || character.is_ascii_whitespace());
+    let basename = cleaned.trim_end_matches(|character: char| {
+        character == '.' || character == ';' || character.is_ascii_whitespace()
+    });
     let (_, extension) = basename.rsplit_once('.')?;
     let extension = extension.trim().to_ascii_lowercase();
     (!extension.is_empty()).then_some(extension)
@@ -3822,6 +3824,16 @@ mod tests {
             claim_for(Some("application/octet-stream"), "a.php"),
             Claim::ExplicitDangerous
         );
+        assert_eq!(
+            claim_for(Some("application/octet-stream"), "a.jspf"),
+            Claim::ExplicitDangerous
+        );
+        assert_eq!(
+            claim_for(Some("application/octet-stream"), "a.jspf;"),
+            Claim::ExplicitDangerous
+        );
+        assert_eq!(claim_for(Some("text/plain"), "a.shtm"), Claim::ActiveWeb);
+        assert_eq!(claim_for(Some("text/plain"), "a.shtml;"), Claim::ActiveWeb);
         assert_eq!(
             claim_for(Some("application/octet-stream"), "a.unknown"),
             Claim::Generic

@@ -1402,3 +1402,20 @@ GET /foo?user_id=1&user_id=2
 
 # --- Near-miss guard for the embedded XML declaration check ---
 POST /api/xml header="Content-Type: application/json" body_file=payloads/symfony-xml-utf8-json-normal.txt
+
+# --- Near-miss guards for the Strix command-injection, XSS, upload, and
+#     Unicode/overlong traversal regressions ---
+GET /search?q=https%3A%2F%2Fexample.com%2Fbin%2Fitem%3Fid%3D1
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=hello%3B%20which%20one%3F"
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=installed%20in%20%2Fusr%2Fbin%2Fmyapp"
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=first%0Awhich%20option%20works"
+GET /search?q=%3Cp%3Eonline%3Dtrue%3C%2Fp%3E
+POST /api/note header="Content-Type: application/json" body="{\"math\":\"x<y\",\"url\":\"/online=1\"}"
+GET /search?q=%3Cmeta%20name%3D%22description%22%20content%3D%22hello%22%3E
+GET /search?q=meta%20refresh%20tutorial
+POST /upload?filename=report.html
+POST /api/upload header="Content-Type: application/json" body="{\"filename\":\"notes.txt\"}"
+GET /search?q=%E6%9D%B1%E4%BA%AC%EF%BC%8F%E5%A4%A7%E9%98%AA
+GET /search?q=1%E2%81%842%20cup
+GET /search?q=a..b
+GET /fetch?q=profile%3Aalice

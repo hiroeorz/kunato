@@ -1,0 +1,6 @@
+--X
+Content-Disposition: form-data; name="file"; filename="x.shtml"
+Content-Type: text/plain
+
+<!--#echo var="DATE_LOCAL" -->
+--X--
