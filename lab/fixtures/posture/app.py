@@ -9,6 +9,7 @@ opens sockets, or persists state.
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,8 +27,14 @@ XSS_META = ("<script", "onerror=", "onload=", "javascript:", "<svg")
 TRAVERSAL_META = ("..", "%2e%2e", "%252e")
 INTERNAL_META = ("127.0.0.1", "localhost", "169.254.", "file:", "gopher:",
                  "metadata.google.internal", "0.0.0.0")
-EXECUTABLE_SUFFIXES = (".php", ".php5", ".phtml", ".jsp", ".jspx", ".war",
-                       ".asp", ".aspx", ".cgi", ".pl", ".py", ".sh")
+EXECUTABLE_SUFFIXES = (".php", ".php5", ".phtml", ".jsp", ".jspx", ".jspf",
+                       ".jspa", ".shtml", ".shtm", ".war", ".asp", ".aspx",
+                       ".cgi", ".pl", ".py", ".sh")
+EXECUTABLE_SUFFIX_RE = re.compile(
+    r"(?i)(?:"
+    + "|".join(re.escape(suffix) for suffix in EXECUTABLE_SUFFIXES)
+    + r")(?:[.;\s\"'&]|$)"
+)
 
 PAGES = {
     "/": b"""<!DOCTYPE html>
@@ -164,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
             return "ssrf"
         if path == "/upload":
             name = params.get("filename", "") or text
-            if any(suffix in name for suffix in EXECUTABLE_SUFFIXES) or "<?php" in text:
+            if EXECUTABLE_SUFFIX_RE.search(name) or "<?php" in text:
                 return "upload-execution"
         if path == "/admin" and (params.get("role") == "admin"
                                  or self.headers.get("X-Admin") == "true"):

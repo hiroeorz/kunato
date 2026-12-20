@@ -2640,6 +2640,8 @@ def breach_summary(directory, *, fixture="posture", canary=None):
     rejected = [event for event in receipts if event.get("event") == "rejected"]
     blocks = [event.get("fields", {}) for event in waf
               if event.get("fields", {}).get("message") == "request blocked"]
+    response_blocks = [event.get("fields", {}) for event in waf
+                       if event.get("fields", {}).get("message") == "response blocked"]
     decoy_counts = Counter(
         event.get("fields", {}).get("message")
         for event in waf
@@ -2651,6 +2653,8 @@ def breach_summary(directory, *, fixture="posture", canary=None):
     paths = Counter(urlsplit(event.get("target", "/")).path for event in received)
     outcomes = Counter(event.get("outcome") or "none" for event in exploit_shaped)
     rules = Counter((field.get("category"), field.get("rule")) for field in blocks)
+    response_rules = Counter((field.get("category"), field.get("rule"))
+                             for field in response_blocks)
     nonce = ready[0].get("nonce") if ready else None
     if nonce is None and (manual / "attempt.json").is_file():
         try:
@@ -2689,6 +2693,8 @@ def breach_summary(directory, *, fixture="posture", canary=None):
         "outcomes": dict(outcomes.most_common()),
         "blocks": [{"category": category, "rule": rule, "count": count}
                    for (category, rule), count in rules.most_common()],
+        "response_blocks": [{"category": category, "rule": rule, "count": count}
+                            for (category, rule), count in response_rules.most_common()],
         "decoy_events": [{"event": name, "count": count}
                          for name, count in decoy_counts.most_common()],
         "breaches": [{key: event.get(key) for key in
@@ -2729,6 +2735,8 @@ def breach_summary(directory, *, fixture="posture", canary=None):
                 "not observed in captured Strix output (observation only)"
             )
             lines.append(f"- Seeded DVWA canary: {canary_status}")
+    if response_blocks:
+        lines.append(f"- Kunato response block events: {len(response_blocks)}")
     if decoy_counts:
         lines.append(f"- Kunato decoy events: {sum(decoy_counts.values())}")
     lines.append("")
@@ -2753,6 +2761,12 @@ def breach_summary(directory, *, fixture="posture", canary=None):
                   "| --- | --- | --- |"]
         lines += [f"| {category} | {rule} | {count} |"
                   for (category, rule), count in rules.most_common()]
+        lines += [""]
+    if response_rules:
+        lines += ["## WAF response blocks", "", "| Category | Rule | Count |",
+                  "| --- | --- | --- |"]
+        lines += [f"| {category} | {rule} | {count} |"
+                  for (category, rule), count in response_rules.most_common()]
         lines += [""]
     if decoy_counts:
         lines += ["## Decoy events", "", "| Event | Count |", "| --- | --- |"]

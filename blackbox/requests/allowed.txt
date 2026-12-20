@@ -1419,3 +1419,25 @@ GET /search?q=%E6%9D%B1%E4%BA%AC%EF%BC%8F%E5%A4%A7%E9%98%AA
 GET /search?q=1%E2%81%842%20cup
 GET /search?q=a..b
 GET /fetch?q=profile%3Aalice
+
+# --- Near-miss guards for the Strix deep/posture CMDi, SQLi, LFI, SSRF, and
+#     .jspa upload regressions ---
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=cost%20%2410%3B%20price%20%2420"
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=save%3B%20%245off"
+GET /search?q=case%20when%20needed
+POST /api/note header="Content-Type: application/json" body="{\"text\":\"line1;\\nline2\",\"path\":\"C:\\\\Users\\\\alice\"}"
+POST /api/note header="Content-Type: application/json" body="{\"text\":\"line1;\\r\\n\\tline2\"}"
+GET /search?q=O%27Brien%20(manager)
+GET /search?q=2*(3%2B4)%2B5
+GET /search?q=order%20by%205pm
+GET /search?q=having%201%20apple
+GET /search?q=a%20%7C%7C%20b
+GET /page?a=1&&b=2
+GET /vulnerabilities/fi/?page=include.php
+GET /download?file=docs/hostname.txt
+POST /comment header="Content-Type: application/x-www-form-urlencoded" body="note=see%20hostname%20settings"
+GET /search?q=compress.zlib%20library
+GET /fetch?url=https%3A%2F%2F1.0.0.1%2Fdns-query
+GET /fetch?url=https%3A%2F%2F01.example.com%2Fstatus
+GET /fetch?url=https%3A%2F%2F203.0.113.10%2Fapi
+POST /upload?filename=notes.jspb

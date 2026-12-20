@@ -45,8 +45,8 @@ const ACTIVE_WEB_EXTENSIONS: &[&str] =
 const EXPLICIT_DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "dll", "so", "dylib", "elf", "bin", "sh", "bash", "zsh", "ps1", "bat", "cmd", "vbs",
     "wsf", "hta", "php", "php3", "php4", "php5", "php7", "php8", "pht", "phtml", "phps", "pgif",
-    "phar", "inc", "htaccess", "ini", "jsp", "jspx", "jspf", "asp", "aspx", "ashx", "asmx", "cgi",
-    "pl", "py", "rb", "war", "jar",
+    "phar", "inc", "htaccess", "ini", "jsp", "jspx", "jspf", "jspa", "asp", "aspx", "ashx", "asmx",
+    "cgi", "pl", "py", "rb", "war", "jar",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3830,6 +3830,14 @@ mod tests {
         );
         assert_eq!(
             claim_for(Some("application/octet-stream"), "a.jspf;"),
+            Claim::ExplicitDangerous
+        );
+        assert_eq!(
+            claim_for(Some("application/octet-stream"), "a.jspa"),
+            Claim::ExplicitDangerous
+        );
+        assert_eq!(
+            claim_for(Some("application/octet-stream"), "a.jspa;"),
             Claim::ExplicitDangerous
         );
         assert_eq!(claim_for(Some("text/plain"), "a.shtm"), Claim::ActiveWeb);

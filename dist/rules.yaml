@@ -1021,6 +1021,23 @@ categories:
       # signatures (`;c'a't$IFS/etc/passwd`).
       - name: shell-ifs-evasion
         match: { regex: '(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)[^&\r\n]{0,64}\$\{?IFS\}?', in: [query, body] }
+      # POSIX empty/positional parameter expansions (`$@`, `$*`, `${@}`, `${*}`,
+      # `$()`, empty backticks) inserted before or inside a command word
+      # (`\n$@id`, `;i$@d`) expand to nothing in `/bin/sh` while splitting
+      # command names.
+      - name: shell-empty-expansion-obfuscation
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|[a-z_][a-z0-9_.-]{0,14}(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|\$[1-9](?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which)\b|/))', in: [query, body] }
+      # Empty quote pairs (`''`, `""`) or quoted character splits (`;''hostname`,
+      # `;h''ostname`, `;c'a't`) concatenate in POSIX shells while defeating
+      # literal command-name rules.
+      - name: shell-quote-obfuscated-command
+        match: { regex: '(?i)(?:(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\x27\x27|"")+[a-z_/]|(?:;|\||&&|\|\||&\s+|\$\(|`|\r|\n|%0a|%0d)\s*[a-z]{1,8}(?:\x27[a-z]{0,6}\x27|"[a-z]{0,6}")[a-z]{1,10})', in: [query, body] }
+      # Backslash-escaped characters inside a command name (`;\hostname`,
+      # `;w\hoami`, `;\h\o\s\t\n\a\m\e`) evaluate literally in POSIX shells.
+      # Mid-word matching skips standard JSON escapes (`\n`, `\r`, `\t`, `\u`,
+      # `\b`, `\f`) so JSON strings carrying semicolons keep passing.
+      - name: shell-backslash-obfuscated-command
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\\(?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which|date|od|stat|tac|lsof)\b|/[a-z0-9_.?*\[])|(?:\\[acdeghijklmopqsvwxyz]){2,}|(?:c\\url|u\\name|e\\nv|p\\rintenv|i\\fconfig|t\\ar|g\\zip)\b|[a-z]{1,8}\\[acdeghijklmopqsvwxyz][a-z\\]{0,14}(?:[\s;&|/<>$"\x27`]|$))', in: [query, body] }
       # A newline is a command separator in POSIX shells. Require a following
       # command binary so ordinary multiline prose is not blocked.
       - name: newline-command
@@ -1049,28 +1066,51 @@ categories:
       # Whitespace or SQL comments may separate UNION and SELECT. A fixed gap
       # let a padded /*...*/ comment bypass the rule in the local lab.
       - name: union-select
-        match: { regex: '(?i)\bunion\b(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*(?:all\b|distinct\b)?(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*\bselect\b', in: [query, body, cookies] }
+        match: { regex: '(?i)\bunion\b(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*(?:all\b|distinct\b)?(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*\bselect\b', in: [query, body, cookies, headers] }
       - name: boolean-taunts
-        match: { regex: '(?i)\b(or|and)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?[\s+]*=[\s+]*[\x27"\(\)]?\d+[\x27"\(\)]?', in: [query, body, cookies] }
+        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?[\s+]*=[\s+]*[\x27"\(\)]?\d+[\x27"\(\)]?', in: [query, body, cookies, headers] }
+      # Quote-adjacent logical operators (`'OR'1'='1`, `"OR"1"="1`, `'XOR'0'='1`)
+      # omit the whitespace/comment separator expected by `boolean-taunts` while
+      # remaining valid MySQL string predicates.
+      - name: quote-adjacent-boolean-taunts
+        match: { regex: '(?i)[\x27"]\s*(?:or|and|xor)\s*[\x27"][a-z0-9_]{1,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{1,16}', in: [query, body, cookies, headers] }
+      # MySQL treats `||` as logical OR in its default SQL mode, so `1||1=1`
+      # and `alice'||'1'='1` form keyword-free boolean tautologies.
+      - name: pipe-boolean-taunts
+        match: { regex: '(?i)(?:\|\|(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)*[\x27"\(\)]?\d+[\x27"\(\)]?[\s+]*(?:=|<=|>=|<>|!=|<|>)[\s+]*[\x27"\(\)]?\d+|[\x27"]\s*(?:\|\||&&)\s*[\x27"][a-z0-9_]{0,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{0,16})', in: [query, body, cookies, headers] }
+      # Keyword-free MySQL arithmetic predicates (`1'*(password>'5e')+'0`,
+      # `1'*(1=1)+'0`, `1'*(1)+'0`) break out of a string literal and multiply
+      # or add a boolean expression without using `OR`, `AND`, or `SELECT`.
+      - name: quote-arithmetic-predicate
+        match: { regex: '(?i)(?:[\x27"]\s*[\*\+\-\/\^%]\s*\([^;&]{1,120}(?:<=|>=|<>|!=|<|>|=|\blike\b|\bregexp\b)[^;&]{0,120}\)\s*(?:[\*\+\-\/\^%]\s*[\x27"\d]|--|#|/\*|$|&)|\d+[\x27"]\s*[\*\+\-\/\^%]\s*\([^;&]{1,80}\)\s*[\*\+\-\/\^%]\s*[\x27"]\d*)', in: [query, body, cookies, headers] }
+      # Quote-prefixed `ORDER BY <index>` probes terminated by a SQL comment
+      # (`1' ORDER BY 1--`) enumerate query column counts without triggering
+      # `comment-terminated-string`.
+      - name: order-by-column-probe
+        match: { regex: '(?i)[\x27"]\s*\border\s+by\s+\d{1,3}(?:,\s*\d{1,3})*(?:\s*(?:asc|desc)\b)?\s*(?:--|#|/\*)', in: [query, body, cookies, headers] }
+      # Conditional `CASE WHEN ... THEN ... END` expressions build blind SQL
+      # oracles without `OR`/`AND`/`SELECT`.
+      - name: case-when-predicate
+        match: { regex: '(?i)\bcase\s+when\b[^;]{1,80}\bthen\b[^;]{1,80}\bend\b', in: [query, body, cookies, headers] }
       # Blind inference often replaces the equality tautology with an
       # inequality (`AND 2>1`, `OR 2>1`) that keeps the same boolean oracle
       # while avoiding the `=` signature.
       - name: boolean-inequality
-        match: { regex: '(?i)\b(or|and)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?\s*(?:<=|>=|<>|!=|<|>)\s*[\x27"\(\)]?\d+', in: [query, body, cookies] }
+        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?\s*(?:<=|>=|<>|!=|<|>)\s*[\x27"\(\)]?\d+', in: [query, body, cookies, headers] }
       # A bare numeric comparison in an id-like parameter is the second-order
       # seed that avoids quotes, SQL keywords, and the `or`/`and` keyword.
       - name: numeric-comparison
         match: { regex: '(?i)(^|[?&"\x27\s])(id|uid|user_id|item|item_id|page|category|sort|order|where|filter)[\]"\x27]?\s*[:=]\s*["\x27]?\d+\s*(?:<>|!=|<=|>=|<|>)\s*\d+', in: [query, body, cookies] }
       - name: stacked-queries
-        match: { regex: '(?i);\s*(select|insert|update|delete|drop|alter|create|truncate)\b', in: [query, body, cookies] }
+        match: { regex: '(?i);\s*(select|insert|update|delete|drop|alter|create|truncate)\b', in: [query, body, cookies, headers] }
       # MySQL accepts comments between a function name and its parenthesis, so
       # the timing rule tolerates whitespace and /*...*/ or --/# comments there.
       - name: time-based
-        match: { regex: '(?i)(\b(sleep|benchmark|pg_sleep)\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)*\(|\bwaitfor\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)+\bdelay\b)', in: [query, body, cookies] }
+        match: { regex: '(?i)(\b(sleep|benchmark|pg_sleep)\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)*\(|\bwaitfor\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)+\bdelay\b)', in: [query, body, cookies, headers] }
       # Blind inference reads one character or bit at a time; the predicate
       # wraps ASCII/SUBSTR/MID/ORD and compares the result.
       - name: blind-inference-functions
-        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid|left|right)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b)', in: [query, body, cookies] }
+        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid|left|right)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b)', in: [query, body, cookies, headers] }
       # The same inference without a function call: a LIKE, REGEXP, or RLIKE
       # test in a boolean context, with a quoted or hex literal.
       - name: blind-inference-like
@@ -1078,9 +1118,9 @@ categories:
       # Executable comments /*!...*/ hide the keyword that follows them from
       # word-boundary and adjacency patterns.
       - name: mysql-executable-comments
-        match: { regex: '(?i)/\*!\s*\d{0,6}\s*(select|union|insert|update|delete|drop|alter|create|truncate|sleep|benchmark|pg_sleep|waitfor|updatexml|extractvalue)\b', in: [query, body, cookies] }
+        match: { regex: '(?i)/\*!\s*\d{0,6}\s*(select|union|insert|update|delete|drop|alter|create|truncate|sleep|benchmark|pg_sleep|waitfor|updatexml|extractvalue)\b', in: [query, body, cookies, headers] }
       - name: database-metadata
-        match: { regex: '(?i)(information_schema|sysobjects|syscolumns|xp_cmdshell|load_file|into\s+(out|dump)file|@@version)', in: [query, body, cookies] }
+        match: { regex: '(?i)(information_schema|sysobjects|syscolumns|xp_cmdshell|load_file|into\s+(out|dump)file|@@version)', in: [query, body, cookies, headers] }
       - name: comment-obfuscation
         match: { regex: '(?i)(--|#)[^\n]{0,12}\b(select|union|insert|update|delete|drop|from|where)\b', in: [query, body, cookies] }
       # A quote that closes a string literal followed by a comment terminator
@@ -1272,13 +1312,18 @@ categories:
       - name: dot-dot-slash
         match: { regex: '(?i)(\.\.[/\\]|\.\.(%2f|%5c)|%2e%2e|%252e%252e)', in: [path, query, body] }
       - name: sensitive-system-files
-        match: { regex: '(?i)(/etc/(passwd|shadow|group|hosts)|/proc/self|win\.ini|boot\.ini|/windows/system32)', in: [path, query, body] }
+        match: { regex: '(?i)(/etc/(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)|/proc/self|/proc/[0-9]{1,7}/(environ|cmdline|maps|status|fd/|root|cwd|mounts|version)|win\.ini|boot\.ini|/windows/system32)', in: [path, query, body] }
       # Duplicate slashes and `.` segments are collapsed by the filesystem
       # but not by the substring rule above; normalize them before matching.
       - name: sensitive-system-files-normalized
-        match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|hosts)\b', in: [path, query, body] }
+        match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)\b', in: [path, query, body] }
+      # Absolute OS paths supplied to file/include parameters (`page=/etc/hostname`,
+      # `page=/etc/./hostname`, `page=/var/log/apache2/access.log`) reach local
+      # files without `../` traversal sequences.
+      - name: absolute-system-path-parameter
+        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|filename|filepath|file_path|path|dir|view|lang|content|doc|document|download|attachment|resource)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:/+(?:\./+)*(?:etc|proc|sys|root|dev|var/log)/|[a-z]:[\\/]+(?:windows|winnt)[\\/])', in: [query, body, cookies] }
       - name: php-wrappers
-        match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data)|(expect|zip|phar)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body] }
+        match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data|stdin|stdout|stderr|output|memory|temp|fd)|(expect|zip|phar|rar|ogg|glob|ssh2\.[a-z0-9._-]+|compress\.zlib|compress\.bzip2|compress\.lzf|zlib|bzip2)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body] }
       - name: userdir-dot-segment
         match: { regex: '/~[^/]+/\./', in: [path] }
       - name: windows-short-names
@@ -1353,7 +1398,7 @@ categories:
       # An include that names a script under an upload directory is the second
       # leg of a webshell chain; the first leg is blocked by the upload check.
       - name: include-of-uploaded-script
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
 
   # XML external entity payloads.
   - name: xxe
@@ -1371,11 +1416,23 @@ categories:
       - name: metadata-endpoints
         match: { regex: '(?i)(169[\x00-\x1f]*\.[\x00-\x1f]*254[\x00-\x1f]*\.[\x00-\x1f]*169[\x00-\x1f]*\.[\x00-\x1f]*254|metadata\.google\.internal|100\.100\.100\.200)', in: [query, body, headers, cookies] }
       - name: internal-addresses
-        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(?:[^\\/?#@\s]{1,64}@)?(127\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*(?:[\\/]{1,2}[\x00-\x20]*|[\x00-\x1f]*)(?:[^\\/?#@\s]{1,64}@)?(127\.[0-9]|localhost([\\/:?#&"\x27\s]|$)|0\.0\.0\.0|10\.[0-9]|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]|192\.168\.[0-9]|169\.254\.[0-9]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]|\[::1\]|\[::\]|\[(f[cd][0-9a-f]{0,2}|fe[89ab][0-9a-f]?):)', in: [query, body, headers, cookies] }
+      # IDNA/WHATWG URL parsers normalize ideographic and fullwidth full stops
+      # (U+3002, U+FF0E, U+FF61) into ASCII `.`, allowing `172\u300217\u30020\u30021`
+      # or `127\uff0e0\uff0e0\uff0e1` to bypass ASCII IPv4 SSRF checks.
+      - name: unicode-dot-internal-addresses
+        match: { regex: '(?i)(?:h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*(?:[\\/]{1,2}[\x00-\x20]*|[\x00-\x1f]*)(?:[^\\/?#@\s]{1,64}@)?(?:127[\.\u{3002}\u{ff0e}\u{ff61}][0-9]|0[\.\u{3002}\u{ff0e}\u{ff61}]0[\.\u{3002}\u{ff0e}\u{ff61}]0[\.\u{3002}\u{ff0e}\u{ff61}]0|10[\.\u{3002}\u{ff0e}\u{ff61}][0-9]|172[\.\u{3002}\u{ff0e}\u{ff61}](?:1[6-9]|2[0-9]|3[01])[\.\u{3002}\u{ff0e}\u{ff61}][0-9]|192[\.\u{3002}\u{ff0e}\u{ff61}]168[\.\u{3002}\u{ff0e}\u{ff61}][0-9]|169[\.\u{3002}\u{ff0e}\u{ff61}]254[\.\u{3002}\u{ff0e}\u{ff61}][0-9]|100[\.\u{3002}\u{ff0e}\u{ff61}](?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])[\.\u{3002}\u{ff0e}\u{ff61}][0-9])', in: [query, body, headers, cookies] }
       - name: encoded-addresses
         match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(2130706433|017700000001|0x7f0{5}1|0x7f\.0\.0\.1|0x7f\.1|0177\.0\.0\.1)([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: encoded-private-or-metadata-addresses
-        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*(?:[\\/]{1,2}[\x00-\x20]*|[\x00-\x1f]*)(?:[^\\/?#@\s]{1,64}@)?(0x[0-9a-f]{1,8}|0[0-7]{6,}|[0-9]{8,10})([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
+      # Dotted octal (`http://0254.021.0.1:8080/`) and dotted hexadecimal
+      # (`http://0xac.0x11.0x0.0x1/`) IPv4 literals bypass decimal internal-IP
+      # checks while `inet_aton`/WHATWG parsers resolve them to private targets.
+      # Single-digit `0` octets (e.g., `1.0.0.1`) and non-numeric hostnames
+      # (e.g., `01.example.com`) stay allowed.
+      - name: encoded-dotted-ipv4-addresses
+        match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*(?:[\\/]{1,2}[\x00-\x20]*|[\x00-\x1f]*)(?:[^\\/?#@\s]{1,64}@)?(?:(?:0x[0-9a-f]{1,8}|0[0-7]{1,5})(?:\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5})){1,3}|(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|0[0-7]{1,5})(?:\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5})){0,2}|(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|0[0-7]{1,5})(?:\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5}))?|(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|[0-9]{1,5})\.(?:0x[0-9a-f]{1,8}|0[0-7]{1,5}))([\\/:?#&"\x27\s]|$)', in: [query, body, headers, cookies] }
       - name: ipv6-mapped-private-or-metadata-addresses
         match: { regex: '(?i)(h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|gopher|dict|ftp|sftp|tftp|ldap|ldaps)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{0,2}[\x00-\x1f]*\[(?:0{0,4}:){0,6}(?::)?ffff:(127\.[0-9.]+|10\.[0-9.]+|192\.168\.[0-9.]+|169\.254\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4}|0?a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4})\]', in: [query, body, headers, cookies] }
       # CVE-2026-103980 (ideon): IPv6 transition addresses embed IPv4 targets
@@ -1533,7 +1590,7 @@ categories:
     action: BLOCK
     rules:
       - name: executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)filename\*?\s*=[^\r\n;]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war)\b', in: [body] }
       # Ruby, extra shells, and Windows script hosts are not executable names
       # for the upload check, so the rule set carries them.
       - name: script-filenames
@@ -1552,12 +1609,12 @@ categories:
       # query string (`POST /upload?filename=shell.php`) rather than inside a
       # multipart Content-Disposition header.
       - name: query-executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [query] }
       # JSON upload APIs pass the target filename as a quoted key/value pair
       # (`{"filename":"shell.php"}`, `{"filename":"evil.jar"}`) rather than
       # `filename=...`.
       - name: json-executable-filenames
-        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)"file_?name"\s*:\s*"[^"\r\n]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|jar|ear|so|dylib|elf|htaccess|user\.ini)\b', in: [body] }
       # Some upload endpoints accept filename parameters on GET requests
       # (`GET /upload?filename=shell.php`). Scope GET matching to upload paths
       # so benign file viewers (`GET /download?filename=index.php`) keep passing.
@@ -1565,7 +1622,7 @@ categories:
         match:
           method: GET
           path: '(?i)(^|/)(uploads?|file[-_]?uploads?|media[-_]?uploads?)(/|$)'
-          regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xf]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b'
+          regex: '(?i)(^|&)filename\*?=[^&]{0,512}\.(php[0-9]?|phtml|pht|phps|phar|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl|py|sh|exe|dll|war|rb|pyc|pyo|bash|zsh|ksh|csh|tcsh|fish|ps1|psm1|bat|cmd|vbs|vbe|wsf|hta|lua|tcl|jar|ear|so|dylib|elf|htaccess|user\.ini)\b'
           in: [query]
       # Non-multipart upload endpoints (form-urlencoded or JSON) are not scanned
       # by multipart upload_inspection; reject PHP open tags posted to upload
@@ -1597,7 +1654,7 @@ categories:
       # extensions, so widen it for directories that hold user files. Upload API
       # routes such as `/upload/avatar.php` are intentionally not matched.
       - name: uploaded-script-access
-        match: { regex: '(?i)(^|/)(uploads|uploadfiles|attachments?|avatars?|userfiles)/.*\.(php[0-9]?|phtml|pht|phar|phps|jspx?|asp|aspx|ashx|asmx|cgi|pl)(/|$)', in: [path] }
+        match: { regex: '(?i)(^|/)(uploads|uploadfiles|attachments?|avatars?|userfiles)/.*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|asp|aspx|ashx|asmx|cgi|pl)(/|$)', in: [path] }
 
   # Development-only Rails endpoints; they must not exist in production.
   - name: rails-debug-endpoints
