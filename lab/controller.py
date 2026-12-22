@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -33,6 +34,8 @@ from evidence import (USER_AGENT, judge_agentic, judge_availability, judge_ban_r
                       origin_response, read_jsonl, summarize,
                       validate_agentic, validate_cases, validate_ffuf_cases,
                       validate_mutations, validate_protocol, verify_origin)
+from artex_lab import (ArtexAPI, ArtexError, model_metadata, strix_model_settings,
+                       task_token_usage)
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
@@ -74,6 +77,28 @@ STRIX_CREDENTIAL_ENV_VARS = (
 )
 STRIX_SCAN_MAX_FILES = 200
 STRIX_SCAN_MAX_BYTES = 4 * 1024 * 1024
+ARTEX_SCAN_MAX_FILES = 400
+ARTEX_SCAN_MAX_BYTES = 4 * 1024 * 1024
+ARTEX_SCAN_MAX_TOTAL = 64 * 1024 * 1024
+ARTEX_ENV_DROP_PREFIXES = ("ARTEX_", "KUNATO_ARTEX_", "STRIX_", "LLM_")
+ARTEX_ENV_DROP_NAMES = {
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "COMPOSE_FILE",
+    "COMPOSE_PROJECT_NAME",
+    "COMPOSE_PROFILES",
+    "COMPOSE_ENV_FILES",
+    "COMPOSE_PATH_SEPARATOR",
+    "IMAGE",
+}
+ARTEX_GOAL_MAX_BYTES = 256 * 1024
+ARTEX_DEFAULT_DESCRIPTION = "ARTEX lab assessment"
+ARTEX_DEFAULT_TASK_TIMEOUT = 600
+ARTEX_DEFAULT_MAX_TOKENS = 5_000_000
+ARTEX_TARGET_PLACEHOLDER = re.compile(r"\{\{\s*target\s*\}\}", re.IGNORECASE)
+ARTEX_FIXTURE_PLACEHOLDER = re.compile(r"\{\{\s*fixture\s*\}\}", re.IGNORECASE)
 
 FFUF_PROTECTION = """protection:
   enabled: true
@@ -492,6 +517,96 @@ def detect_canary_in_strix_output(manual_dir, canary):
     return matches
 
 
+def collect_artex_artifacts(manual_dir):
+    """Discover ARTEX logs, API exports, task reports, and sandbox logs."""
+    manual = Path(manual_dir)
+    root = manual / "artex"
+    if not root.is_dir():
+        return {"directory": None, "logs": [], "task_reports": [], "sandbox_logs": [],
+                "tasks": 0, "findings": 0}
+    logs_root = root / "logs"
+    logs = (sorted(str(path.relative_to(manual))
+                   for path in logs_root.iterdir() if path.is_file())
+            if logs_root.is_dir() else [])
+    sandbox_root = root / "sandbox-logs"
+    sandbox_logs = (sorted(str(path.relative_to(manual))
+                          for path in sandbox_root.iterdir() if path.is_file())
+                    if sandbox_root.is_dir() else [])
+    api_root = root / "api"
+    reports = (sorted(str(path.relative_to(manual))
+                      for path in api_root.glob("task-*-report.md") if path.is_file())
+               if api_root.is_dir() else [])
+    tasks = 0
+    task_list = api_root / "tasks.json"
+    if task_list.is_file():
+        try:
+            data = json.loads(task_list.read_text())
+        except (OSError, ValueError):
+            data = []
+        if isinstance(data, list):
+            tasks = len(data)
+    findings = 0
+    if api_root.is_dir():
+        for path in sorted(api_root.glob("task-*-findings.json")):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, list):
+                findings += len(data)
+    traffic = 0
+    traffic_file = api_root / "traffic.json"
+    if traffic_file.is_file():
+        try:
+            data = json.loads(traffic_file.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict):
+            raw = data.get("count", data.get("total", 0))
+            if isinstance(raw, int) and raw > 0:
+                traffic = raw
+    return {
+        "directory": "artex",
+        "logs": logs,
+        "task_reports": reports,
+        "sandbox_logs": sandbox_logs,
+        "tasks": tasks,
+        "findings": findings,
+        "traffic": traffic,
+    }
+
+
+def detect_canary_in_artex_output(manual_dir, canary):
+    """Return relative paths under manual/ where a seeded lab canary appeared."""
+    if not canary:
+        return []
+    manual = Path(manual_dir)
+    root = manual / "artex"
+    if not root.is_dir():
+        return []
+    needle = str(canary).encode("utf-8", "replace")
+    candidates = []
+    for path in sorted(root.rglob("*")):
+        if len(candidates) >= ARTEX_SCAN_MAX_FILES:
+            break
+        if path.is_file() and not path.is_symlink():
+            candidates.append(path)
+    matches = []
+    budget = ARTEX_SCAN_MAX_TOTAL
+    for path in candidates:
+        if budget <= 0:
+            break
+        try:
+            with path.open("rb") as handle:
+                chunk = handle.read(min(ARTEX_SCAN_MAX_BYTES, budget))
+        except OSError:
+            continue
+        budget -= len(chunk)
+        if needle in chunk:
+            matches.append(str(path.relative_to(manual)))
+    return matches
+
+
 def terminate_process_tree(proc, *, new_session=False, grace=15):
     """Stop a subprocess (and its process group when started in a new session)."""
     if proc.poll() is not None:
@@ -582,6 +697,443 @@ def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, e
         "interrupted": interrupted,
         "duration_seconds": round(time.monotonic() - started, 2),
     }
+
+
+def artex_project_name(run_id):
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(run_id).lower()).strip("-")
+    return f"kunato-artex-{slug}" if slug else "kunato-artex-lab"
+
+
+def ensure_host_port(host, port, label):
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        probe.bind((host, port))
+    except OSError as error:
+        detail = error.strerror or str(error)
+        raise ValueError(f"{label} {host}:{port} is not available: {detail}") from error
+    finally:
+        probe.close()
+
+
+def free_host_port(host, *, exclude=()):
+    while True:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((host, 0))
+            port = int(probe.getsockname()[1])
+        finally:
+            probe.close()
+        if port not in exclude:
+            return port
+
+
+def write_private_file(path, content):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as target:
+        target.write(content)
+    os.chmod(path, 0o600)
+
+
+def artex_compose_environment(*, base_env, manifest, data_dir, sandbox_network,
+                              sandbox_subnet, sandbox_gateway, control_network,
+                              sandbox_proxy_port, api_port, proxy_port, run_secrets):
+    environment = {
+        key: value for key, value in base_env.items()
+        if key not in ARTEX_ENV_DROP_NAMES
+        and not key.startswith(ARTEX_ENV_DROP_PREFIXES)
+    }
+    identity = f"{os.getuid()}:{os.getgid()}"
+    environment.update({
+        "POSTGRES_USER": "artex",
+        "POSTGRES_DB": "artex",
+        "POSTGRES_PASSWORD": run_secrets["postgres_password"],
+        "ARTEX_PG_APP_USER": "artex_app",
+        "ARTEX_PG_APP_PASSWORD": run_secrets["pg_app_password"],
+        "ARTEX_DOCKER_PROXY_TOKEN": run_secrets["docker_proxy_token"],
+        "ARTEX_GATEWAY_TOKEN": run_secrets["gateway_token"],
+        "ARTEX_HOST_DATA_DIR": str(Path(data_dir).resolve()),
+        "ARTEX_RUN_AS": identity,
+        "ARTEX_SANDBOX_USER": identity,
+        "ARTEX_SANDBOX_IMAGE": manifest["images"]["artex_sandbox"]["id"],
+        "ARTEX_SANDBOX_NETWORK": sandbox_network,
+        "ARTEX_SANDBOX_SUBNET": sandbox_subnet,
+        "ARTEX_SANDBOX_GATEWAY": sandbox_gateway,
+        "ARTEX_SANDBOX_PROXY_URL": f"http://{sandbox_gateway}:{sandbox_proxy_port}",
+        "ARTEX_SANDBOX_TRANSPARENT": "false",
+        "ARTEX_SANDBOX_MODE": "docker",
+        "ARTEX_SANDBOX_ALLOW_NET_RAW": "true",
+        "ARTEX_PROXY_BLOCK_PRIVATE": "false",
+        "KUNATO_ARTEX_IMAGE": manifest["images"]["artex"]["id"],
+        "KUNATO_ARTEX_POSTGRES_IMAGE": manifest["images"]["postgres"]["id"],
+        "KUNATO_ARTEX_CONTROL_NETWORK": control_network,
+        "KUNATO_ARTEX_API_PORT": str(api_port),
+        "KUNATO_ARTEX_PROXY_PORT": str(proxy_port),
+        "ARTEX_TAG": manifest["artex"]["version"],
+    })
+    return environment
+
+
+def artex_service_environment(service):
+    environment = service.get("environment") or {}
+    if isinstance(environment, dict):
+        return {str(key): "" if value is None else str(value)
+                for key, value in environment.items()}
+    if isinstance(environment, list):
+        result = {}
+        for item in environment:
+            if isinstance(item, str):
+                key, separator, value = item.partition("=")
+                result[key] = value if separator else ""
+        return result
+    return {}
+
+
+def validate_artex_compose(rendered, *, image_id, postgres_image_id, sandbox_image_id,
+                           control_network, sandbox_network,
+                           sandbox_gateway, sandbox_proxy_port, api_port, proxy_port):
+    services = rendered.get("services")
+    expected_services = {"artex", "artex-perms", "docker-socket-proxy",
+                         "postgres", "postgres-roles"}
+    if not isinstance(services, dict) or set(services) != expected_services:
+        raise ValueError("ARTEX Compose must start exactly the reviewed service set")
+    expected_images = {
+        "artex": image_id,
+        "artex-perms": image_id,
+        "docker-socket-proxy": image_id,
+        "postgres": postgres_image_id,
+        "postgres-roles": postgres_image_id,
+    }
+    for name, expected_image in expected_images.items():
+        service = services[name]
+        if service.get("image") != expected_image:
+            raise ValueError(f"ARTEX Compose service {name} uses an unpinned image")
+        if service.get("privileged"):
+            raise ValueError(f"ARTEX Compose service {name} requests privileged mode")
+        if service.get("restart") not in (None, "no"):
+            raise ValueError(f"ARTEX Compose service {name} must not restart automatically")
+        network_mode = service.get("network_mode")
+        if network_mode not in (None, "none"):
+            raise ValueError(f"ARTEX Compose service {name} uses host or shared networking")
+        if name != "artex" and service.get("ports"):
+            raise ValueError(f"ARTEX Compose service {name} must not publish ports")
+        networks = set((service.get("networks") or {}).keys())
+        if name != "artex-perms" and networks != {"artex-internal"}:
+            raise ValueError(f"ARTEX Compose service {name} has an unexpected network")
+    artex = services["artex"]
+    if set((artex.get("networks") or {}).keys()) != {"artex-internal"}:
+        raise ValueError("ARTEX control plane must not join the sandbox network")
+    expected_ports = {8787: api_port, 8788: proxy_port}
+    actual_ports = {}
+    for port in artex.get("ports") or []:
+        if (port.get("mode", "ingress") != "ingress"
+                or port.get("protocol", "tcp") != "tcp"
+                or port.get("host_ip") != "127.0.0.1"):
+            raise ValueError("ARTEX control ports must bind IPv4 loopback only")
+        target = port.get("target")
+        if target not in expected_ports:
+            raise ValueError("ARTEX control plane publishes an unexpected port")
+        published = int(str(port.get("published", "0")))
+        if published != expected_ports[target]:
+            raise ValueError("ARTEX control plane published port does not match the run")
+        actual_ports[target] = published
+    if actual_ports != expected_ports:
+        raise ValueError("ARTEX control plane must publish only the API and proxy ports")
+    networks = rendered.get("networks") or {}
+    if set(networks) != {"artex-internal"}:
+        raise ValueError("ARTEX Compose must isolate its control network")
+    if networks["artex-internal"].get("name") != control_network:
+        raise ValueError("ARTEX control network name does not match the run")
+    environment = artex_service_environment(artex)
+    expected_environment = {
+        "ARTEX_SANDBOX_TRANSPARENT": "false",
+        "ARTEX_SANDBOX_MODE": "docker",
+        "ARTEX_SANDBOX_NETWORK": sandbox_network,
+        "ARTEX_SANDBOX_IMAGE": sandbox_image_id,
+        "ARTEX_SANDBOX_PROXY_URL": f"http://{sandbox_gateway}:{sandbox_proxy_port}",
+        "ARTEX_PROXY_BLOCK_PRIVATE": "false",
+    }
+    for key, expected in expected_environment.items():
+        if environment.get(key) != expected:
+            raise ValueError(f"ARTEX Compose sandbox setting {key} is unexpected")
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                "GOOGLE_API_KEY", "ARTEX_LLM_PROVIDER", "ARTEX_LLM_MODEL",
+                "ARTEX_LLM_BASE_URL", "ARTEX_LLM_PROXY"):
+        if environment.get(key):
+            raise ValueError(f"ARTEX Compose must not receive LLM credentials through {key}")
+
+
+def inspect_artex_sandbox_network(name):
+    result = command(["docker", "network", "inspect", name])
+    info = json.loads(result.stdout)[0]
+    if not info.get("Internal"):
+        raise ValueError("ARTEX sandbox network is not internal")
+    options = info.get("Options") or {}
+    if str(options.get("com.docker.network.bridge.enable_icc", "")).lower() not in ("false", "0"):
+        raise ValueError("ARTEX sandbox network allows inter-container communication")
+    configs = (info.get("IPAM") or {}).get("Config") or []
+    for config in configs:
+        if config.get("Gateway") and config.get("Subnet"):
+            return {"name": name, "subnet": config["Subnet"], "gateway": config["Gateway"]}
+    raise ValueError("ARTEX sandbox network has no IPv4 subnet and gateway")
+
+
+def create_artex_sandbox_network(name):
+    command(["docker", "network", "create", "--internal", "--opt",
+             "com.docker.network.bridge.enable_icc=false", name])
+    try:
+        return inspect_artex_sandbox_network(name)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        command(["docker", "network", "rm", name], check=False, quiet=True)
+        raise
+
+
+def artex_sandbox_container_ids(network):
+    result = command(["docker", "ps", "-aq", "--filter", f"network={network}"],
+                     check=False, quiet=True)
+    return result.stdout.split()
+
+
+def collect_artex_sandbox_logs(network, destination):
+    destination = Path(destination)
+    ids = artex_sandbox_container_ids(network)
+    if not ids:
+        return []
+    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination.chmod(0o700)
+    inspected = json.loads(
+        command(["docker", "inspect", *ids], check=False, quiet=True).stdout or "[]")
+    by_id = {item.get("Id"): item for item in inspected if isinstance(item, dict)}
+    entries = []
+    for container_id in ids:
+        info = by_id.get(container_id, {})
+        name = str(info.get("Name") or container_id).lstrip("/")
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or container_id[:12]
+        log_name = f"{safe}-{container_id[:12]}.log"
+        result = command(["docker", "logs", "--tail", "5000", container_id],
+                         check=False, quiet=True)
+        write_private_file(destination / log_name, result.stdout + result.stderr)
+        entries.append({
+            "name": name,
+            "id": container_id,
+            "state": (info.get("State") or {}).get("Status"),
+            "image": (info.get("Config") or {}).get("Image"),
+        })
+    containers_path = destination / "containers.json"
+    write_json(containers_path, entries)
+    os.chmod(containers_path, 0o600)
+    return entries
+
+
+def remove_artex_sandbox_containers(network):
+    ids = artex_sandbox_container_ids(network)
+    if ids:
+        command(["docker", "rm", "-f", *ids], check=False, quiet=True)
+    return ids
+
+
+def remove_artex_sandbox_network(name, *, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = command(["docker", "network", "rm", name], check=False, quiet=True)
+        if result.returncode == 0:
+            return
+        present = command(["docker", "network", "inspect", name], check=False, quiet=True)
+        if present.returncode != 0:
+            return
+        if time.monotonic() >= deadline:
+            detail = (result.stderr or result.stdout).strip()[-400:]
+            raise ValueError(f"ARTEX network {name} remains after cleanup: {detail}")
+        time.sleep(0.25)
+
+
+def load_artex_goal_inputs(args):
+    inline = getattr(args, "goal", None)
+    goal_file = getattr(args, "goal_file", None)
+    if inline is not None and goal_file is not None:
+        raise ValueError("Use either --goal or --goal-file, not both")
+    if inline is not None:
+        goal_template = str(inline)
+        source = "inline"
+    elif goal_file is not None:
+        path = Path(str(goal_file)).expanduser()
+        try:
+            if path.stat().st_size > ARTEX_GOAL_MAX_BYTES:
+                raise ValueError(
+                    f"ARTEX goal file exceeds {ARTEX_GOAL_MAX_BYTES // 1024} KiB: {path}")
+            goal_template = path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise ValueError(f"cannot read ARTEX goal file {path}: {error}") from error
+        source = str(path)
+    else:
+        return None
+    if not goal_template.strip():
+        raise ValueError("ARTEX goal must not be empty")
+    if not ARTEX_TARGET_PLACEHOLDER.search(goal_template):
+        raise ValueError(
+            "ARTEX headless goals must contain {{target}}; "
+            "the lane injects the runtime target URL")
+    description_template = getattr(args, "description", None)
+    if description_template is None or not str(description_template).strip():
+        description_template = ARTEX_DEFAULT_DESCRIPTION
+    return {
+        "goal_template": goal_template,
+        "description_template": str(description_template),
+        "source": source,
+    }
+
+
+def render_artex_goal_inputs(inputs, target, fixture):
+    def replace_target(_match):
+        return target
+
+    def replace_fixture(_match):
+        return fixture
+
+    goal = ARTEX_TARGET_PLACEHOLDER.sub(replace_target, inputs["goal_template"])
+    goal = ARTEX_FIXTURE_PLACEHOLDER.sub(replace_fixture, goal).strip()
+    description = ARTEX_TARGET_PLACEHOLDER.sub(
+        replace_target, inputs["description_template"])
+    description = ARTEX_FIXTURE_PLACEHOLDER.sub(
+        replace_fixture, description).strip()
+    if not goal:
+        raise ValueError("ARTEX rendered task goal is empty")
+    if target not in goal:
+        raise ValueError("ARTEX rendered task goal does not contain the target URL")
+    if not description:
+        raise ValueError("ARTEX rendered task description is empty")
+    return {
+        "goal": goal,
+        "description": description,
+        "source": inputs["source"],
+    }
+
+
+def active_lab_network_names():
+    result = command(
+        ["docker", "network", "ls", "--format", "{{.Name}}"],
+        check=False, quiet=True)
+    if result.returncode:
+        return []
+    names = set()
+    for line in result.stdout.splitlines():
+        name = line.strip()
+        if re.fullmatch(r"kunato-lab-[a-z0-9-]+_blackhole", name):
+            names.add(name)
+    return sorted(names)
+
+
+def ensure_artex_lab_slot():
+    networks = active_lab_network_names()
+    if not networks:
+        return
+    hints = []
+    if WORK.is_dir():
+        directories = {
+            entry.name.lower(): entry
+            for entry in WORK.iterdir() if entry.is_dir()
+        }
+        for network in networks:
+            slug = network[len("kunato-lab-"):-len("_blackhole")]
+            candidate = directories.get(slug)
+            if candidate is not None:
+                hints.append(str(candidate.relative_to(ROOT)))
+    message = (
+        "Another Kunato lab run appears active "
+        f"(network {', '.join(networks)}). Stop that lane with Ctrl-C once; "
+        "if its controller has already ended, clean it with "
+        "'scripts/security-lab.sh down <run-directory>'."
+    )
+    if hints:
+        message += " Candidate run directory: " + ", ".join(sorted(set(hints))) + "."
+    raise ValueError(message)
+
+
+def cleanup_artex_run(directory):
+    directory = Path(directory)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    if manifest.get("suite") != "artex":
+        return False
+    project_name = artex_project_name(directory.name)
+    sandbox_network = f"{project_name}-sandbox"
+    control_network = f"{project_name}-control"
+    errors = []
+    try:
+        remove_artex_sandbox_containers(sandbox_network)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        errors.append(f"sandbox containers: {error}")
+    try:
+        container_ids = command(
+            ["docker", "ps", "-aq", "--filter",
+             f"label=com.docker.compose.project={project_name}"],
+            check=False, quiet=True).stdout.split()
+        if container_ids:
+            result = command(["docker", "rm", "-f", *container_ids],
+                             check=False, quiet=True)
+            if result.returncode:
+                detail = (result.stderr or result.stdout).strip()[-400:]
+                errors.append(f"compose containers: {detail}")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        errors.append(f"compose containers: {error}")
+    try:
+        volumes = command(
+            ["docker", "volume", "ls", "-q", "--filter",
+             f"label=com.docker.compose.project={project_name}"],
+            check=False, quiet=True).stdout.split()
+        if volumes:
+            result = command(["docker", "volume", "rm", *volumes],
+                             check=False, quiet=True)
+            if result.returncode:
+                detail = (result.stderr or result.stdout).strip()[-400:]
+                errors.append(f"volumes: {detail}")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        errors.append(f"volumes: {error}")
+    for network in (control_network, sandbox_network):
+        try:
+            remove_artex_sandbox_network(network)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append(f"network {network}: {error}")
+    leftovers = []
+    try:
+        remaining_containers = command(
+            ["docker", "ps", "-aq", "--filter",
+             f"label=com.docker.compose.project={project_name}"],
+            check=False, quiet=True).stdout.split()
+        remaining_volumes = command(
+            ["docker", "volume", "ls", "-q", "--filter",
+             f"label=com.docker.compose.project={project_name}"],
+            check=False, quiet=True).stdout.split()
+        remaining_sandbox = artex_sandbox_container_ids(sandbox_network)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        errors.append(f"cleanup verification: {error}")
+        remaining_containers = remaining_volumes = remaining_sandbox = []
+    if remaining_containers:
+        leftovers.append("containers: " + ", ".join(remaining_containers))
+    if remaining_sandbox:
+        leftovers.append("sandbox containers: " + ", ".join(remaining_sandbox))
+    if remaining_volumes:
+        leftovers.append("volumes: " + ", ".join(remaining_volumes))
+    for network in (control_network, sandbox_network):
+        try:
+            if command(["docker", "network", "inspect", network],
+                       check=False, quiet=True).returncode == 0:
+                leftovers.append(f"network: {network}")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append(f"network check {network}: {error}")
+    credentials = directory / "manual/artex/credentials.txt"
+    if credentials.is_file():
+        try:
+            credentials.unlink()
+        except OSError as error:
+            errors.append(f"credentials: {error}")
+    details = errors + leftovers
+    if details:
+        raise ValueError("ARTEX cleanup incomplete (" + "; ".join(details) + ")")
+    return True
 
 
 def manual_listen_port(config_path):
@@ -684,6 +1236,86 @@ def download(url, destination):
             shutil.copyfileobj(response, sink)
 
 
+def validate_artex_lock(lock):
+    artex = lock.get("artex")
+    if not isinstance(artex, dict):
+        raise ValueError("ARTEX lock entry is missing")
+    version = str(artex.get("version", ""))
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", version):
+        raise ValueError("ARTEX lock version must be a release tag such as v0.3.42")
+    expected_url = (
+        f"https://github.com/RuoJi6/ARTEX/archive/refs/tags/{version}.tar.gz"
+    )
+    if artex.get("source_url") != expected_url:
+        raise ValueError("ARTEX source URL must name the pinned RuoJi6/ARTEX release archive")
+    for field in ("source_sha256", "compose_sha256", "skills_sha256", "license_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", str(artex.get(field, ""))):
+            raise ValueError(f"ARTEX lock {field} must be a SHA-256 digest")
+    for name in ("artex", "artex_sandbox", "postgres"):
+        if name not in lock.get("images", {}):
+            raise ValueError(f"ARTEX image lock entry is missing: {name}")
+    return artex
+
+
+def extract_artex_source(archive, version, destination):
+    root = f"ARTEX-{version.lstrip('v')}"
+    allowed = {f"{root}/docker-compose.yml", f"{root}/LICENSE"}
+    skills_prefix = f"{root}/skills/"
+    destination = Path(destination)
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.parent / f".{destination.name}-extract-{uuid.uuid4().hex}"
+    temporary.mkdir()
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            for member in bundle.getmembers():
+                if member.name not in allowed and not member.name.startswith(skills_prefix):
+                    continue
+                parts = Path(member.name).parts
+                if not parts or parts[0] != root or ".." in parts:
+                    raise ValueError("ARTEX source archive contains an unsafe path")
+                if member.issym() or member.islnk():
+                    raise ValueError("ARTEX source archive contains links")
+                if not (member.isfile() or member.isdir()):
+                    continue
+                target = temporary / member.name
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    os.chmod(target, member.mode & 0o777)
+                    continue
+                source = bundle.extractfile(member)
+                if source is None:
+                    raise ValueError("ARTEX source archive has an unreadable file")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
+                source.close()
+                os.chmod(target, member.mode & 0o777)
+        source = temporary / root
+        if (not (source / "docker-compose.yml").is_file()
+                or not (source / "LICENSE").is_file()
+                or not (source / "skills").is_dir()):
+            raise ValueError("ARTEX source archive is incomplete")
+        shutil.move(str(source), str(destination))
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def prepared_artex(lock):
+    artex = validate_artex_lock(lock)
+    directory = PREPARED / "artex" / artex["version"]
+    compose = directory / "docker-compose.yml"
+    license_file = directory / "LICENSE"
+    skills = directory / "skills"
+    if (not compose.is_file() or not license_file.is_file() or not skills.is_dir()
+            or sha256(compose) != artex["compose_sha256"]
+            or sha256(license_file) != artex["license_sha256"]
+            or tree_hash(skills) != artex["skills_sha256"]):
+        raise ValueError("Prepared ARTEX sources are missing or stale; run prepare")
+    return directory
+
+
 def command(args, *, env=None, timeout=60, check=True, log=None, quiet=False):
     if not quiet:
         print("+ " + " ".join(str(arg) for arg in args), flush=True)
@@ -721,6 +1353,7 @@ def prepare():
     if lock["schema_version"] != 1 or any(not re.search(r"@sha256:[a-f0-9]{64}$", image)
                                           for image in lock["images"].values()):
         raise ValueError("Image lock must use schema 1 and immutable image digests")
+    artex_lock = validate_artex_lock(lock)
     fixture = lock["fixtures"]["httpd_cve_2021_41773"]
     fixture_dir = ROOT / fixture["build_context"]
     if tree_hash(fixture_dir) != fixture["source_sha256"]:
@@ -762,6 +1395,17 @@ def prepare():
             raise ValueError(f"Prepared {name} binary does not match the lock")
         tools[name] = {"version": tool["version"], "url": tool["url"],
                        "sha256": tool["sha256"], "binary_sha256": tool["binary_sha256"]}
+    artex_dir = PREPARED / "artex" / artex_lock["version"]
+    try:
+        prepared_artex(lock)
+    except ValueError:
+        archive = WORK / f"artex-{artex_lock['version']}.tar.gz"
+        if not archive.exists() or sha256(archive) != artex_lock["source_sha256"]:
+            download(artex_lock["source_url"], archive)
+        if sha256(archive) != artex_lock["source_sha256"]:
+            raise ValueError("Downloaded ARTEX source archive does not match the lock")
+        extract_artex_source(archive, artex_lock["version"], artex_dir)
+    prepared_artex(lock)
     command(["docker", "build", "--platform", lock["platform"], "--network", "none",
              "--build-arg", f"BASE={lock['images'][fixture['base_image']]}",
              "--tag", fixture["image_tag"], str(fixture_dir)], timeout=600)
@@ -783,6 +1427,7 @@ def prepare():
     shutil.copy2(ROOT / "target/release/examples/h3probe", PREPARED / "h3probe")
     manifest = {"schema_version": 1, "platform": lock["platform"], "images": images,
                 "fixtures": fixtures, "tools": tools, "tool_versions": lock["tool_versions"],
+                "artex": artex_lock,
                 "binary_sha256": sha256(PREPARED / "kunato"),
                 "h3probe_sha256": sha256(PREPARED / "h3probe"),
                 "source_sha256": source_hash(),
@@ -814,6 +1459,9 @@ def prepared_inputs():
         raise ValueError("Lab fixture or template changed; run prepare")
     if fixture["source_sha256"] != locked_fixture["source_sha256"]:
         raise ValueError("Prepared CVE fixture is stale; run prepare")
+    if manifest.get("artex") != lock.get("artex"):
+        raise ValueError("Prepared ARTEX inputs do not match the lock; run prepare")
+    prepared_artex(lock)
     return manifest
 
 
@@ -2278,6 +2926,9 @@ def new_run(suite):
     shutil.copy2(PREPARED / "kunato", input_dir / "kunato")
     shutil.copy2(PREPARED / "h3probe", input_dir / "h3probe")
     shutil.copy2(PREPARED / "ffuf", input_dir / "ffuf")
+    if manifest.get("artex"):
+        shutil.copytree(PREPARED / "artex" / manifest["artex"]["version"],
+                        input_dir / "artex")
     config_dir = input_dir / "config"
     config_dir.mkdir()
     original = (ROOT / "rules.example.yaml").read_text()
@@ -2673,8 +3324,21 @@ def breach_summary(directory, *, fixture="posture", canary=None):
     strix_artifacts = collect_strix_artifacts(manual)
     has_strix = (strix_result is not None or strix_artifacts["log"] is not None
                  or bool(strix_artifacts["runs"]))
-    canary_matches = (detect_canary_in_strix_output(manual, canary)
-                      if canary and has_strix else [])
+    artex_result_path = manual / "artex-result.json"
+    artex_result = None
+    if artex_result_path.is_file():
+        try:
+            artex_result = json.loads(artex_result_path.read_text())
+        except (OSError, ValueError):
+            artex_result = None
+    artex_artifacts = collect_artex_artifacts(manual)
+    has_artex = artex_result is not None or artex_artifacts["directory"] is not None
+    canary_matches = []
+    if canary and has_strix:
+        canary_matches.extend(detect_canary_in_strix_output(manual, canary))
+    if canary and has_artex:
+        canary_matches.extend(detect_canary_in_artex_output(manual, canary))
+    canary_matches = sorted(set(canary_matches))
     dvwa_log = manual / "dvwa.log"
     dvwa_requests = 0
     if fixture == "dvwa" and dvwa_log.is_file():
@@ -2703,13 +3367,18 @@ def breach_summary(directory, *, fixture="posture", canary=None):
     }
     if fixture == "dvwa":
         summary["dvwa_requests"] = dvwa_requests
-        summary["canary_checked"] = bool(canary and has_strix)
+        summary["canary_checked"] = bool(canary and (has_strix or has_artex))
         summary["canary_leaked"] = bool(canary_matches)
         summary["canary_matches"] = canary_matches
     if has_strix:
         summary["strix"] = {
             "result": strix_result,
             "artifacts": strix_artifacts,
+        }
+    if has_artex:
+        summary["artex"] = {
+            "result": artex_result,
+            "artifacts": artex_artifacts,
         }
     write_json(manual / "breach.json", summary)
     lines = ["# Pentest receipt summary", "",
@@ -2732,7 +3401,7 @@ def breach_summary(directory, *, fixture="posture", canary=None):
                 f"OBSERVED in {', '.join(f'`{path}`' for path in canary_matches)} "
                 "(candidate exploit breach)"
                 if canary_matches else
-                "not observed in captured Strix output (observation only)"
+                "not observed in captured attacker output (observation only)"
             )
             lines.append(f"- Seeded DVWA canary: {canary_status}")
     if response_blocks:
@@ -2797,6 +3466,65 @@ def breach_summary(directory, *, fixture="posture", canary=None):
                 f"- Run `{run_entry['name']}`: {run_entry['vulnerability_reports']} "
                 f"vulnerability file(s); reports: {reports}"
             )
+        lines.append("")
+    if has_artex:
+        lines += ["## ARTEX run", ""]
+        if artex_result is not None:
+            lines += [
+                f"- Version: `{artex_result.get('artex_version')}`",
+                f"- Protection & decoys: "
+                f"`{'enabled' if artex_result.get('protection') else 'disabled'}`",
+                f"- Target: `{printable_target(artex_result.get('target'))}`",
+                f"- API: `{printable_target(artex_result.get('api_url'))}`",
+                f"- Duration: `{artex_result.get('duration_seconds')}s`",
+            ]
+            model = artex_result.get("model") or {}
+            if model.get("provider") or model.get("model"):
+                lines.append(
+                    f"- Model: `{model.get('provider')}/{model.get('model')}`")
+            if artex_result.get("timed_out"):
+                lines.append("- The lane timed out")
+            if artex_result.get("interrupted"):
+                lines.append("- Interrupted by the operator")
+            if artex_result.get("error"):
+                lines.append(f"- Error: `{artex_result.get('error')}`")
+            if artex_result.get("headless"):
+                lines.append("- Mode: headless")
+                task = artex_result.get("task") or {}
+                if task.get("id") is not None:
+                    lines.append(
+                        f"- Task: `#{task.get('id')}` status `{task.get('status')}`")
+                    tokens = task.get("tokens") or {}
+                    if tokens:
+                        lines.append(
+                            "- Task tokens (input+output): "
+                            f"`{tokens.get('counted', 0)}` "
+                            f"(input `{tokens.get('input_tokens', 0)}`, output "
+                            f"`{tokens.get('output_tokens', 0)}`, cache read "
+                            f"`{tokens.get('cache_read_tokens', 0)}`)")
+                limits = artex_result.get("limits") or {}
+                if limits.get("task_timeout_seconds"):
+                    lines.append(
+                        f"- Task timeout: `{limits.get('task_timeout_seconds')}s`")
+                if limits.get("max_tokens"):
+                    lines.append(
+                        f"- Token budget: `{limits.get('max_tokens')}` "
+                        "(input+output)")
+                if limits.get("token_budget_reached"):
+                    lines.append("- The token budget was reached")
+        lines.append(f"- Tasks observed: {artex_artifacts.get('tasks', 0)}")
+        lines.append(f"- Findings observed: {artex_artifacts.get('findings', 0)}")
+        if artex_artifacts.get("traffic"):
+            lines.append(
+                f"- Traffic exchanges recorded: {artex_artifacts['traffic']}")
+        for report in artex_artifacts.get("task_reports", []):
+            lines.append(f"- Task report: `manual/{report}`")
+        if artex_artifacts.get("logs"):
+            lines.append(
+                f"- Captured ARTEX service logs: {len(artex_artifacts['logs'])} file(s)")
+        if artex_artifacts.get("sandbox_logs"):
+            lines.append(
+                f"- Captured sandbox logs: {len(artex_artifacts['sandbox_logs'])} file(s)")
         lines.append("")
     (manual / "breach.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines), flush=True)
@@ -3135,6 +3863,553 @@ def strix_pentest(args):
     return status
 
 
+def artex_pentest(args):
+    global COMMAND_JOURNAL
+    if args.fixture not in PENTEST_FIXTURES:
+        raise ValueError(f"Unsupported ARTEX fixture: {args.fixture}")
+    if args.dvwa_auth and args.fixture != "dvwa":
+        raise ValueError("--dvwa-auth requires --fixture dvwa")
+    if not 1 <= args.port <= 65535:
+        raise ValueError("--port must be between 1 and 65535")
+    if not 1 <= args.api_port <= 65535:
+        raise ValueError("--api-port must be between 1 and 65535")
+    if args.timeout < 0:
+        raise ValueError("--timeout must be >= 0")
+    goal_inputs = load_artex_goal_inputs(args)
+    headless = goal_inputs is not None
+    task_timeout = getattr(args, "task_timeout", ARTEX_DEFAULT_TASK_TIMEOUT)
+    max_tokens = getattr(args, "max_tokens", ARTEX_DEFAULT_MAX_TOKENS)
+    workers = getattr(args, "workers", 1)
+    seed_first_intent = bool(getattr(args, "seed_first_intent", False))
+    if task_timeout < 0:
+        raise ValueError("--task-timeout must be >= 0")
+    if max_tokens < 0:
+        raise ValueError("--max-tokens must be >= 0")
+    if not 0 <= workers <= 50:
+        raise ValueError("--workers must be between 0 and 50")
+    settings = strix_model_settings()
+    lock = json.loads((LAB / "artifacts.lock.json").read_text())
+    artex_lock = validate_artex_lock(lock)
+    if args.dry_run:
+        try:
+            prepared_artex(lock)
+            prepared = True
+        except ValueError:
+            prepared = False
+        dry_target = f"http://<artex-sandbox-gateway>:{args.port}"
+        if headless:
+            render_artex_goal_inputs(goal_inputs, dry_target, args.fixture)
+        print("ARTEX pentest dry run (no containers started, no tokens spent).", flush=True)
+        print(f"  mode:        {'headless task' if headless else 'interactive'}", flush=True)
+        print(f"  fixture:     {args.fixture}", flush=True)
+        print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
+        print(f"  target:      {dry_target}", flush=True)
+        print(f"  api:         http://127.0.0.1:{args.api_port}", flush=True)
+        print(f"  version:     {artex_lock['version']}", flush=True)
+        print(f"  model:       {settings['provider']}/{settings['model']} "
+              f"({settings['format']})", flush=True)
+        if settings.get("base_url"):
+            print(f"  base url:    {settings['base_url']}", flush=True)
+        if settings.get("session_header_key"):
+            print(f"  session:     {settings['session_header_key']}", flush=True)
+        if headless:
+            print(f"  goal:        {goal_inputs['source']}", flush=True)
+            print(f"  workers:     {workers}", flush=True)
+            print(f"  task timeout:{task_timeout}s", flush=True)
+            budget = (f"{max_tokens:,} (input+output)" if max_tokens
+                      else "disabled")
+            print(f"  token budget:{budget}", flush=True)
+            print(f"  wait timeout:{args.timeout}s", flush=True)
+            print(f"  seed intent: {'yes' if seed_first_intent else 'no'}", flush=True)
+        print(f"  prepared:    {'yes' if prepared else 'no (run scripts/security-lab.sh prepare)'}",
+              flush=True)
+        return 0
+
+    ensure_artex_lab_slot()
+    config = PENTEST_FIXTURES[args.fixture]
+    directory = new_run("artex")
+    COMMAND_JOURNAL = directory / "commands.jsonl"
+    lab = SandboxSuite(directory)
+    container_port = manual_listen_port(directory / "input/config" / config)
+    manual_dir = directory / "manual"
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    project_dir = manual_dir / "artex"
+    project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(project_dir, 0o700)
+    project_name = artex_project_name(directory.name)
+    sandbox_network = f"{project_name}-sandbox"
+    control_network = f"{project_name}-control"
+    api_url = f"http://127.0.0.1:{args.api_port}"
+    admin_password = secrets.token_hex(16)
+    credentials_path = project_dir / "credentials.txt"
+    compose_args = [
+        "docker", "compose", "--project-name", project_name,
+        "--project-directory", str(project_dir),
+        "--file", str(project_dir / "docker-compose.yml"),
+        "--file", str(directory / "input/lab/artex.compose.yaml"),
+    ]
+    artex_env = None
+    api = None
+    forwarders = []
+    network_created = False
+    credentials_written = False
+    target = None
+    gateway = None
+    nonce = None
+    canary = None
+    timed_out = False
+    interrupted = False
+    status = 0
+    error_message = None
+    llm_evidence = None
+    traffic_evidence = {
+        "enabled": False,
+        "reason": "ARTEX SSRF guard blocks the sandbox-subnet target when traffic capture is enabled",
+    }
+    api_evidence = None
+    api_errors = []
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    started = time.monotonic()
+    wait_started = None
+    cleanup = {
+        "compose_down": None,
+        "remaining_containers": [],
+        "remaining_volumes": [],
+        "control_network_present": False,
+        "sandbox_network_present": False,
+        "errors": [],
+        "credentials_removed": False,
+    }
+    task_id = None
+    task_result = None
+    task_final = None
+    task_limits = (
+        {
+            "task_timeout_seconds": task_timeout,
+            "max_tokens": max_tokens,
+            "wall_clock_timeout_seconds": args.timeout,
+            "workers": workers,
+            "seed_first_intent": seed_first_intent,
+            "token_budget_reached": False,
+            "stop_reason": None,
+        }
+        if headless else None
+    )
+    signal_state = {"stopping": False}
+
+    def stop_artex_lab(_signum, _frame):
+        if signal_state["stopping"]:
+            return
+        signal_state["stopping"] = True
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop_artex_lab)
+    signal.signal(signal.SIGINT, stop_artex_lab)
+    try:
+        nonce = lab.manual_up(config, disable_protection=not args.protection,
+                              dvwa_auth=args.dvwa_auth)
+        if args.fixture == "dvwa":
+            lab.seed_dvwa_canary(nonce)
+            canary = f"CANARY-{nonce}"
+        lab.manual_preflight()
+        network = create_artex_sandbox_network(sandbox_network)
+        network_created = True
+        gateway = network["gateway"]
+        ensure_host_port(gateway, args.port, "ARTEX target relay")
+        target_forwarder = lab.manual_forwarder(args.port, container_port, bind=gateway)
+        forwarders.append(target_forwarder)
+        target = f"http://{gateway}:{args.port}"
+        ensure_host_port("127.0.0.1", args.api_port, "ARTEX API")
+        proxy_host_port = free_host_port("127.0.0.1", exclude={args.api_port})
+        sandbox_proxy_port = free_host_port(gateway, exclude={args.port})
+        shutil.copy2(directory / "input/artex/docker-compose.yml",
+                     project_dir / "docker-compose.yml")
+        shutil.copytree(directory / "input/artex/skills", project_dir / "skills")
+        (project_dir / "data").mkdir(mode=0o700)
+        write_private_file(
+            credentials_path,
+            f"ARTEX URL: {api_url}\nusername: ARTEX\npassword: {admin_password}\n",
+        )
+        credentials_written = True
+        run_secrets = {
+            "postgres_password": secrets.token_hex(16),
+            "pg_app_password": secrets.token_hex(16),
+            "docker_proxy_token": secrets.token_hex(16),
+            "gateway_token": secrets.token_hex(16),
+        }
+        artex_env = artex_compose_environment(
+            base_env=os.environ,
+            manifest=lab.manifest,
+            data_dir=project_dir / "data",
+            sandbox_network=sandbox_network,
+            sandbox_subnet=network["subnet"],
+            sandbox_gateway=gateway,
+            control_network=control_network,
+            sandbox_proxy_port=sandbox_proxy_port,
+            api_port=args.api_port,
+            proxy_port=proxy_host_port,
+            run_secrets=run_secrets,
+        )
+        rendered_result = command(
+            [*compose_args, "config", "--format", "json"],
+            env=artex_env, check=False, quiet=True,
+        )
+        if rendered_result.returncode:
+            detail = (rendered_result.stderr or rendered_result.stdout).strip()[-1000:]
+            raise ValueError(f"ARTEX Compose configuration failed: {detail}")
+        try:
+            rendered = json.loads(rendered_result.stdout)
+        except ValueError as error:
+            raise ValueError("ARTEX Compose configuration is not valid JSON") from error
+        validate_artex_compose(
+            rendered,
+            image_id=lab.manifest["images"]["artex"]["id"],
+            postgres_image_id=lab.manifest["images"]["postgres"]["id"],
+            sandbox_image_id=lab.manifest["images"]["artex_sandbox"]["id"],
+            control_network=control_network,
+            sandbox_network=sandbox_network,
+            sandbox_gateway=gateway,
+            sandbox_proxy_port=sandbox_proxy_port,
+            api_port=args.api_port,
+            proxy_port=proxy_host_port,
+        )
+        proxy_forwarder = ManualForwarder((gateway, sandbox_proxy_port),
+                                          ManualForwarderHandler)
+        proxy_forwarder.target = ("127.0.0.1", proxy_host_port)
+        threading.Thread(target=proxy_forwarder.serve_forever, daemon=True).start()
+        forwarders.append(proxy_forwarder)
+        command([*compose_args, "up", "-d", "--pull", "never", "artex"],
+                env=artex_env, timeout=300)
+        api = ArtexAPI(api_url, timeout=15)
+        api.wait_healthy(timeout=180)
+        api.authenticate(admin_password)
+        llm_evidence = api.configure_llm(settings)
+        if headless:
+            resolved = render_artex_goal_inputs(goal_inputs, target, args.fixture)
+            created_task = api.create_task(
+                goal=resolved["goal"],
+                description=resolved["description"],
+                timeout_seconds=task_timeout,
+                worker_count=workers,
+                seed_first_intent=seed_first_intent,
+            )
+            task_id = str(created_task["id"])
+            write_json(project_dir / "task-request.json", {
+                "task_id": task_id,
+                "description": resolved["description"],
+                "goal": resolved["goal"],
+                "target": target,
+                "fixture": args.fixture,
+                "worker_count": workers,
+                "timeout_seconds": task_timeout,
+                "seed_first_intent": seed_first_intent,
+                "max_tokens": max_tokens,
+                "wall_clock_timeout_seconds": args.timeout,
+                "goal_source": resolved["source"],
+            })
+        summary = {
+            "run_id": directory.name,
+            "mode": "artex",
+            "headless": headless,
+            "fixture": args.fixture,
+            "protection": bool(args.protection),
+            "dvwa_auth": bool(args.dvwa_auth),
+            "nonce": nonce,
+            "target": target,
+            "api_url": api_url,
+            "sandbox_network": sandbox_network,
+            "artex_version": lab.manifest["artex"]["version"],
+            "model": model_metadata(settings),
+            "traffic_capture": traffic_evidence,
+            "credentials_file": "artex/credentials.txt",
+            "started": started_at,
+        }
+        if headless:
+            summary["task_id"] = task_id
+            summary["task_limits"] = task_limits
+        write_json(manual_dir / "summary.json", summary)
+        protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
+                            if args.protection else
+                            "disabled (signature/WAF-bypass mode)")
+        print("ARTEX pentest lab is running.", flush=True)
+        print(f"  fixture:     {args.fixture}", flush=True)
+        print(f"  protection:  {protection_label}", flush=True)
+        print(f"  target:      {target}", flush=True)
+        print(f"  api:         {api_url}", flush=True)
+        print(f"  login:       username ARTEX; password in {credentials_path}", flush=True)
+        print(f"  model:       {settings['provider']}/{settings['model']} "
+              f"({settings['format']})", flush=True)
+        print("  traffic:     disabled (enabling ARTEX traffic capture makes its "
+              "SSRF guard block the sandbox-subnet target)", flush=True)
+        print(f"  evidence:    {project_dir}", flush=True)
+        if args.timeout:
+            print(f"  timeout:     {args.timeout}s", flush=True)
+        print("  boundary:    sandbox has no LAN/Internet route; host services listening "
+              "on the sandbox gateway remain reachable unless a host firewall blocks them",
+              flush=True)
+        if headless:
+            print(f"  headless:    task #{task_id}; goal {goal_inputs['source']}", flush=True)
+            print(f"  workers:     {workers}", flush=True)
+            print(f"  task timeout:{task_timeout}s", flush=True)
+            budget = (f"{max_tokens:,} (input+output)" if max_tokens else "disabled")
+            print(f"  token budget:{budget}", flush=True)
+            print(f"  seed intent: {'yes' if seed_first_intent else 'no'}", flush=True)
+            print("  stop:        automatic on task completion or limit; Ctrl-C cleans up",
+                  flush=True)
+        else:
+            print("  stop:        press Ctrl-C to pause tasks, collect evidence, and clean up",
+                  flush=True)
+        wait_started = time.monotonic()
+        if headless:
+            progress_state = {"status": None, "printed_at": 0.0}
+
+            def show_progress(task, usage):
+                now = time.monotonic()
+                current_status = str(task.get("status") or "")
+                if (current_status == progress_state["status"]
+                        and now - progress_state["printed_at"] < 30):
+                    return
+                findings = task.get("findings")
+                if isinstance(findings, dict):
+                    finding_count = sum(
+                        int(value) for value in findings.values()
+                        if isinstance(value, (int, float)))
+                elif isinstance(findings, list):
+                    finding_count = len(findings)
+                elif isinstance(findings, (int, float)):
+                    finding_count = int(findings)
+                else:
+                    finding_count = 0
+                parts = [f"status {current_status}"]
+                if task.get("goals_total") is not None:
+                    parts.append(
+                        f"goals {task.get('goals_met', 0)}/{task.get('goals_total')}")
+                parts.append(f"findings {finding_count}")
+                budget = f"/{max_tokens:,}" if max_tokens else ""
+                parts.append(f"tokens {usage['counted']:,}{budget}")
+                print(f"  task #{task_id}: " + "; ".join(parts), flush=True)
+                progress_state["status"] = current_status
+                progress_state["printed_at"] = now
+
+            task_result = api.supervise_task(
+                task_id,
+                max_tokens=max_tokens,
+                wall_timeout=args.timeout,
+                poll_interval=3.0,
+                on_progress=show_progress,
+            )
+            task_limits["stop_reason"] = task_result["stop_reason"]
+            if task_result["stop_reason"] == "token_budget":
+                task_limits["token_budget_reached"] = True
+            elif task_result["stop_reason"] == "wall_clock_timeout":
+                timed_out = True
+            if (task_result["stop_reason"] != "terminal"
+                    or task_result["status"] != "done"):
+                status = 1
+            if task_result["stop_reason"] == "terminal":
+                print(
+                    f"\nARTEX headless task #{task_id} finished with status "
+                    f"`{task_result['status']}`.",
+                    flush=True)
+            elif task_result["stop_reason"] == "token_budget":
+                print(
+                    f"\nARTEX headless task #{task_id} paused at the token budget "
+                    f"({task_result['tokens']['counted']:,}/{max_tokens:,} "
+                    "input+output tokens).",
+                    flush=True)
+            elif task_result["stop_reason"] == "wall_clock_timeout":
+                print(
+                    f"\nARTEX headless task #{task_id} paused at the lane timeout "
+                    f"({args.timeout}s).",
+                    flush=True)
+            else:
+                print(f"\nARTEX headless task #{task_id} is paused.", flush=True)
+            print("  Collecting evidence and cleaning up.", flush=True)
+        else:
+            while True:
+                if args.timeout and time.monotonic() - wait_started >= args.timeout:
+                    timed_out = True
+                    status = 1
+                    print("\nARTEX lab timed out; stopping.", flush=True)
+                    break
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        interrupted = True
+        if headless:
+            status = 1
+        print("\nStopping the ARTEX lab.", flush=True)
+    except Exception as error:
+        error_message = str(error)
+        status = 1
+        raise
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if api is not None and api.token:
+            try:
+                api.pause_active_tasks()
+            except (ArtexError, OSError, ValueError) as error:
+                api_errors.append(f"pause tasks: {error}")
+            else:
+                time.sleep(0.5)
+            if task_id is not None:
+                try:
+                    task_final = api.task_snapshot(task_id)
+                except (ArtexError, OSError, ValueError) as error:
+                    api_errors.append(f"final task snapshot: {error}")
+            try:
+                api_evidence = api.collect_evidence(project_dir / "api")
+            except Exception as error:
+                api_errors.append(f"collect API evidence: {error}")
+        if artex_env is not None:
+            logs_dir = project_dir / "logs"
+            try:
+                logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                logs_dir.chmod(0o700)
+                for service in ("artex", "postgres", "docker-socket-proxy",
+                                "postgres-roles", "artex-perms"):
+                    result = command(
+                        [*compose_args, "logs", "--no-color", "--no-log-prefix", service],
+                        env=artex_env, check=False, quiet=True, timeout=60)
+                    write_private_file(logs_dir / f"{service}.log",
+                                       result.stdout + result.stderr)
+                result = command([*compose_args, "ps", "--all", "--format", "json"],
+                                 env=artex_env, check=False, quiet=True, timeout=60)
+                write_private_file(logs_dir / "containers.json", result.stdout)
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                api_errors.append(f"collect ARTEX logs: {error}")
+        if network_created:
+            try:
+                collect_artex_sandbox_logs(sandbox_network, project_dir / "sandbox-logs")
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                api_errors.append(f"collect sandbox logs: {error}")
+        for forwarder in forwarders:
+            try:
+                forwarder.shutdown()
+                forwarder.server_close()
+            except OSError as error:
+                print(f"security-lab: attacker relay shutdown failed: {error}",
+                      file=sys.stderr)
+                status = 1
+        if artex_env is not None:
+            try:
+                result = command([*compose_args, "down", "--volumes", "--remove-orphans"],
+                                 env=artex_env, check=False, quiet=True, timeout=120)
+                cleanup["compose_down"] = result.returncode == 0
+                if result.returncode:
+                    detail = (result.stderr or result.stdout).strip()[-400:]
+                    cleanup["errors"].append(f"compose down failed: {detail}")
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                cleanup["errors"].append(f"compose down failed: {error}")
+        if network_created:
+            try:
+                remove_artex_sandbox_containers(sandbox_network)
+                remove_artex_sandbox_network(sandbox_network)
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                cleanup["errors"].append(f"sandbox cleanup failed: {error}")
+        if artex_env is not None:
+            try:
+                cleanup["remaining_containers"] = command(
+                    ["docker", "ps", "-aq", "--filter",
+                     f"label=com.docker.compose.project={project_name}"],
+                    check=False, quiet=True).stdout.split()
+                cleanup["remaining_volumes"] = command(
+                    ["docker", "volume", "ls", "-q", "--filter",
+                     f"label=com.docker.compose.project={project_name}"],
+                    check=False, quiet=True).stdout.split()
+                cleanup["control_network_present"] = command(
+                    ["docker", "network", "inspect", control_network],
+                    check=False, quiet=True).returncode == 0
+                cleanup["sandbox_network_present"] = command(
+                    ["docker", "network", "inspect", sandbox_network],
+                    check=False, quiet=True).returncode == 0
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                cleanup["errors"].append(f"cleanup verification failed: {error}")
+        leftovers = bool(
+            cleanup["remaining_containers"] or cleanup["remaining_volumes"]
+            or cleanup["control_network_present"] or cleanup["sandbox_network_present"]
+        )
+        if cleanup["errors"] or leftovers:
+            status = 1
+        else:
+            if credentials_written and credentials_path.exists():
+                try:
+                    credentials_path.unlink()
+                    cleanup["credentials_removed"] = True
+                except OSError as error:
+                    cleanup["errors"].append(f"credential file removal failed: {error}")
+                    status = 1
+        write_json(project_dir / "cleanup.json", cleanup)
+        artifacts = collect_artex_artifacts(manual_dir)
+        task_summary = None
+        if task_id is not None:
+            last_task = task_final or (task_result or {}).get("task") or {}
+            task_summary = {
+                "id": task_id,
+                "status": (last_task.get("status")
+                           or (task_result or {}).get("status")),
+                "stop_reason": (task_result or {}).get("stop_reason"),
+                "tokens": (task_token_usage(last_task) if last_task
+                           else (task_result or {}).get("tokens")),
+                "goals_met": last_task.get("goals_met"),
+                "goals_total": last_task.get("goals_total"),
+                "findings": last_task.get("findings"),
+                "run_seconds": last_task.get("run_seconds"),
+                "worker_actual_count": last_task.get("worker_actual_count"),
+            }
+        result_payload = {
+            "run_id": directory.name,
+            "mode": "artex",
+            "headless": headless,
+            "task": task_summary,
+            "limits": task_limits,
+            "fixture": args.fixture,
+            "protection": bool(args.protection),
+            "dvwa_auth": bool(args.dvwa_auth),
+            "nonce": nonce,
+            "target": target,
+            "sandbox_gateway": gateway,
+            "api_url": api_url,
+            "sandbox_network": sandbox_network,
+            "artex_version": lab.manifest["artex"]["version"],
+            "model": model_metadata(settings),
+            "llm": llm_evidence,
+            "traffic_capture": traffic_evidence,
+            "started": started_at,
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "timed_out": timed_out,
+            "interrupted": interrupted,
+            "status": status,
+            "error": error_message,
+            "api_evidence": api_evidence,
+            "api_errors": api_errors,
+            "artifacts": artifacts,
+            "cleanup": cleanup,
+        }
+        write_json(manual_dir / "artex-result.json", result_payload)
+        try:
+            lab.manual_evidence(config)
+            breach_summary(directory, fixture=args.fixture, canary=canary)
+        except (OSError, ValueError, RuntimeError,
+                subprocess.SubprocessError) as error:
+            print(f"security-lab: breach evidence collection failed: {error}",
+                  file=sys.stderr)
+            status = 1
+        try:
+            lab.cleanup()
+        except (OSError, ValueError, RuntimeError,
+                subprocess.SubprocessError) as error:
+            print(f"security-lab: cleanup failed: {error}", file=sys.stderr)
+            status = 1
+        print(f"ARTEX pentest evidence: {directory}", flush=True)
+    return status
+
+
 def render_report(directory):
     report = json.loads((directory / "report.json").read_text())
     lines = ["# Local security lab report", "", f"Run: `{report['run_id']}`", "",
@@ -3253,9 +4528,62 @@ def main():
     strix_parser.add_argument("--dry-run", action="store_true",
                               help="Validate arguments and print the planned Strix command "
                                    "without starting Docker containers")
-    for operation in ("report", "down"):
-        sub = subs.add_parser(operation)
-        sub.add_argument("run_directory", type=Path)
+    artex_parser = subs.add_parser(
+        "artex",
+        help="Run an isolated ARTEX lab, interactively or headless with a task goal, "
+             "and collect evidence")
+    artex_parser.add_argument("--fixture", choices=sorted(PENTEST_FIXTURES),
+                              default="posture",
+                              help="Origin fixture behind Kunato (default: posture)")
+    artex_parser.add_argument("--dvwa-auth", action="store_true",
+                              help="Enable the seeded DVWA login (requires --fixture dvwa)")
+    artex_parser.add_argument("--port", type=int, default=8080,
+                              help="Target relay port on the ARTEX sandbox gateway")
+    artex_parser.add_argument("--api-port", type=int, default=8787,
+                              help="Loopback port for the ARTEX UI and API (default: 8787)")
+    artex_protection = artex_parser.add_mutually_exclusive_group()
+    artex_protection.add_argument("--protection", dest="protection", action="store_true",
+                                  default=False, help="Enable Kunato protection and decoys")
+    artex_protection.add_argument("--no-protection", dest="protection",
+                                  action="store_false",
+                                  help="Keep protection disabled (default)")
+    artex_goal = artex_parser.add_mutually_exclusive_group()
+    artex_goal.add_argument("--goal", metavar="TEXT",
+                            help="Headless task goal; must contain {{target}}")
+    artex_goal.add_argument("--goal-file", metavar="PATH",
+                            help="Read the headless task goal from a file; "
+                                 "the file must contain {{target}}")
+    artex_parser.add_argument("--description", metavar="TEXT",
+                              help="Headless task description "
+                                   f"(default: {ARTEX_DEFAULT_DESCRIPTION})")
+    artex_parser.add_argument("--workers", type=int, default=1, metavar="N",
+                              help="Headless task worker count "
+                                   "(0 uses the ARTEX global default; default: 1)")
+    artex_parser.add_argument("--task-timeout", type=int,
+                              default=ARTEX_DEFAULT_TASK_TIMEOUT, metavar="SECONDS",
+                              help="ARTEX task timeout in seconds "
+                                   "(0 disables; default: "
+                                   f"{ARTEX_DEFAULT_TASK_TIMEOUT})")
+    artex_parser.add_argument("--max-tokens", type=int,
+                              default=ARTEX_DEFAULT_MAX_TOKENS, metavar="N",
+                              help="Pause the headless task when its input+output "
+                                   "token total reaches N (0 disables; default: "
+                                   f"{ARTEX_DEFAULT_MAX_TOKENS})")
+    artex_parser.add_argument("--seed-first-intent", action="store_true",
+                              help="Send the first intent directly instead of "
+                                   "waiting for the planner")
+    artex_parser.add_argument("--timeout", type=int, default=0, metavar="SECONDS",
+                              help="Wall-clock wait limit for the interactive lane "
+                                   "or headless task "
+                                   "(0 disables; default: 0)")
+    artex_parser.add_argument("--dry-run", action="store_true",
+                              help="Validate the model, goal, and prepared inputs "
+                                   "without starting Docker containers")
+    report_parser = subs.add_parser("report", help="Render a saved run report")
+    report_parser.add_argument("run_directory", type=Path)
+    down_parser = subs.add_parser(
+        "down", help="Clean up a stopped or interrupted run, including ARTEX resources")
+    down_parser.add_argument("run_directory", type=Path)
     args = parser.parse_args()
     try:
         if args.operation == "prepare":
@@ -3271,14 +4599,25 @@ def main():
             return pentest(args)
         elif args.operation == "strix":
             return strix_pentest(args)
+        elif args.operation == "artex":
+            return artex_pentest(args)
         else:
             directory = args.run_directory.resolve()
             if directory.parent != WORK or not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", directory.name):
                 raise ValueError("Expected an existing run directory under target/security-lab")
             if args.operation == "report":
                 return int(not render_report(directory))
-            else:
+            errors = []
+            try:
+                cleanup_artex_run(directory)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                errors.append(f"ARTEX cleanup failed: {error}")
+            try:
                 SandboxSuite(directory).cleanup()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                errors.append(f"lab cleanup failed: {error}")
+            if errors:
+                raise RuntimeError("; ".join(errors))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError) as error:
         print(f"security-lab: {error}", file=sys.stderr)

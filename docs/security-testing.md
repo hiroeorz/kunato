@@ -139,11 +139,16 @@ See [lab/MANUAL-SHELL.md](../lab/MANUAL-SHELL.md) for the step-by-step commands.
 The pentest lane (`scripts/security-lab.sh pentest`) keeps the receipt fixture
 (or DVWA with `--fixture dvwa`) behind Kunato for an external attacker such as
 Shannon or Strix, and `scripts/security-lab.sh strix` drives Strix directly
-with the same Docker bridge relay and evidence collection. Both publish on a
-Docker bridge gateway instead of loopback, because a containerized attacker
-cannot reach the host's loopback. They record origin receipts, Kunato blocks,
-and decoy events and write `breach.md` on stop; the output is observation
-evidence, not a verdict. See [lab/PENTEST.md](../lab/PENTEST.md) and
+with the same Docker bridge relay and evidence collection. The ARTEX lane
+(`scripts/security-lab.sh artex`) starts the pinned RuoJi6/ARTEX environment
+with a loopback-only UI/API and a per-run internal sandbox network whose target
+relay and recording-proxy forwarders bind that sandbox gateway. It can run
+interactively or create and supervise a headless task from a goal file with
+bounded task time and token limits. The pentest
+and Strix lanes publish on a Docker bridge gateway instead of loopback, because
+a containerized attacker cannot reach host loopback. All three record origin
+receipts, Kunato blocks, and decoy events and write `breach.md` on stop; the
+output is observation evidence, not a verdict. See [lab/PENTEST.md](../lab/PENTEST.md) and
 [docs/ai-pentest-tools.md](ai-pentest-tools.md).
 
 Compose's internal network is external network isolation, not a VM boundary or
@@ -194,7 +199,7 @@ fallback does not count as an H2/H3 test.
 | Protection/behavior | Enable intended rate/connection/ban settings and remove matching `protection.allowlist` entries. Check thresholds, windows, recovery, and normal traffic from a separate source. The ffuf behavior phase uses an explicit enumeration `BLOCK` profile and a long-lived normal client whose address cannot reuse the banned runner. |
 | Workflow/discovery | Authenticate through the form and spider/passively scan the application with ZAP; run bounded ffuf path discovery with the same wordlist directly and through the WAF. Require receipts, status/length parity, LOG/block events, and a separate normal source. ZAP active scanning is attempted but not part of a passing plan: ZAP 2.17.0 exits at activeScan start even with a scoped context and `failOnError: false`. |
 | Mutation/reference | Run reviewed seed/transform variants (case, comments, whitespace, body formats, parameter pollution, alternative tags, dot padding, shell metacharacters, headers) with direct controls, no origin receipts on blocks, and benign near-misses. Optionally compare the same corpus through a pinned OWASP CRS proxy; report agreement as an observation, not a gate. |
-| Agentic chain | Run a deterministic Goals/Planner/Worker loop over DVWA and a CVE fixture: recon, UNION SQLi, command injection, PHP upload, and traversal, with bounded variant adaptation. The direct control must extract the canary; the protected run must not, and a non-rate-limited WAF block or upload rejection must corroborate it. This is an ARTEX-style emulation, not the real ARTEX tool or an LLM. |
+| Agentic chain | Run a deterministic Goals/Planner/Worker loop over DVWA and a CVE fixture: recon, UNION SQLi, command injection, PHP upload, and traversal, with bounded variant adaptation. The direct control must extract the canary; the protected run must not, and a non-rate-limited WAF block or upload rejection must corroborate it. This is an ARTEX-style emulation, not the real ARTEX lane or an LLM; the live lane is documented in [lab/PENTEST.md](../lab/PENTEST.md). |
 | Full configuration | Run intended rules and policies with explicit lab addresses/keys and no trusted test sources; assert complete legitimate workflows and actual rejection reasons. |
 
 `--disable-protection` does not disable YAML rule-level limits. A later ban or

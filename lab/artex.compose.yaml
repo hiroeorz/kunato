@@ -1,0 +1,38 @@
+# Isolation overrides for the pinned RuoJi6/ARTEX docker-compose.yml.
+# The runner creates the internal sandbox network and host-side forwarders.
+services:
+  postgres:
+    image: ${KUNATO_ARTEX_POSTGRES_IMAGE:?Run prepare first}
+    restart: "no"
+    pull_policy: never
+
+  docker-socket-proxy:
+    image: ${KUNATO_ARTEX_IMAGE:?Run prepare first}
+    restart: "no"
+    pull_policy: never
+
+  postgres-roles:
+    image: ${KUNATO_ARTEX_POSTGRES_IMAGE:?Run prepare first}
+    pull_policy: never
+
+  artex-perms:
+    image: ${KUNATO_ARTEX_IMAGE:?Run prepare first}
+    pull_policy: never
+
+  artex:
+    image: ${KUNATO_ARTEX_IMAGE:?Run prepare first}
+    restart: "no"
+    pull_policy: never
+    ports: !override
+      - "127.0.0.1:${KUNATO_ARTEX_API_PORT:?Run through the security-lab runner}:8787"
+      - "127.0.0.1:${KUNATO_ARTEX_PROXY_PORT:?Run through the security-lab runner}:8788"
+    networks:
+      artex-internal: {}
+      artex-sandbox: !reset null
+
+  artex-gateway:
+    profiles: ["artex-transparent-gateway"]
+
+networks:
+  artex-internal:
+    name: ${KUNATO_ARTEX_CONTROL_NETWORK:?Run through the security-lab runner}

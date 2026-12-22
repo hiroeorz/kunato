@@ -247,8 +247,8 @@ separate deployment experiments.
 ### Agentic TTP chain
 
 The `agentic` suite runs a deterministic Goals/Planner/Worker loop over DVWA and
-the CVE-2021-41773 fixture. It does not run the ARTEX tool or an LLM; it models
-the reported staged behavior with reviewed requests: recon, exploit selection,
+the CVE-2021-41773 fixture. It does not invoke the separate ARTEX lane or an
+LLM; it models the reported staged behavior with reviewed requests: recon, exploit selection,
 bounded variant adaptation, and canary extraction. DVWA cases cover UNION SQL
 injection, command injection through the ping page, and a PHP webshell upload
 behind an image content type. The CVE case covers traversal to the lab canary.
@@ -257,8 +257,9 @@ must not, and a non-rate-limited WAF block event or the upload-inspection
 rejection must corroborate the block. The suite keeps the first-run finding: a
 newline command separator bypassed `shell-metacharacters`, so the
 `newline-command` rule now covers that shape. The chain is deterministic and
-reproducible; it is not a substitute for running the real ARTEX tool or
-arbitrary agentic software.
+reproducible; it is not a substitute for running the ARTEX lane (interactive or
+headless) or arbitrary agentic software. The live lane is documented in
+[lab/PENTEST.md](../lab/PENTEST.md).
 
 ### Benign workflows
 

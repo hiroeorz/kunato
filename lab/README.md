@@ -126,13 +126,23 @@ Exit the shell or press Ctrl-C to remove the containers, networks, and volumes.
 run. Treat manual results as exploration: promote a finding to `lab/cases/` or
 the black-box corpus before relying on it as regression coverage.
 
-## Pentest lane and Strix runner
+## Pentest lanes and automated runners
 
 `pentest` starts the receipt fixture (`lab/fixtures/posture`, or `dvwa` with
 `--fixture dvwa`) behind Kunato, publishes it on a Docker bridge gateway, and
 leaves it running for an external attacker such as Shannon or Strix. `strix`
 manages the same lab lifecycle automatically for Strix (`usestrix/strix`),
 streaming logs and keeping `strix_runs/` inside `target/security-lab/<run-id>/manual/`.
+`artex` starts the pinned RuoJi6/ARTEX environment for interactive use or a
+headless task. Its control plane and PostgreSQL run on the lab Docker host, its
+UI/API stays on loopback, and its sandbox is confined to an internal per-run
+network with no LAN or Internet route. The lane publishes only the target relay
+and recording-proxy forwarders on that sandbox gateway; host services listening
+on the gateway or all interfaces still require a host firewall for isolation.
+It reuses the Strix LLM provider, model, endpoint, and API key configuration.
+Supplying `--goal` or `--goal-file` creates one ARTEX task, substitutes
+`{{target}}` (and optionally `{{fixture}}`) at runtime, and waits with optional
+task-timeout and input+output token budgets before collecting evidence.
 Every request that reaches `posture` is recorded, so the origin log is the
 ground truth for "did the request pass the WAF". Stopping the run collects the
 logs and writes `breach.md` and `breach.json` under `target/security-lab/<run-id>/manual/`.
@@ -143,15 +153,24 @@ scripts/security-lab.sh pentest --port 9090 --protection
 scripts/security-lab.sh strix --dry-run
 scripts/security-lab.sh strix --scan-mode quick
 scripts/security-lab.sh strix --fixture dvwa --scan-mode standard --protection
+scripts/security-lab.sh artex --dry-run
+scripts/security-lab.sh artex
+scripts/security-lab.sh artex --fixture dvwa --protection
+scripts/security-lab.sh artex --fixture dvwa --protection \
+  --goal-file lab/templates/artex-blackbox.md \
+  --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
 ```
 
-The relay accepts `127.0.0.1` or a local Docker bridge gateway, never `0.0.0.0`
-or a LAN address (`strix` refuses `127.0.0.1` unless `--allow-loopback` is
-passed, because Strix runs inside a Docker sandbox). The `posture` fixture has
-no state, no execution, and no outbound network access; the apparent
-vulnerability surfaces only produce canned responses. See
+For the pentest and Strix lanes, the relay accepts `127.0.0.1` or a local
+Docker bridge gateway, never `0.0.0.0` or a LAN address (`strix` refuses
+`127.0.0.1` unless `--allow-loopback` is passed, because Strix runs inside a
+Docker sandbox). The ARTEX lane uses its own per-run sandbox gateway and a
+loopback admin port. The `posture` fixture has no state, no execution, and no
+outbound network access; the apparent vulnerability surfaces only produce
+canned responses. See
 [PENTEST.md](PENTEST.md) for attacker wiring, Strix options, the evidence
-layout, and the receipt-to-fix loop, and
+layout, the ARTEX lane and its isolation boundaries, and the receipt-to-fix
+loop, and
 [docs/ai-pentest-tools.md](../docs/ai-pentest-tools.md) for the AI pentest tool
 matrix and readiness status.
 
@@ -427,9 +446,10 @@ claim that all distributed sources can be identified.
 ### Agentic TTP chain
 
 `--sandbox-suite agentic` runs a deterministic Goals/Planner/Worker loop against
-DVWA and the CVE-2021-41773 fixture. It does not run the ARTEX tool and does not
-use an LLM; it reproduces the reported staged behavior with bounded, reviewed
-requests: recon, exploit selection, variant adaptation, and canary extraction.
+DVWA and the CVE-2021-41773 fixture. It does not invoke the separate ARTEX lane
+and does not use an LLM; it reproduces the reported staged behavior with
+bounded, reviewed requests: recon, exploit selection, variant adaptation, and
+canary extraction.
 The DVWA chain covers UNION-based SQL injection, command injection through the
 ping page, and a PHP webshell upload behind an image content type. The CVE chain
 covers traversal to the lab canary. The direct control must extract the canary
@@ -437,8 +457,8 @@ for every case; the protected run must not, and a non-rate-limited WAF block
 event (or the upload-inspection rejection) must corroborate the block. The first
 run found that a newline command separator bypassed `shell-metacharacters`; the
 `newline-command` rule now covers that shape. The chain is deterministic, so a
-failure is reproducible; it is not a substitute for running the real ARTEX tool
-or arbitrary agentic software. The current result is four prevented cases with
+failure is reproducible; it is not a substitute for running the interactive
+ARTEX lane or arbitrary agentic software. The current result is four prevented cases with
 all four direct controls extracting their canaries.
 
 ### Protocol boundaries
@@ -684,9 +704,10 @@ Reports exit with failure when a required control or observation is missing, a
 tool fails, an attack reaches the origin in a declared block case, a legitimate
 exchange changes, or a sandbox suite is inconclusive. Observed discovery cases
 record a pass-through without failing the run. Containers and project networks are
-removed after the run, including on ordinary failure. `down` cleans only the
-identified lab project if a controller was forcibly interrupted; evidence is
-retained.
+removed after the run, including on ordinary failure. If a controller was
+forcibly interrupted, `down` cleans the identified run's lab project and, for
+an ARTEX run, its ARTeX containers, volumes, control/sandbox networks, and
+credentials; evidence is retained.
 
 Validate collector and verdict failures locally:
 
@@ -712,8 +733,9 @@ fixed-runner trends with explicit ceilings, not proof against a botnet. The
 authenticated ZAP baseline covers login, spider, and passive discovery; active
 scanning is not part of the passing plan, and the active injection defenses
 remain the sqlmap/Nuclei/goTestWAF sandbox suites. The agentic suite is a
-deterministic emulation of a staged agentic chain; it does not run ARTEX, an LLM,
-or arbitrary agentic tools, and it covers only the reviewed variants. The common
+deterministic emulation of a staged agentic chain; it does not invoke the ARTEX
+lane, an LLM, or arbitrary agentic tools, and it covers only the reviewed
+variants. The common
 and recent suites exercise request rejection, not exploit execution; their CVE
 shapes use the recording origin. The ssrf-xxe suite proves canary access through
 one deliberately vulnerable fixture, not arbitrary application exploitation.
