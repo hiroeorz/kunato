@@ -21,6 +21,7 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 
 | Pillar | What it means in practice |
 | --- | --- |
+| **Anti-AI Deception** | Decoys and MIRAGE turn reconnaissance and credential reuse into dead ends: fictional credentials, Phantom Oracles, a Mirage MCP server, and Shadow Reality's mirror admin realm absorb automated and AI-assisted attackers, waste their tokens, and keep clean visitors on the real site. |
 | **One Binary, Zero External Services** | Reverse proxy, WAF rule engine, automatic Let's Encrypt (ACME) TLS, DoS / DDoS protection, daily rule updater, and operator CLI ship in a single static Rust binary. No database, no Redis, no `certbot`, and no cron job. |
 | **Hands-Off Daily Protection** | The bundled rule set updates automatically once a day with signatures for newly exploited CVEs, while built-in rate limiting, connection budgets, and behavioral detection handle floods and probing out of the box. |
 | **Readable YAML & Hot Reload** | Rules are organized into clear categories (`sql-injection`, `xss`, `response-leaks`, etc.) with `ALLOW`, `BLOCK`, and `LOG` actions. Changes reload on the fly without restarting or dropping connections. |
@@ -29,6 +30,9 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 ![Kunato overview: client requests pass through the inspection engine, malicious traffic such as SQL injection, XSS, path traversal, and DDoS is blocked, allowed requests are forwarded to the upstream server, and rules are refreshed daily from CVE data](./KunatoFlow.png)
 
 ## Features
+
+### Anti-AI Deception
+- **Decoys and MIRAGE (experimental)** — Local configuration lures carry fictional HTTP API credentials and discovery documents whose reuse is correlated across source addresses. On verified reuse, MIRAGE serves a plausible read-only response and records the reuse. Phantom Oracles, a Mirage MCP server, agentic discovery lures, ghost 404s, coupling and steering, and Shadow Reality's mirror admin realm and virtual diagnostics shell for confirmed attackers or decoy-credential holders absorb automated and AI-assisted attackers, waste their tokens without executing real actions, and keep clean visitors on the real site. Decoys are enabled by default when `host` is set; set `decoys: { enabled: false }` to turn them off. See the [configuration reference](docs/kunato-yaml-config.md#decoys).
 
 ### Reverse Proxy, TLS & Protocols
 - **Reverse proxy** — Sits between browsers/apps and your HTTP server, forwarding traffic while inspecting every request.
@@ -50,7 +54,6 @@ Traditional WAF setups often require either paid cloud services or a complex sta
 - **Country lookup** — Official binaries embed the DB-IP Lite country database and expose ISO country codes to `country` match conditions and the monitoring console. `geoip.policy` can admit or reject at the country gate before inspection; admitted traffic still passes through every rule and detection. An external MMDB or `.mmdb.gz` can replace the embedded copy; invalid data falls back safely unless `geoip.strict` is set.
 
 ### DoS / DDoS & Behavioral Protection
-- **Experimental decoys** — Local configuration lures carry fictional HTTP API credentials whose return can be correlated across source addresses. Decoys are enabled by default when `host` is set, using the full shipped policy (`MIRAGE` reuse, Phantom Oracles, Mirage MCP server and agentic discovery lures, Shadow Reality mirror admin realm and virtual diagnostics shell for confirmed attackers or decoy-credential holders while clean visitors keep reaching the real admin, coupling, steering, ghost 404s, and discovery documents). Set `decoys: { enabled: false }` to turn them off. See the [configuration reference](docs/kunato-yaml-config.md#decoys).
 - **DoS / DDoS detection and mitigation** — Detects abnormal request patterns and automatically throttles or blocks abusive sources.
 - **Behavioral abuse detection** — Per-source windows over upstream responses flag iterative `404` probing, authentication-failure bursts, and `200`-only crawling, a global window records distributed authentication failures, and a continuity score follows an attacker's progress across requests — including the ones Kunato blocked — before it acts on a return visit with a second evidence kind. A session signal, enabled by default, hashes configured cookies, records a country baseline from `Set-Cookie` or repeated same-country requests, and adds a low-weight evidence to the IP that presents a moved session, never to the original session. Enumeration, authentication-failure, global-authentication, and sequence defaults block; scraping is enabled with logging so crawlers are not banned, and each signal's `action` is configurable.
 
