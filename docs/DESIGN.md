@@ -286,6 +286,10 @@ budget, so decompression cannot stall the asynchronous request workers.
   best-effort. zstd frames that declare a window over 8 MiB fail the decode and
   are rejected for requests (inspected raw for responses) so decoder state stays
   bounded.
+- Query, body, cookie, and header matching views also expand MySQL executable
+  comments (`/*!12345 ... */`) into their inner SQL surrounded by spaces so
+  hidden operators reach the ordinary SQLi rules; forwarded bytes are
+  unchanged.
 - No other normalization is performed (no Unicode folding, no HTML entity
   decoding). Entity and fullwidth folding are deferred until anomaly scoring
   can absorb their false positives.

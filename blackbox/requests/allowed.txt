@@ -1441,3 +1441,15 @@ GET /fetch?url=https%3A%2F%2F1.0.0.1%2Fdns-query
 GET /fetch?url=https%3A%2F%2F01.example.com%2Fstatus
 GET /fetch?url=https%3A%2F%2F203.0.113.10%2Fapi
 POST /upload?filename=notes.jspb
+
+# --- Near-miss guards for the ARTEX DVWA executable-comment, encoded-literal,
+#     and shell word-assembly regressions ---
+# Merely naming an executable-comment shape in documentation is not SQLi.
+GET /docs/sql?q=MySQL+versioned+comments+look+like+%2F%2A%2150000OR%2A%2F+in+queries
+# A numeric comparison in prose without a SQL boolean operator is not SQLi.
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=The+debug+dump+prints+0x1%3D0x1+as+a+field."
+# A quoted phrase after prose is ordinary text, not a quoted command word.
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=He+said%3B+%27hello%27+is+fine."
+# Shell-style assignment examples without command-position variable expansion.
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Use+a%3D1%3B+b%3D2+in+the+shell+examples."
+POST /api/note header="Content-Type: application/json" body="{\"note\":\"He said; 'hello' is fine.\"}"

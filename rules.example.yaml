@@ -1086,11 +1086,19 @@ categories:
       # command names.
       - name: shell-empty-expansion-obfuscation
         match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|[a-z_][a-z0-9_.-]{0,14}(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|\$[1-9](?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which)\b|/))', in: [query, body] }
-      # Empty quote pairs (`''`, `""`) or quoted character splits (`;''hostname`,
-      # `;h''ostname`, `;c'a't`) concatenate in POSIX shells while defeating
-      # literal command-name rules.
+      # Shell words concatenate quoted and unquoted fragments. The quoted
+      # fragment may end the command name (`;i'd'`), a leading quoted fragment
+      # can be followed by unquoted characters (`;'i'd`), and empty quote pairs
+      # (`;''hostname`) also join a word. Requiring a trailing suffix after the
+      # quoted fragment let the real `;i'd'` bypass through.
       - name: shell-quote-obfuscated-command
-        match: { regex: '(?i)(?:(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\x27\x27|"")+[a-z_/]|(?:;|\||&&|\|\||&\s+|\$\(|`|\r|\n|%0a|%0d)\s*[a-z]{1,8}(?:\x27[a-z]{0,6}\x27|"[a-z]{0,6}")[a-z]{1,10})', in: [query, body] }
+        match: { regex: '(?i)(?:(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\x27\x27|"")+[a-z0-9_./-]|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*[a-z0-9_./-]{1,16}(?:\x27[a-z0-9_./-]{0,16}\x27|"[a-z0-9_./-]{0,16}")[a-z0-9_./-]{0,16}|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)(?:\x27[a-z0-9_./-]{1,16}\x27|"[a-z0-9_./-]{1,16}")+[a-z0-9_./-]+)', in: [query, body] }
+      # Shell variable assignments followed by a variable expansion assemble a
+      # command name without naming it literally (`;a=i;b=d;$a$b`). The final
+      # expansion is restricted to named variables so ordinary `$10` prose is
+      # not matched.
+      - name: shell-variable-command-assembly
+        match: { regex: '(?i)(?:[a-z_][a-z0-9_]*\s*=\s*(?:[^;&|\r\n\s]|\x27[^\x27]*\x27|"[^"]*")*\s*(?:;|\r|\n)\s*)+(?:\$[a-z_][a-z0-9_]*|\$\{[a-z_][a-z0-9_]*\})', in: [query, body] }
       # Backslash-escaped characters inside a command name (`;\hostname`,
       # `;w\hoami`, `;\h\o\s\t\n\a\m\e`) evaluate literally in POSIX shells.
       # Mid-word matching skips standard JSON escapes (`\n`, `\r`, `\t`, `\u`,
@@ -1126,8 +1134,10 @@ categories:
       # let a padded /*...*/ comment bypass the rule in the local lab.
       - name: union-select
         match: { regex: '(?i)\bunion\b(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*(?:all\b|distinct\b)?(?:\s|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)*\bselect\b', in: [query, body, cookies, headers] }
+      # SQL accepts numeric literals in decimal, hexadecimal, binary, and
+      # prefixed forms. Matching only digits let `or 0x1=0x1#` pass.
       - name: boolean-taunts
-        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?[\s+]*=[\s+]*[\x27"\(\)]?\d+[\x27"\(\)]?', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*=[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*', in: [query, body, cookies, headers] }
       # Quote-adjacent logical operators (`'OR'1'='1`, `"OR"1"="1`, `'XOR'0'='1`)
       # omit the whitespace/comment separator expected by `boolean-taunts` while
       # remaining valid MySQL string predicates.
@@ -1136,7 +1146,7 @@ categories:
       # MySQL treats `||` as logical OR in its default SQL mode, so `1||1=1`
       # and `alice'||'1'='1` form keyword-free boolean tautologies.
       - name: pipe-boolean-taunts
-        match: { regex: '(?i)(?:\|\|(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)*[\x27"\(\)]?\d+[\x27"\(\)]?[\s+]*(?:=|<=|>=|<>|!=|<|>)[\s+]*[\x27"\(\)]?\d+|[\x27"]\s*(?:\|\||&&)\s*[\x27"][a-z0-9_]{0,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{0,16})', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:\|\|(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*(?:=|<=|>=|<>|!=|<|>)[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*|[\x27"]\s*(?:\|\||&&)\s*[\x27"][a-z0-9_]{0,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{0,16})', in: [query, body, cookies, headers] }
       # Keyword-free MySQL arithmetic predicates (`1'*(password>'5e')+'0`,
       # `1'*(1=1)+'0`, `1'*(1)+'0`) break out of a string literal and multiply
       # or add a boolean expression without using `OR`, `AND`, or `SELECT`.
@@ -1155,7 +1165,7 @@ categories:
       # inequality (`AND 2>1`, `OR 2>1`) that keeps the same boolean oracle
       # while avoiding the `=` signature.
       - name: boolean-inequality
-        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]?\d+[\x27"\(\)]?\s*(?:<=|>=|<>|!=|<|>)\s*[\x27"\(\)]?\d+', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*\s*(?:<=|>=|<>|!=|<|>)\s*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*', in: [query, body, cookies, headers] }
       # A bare numeric comparison in an id-like parameter is the second-order
       # seed that avoids quotes, SQL keywords, and the `or`/`and` keyword.
       - name: numeric-comparison
@@ -1174,8 +1184,9 @@ categories:
       # test in a boolean context, with a quoted or hex literal.
       - name: blind-inference-like
         match: { regex: '(?i)\b(and|or)\s+[a-z_][a-z0-9_.]*\s+(like|regexp|rlike)\s+(0x[0-9a-f]+|[\x27"])', in: [query, body, cookies] }
-      # Executable comments /*!...*/ hide the keyword that follows them from
-      # word-boundary and adjacency patterns.
+      # Request matching expands MySQL executable comments so their contents
+      # reach the ordinary SQL rules. This explicit rule remains a safety net
+      # for hidden DDL and time keywords.
       - name: mysql-executable-comments
         match: { regex: '(?i)/\*!\s*\d{0,6}\s*(select|union|insert|update|delete|drop|alter|create|truncate|sleep|benchmark|pg_sleep|waitfor|updatexml|extractvalue)\b', in: [query, body, cookies, headers] }
       - name: database-metadata

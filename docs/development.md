@@ -875,9 +875,12 @@ for EBCDIC XML signatures; those are rejected with `415` even when the outer
 body is UTF-8. Multipart part charsets and `_charset_` fields are checked after
 decompression. Response bodies with response-body rules are checked the same way
 and replaced with `502` when they cannot be inspected. ASCII-compatible
-encodings such as `shift_jis` stay accepted. No other normalization (Unicode
-folding, HTML entity decoding) is performed. Body targets are skipped entirely
-on configured [content routes](#content-routes).
+encodings such as `shift_jis` stay accepted. No other text-encoding normalization (Unicode
+folding, HTML entity decoding) is performed. Query, body, cookie, and header
+matching views also expand MySQL executable comments (`/*!12345 ... */`) into
+their inner SQL surrounded by spaces, so hidden operators reach the ordinary
+SQLi rules; this detection view is never forwarded. Body targets are skipped
+entirely on configured [content routes](#content-routes).
 
 | Field              | Description                                                                                                             |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------- |

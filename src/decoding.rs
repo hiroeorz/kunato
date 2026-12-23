@@ -1023,6 +1023,7 @@ pub struct DecodedBodyForms {
 /// percent-encodes `&` (for example `text/plain` or a double-encoded form)
 /// still reveals the decoded entity form.
 fn push_text_decode_passes(current: &str, result: &mut DecodedBodyForms, budget: usize) -> bool {
+    let forms_start = result.forms.len();
     let mut decoded: Cow<'_, str> = Cow::Borrowed(current);
     if current.contains('%') {
         let mut cur = current.to_owned();
@@ -1075,6 +1076,25 @@ fn push_text_decode_passes(current: &str, result: &mut DecodedBodyForms, budget:
         && !push_control_normalized_body_forms(final_form.as_ref(), result, budget)
     {
         return false;
+    }
+    let mut sql_expansions = Vec::new();
+    for form in &result.forms[forms_start..] {
+        if let Some(expanded) = expand_mysql_executable_comments(form) {
+            sql_expansions.push(expanded);
+        }
+    }
+    if let Some(expanded) = expand_mysql_executable_comments(current) {
+        sql_expansions.push(expanded);
+    }
+    if final_form.as_ref() != current
+        && let Some(expanded) = expand_mysql_executable_comments(final_form.as_ref())
+    {
+        sql_expansions.push(expanded);
+    }
+    for expanded in sql_expansions {
+        if !push_owned(result, expanded, budget) {
+            return false;
+        }
     }
     true
 }
@@ -1153,6 +1173,66 @@ fn push_control_normalized_cow_forms(forms: &mut Vec<Cow<'_, str>>) {
             && !forms.iter().any(|form| form.as_ref() == candidate)
         {
             forms.push(Cow::Owned(candidate));
+        }
+    }
+}
+
+/// Expand MySQL executable comments (`/*!12345 ... */`) into a detection view
+/// whose inner SQL is visible to ordinary rules. This is never forwarded: it
+/// lets an existing boolean/union/function signature see SQL that the comment
+/// wrapper would otherwise split or hide. Unclosed comments are left untouched.
+pub fn expand_mysql_executable_comments(input: &str) -> Option<String> {
+    const MAX_VERSION_DIGITS: usize = 6;
+    if !input.contains("/*!") {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len() + 8);
+    let mut changed = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"/*!") {
+            let mut content_start = index + 3;
+            let digits_start = content_start;
+            while content_start < bytes.len()
+                && content_start - digits_start < MAX_VERSION_DIGITS
+                && bytes[content_start].is_ascii_digit()
+            {
+                content_start += 1;
+            }
+            while content_start < bytes.len() && bytes[content_start].is_ascii_whitespace() {
+                content_start += 1;
+            }
+            if let Some(offset) = input[content_start..].find("*/") {
+                let content_end = content_start + offset;
+                output.push(' ');
+                output.push_str(&input[content_start..content_end]);
+                output.push(' ');
+                index = content_end + 2;
+                changed = true;
+                continue;
+            }
+        }
+        let Some(character) = input[index..].chars().next() else {
+            break;
+        };
+        output.push(character);
+        index += character.len_utf8();
+    }
+    if changed { Some(output) } else { None }
+}
+
+fn push_sql_expanded_cow_forms(forms: &mut Vec<Cow<'_, str>>) {
+    let base_len = forms.len();
+    let mut expansions = Vec::new();
+    for form in &forms[..base_len] {
+        if let Some(expanded) = expand_mysql_executable_comments(form) {
+            expansions.push(expanded);
+        }
+    }
+    for expanded in expansions {
+        if !forms.iter().any(|form| form.as_ref() == expanded) {
+            forms.push(Cow::Owned(expanded));
         }
     }
 }
@@ -1372,6 +1452,7 @@ pub fn text_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
         }
     }
     push_control_normalized_cow_forms(&mut forms);
+    push_sql_expanded_cow_forms(&mut forms);
     forms
 }
 
@@ -1430,6 +1511,7 @@ pub fn query_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
         }
     }
     push_control_normalized_cow_forms(&mut forms);
+    push_sql_expanded_cow_forms(&mut forms);
     forms
 }
 
@@ -2575,6 +2657,64 @@ mod tests {
         let forms = query_decode_forms("q=plain");
         assert_eq!(forms.len(), 1);
         assert!(matches!(forms[0], Cow::Borrowed("q=plain")));
+    }
+
+    #[test]
+    fn mysql_executable_comments_are_expanded_for_matching() {
+        assert_eq!(
+            expand_mysql_executable_comments("id=1'/*!50000OR*/'1'='1").as_deref(),
+            Some("id=1' OR '1'='1")
+        );
+        assert_eq!(
+            expand_mysql_executable_comments("/*!OR*/select").as_deref(),
+            Some(" OR select")
+        );
+        assert_eq!(
+            expand_mysql_executable_comments("/*!50000UNION*//*!50000SELECT*/").as_deref(),
+            Some(" UNION  SELECT ")
+        );
+        assert_eq!(expand_mysql_executable_comments("/* ordinary */"), None);
+        assert_eq!(expand_mysql_executable_comments("/*!50000OR"), None);
+    }
+
+    #[test]
+    fn query_forms_expose_executable_comment_sql() {
+        let forms = query_decode_forms("id=1%27%2F*!50000OR*%2F%271%27%3D%271");
+        assert!(
+            forms.iter().any(|form| form == "id=1' OR '1'='1"),
+            "{forms:?}"
+        );
+    }
+
+    #[test]
+    fn body_forms_expose_executable_comment_sql() {
+        let literal = decoded_body_forms(b"id=1'/*!50000OR*/'1'='1", &HeaderMap::new());
+        assert!(
+            literal.forms.iter().any(|form| form == "id=1' OR '1'='1"),
+            "{:?}",
+            literal.forms
+        );
+
+        let form = decoded_body_forms(
+            b"username=admin%27/*!50000OR*/%271%27%3D%271&password=x",
+            &headers(CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        );
+        assert!(
+            form.forms
+                .iter()
+                .any(|form| form.contains("admin' OR '1'='1")),
+            "{:?}",
+            form.forms
+        );
+    }
+
+    #[test]
+    fn cookie_and_header_forms_expose_executable_comment_sql() {
+        let forms = text_decode_forms("sid=1%27/*!50000OR*/%271%27%3D%271");
+        assert!(
+            forms.iter().any(|form| form == "sid=1' OR '1'='1"),
+            "{forms:?}"
+        );
     }
 
     #[test]

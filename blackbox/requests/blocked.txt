@@ -6712,3 +6712,41 @@ POST /upload header="Content-Type: multipart/form-data; boundary=X" body_file=pa
 POST /upload?filename=action.jspa
 POST /api/upload header="Content-Type: application/json" body="{\"filename\":\"action.jspa\"}"
 GET /uploads/action.jspa
+
+# --- ARTEX DVWA regressions: MySQL executable comments, alternate numeric
+#     literals, and shell quote/variable command assembly. ---
+
+# The executable-comment wrapper, not merely one hidden keyword, is the bypass.
+GET /vulnerabilities/sqli/?id=1%27%2F%2A%2150000OR%2A%2F%271%27%3D%271&Submit=Submit
+GET /?id=1%27/*!50000OR*/%271%27%3D%271
+GET /?id=1%27/*!OR*/1%3D1%23
+GET /?id=1%27/*!12345and*/1%3D1%23
+GET /?id=1%27/*!50000xor*/0%3D1%23
+POST /login header="Content-Type: application/x-www-form-urlencoded" body="username=admin%27/*!50000OR*/%271%27%3D%271&password=x"
+GET / header="Cookie: sid=1%27/*!50000OR*/%271%27%3D%271"
+GET / header="X-Forwarded-For: 1%27/*!50000OR*/%271%27%3D%271"
+
+# Boolean comparisons with SQL literal encodings beyond decimal digits.
+GET /vulnerabilities/sqli/?id=1%27%20or%200x1%3D0x1%23&Submit=Submit
+GET /?id=1%27%20OR%200XFF%3D0xFF%23
+GET /?id=1%27%20or%200b1%3D0b1%23
+GET /?id=1%27%20or%201e0%3D1e0%23
+GET /?id=1%27%20or%20X%2731%27%3DX%2731%27%23
+POST /login header="Content-Type: application/x-www-form-urlencoded" body="username=admin%27%20or%200x1%3D0x1%23&password=x"
+GET / header="Cookie: sid=1%27%20or%200x1%3D0x1%23"
+GET / header="X-Forwarded-For: 1%27%20or%200x1%3D0x1%23"
+
+# The quoted fragment may end the command name, and a leading quoted fragment
+# may be followed by unquoted characters.
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bi%27d%27&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3B%27i%27d&Submit=Submit"
+
+# Chained shell assignments plus variable expansion assemble a command without
+# any literal command name.
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Ba%3Di%3Bb%3Dd%3B%24a%24b&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=a%3Did%3B%24a&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=a%3Did%3B%24%7Ba%7D&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=a%3Did%3B%20%24a&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=a%3Did%0A%24a&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=A%3Did%3B%24A&Submit=Submit"
+GET /?cmd=a%3Did%3B%24a
