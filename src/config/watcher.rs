@@ -107,6 +107,17 @@ fn reset_applied_stamps() {
     clear_rejected_stamps();
 }
 
+#[cfg(test)]
+static TEST_STAMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes unit tests that share the process-wide watcher stamp state.
+#[cfg(test)]
+pub(crate) fn lock_test_stamps() -> std::sync::MutexGuard<'static, ()> {
+    TEST_STAMP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub async fn watch(
     path: PathBuf,
     config: Arc<Snapshot<CompiledConfig>>,
@@ -444,6 +455,7 @@ mod tests {
 
     #[test]
     fn supplementary_reload_state_retains_the_active_catalog_after_failure() {
+        let _stamps = lock_test_stamps();
         use crate::console::measurements::{AdditionalMeasurements, Operation};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kunato.yaml");
@@ -471,6 +483,7 @@ mod tests {
 
     #[test]
     fn a_reload_records_the_stamps_it_applied() {
+        let _stamps = lock_test_stamps();
         reset_applied_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("kunato.yaml");
@@ -490,6 +503,7 @@ mod tests {
 
     #[test]
     fn applying_a_compiled_configuration_records_its_stamps() {
+        let _stamps = lock_test_stamps();
         reset_applied_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("kunato.yaml");
@@ -511,6 +525,7 @@ mod tests {
 
     #[test]
     fn reload_swaps_to_new_configuration() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -530,45 +545,53 @@ mod tests {
         assert_eq!(current.listen.port(), 8080);
     }
 
-    #[tokio::test]
-    async fn watch_reloads_after_a_polled_change() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("rules.yaml");
-        write(
-            &path,
-            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n",
-        );
-        let config = Arc::new(Snapshot::new(config::load(&path).expect("initial config")));
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let watcher = tokio::spawn(watch(
-            path.clone(),
-            Arc::clone(&config),
-            Arc::new(Metrics::new()),
-            false,
-            None,
-            shutdown_rx,
-        ));
+    #[test]
+    fn watch_reloads_after_a_polled_change() {
+        let _stamps = lock_test_stamps();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("rules.yaml");
+            write(
+                &path,
+                "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n",
+            );
+            let config = Arc::new(Snapshot::new(config::load(&path).expect("initial config")));
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let watcher = tokio::spawn(watch(
+                path.clone(),
+                Arc::clone(&config),
+                Arc::new(Metrics::new()),
+                false,
+                None,
+                shutdown_rx,
+            ));
 
-        tokio::time::sleep(POLL_INTERVAL * 5).await;
-        write(
-            &path,
-            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nlimits: { max_body_bytes: 42 }\n",
-        );
+            tokio::time::sleep(POLL_INTERVAL * 5).await;
+            write(
+                &path,
+                "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nlimits: { max_body_bytes: 42 }\n",
+            );
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while config.load().limits.max_body_bytes != 42 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("polled reload");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while config.load().limits.max_body_bytes != 42 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("polled reload");
 
-        let _ = shutdown.send(true);
-        watcher.await.expect("watcher task");
+            let _ = shutdown.send(true);
+            watcher.await.expect("watcher task");
+        });
     }
 
     #[test]
     fn reload_updates_graphql_limits() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -590,6 +613,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_the_previous_allowed_hosts_on_an_invalid_list() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -632,6 +656,7 @@ mod tests {
 
     #[test]
     fn client_ip_reload_applies_valid_changes_and_keeps_previous_trust_on_error() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         let base = "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n";
@@ -659,6 +684,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_previous_configuration_on_error() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -675,6 +701,7 @@ mod tests {
 
     #[test]
     fn reload_recovers_after_a_rejected_duration() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -700,6 +727,7 @@ mod tests {
 
     #[test]
     fn reload_applies_disable_protection_override() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -716,6 +744,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_active_tls_settings() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -745,6 +774,7 @@ tls: { cert_file: new-cert.pem, key_file: new-key.pem }
 
     #[test]
     fn reload_keeps_active_http3_settings() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -774,6 +804,7 @@ http3: { enabled: false }
 
     #[test]
     fn reload_keeps_active_admin_settings() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -799,6 +830,7 @@ admin: { enabled: true, listen: 127.0.0.1:9999 }
 
     #[test]
     fn reload_keeps_active_listen_address() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rules.yaml");
         write(
@@ -818,6 +850,7 @@ admin: { enabled: true, listen: 127.0.0.1:9999 }
 
     #[test]
     fn reload_picks_up_rules_file_changes() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let rules = dir.path().join("rules.yaml");
         write(
@@ -850,6 +883,7 @@ rules_file: rules.yaml
 
     #[test]
     fn reload_keeps_previous_configuration_when_rules_file_disappears() {
+        let _stamps = lock_test_stamps();
         let dir = tempfile::tempdir().expect("tempdir");
         let rules = dir.path().join("rules.yaml");
         write(
@@ -880,6 +914,7 @@ rules_file: rules.yaml
 
     #[test]
     fn sandbox_rejected_reload_records_failure_once_per_edit_until_forced() {
+        let _stamps = lock_test_stamps();
         use std::sync::atomic::Ordering;
 
         reset_applied_stamps();

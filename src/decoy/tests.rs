@@ -236,6 +236,7 @@ async fn entropy_or_tracking_failure_returns_local_fallback_without_minting() {
 
 #[test]
 fn first_enable_entropy_failure_retains_the_previous_snapshot() {
+    let _stamps = crate::config::watcher::lock_test_stamps();
     let current = crate::config::parse(BASE).unwrap();
     current.decoys.runtime.fail_entropy(true);
     let snapshot = crate::snapshot::Snapshot::new(current);
