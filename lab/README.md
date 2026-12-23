@@ -146,6 +146,14 @@ task-timeout and input+output token budgets before collecting evidence.
 Every request that reaches `posture` is recorded, so the origin log is the
 ground truth for "did the request pass the WAF". Stopping the run collects the
 logs and writes `breach.md` and `breach.json` under `target/security-lab/<run-id>/manual/`.
+`artex-main` is a separate experimental external lane for the BaaRai/ARTEX main
+continuation. It drives an already-running instance and an externally
+provisioned target over the API; it does not start either container stack. The
+BaaRai Docker egress policy refuses Docker bridge gateways, so the existing
+`artex` bridge-gateway target relay cannot be used. Start the BaaRai instance
+and target in an isolated environment and verify a full commit with
+`--expected-commit`; see [PENTEST.md](PENTEST.md) for the isolation
+preconditions and evidence layout.
 
 ```sh
 scripts/security-lab.sh pentest
@@ -159,6 +167,10 @@ scripts/security-lab.sh artex --fixture dvwa --protection
 scripts/security-lab.sh artex --fixture dvwa --protection \
   --goal-file lab/templates/artex-blackbox.md \
   --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
+scripts/security-lab.sh artex-main --dry-run \
+  --api-url http://<baa-rai-instance>:8787 \
+  --target-url http://<isolated-target>:8080 \
+  --goal-file lab/templates/artex-blackbox.md
 ```
 
 For the pentest and Strix lanes, the relay accepts `127.0.0.1` or a local

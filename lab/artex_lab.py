@@ -1,5 +1,6 @@
 """ARTEX lab helpers: model reuse, API bootstrap, and artifact export."""
 
+import ipaddress
 import json
 import os
 import re
@@ -31,9 +32,127 @@ PROVIDER_KEY_ENV = {
     "google": "GEMINI_API_KEY",
 }
 
+BLOCKED_TARGET_PREFIXES = tuple(ipaddress.ip_network(prefix) for prefix in (
+    "0.0.0.0/8",
+    "100.64.0.0/10",
+    "fd7a:115c:a1e0::/48",
+))
+BLOCKED_TARGET_ADDRESSES = frozenset(ipaddress.ip_address(address) for address in (
+    "100.100.100.200",
+    "168.63.129.16",
+    "169.254.169.254",
+    "fd00:ec2::254",
+    "fd00:ec2::23",
+    "fd20:ce::254",
+))
+NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
 
 class ArtexError(RuntimeError):
     """Raised when ARTEX configuration or an API call cannot be used."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so a bearer token cannot leak to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect refused ({code})", headers, fp)
+
+
+def validate_api_url(value):
+    """Return a normalized ARTEX API base URL or raise an ArtexError."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError as error:
+        raise ArtexError("ARTEX API URL is not valid") from error
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ArtexError("ARTEX API URL must be an http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ArtexError("ARTEX API URL must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ArtexError("ARTEX API URL must not include a query or fragment")
+    if not parsed.hostname:
+        raise ArtexError("ARTEX API URL has no host")
+    if port is not None and not 1 <= port <= 65535:
+        raise ArtexError("ARTEX API URL port must be between 1 and 65535")
+    return raw.rstrip("/")
+
+
+def _blocked_target_address(addr):
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            candidates.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            candidates.append(addr.sixtofour)
+        if addr in NAT64_PREFIX:
+            candidates.append(ipaddress.IPv4Address(addr.packed[-4:]))
+    for candidate in candidates:
+        if (candidate.is_loopback or candidate.is_link_local
+                or candidate.is_unspecified or candidate.is_multicast):
+            return True
+        if candidate in BLOCKED_TARGET_ADDRESSES:
+            return True
+        for prefix in BLOCKED_TARGET_PREFIXES:
+            if candidate.version == prefix.version and candidate in prefix:
+                return True
+    return False
+
+
+def validate_target_url(value):
+    """Validate a lab target URL that will be put in an agent task goal."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError as error:
+        raise ArtexError("ARTEX target URL is not valid") from error
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ArtexError("ARTEX target URL must be an http:// or https:// URL with a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ArtexError("ARTEX target URL must not embed credentials")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host:
+        raise ArtexError("ARTEX target URL has no host")
+    if port is not None and not 1 <= port <= 65535:
+        raise ArtexError("ARTEX target URL port must be between 1 and 65535")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ArtexError("ARTEX target URL must not use a loopback hostname")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if _blocked_target_address(address):
+            raise ArtexError(
+                "ARTEX target URL must not use a loopback, link-local, metadata, "
+                "management, unspecified, or multicast address")
+    return raw
+
+
+def target_scope_entry(target_url):
+    """Return the BaaRai ARTEX task-scope kind and value for a target URL."""
+    try:
+        parsed = urllib.parse.urlsplit(str(target_url).strip())
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError as error:
+        raise ArtexError("ARTEX target URL is not valid") from error
+    if not host:
+        raise ArtexError("ARTEX target URL has no host")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return "ip", str(address)
+    if "." not in host:
+        raise ArtexError(
+            "ARTEX target URL must use a literal IP or a fully qualified domain name")
+    kind = "subdomain" if len(host.split(".")) > 2 else "root_domain"
+    return kind, host
 
 
 def _strix_config_env(home):
@@ -155,9 +274,10 @@ class ArtexAPI:
     """Small client for the ARTEX REST API used by the lab runner."""
 
     def __init__(self, base_url, *, timeout=15):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_api_url(base_url)
         self.timeout = timeout
         self.token = None
+        self._opener = urllib.request.build_opener(_NoRedirect())
 
     def request(self, method, path, payload=None, *, auth=True, raw=False):
         if not path.startswith("/"):
@@ -174,7 +294,7 @@ class ArtexAPI:
         request = urllib.request.Request(
             self.base_url + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
         except urllib.error.HTTPError as error:
             detail = error.read(2048).decode("utf-8", "replace")[:500]
@@ -196,7 +316,7 @@ class ArtexAPI:
         last = "no response"
         while True:
             try:
-                with urllib.request.urlopen(
+                with self._opener.open(
                         self.base_url + "/api/health", timeout=self.timeout) as response:
                     if response.status == 200:
                         data = json.loads(response.read())
@@ -212,32 +332,55 @@ class ArtexAPI:
                     f"ARTEX did not become healthy within {timeout}s: {last}")
             time.sleep(interval)
 
-    def authenticate(self, password, *, username="ARTEX"):
+    def auth_status(self):
         status = self.request("GET", "/api/auth/status", auth=False)
-        initialized = bool(status.get("initialized")) if isinstance(status, dict) else False
-        if initialized:
+        if not isinstance(status, dict) or "initialized" not in status:
+            raise ArtexError("ARTEX auth status response has no initialized field")
+        return bool(status.get("initialized"))
+
+    def authenticate(self, password, *, username="ARTEX", setup_token=None):
+        if self.auth_status():
             result = self.request(
                 "POST", "/api/auth/login",
                 {"username": username, "password": password}, auth=False)
         else:
+            payload = {"password": password}
+            if setup_token is not None:
+                if not str(setup_token).strip():
+                    raise ArtexError("ARTEX setup token must not be empty")
+                payload["setup_token"] = str(setup_token)
             try:
                 result = self.request(
-                    "POST", "/api/auth/init", {"password": password}, auth=False)
+                    "POST", "/api/auth/init", payload, auth=False)
             except ArtexError as error:
                 if "HTTP 403" not in str(error):
                     raise
-                result = self.request(
-                    "POST", "/api/auth/login",
-                    {"username": username, "password": password}, auth=False)
+                try:
+                    result = self.request(
+                        "POST", "/api/auth/login",
+                        {"username": username, "password": password}, auth=False)
+                except ArtexError:
+                    if setup_token is not None:
+                        raise ArtexError(
+                            "ARTEX initial setup was refused; check the setup token") from error
+                    raise
         token = result.get("token") if isinstance(result, dict) else None
         if not token:
             raise ArtexError("ARTEX authentication did not return a token")
         self.token = token
         return token
 
-    def configure_llm(self, settings):
+    def health(self):
+        health = self.request("GET", "/api/health")
+        if not isinstance(health, dict):
+            raise ArtexError("ARTEX health response is not a JSON object")
+        return health
+
+    def configure_llm(self, settings, *, name="kunato-lab-strix-model"):
+        if not str(name).strip():
+            raise ArtexError("ARTEX LLM profile name must not be empty")
         payload = {
-            "name": "kunato-lab-strix-model",
+            "name": str(name),
             "format": settings["format"],
             "base_url": settings.get("base_url") or "",
             "model": settings["model"],
@@ -254,6 +397,7 @@ class ArtexAPI:
             raise ArtexError("ARTEX did not activate the lab LLM profile")
         return {
             "profile_id": profile_id,
+            "profile_name": str(name),
             "configured": True,
             "provider": active.get("provider"),
             "model": active.get("model"),
@@ -306,8 +450,16 @@ class ArtexAPI:
             "/files?path=.",
         )
 
+    def add_task_scope(self, task_id, kind, value, *, reason=""):
+        if not str(kind).strip() or not str(value).strip():
+            raise ArtexError("ARTEX task scope kind and value must not be empty")
+        task = urllib.parse.quote(str(task_id), safe="")
+        return self.request(
+            "POST", f"/api/tasks/{task}/scope",
+            {"kind": str(kind), "value": str(value), "reason": str(reason)})
+
     def create_task(self, *, goal, description, timeout_seconds=0, worker_count=1,
-                    seed_first_intent=False):
+                    seed_first_intent=False, target_gate=None, turbo=None):
         if not str(goal).strip():
             raise ArtexError("ARTEX task goal must not be empty")
         if not str(description).strip():
@@ -324,6 +476,10 @@ class ArtexAPI:
         }
         if seed_first_intent:
             payload["seed_first_intent"] = True
+        if target_gate is not None:
+            payload["target_gate"] = bool(target_gate)
+        if turbo is not None:
+            payload["turbo"] = bool(turbo)
         result = self.request("POST", "/api/tasks", payload)
         if not isinstance(result, dict) or not result.get("id"):
             raise ArtexError("ARTEX task creation did not return a task id")
@@ -448,11 +604,16 @@ class ArtexAPI:
             _write_private(path, value)
             manifest["files"].append(name)
 
-        for name, endpoint in (("version.json", "/api/version"), ("llm.json", "/api/llm")):
+        for name, endpoint in (
+            ("version.json", "/api/version"),
+            ("health.json", "/api/health"),
+            ("llm.json", "/api/llm"),
+        ):
             try:
                 save_json(name, self.request("GET", endpoint))
             except ArtexError as error:
-                manifest["errors"].append(str(error))
+                if not (name == "version.json" and "HTTP 404" in str(error)):
+                    manifest["errors"].append(str(error))
         try:
             save_json("llm-profiles.json", self.request("GET", "/api/llm/profiles"))
         except ArtexError as error:
@@ -504,7 +665,8 @@ class ArtexAPI:
             try:
                 save_json(f"task-{task_id}-files.json", self.task_files(task_id))
             except ArtexError as error:
-                manifest["errors"].append(str(error))
+                if "HTTP 404" not in str(error):
+                    manifest["errors"].append(str(error))
             manifest["tasks"].append(entry)
 
         if manifest["errors"]:

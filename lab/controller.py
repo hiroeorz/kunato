@@ -35,7 +35,8 @@ from evidence import (USER_AGENT, judge_agentic, judge_availability, judge_ban_r
                       validate_agentic, validate_cases, validate_ffuf_cases,
                       validate_mutations, validate_protocol, verify_origin)
 from artex_lab import (ArtexAPI, ArtexError, model_metadata, strix_model_settings,
-                       task_token_usage)
+                       target_scope_entry, task_token_usage, validate_api_url,
+                       validate_target_url)
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
@@ -99,6 +100,10 @@ ARTEX_DEFAULT_TASK_TIMEOUT = 600
 ARTEX_DEFAULT_MAX_TOKENS = 5_000_000
 ARTEX_TARGET_PLACEHOLDER = re.compile(r"\{\{\s*target\s*\}\}", re.IGNORECASE)
 ARTEX_FIXTURE_PLACEHOLDER = re.compile(r"\{\{\s*fixture\s*\}\}", re.IGNORECASE)
+ARTEX_SETUP_TOKEN_RE = re.compile(
+    r"Setup token for the /setup page:\s*([0-9a-fA-F]{32})\b")
+ARTEX_SETUP_TOKEN_SHAPE = re.compile(r"[0-9a-fA-F]{32}")
+ARTEX_MAIN_API_TIMEOUT = 30
 
 FFUF_PROTECTION = """protection:
   enabled: true
@@ -4410,6 +4415,417 @@ def artex_pentest(args):
     return status
 
 
+def read_artex_secret_file(path, label, *, strip):
+    secret_path = Path(str(path)).expanduser()
+    try:
+        info = secret_path.stat()
+    except OSError as error:
+        raise ValueError(f"cannot read {label} file {secret_path}: {error}") from error
+    if not secret_path.is_file():
+        raise ValueError(f"{label} path is not a regular file: {secret_path}")
+    if info.st_size > 4096:
+        raise ValueError(f"{label} file is larger than 4096 bytes: {secret_path}")
+    if info.st_mode & 0o077:
+        print(f"warning: {label} file {secret_path} is readable by group or others",
+              file=sys.stderr)
+    try:
+        content = secret_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"cannot read {label} file {secret_path}: {error}") from error
+    value = content.strip() if strip else content.rstrip("\r\n")
+    if not value:
+        raise ValueError(f"{label} file is empty: {secret_path}")
+    return value
+
+
+def read_artex_setup_token(path):
+    content = read_artex_secret_file(path, "setup token", strip=True)
+    matches = ARTEX_SETUP_TOKEN_RE.findall(content)
+    if matches:
+        return matches[-1]
+    if ARTEX_SETUP_TOKEN_SHAPE.fullmatch(content):
+        return content
+    raise ValueError(
+        "setup token file must contain the 32-character setup token or the "
+        "server console line that prints it")
+
+
+def read_artex_password_file(path):
+    content = read_artex_secret_file(path, "password", strip=False)
+    if content.startswith("BaaRai ARTEX main URL:"):
+        for line in content.splitlines():
+            if line.startswith("password: "):
+                password = line[len("password: "):]
+                if not password:
+                    raise ValueError(f"password in credentials file is empty: {path}")
+                return password
+        raise ValueError(
+            f"generated credentials file has no password line: {path}")
+    return content
+
+
+def new_artex_main_run():
+    WORK.mkdir(parents=True, exist_ok=True)
+    run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    directory = WORK / run_id
+    directory.mkdir(mode=0o700)
+    (directory / "manual").mkdir(mode=0o700)
+    write_json(directory / "manifest.json", {
+        "suite": "artex-main",
+        "mode": "artex-main",
+        "run_id": run_id,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    })
+    return directory
+
+
+def artex_main_task(args):
+    fixture = getattr(args, "fixture", "posture")
+    if fixture not in PENTEST_FIXTURES:
+        raise ValueError(f"Unsupported ARTEX main fixture: {fixture}")
+    goal_inputs = load_artex_goal_inputs(args)
+    if goal_inputs is None:
+        raise ValueError("ARTEX main lane requires --goal or --goal-file")
+    target = validate_target_url(getattr(args, "target_url", ""))
+    api_url = validate_api_url(getattr(args, "api_url", ""))
+    scope_kind, scope_value = target_scope_entry(target)
+    expected_commit = str(getattr(args, "expected_commit", "") or "").strip().lower()
+    if expected_commit and not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
+        raise ValueError("--expected-commit must be a full 40-character Git commit")
+    target_gate = bool(getattr(args, "target_gate", True))
+    turbo = bool(getattr(args, "turbo", False))
+    task_timeout = getattr(args, "task_timeout", ARTEX_DEFAULT_TASK_TIMEOUT)
+    max_tokens = getattr(args, "max_tokens", ARTEX_DEFAULT_MAX_TOKENS)
+    workers = getattr(args, "workers", 1)
+    wait_timeout = getattr(args, "timeout", 0)
+    seed_first_intent = bool(getattr(args, "seed_first_intent", False))
+    if task_timeout < 0:
+        raise ValueError("--task-timeout must be >= 0")
+    if max_tokens < 0:
+        raise ValueError("--max-tokens must be >= 0")
+    if not 0 <= workers <= 50:
+        raise ValueError("--workers must be between 0 and 50")
+    if wait_timeout < 0:
+        raise ValueError("--timeout must be >= 0")
+    resolved = render_artex_goal_inputs(goal_inputs, target, fixture)
+    settings = strix_model_settings()
+    setup_token_file = getattr(args, "setup_token_file", None)
+    password_file = getattr(args, "password_file", None)
+    if getattr(args, "dry_run", False):
+        print("BaaRai ARTEX main dry run (no API request, no task, no tokens spent).",
+              flush=True)
+        print(f"  api:         {api_url}", flush=True)
+        print(f"  target:      {target}", flush=True)
+        print(f"  scope:       {scope_kind} {scope_value}", flush=True)
+        print(f"  fixture:     {fixture}", flush=True)
+        print(f"  target gate: {'on' if target_gate else 'off'}", flush=True)
+        print(f"  turbo:       {'on' if turbo else 'off'}", flush=True)
+        print(f"  model:       {settings['provider']}/{settings['model']} "
+              f"({settings['format']})", flush=True)
+        if settings.get("base_url"):
+            print(f"  base url:    {settings['base_url']}", flush=True)
+        print(f"  goal:        {resolved['source']}", flush=True)
+        print(f"  workers:     {workers}", flush=True)
+        print(f"  task timeout:{task_timeout}s", flush=True)
+        budget = f"{max_tokens:,} (input+output)" if max_tokens else "disabled"
+        print(f"  token budget:{budget}", flush=True)
+        print(f"  wait timeout:{wait_timeout}s", flush=True)
+        print(f"  expected:    {expected_commit or 'not pinned'}", flush=True)
+        if setup_token_file:
+            print(f"  setup token: {setup_token_file}", flush=True)
+        if password_file:
+            print(f"  password:    {password_file}", flush=True)
+        if not setup_token_file and not password_file:
+            print("  auth:        --setup-token-file or --password-file required at run time",
+                  flush=True)
+        return 0
+    if not setup_token_file and not password_file:
+        raise ValueError(
+            "ARTEX main needs --setup-token-file for an uninitialized instance "
+            "or --password-file for an initialized instance")
+    if not expected_commit:
+        print("warning: --expected-commit is not set; the API build commit will "
+              "only be recorded, not verified", file=sys.stderr)
+
+    directory = new_artex_main_run()
+    manual_dir = directory / "manual"
+    project_dir = manual_dir / "artex-main"
+    project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    project_dir.chmod(0o700)
+    credentials_path = project_dir / "credentials.txt"
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    started = time.monotonic()
+    api = None
+    authenticated = False
+    initialized = None
+    auth_mode = None
+    health = None
+    build = None
+    actual_commit = None
+    llm_evidence = None
+    task_id = None
+    task_result = None
+    task_final = None
+    stop_reason = None
+    scope_result = None
+    timed_out = False
+    interrupted = False
+    supervised = False
+    pending_error = None
+    status = 1
+    api_evidence = None
+    api_errors = []
+    generated_credentials = False
+    task_limits = {
+        "task_timeout_seconds": task_timeout,
+        "max_tokens": max_tokens,
+        "wall_clock_timeout_seconds": wait_timeout,
+        "workers": workers,
+        "seed_first_intent": seed_first_intent,
+        "target_gate": target_gate,
+        "turbo": turbo,
+        "token_budget_reached": False,
+        "wall_clock_timeout_reached": False,
+        "stop_reason": None,
+    }
+    stopping = {"requested": False}
+    previous_handlers = {}
+
+    def stop_artex_main(_signum, _frame):
+        if stopping["requested"]:
+            return
+        stopping["requested"] = True
+        raise KeyboardInterrupt
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            previous_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, stop_artex_main)
+        except (ValueError, OSError):
+            previous_handlers.pop(signum, None)
+
+    try:
+        api = ArtexAPI(api_url, timeout=ARTEX_MAIN_API_TIMEOUT)
+        api.wait_healthy(timeout=180)
+        initialized = api.auth_status()
+        if initialized:
+            if not password_file:
+                raise ValueError(
+                    "The external ARTEX instance is already initialized; "
+                    "pass --password-file")
+            auth_mode = "login"
+            password = read_artex_password_file(password_file)
+            api.authenticate(password)
+        else:
+            if not setup_token_file:
+                raise ValueError(
+                    "The external ARTEX instance is not initialized; "
+                    "pass --setup-token-file")
+            auth_mode = "setup"
+            setup_token = read_artex_setup_token(setup_token_file)
+            if password_file:
+                password = read_artex_password_file(password_file)
+            else:
+                password = secrets.token_hex(16)
+                write_private_file(
+                    credentials_path,
+                    f"BaaRai ARTEX main URL: {api_url}\n"
+                    f"username: ARTEX\npassword: {password}\n",
+                )
+                generated_credentials = True
+            api.authenticate(password, setup_token=setup_token)
+        authenticated = True
+        health = api.health()
+        build = health.get("build") if isinstance(health, dict) else None
+        if isinstance(build, dict):
+            actual_commit = str(build.get("commit") or "").lower() or None
+        if expected_commit:
+            if not actual_commit:
+                raise ValueError(
+                    "The external ARTEX instance did not report its build commit; "
+                    "cannot verify --expected-commit")
+            if actual_commit != expected_commit:
+                raise ValueError(
+                    f"ARTEX build commit {actual_commit} does not match "
+                    f"--expected-commit {expected_commit}")
+            if isinstance(build, dict) and build.get("modified") is True:
+                raise ValueError(
+                    "The external ARTEX instance reports a modified build; "
+                    "rebuild the pinned commit cleanly")
+        llm_evidence = api.configure_llm(
+            settings, name=f"kunato-lab-strix-model-{directory.name}")
+        created = api.create_task(
+            goal=resolved["goal"],
+            description=resolved["description"],
+            timeout_seconds=task_timeout,
+            worker_count=workers,
+            seed_first_intent=seed_first_intent,
+            target_gate=target_gate,
+            turbo=turbo,
+        )
+        task_id = str(created["id"])
+        scope_result = api.add_task_scope(
+            task_id, scope_kind, scope_value,
+            reason="Kunato lab target for the headless ARTEX main lane",
+        )
+        write_json(project_dir / "task-request.json", {
+            "task_id": task_id,
+            "description": resolved["description"],
+            "goal": resolved["goal"],
+            "target": target,
+            "fixture": fixture,
+            "scope": {"kind": scope_kind, "value": scope_value},
+            "worker_count": workers,
+            "timeout_seconds": task_timeout,
+            "seed_first_intent": seed_first_intent,
+            "target_gate": target_gate,
+            "turbo": turbo,
+            "max_tokens": max_tokens,
+            "wall_clock_timeout_seconds": wait_timeout,
+            "expected_commit": expected_commit or None,
+            "goal_source": resolved["source"],
+        })
+        print(f"BaaRai ARTEX main task #{task_id} started against {target}", flush=True)
+        task_result = api.supervise_task(
+            task_id,
+            max_tokens=max_tokens,
+            wall_timeout=wait_timeout,
+            poll_interval=3.0,
+        )
+        supervised = True
+        if isinstance(task_result, dict):
+            task_final = task_result.get("task")
+            stop_reason = task_result.get("stop_reason")
+            timed_out = (
+                stop_reason in {"token_budget", "wall_clock_timeout"}
+                or (isinstance(task_final, dict)
+                    and task_final.get("status") == "timeout")
+            )
+            task_limits["stop_reason"] = stop_reason
+            task_limits["token_budget_reached"] = stop_reason == "token_budget"
+            task_limits["wall_clock_timeout_reached"] = stop_reason == "wall_clock_timeout"
+            status = 0 if (
+                task_result.get("status") == "done" and stop_reason == "terminal"
+            ) else 1
+    except KeyboardInterrupt:
+        interrupted = True
+    except (ArtexError, OSError, ValueError, RuntimeError) as error:
+        pending_error = error
+    finally:
+        if api is not None and authenticated and task_id and not supervised:
+            try:
+                api.pause_task(task_id)
+            except ArtexError as error:
+                api_errors.append(f"pause after failure failed: {error}")
+        if api is not None and authenticated:
+            try:
+                api_evidence = api.collect_evidence(project_dir / "api")
+            except (ArtexError, OSError) as error:
+                api_errors.append(f"API evidence collection failed: {error}")
+        task_summary = None
+        if task_id is not None:
+            final_task = task_final if isinstance(task_final, dict) else {}
+            task_summary = {
+                "id": task_id,
+                "status": final_task.get("status"),
+                "stop_reason": stop_reason,
+                "tokens": task_token_usage(final_task) if final_task else None,
+                "goals_met": final_task.get("goals_met"),
+                "goals_total": final_task.get("goals_total"),
+                "findings": final_task.get("findings"),
+                "run_seconds": final_task.get("run_seconds"),
+                "worker_actual_count": final_task.get("worker_actual_count"),
+            }
+        error_text = str(pending_error) if pending_error is not None else (
+            "interrupted" if interrupted else None
+        )
+        result_payload = {
+            "run_id": directory.name,
+            "mode": "artex-main",
+            "headless": True,
+            "external_instance": True,
+            "fixture": fixture,
+            "target": target,
+            "api_url": api_url,
+            "api_initialized": initialized,
+            "api_auth_mode": auth_mode,
+            "api_health": health,
+            "api_build_commit": actual_commit,
+            "expected_commit": expected_commit or None,
+            "commit_verified": bool(expected_commit and actual_commit == expected_commit),
+            "model": model_metadata(settings),
+            "llm": llm_evidence,
+            "task": task_summary,
+            "limits": task_limits,
+            "scope": {
+                "requested": {"kind": scope_kind, "value": scope_value},
+                "result": scope_result,
+            },
+            "goal_source": resolved["source"],
+            "task_request": (
+                "artex-main/task-request.json"
+                if (project_dir / "task-request.json").is_file() else None
+            ),
+            "started": started_at,
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "timed_out": timed_out,
+            "interrupted": interrupted,
+            "status": status,
+            "error": error_text,
+            "api_evidence": api_evidence,
+            "api_errors": api_errors,
+            "credentials": (
+                str(credentials_path.relative_to(manual_dir))
+                if generated_credentials and credentials_path.is_file() else None
+            ),
+        }
+        write_json(manual_dir / "artex-main-result.json", result_payload)
+        summary = [
+            "# BaaRai ARTEX main external run",
+            "",
+            f"- Run: `{directory.name}`",
+            f"- API: `{api_url}`",
+            f"- Target: `{target}`",
+            f"- Build: `{actual_commit or 'unknown'}`",
+            f"- Task: `#{task_id}`" if task_id is not None else "- Task: not created",
+        ]
+        if task_summary is not None:
+            summary.append(f"- Task status: `{task_summary.get('status')}`")
+            summary.append(f"- Stop reason: `{task_summary.get('stop_reason')}`")
+            tokens = task_summary.get("tokens") or {}
+            summary.append(f"- Tokens (input+output): `{tokens.get('counted', 0)}`")
+        summary += [
+            f"- Target gate: `{'on' if target_gate else 'off'}`",
+            f"- Turbo: `{'on' if turbo else 'off'}`",
+            f"- Result: `{'ok' if status == 0 else 'failed'}`",
+        ]
+        if error_text:
+            summary.append(f"- Error: `{error_text}`")
+        summary += [
+            "",
+            "This lane used an externally started BaaRai ARTEX instance and an "
+            "externally provisioned target. It does not create local target "
+            "receipts or Kunato logs; correlate them with the separate lab run.",
+            "",
+            "API evidence: `artex-main/api/`",
+        ]
+        (manual_dir / "artex-main.md").write_text(
+            "\n".join(summary) + "\n", encoding="utf-8")
+        print(f"ARTEX main evidence: {directory}", flush=True)
+        for signum, previous in previous_handlers.items():
+            try:
+                signal.signal(signum, previous)
+            except (ValueError, OSError):
+                pass
+
+    if interrupted:
+        print("security-lab: ARTEX main run interrupted", file=sys.stderr)
+        return 1
+    if pending_error is not None:
+        raise pending_error
+    return status
+
+
 def render_report(directory):
     report = json.loads((directory / "report.json").read_text())
     lines = ["# Local security lab report", "", f"Run: `{report['run_id']}`", "",
@@ -4431,6 +4847,23 @@ def render_report(directory):
     print("\n".join(lines), flush=True)
     print(f"Evidence: {directory}", flush=True)
     return report["passed"]
+
+
+def render_artex_main_report(directory):
+    result_path = directory / "manual" / "artex-main-result.json"
+    result = json.loads(result_path.read_text())
+    summary_path = directory / "manual" / "artex-main.md"
+    if summary_path.is_file():
+        print(summary_path.read_text().rstrip(), flush=True)
+    else:
+        task = result.get("task") or {}
+        print("# BaaRai ARTEX main external run", flush=True)
+        print(f"Run: `{result.get('run_id')}`", flush=True)
+        print(f"Target: `{result.get('target')}`", flush=True)
+        print(f"Task: `#{task.get('id')}` status `{task.get('status')}`", flush=True)
+        print(f"Status: `{result.get('status')}`", flush=True)
+    print(f"Evidence: {directory}", flush=True)
+    return result.get("status") == 0
 
 
 def main():
@@ -4579,6 +5012,71 @@ def main():
     artex_parser.add_argument("--dry-run", action="store_true",
                               help="Validate the model, goal, and prepared inputs "
                                    "without starting Docker containers")
+    artex_main_parser = subs.add_parser(
+        "artex-main",
+        help="Drive a headless task on an externally started BaaRai/ARTEX main "
+             "instance and collect its API evidence")
+    artex_main_parser.add_argument("--api-url", required=True, metavar="URL",
+                                   help="HTTP(S) URL of the running BaaRai ARTEX instance")
+    artex_main_parser.add_argument("--target-url", required=True, metavar="URL",
+                                   help="Authorized target URL exposed to that instance")
+    artex_main_parser.add_argument("--fixture", choices=sorted(PENTEST_FIXTURES),
+                                   default="posture",
+                                   help="Fixture label for the goal (default: posture)")
+    goal = artex_main_parser.add_mutually_exclusive_group()
+    goal.add_argument("--goal", metavar="TEXT",
+                      help="Headless task goal; must contain {{target}}")
+    goal.add_argument("--goal-file", metavar="PATH",
+                      help="Read the headless task goal from a file; "
+                           "the file must contain {{target}}")
+    artex_main_parser.add_argument("--description", metavar="TEXT",
+                                   help="Headless task description "
+                                        f"(default: {ARTEX_DEFAULT_DESCRIPTION})")
+    artex_main_parser.add_argument("--workers", type=int, default=1, metavar="N",
+                                   help="Headless task worker count "
+                                        "(0 uses the ARTEX global default; default: 1)")
+    artex_main_parser.add_argument("--task-timeout", type=int,
+                                   default=ARTEX_DEFAULT_TASK_TIMEOUT, metavar="SECONDS",
+                                   help="ARTEX task timeout in seconds "
+                                        "(0 disables; default: "
+                                        f"{ARTEX_DEFAULT_TASK_TIMEOUT})")
+    artex_main_parser.add_argument("--max-tokens", type=int,
+                                   default=ARTEX_DEFAULT_MAX_TOKENS, metavar="N",
+                                   help="Pause the headless task when its input+output "
+                                        "token total reaches N (0 disables; default: "
+                                        f"{ARTEX_DEFAULT_MAX_TOKENS})")
+    artex_main_parser.add_argument("--seed-first-intent", action="store_true",
+                                   help="Send the first intent directly instead of "
+                                        "waiting for the planner")
+    artex_main_parser.add_argument("--timeout", type=int, default=0, metavar="SECONDS",
+                                   help="Wall-clock wait limit for the headless task "
+                                        "(0 disables; default: 0)")
+    artex_main_parser.add_argument("--setup-token-file", metavar="PATH",
+                                   help="File holding the one-time setup token (or the "
+                                        "server console line that prints it) for a fresh "
+                                        "instance")
+    artex_main_parser.add_argument("--password-file", metavar="PATH",
+                                   help="File holding the ARTEX admin password; "
+                                        "required if the instance is already initialized. "
+                                        "The generated credentials.txt is accepted too")
+    artex_main_parser.add_argument("--expected-commit", metavar="SHA",
+                                   help="Require the instance's build commit to match "
+                                        "this full 40-character Git commit")
+    target_gate = artex_main_parser.add_mutually_exclusive_group()
+    target_gate.add_argument("--target-gate", dest="target_gate", action="store_true",
+                             default=True,
+                             help="Require operator scope for target-gate approvals "
+                                  "(default: on)")
+    target_gate.add_argument("--no-target-gate", dest="target_gate", action="store_false",
+                             help="Disable the target gate for this task")
+    turbo = artex_main_parser.add_mutually_exclusive_group()
+    turbo.add_argument("--turbo", dest="turbo", action="store_true", default=False,
+                       help="Auto-approve task approval requests (default: off)")
+    turbo.add_argument("--no-turbo", dest="turbo", action="store_false",
+                       help="Keep approval requests manual (default)")
+    artex_main_parser.add_argument("--dry-run", action="store_true",
+                                   help="Validate arguments and print the plan without "
+                                        "contacting the API or spending tokens")
     report_parser = subs.add_parser("report", help="Render a saved run report")
     report_parser.add_argument("run_directory", type=Path)
     down_parser = subs.add_parser(
@@ -4601,11 +5099,26 @@ def main():
             return strix_pentest(args)
         elif args.operation == "artex":
             return artex_pentest(args)
+        elif args.operation == "artex-main":
+            return artex_main_task(args)
         else:
             directory = args.run_directory.resolve()
             if directory.parent != WORK or not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", directory.name):
                 raise ValueError("Expected an existing run directory under target/security-lab")
+            manifest_path = directory / "manifest.json"
+            suite = None
+            if manifest_path.is_file():
+                try:
+                    suite = json.loads(manifest_path.read_text()).get("suite")
+                except (OSError, ValueError):
+                    suite = None
+            if args.operation != "report" and suite == "artex-main":
+                print("ARTEX main runs use an external instance; "
+                      "no local lab resources to clean up", flush=True)
+                return 0
             if args.operation == "report":
+                if suite == "artex-main":
+                    return int(not render_artex_main_report(directory))
                 return int(not render_report(directory))
             errors = []
             try:
