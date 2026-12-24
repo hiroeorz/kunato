@@ -1453,3 +1453,12 @@ POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="me
 # Shell-style assignment examples without command-position variable expansion.
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Use+a%3D1%3B+b%3D2+in+the+shell+examples."
 POST /api/note header="Content-Type: application/json" body="{\"note\":\"He said; 'hello' is fine.\"}"
+
+# --- Near-miss guards for the BaaRai/ARTEX DVWA SQLi, short-tag upload, and
+#     absolute-path LFI regressions ---
+GET /search?q=don%27t%20or%202%20days%20ago
+GET /docs/sql?q=difference+between+database()+and+schema()
+GET /docs/excel?q=use+if(a,b,c)+for+conditionals
+GET /docs/sql?q=reverse+and+locate+functions+in+mysql
+GET /vulnerabilities/fi/?page=/about/team
+POST /upload header="Content-Type: multipart/form-data; boundary=X" body_file=payloads/upload-png-xmp-benign.bin

@@ -2113,10 +2113,13 @@ fn is_code_start(byte: u8) -> bool {
 /// PHP short open tags (`<?`) are only detected when what follows looks like a
 /// statement: a call, a variable with an assignment or member access, a
 /// namespaced function, a closed backtick command, or a language construct
-/// followed by an expression. Whitespace, `@`, and comments may sit between the
-/// tag and the first expression. A bare two-byte scan would match random bytes
-/// inside compressed images and media, and XML processing instructions
-/// (`<?xml`, `<?xpacket`, `<?mso-application`) must not match.
+/// followed by an expression. Whitespace, `@`, empty statements (`;`), block
+/// openers (`{`), unary operators (`!`, `+`, `-`, `~`), and comments may sit
+/// between the tag and the first statement, and a short leading dummy
+/// expression statement (`<?1;system(...)`) followed by `;` within the same
+/// tag is also inspected. A bare two-byte scan would match random bytes inside
+/// compressed images and media, and XML processing instructions (`<?xml`,
+/// `<?xpacket`, `<?mso-application`) must not match.
 fn contains_short_script_tag(bytes: &[u8]) -> bool {
     let mut index = 0;
     while index + 1 < bytes.len() {
@@ -2127,36 +2130,97 @@ fn contains_short_script_tag(bytes: &[u8]) -> bool {
         let mut rest = &bytes[index + 2..];
         let mut consumed = 0;
         // `<?=` is the echo shorthand; what follows is an expression, possibly
-        // behind a comment.
+        // behind a comment or unary operator.
         if rest.first() == Some(&b'=') {
             rest = &rest[1..];
             consumed = 1;
         }
-        loop {
-            let before = rest.len();
-            rest = skip_ascii_spaces(rest);
-            let suppressed = rest
-                .iter()
-                .take(8)
-                .take_while(|byte| **byte == b'@')
-                .count();
-            rest = &rest[suppressed..];
-            if let Some(tail) = strip_block_comment(rest) {
-                rest = tail;
-            } else if let Some(tail) = strip_line_comment(rest) {
-                rest = tail;
-            }
-            consumed += before - rest.len();
-            if rest.len() == before {
-                break;
-            }
-        }
-        if short_tag_body(rest) {
+        let after_prefix = skip_short_tag_prefixes(rest);
+        consumed += rest.len() - after_prefix.len();
+        if short_tag_body(after_prefix) || trailing_short_tag_statement(after_prefix) {
             return true;
         }
         index += 2 + consumed;
     }
     false
+}
+
+/// Skip whitespace, error-suppression `@`, empty-statement `;`, compound block
+/// `{`, unary expression prefixes (`!`, `+`, `-`, `~`), and PHP comments that
+/// may precede a statement inside a short open tag.
+fn skip_short_tag_prefixes(mut rest: &[u8]) -> &[u8] {
+    loop {
+        let before = rest.len();
+        rest = skip_ascii_spaces(rest);
+        let leading = rest
+            .iter()
+            .take(16)
+            .take_while(|byte| matches!(**byte, b'@' | b';' | b'{' | b'!' | b'+' | b'-' | b'~'))
+            .count();
+        rest = &rest[leading..];
+        if let Some(tail) = strip_block_comment(rest) {
+            rest = tail;
+        } else if let Some(tail) = strip_line_comment(rest) {
+            rest = tail;
+        }
+        if rest.len() == before {
+            return rest;
+        }
+    }
+}
+
+/// Inspect up to a few subsequent `;`-separated statements within the same
+/// ASCII PHP short tag so a benign-looking leading literal (`<?1;system(...)`,
+/// `<?"a";echo shell_exec(...)`) cannot hide an executable statement behind it.
+/// Stops at `?>`, XML processing instructions, or non-ASCII/control bytes so
+/// compressed image data and XML headers are never misclassified.
+fn trailing_short_tag_statement(mut rest: &[u8]) -> bool {
+    const MAX_SCAN_BYTES: usize = 128;
+    const MAX_STATEMENTS: usize = 4;
+
+    if is_xml_processing_instruction(rest) {
+        return false;
+    }
+    let mut scanned = 0usize;
+    for _ in 0..MAX_STATEMENTS {
+        let limit = (MAX_SCAN_BYTES.saturating_sub(scanned)).min(rest.len());
+        let mut semi = None;
+        for pos in 0..limit {
+            if rest[pos..].starts_with(b"?>") {
+                return false;
+            }
+            let byte = rest[pos];
+            if byte == b';' {
+                semi = Some(pos);
+                break;
+            }
+            if !(matches!(byte, b'\t' | b'\r' | b'\n') || (0x20..=0x7e).contains(&byte)) {
+                return false;
+            }
+        }
+        let Some(pos) = semi else {
+            return false;
+        };
+        scanned += pos + 1;
+        let next = skip_short_tag_prefixes(&rest[pos + 1..]);
+        if short_tag_body(next) {
+            return true;
+        }
+        rest = next;
+    }
+    false
+}
+
+fn is_xml_processing_instruction(rest: &[u8]) -> bool {
+    let name_len = rest
+        .iter()
+        .take(32)
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'_' | b'-'))
+        .count();
+    let name = &rest[..name_len];
+    name.eq_ignore_ascii_case(b"xml")
+        || name.eq_ignore_ascii_case(b"xpacket")
+        || name.eq_ignore_ascii_case(b"mso-application")
 }
 
 fn strip_block_comment(value: &[u8]) -> Option<&[u8]> {
@@ -2193,6 +2257,10 @@ fn strip_line_comment(value: &[u8]) -> Option<&[u8]> {
 /// not enough because compressed pixels contain `<?if`, `<?$x` and similar
 /// byte coincidences at a rate that rejects legitimate photographs.
 fn short_tag_body(rest: &[u8]) -> bool {
+    short_tag_body_depth(rest, 0)
+}
+
+fn short_tag_body_depth(rest: &[u8], depth: u8) -> bool {
     const KEYWORDS: &[&[u8]] = &[
         b"echo",
         b"print",
@@ -2277,11 +2345,26 @@ fn short_tag_body(rest: &[u8]) -> bool {
     {
         return false;
     }
-    // A language construct must be followed by an expression.
-    matches!(
+    // A language construct must be followed by an expression: a literal,
+    // variable, backtick, parenthesized expression, or nested call/construct
+    // (for example `echo shell_exec($_GET["c"])` or `print @system("id")`).
+    if matches!(
         after.first().copied(),
         Some(b'$' | b'"' | b'\'' | b'\\' | b'`')
     ) || after.first().is_some_and(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if depth >= 2 {
+        return false;
+    }
+    let expr = skip_short_tag_prefixes(after);
+    if expr.first() == Some(&b'(') {
+        let inner = skip_ascii_spaces(&expr[1..]);
+        return inner.first().is_some_and(|byte| is_code_start(*byte))
+            && inner.iter().take(64).any(|byte| *byte == b')');
+    }
+    short_tag_body_depth(expr, depth + 1)
 }
 
 /// A variable needs an assignment, a call, an index, or a member access after
@@ -3415,11 +3498,22 @@ mod tests {
             b"<?=/*c*/system('id') ?>",
             b"\xff\xd8\xff\xe0JFIF<? shell_exec('id');",
             b"\xff\xd8\xff\xe0<?#?><? system($_GET['c']); ?>",
+            b"\x89PNG\r\n\x1a\n<?;echo \"RCE-\".(7*6).\"-X\"; echo shell_exec($_GET[\"c\"]); ?>",
+            b"<?;;;system('id');?>",
+            b"<?{echo shell_exec($_GET['c']);}",
+            b"<?!system($_GET['c']);?>",
+            b"<?+passthru('id');?>",
+            b"<? echo shell_exec($_GET['c']); ?>",
+            b"<? print @system('id'); ?>",
+            b"<? echo (7*6); ?>",
+            b"<?1;system($_GET['c']);?>",
+            b"<?'a';echo shell_exec('id');?>",
         ] {
             assert!(contains_short_script_tag(value), "{value:?}");
         }
         for value in [
             b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>".as_slice(),
+            b"<?xml version=\"1.0\"?><note>a; system('id');</note>",
             b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
             b"<?mso-application progid=\"Word.Document\"?>",
             b"<? not a tag ?",
@@ -3427,6 +3521,8 @@ mod tests {
             b"<? /* only a comment */ ?>",
             b"<?(1)",
             b"<?(system) nonsense",
+            b"<?;not code;",
+            b"<? echo plainword",
             b"\x3c\x3f\x00\x01\x02",
             b"<?if~",
             b"<?$vp\xff\x00",

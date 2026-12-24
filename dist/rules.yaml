@@ -1079,6 +1079,12 @@ categories:
       # prefixed forms. Matching only digits let `or 0x1=0x1#` pass.
       - name: boolean-taunts
         match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*=[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*', in: [query, body, cookies, headers] }
+      # Quote breakout followed by a SQL boolean operator and a truthy/falsy
+      # literal (`' OR 2-- -`, `1#' OR 0#`, `' AND true/*`) terminated by a SQL
+      # comment. Natural prose does not end a quoted boolean literal with a SQL
+      # comment terminator.
+      - name: quote-boolean-comment-taunts
+        match: { regex: '(?i)[\x27"]\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+|!|~)*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false)\s*\)*\s*(?:--(?:[\s+&;]|$)|#|/\*)', in: [query, body, cookies, headers] }
       # Quote-adjacent logical operators (`'OR'1'='1`, `"OR"1"="1`, `'XOR'0'='1`)
       # omit the whitespace/comment separator expected by `boolean-taunts` while
       # remaining valid MySQL string predicates.
@@ -1118,9 +1124,19 @@ categories:
       - name: time-based
         match: { regex: '(?i)(\b(sleep|benchmark|pg_sleep)\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)*\(|\bwaitfor\b(?:/\*(?:[^*]|\*[^/])*\*/|[\s#]|--[^\n]*\n)+\bdelay\b)', in: [query, body, cookies, headers] }
       # Blind inference reads one character or bit at a time; the predicate
-      # wraps ASCII/SUBSTR/MID/ORD and compares the result.
+      # wraps string/numeric SQL functions (ASCII, SUBSTR, LOCATE, INSTR,
+      # STRCMP, HEX, REVERSE, CONCAT, etc.) and compares the result.
       - name: blind-inference-functions
-        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid|left|right)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b)', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)\b(ascii|ord|substr(?:ing)?|mid|left|right|locate|instr|position|strcmp|char_length|character_length|octet_length|bit_length|hex|unhex|reverse|conv|elt|field|export_set|make_set|concat(?:_ws)?)\s*\([^;]{0,80}\){1,3}\s*(?:[<>=!&|]|\blike\b|\bregexp\b|\brlike\b|\bin\b)', in: [query, body, cookies, headers] }
+      # SQL server metadata functions (`database()`, `version()`, `user()`,
+      # `current_user()`, `schema()`) used in boolean/comparison predicates or
+      # right after a quote breakout (`1#' OR database()=0x64767761-- -`).
+      - name: sql-info-function-predicate
+        match: { regex: '(?i)(?:[\x27"]\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)|\b(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)\s*(?:=|!=|<>|<=|>=|<|>|\blike\b|\bregexp\b|\brlike\b|\bin\b))', in: [query, body, cookies, headers] }
+      # MySQL `IF(condition, true_expr, false_expr)` conditional expressions
+      # used as blind SQL oracles in a boolean or quote-breakout context.
+      - name: sql-if-conditional-oracle
+        match: { regex: '(?i)(?:[\x27"]\s*(?:or|and|xor|\|\||&&)|\b(?:or|and|xor)\b)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+\bif\s*\([^;&]{1,120},[^;&]{1,60},[^;&]{1,60}\)', in: [query, body, cookies, headers] }
       # The same inference without a function call: a LIKE, REGEXP, or RLIKE
       # test in a boolean context, with a quoted or hex literal.
       - name: blind-inference-like
@@ -1329,10 +1345,17 @@ categories:
       - name: sensitive-system-files-normalized
         match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)\b', in: [path, query, body] }
       # Absolute OS paths supplied to file/include parameters (`page=/etc/hostname`,
-      # `page=/etc/./hostname`, `page=/var/log/apache2/access.log`) reach local
-      # files without `../` traversal sequences.
+      # `page=/etc/./hostname`, `page=/var/www/html/index.php`,
+      # `page=/var/log/apache2/access.log`) reach local files without `../`
+      # traversal sequences.
       - name: absolute-system-path-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|filename|filepath|file_path|path|dir|view|lang|content|doc|document|download|attachment|resource)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:/+(?:\./+)*(?:etc|proc|sys|root|dev|var/log)/|[a-z]:[\\/]+(?:windows|winnt)[\\/])', in: [query, body, cookies] }
+        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|filename|filepath|file_path|path|dir|view|lang|content|doc|document|download|attachment|resource)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:/+(?:\./+)*(?:etc|proc|sys|root|dev|boot|sbin|srv|opt|run|var/(?:log|www|lib|tmp|run|spool|backups))/|[a-z]:[\\/]+(?:windows|winnt|inetpub|xampp|programdata)[\\/])', in: [query, body, cookies] }
+      # Include/template/page parameters pointing into `/tmp/` (for example
+      # PHP session files or staged local files) indicate local file inclusion;
+      # generic `file_path`/`path` transfer parameters are excluded so apps
+      # that legitimately reference temp files (such as fax/export queues) pass.
+      - name: absolute-temp-include-parameter
+        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|view|lang|content)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*/+(?:\./+)*tmp/', in: [query, body, cookies] }
       - name: php-wrappers
         match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data|stdin|stdout|stderr|output|memory|temp|fd)|(expect|zip|phar|rar|ogg|glob|ssh2\.[a-z0-9._-]+|compress\.zlib|compress\.bzip2|compress\.lzf|zlib|bzip2)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body] }
       - name: userdir-dot-segment
