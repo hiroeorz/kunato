@@ -133,16 +133,21 @@ the black-box corpus before relying on it as regression coverage.
 leaves it running for an external attacker such as Shannon or Strix. `strix`
 manages the same lab lifecycle automatically for Strix (`usestrix/strix`),
 streaming logs and keeping `strix_runs/` inside `target/security-lab/<run-id>/manual/`.
-`artex` starts the pinned RuoJi6/ARTEX environment for interactive use or a
-headless task. Its control plane and PostgreSQL run on the lab Docker host, its
-UI/API stays on loopback, and its sandbox is confined to an internal per-run
-network with no LAN or Internet route. The lane publishes only the target relay
-and recording-proxy forwarders on that sandbox gateway; host services listening
-on the gateway or all interfaces still require a host firewall for isolation.
-It reuses the Strix LLM provider, model, endpoint, and API key configuration.
-Supplying `--goal` or `--goal-file` creates one ARTEX task, substitutes
-`{{target}}` (and optionally `{{fixture}}`) at runtime, and waits with optional
-task-timeout and input+output token budgets before collecting evidence.
+`artex` starts the pinned `BaaRai/ARTEX` (`main`) environment for interactive
+use or a headless task. Its panel, `artex-runner`, and PostgreSQL run on the
+lab Docker host with `ARTEX_SANDBOX=required` and Linux Landlock, its UI/API
+stays on loopback, and each task executes inside a disposable read-only worker
+container on an isolated internal per-task bridge routed through a per-task
+egress allowlist proxy. Because `BaaRai/ARTEX` blocks all Docker bridge
+gateways in `ARTEX_NEVER_CIDRS`, the target relay binds a non-LAN host Linux
+`dummy` interface IPv4 (default `10.254.250.2`), enabling authenticated traffic
+capture over `capture-net` without exposing fixtures to the LAN.
+It reuses the Strix LLM provider, model, endpoint, and API key configuration
+(`openai`, `openai-responses`, `anthropic`, `deepseek`, `ollama`).
+Supplying `--goal` or `--goal-file` creates one ARTEX task (at least 80
+characters), approves its target IP scope, substitutes `{{target}}` (and
+optionally `{{fixture}}`) at runtime, and waits with task-timeout and
+input+output token budgets before collecting evidence.
 Every request that reaches `posture` is recorded, so the origin log is the
 ground truth for "did the request pass the WAF". Stopping the run collects the
 logs and writes `breach.md` and `breach.json` under `target/security-lab/<run-id>/manual/`.
@@ -159,13 +164,14 @@ scripts/security-lab.sh artex --fixture dvwa --protection
 scripts/security-lab.sh artex --fixture dvwa --protection \
   --goal-file lab/templates/artex-blackbox.md \
   --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
+scripts/security-lab.sh watch
 ```
 
 For the pentest and Strix lanes, the relay accepts `127.0.0.1` or a local
 Docker bridge gateway, never `0.0.0.0` or a LAN address (`strix` refuses
 `127.0.0.1` unless `--allow-loopback` is passed, because Strix runs inside a
-Docker sandbox). The ARTEX lane uses its own per-run sandbox gateway and a
-loopback admin port. The `posture` fixture has no state, no execution, and no
+Docker sandbox). The ARTEX lane uses a non-LAN host Linux `dummy` interface
+IPv4 for the target relay and a loopback admin port. The `posture` fixture has no state, no execution, and no
 outbound network access; the apparent vulnerability surfaces only produce
 canned responses. See
 [PENTEST.md](PENTEST.md) for attacker wiring, Strix options, the evidence
@@ -706,8 +712,8 @@ exchange changes, or a sandbox suite is inconclusive. Observed discovery cases
 record a pass-through without failing the run. Containers and project networks are
 removed after the run, including on ordinary failure. If a controller was
 forcibly interrupted, `down` cleans the identified run's lab project and, for
-an ARTEX run, its ARTeX containers, volumes, control/sandbox networks, and
-credentials; evidence is retained.
+an ARTEX run, its ARTEX containers, volumes, control/runner/egress/capture/task
+networks, and credentials; evidence is retained.
 
 Validate collector and verdict failures locally:
 

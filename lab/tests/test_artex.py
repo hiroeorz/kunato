@@ -1,11 +1,10 @@
-"""Regressions for the ARTEX lab lane."""
+"""Regressions for the BaaRai/ARTEX lab lane."""
 
 import argparse
 import contextlib
 import copy
 import io
 import json
-import os
 import subprocess
 import sys
 import tarfile
@@ -15,12 +14,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import controller
-from artex_lab import (ArtexAPI, ArtexError, model_metadata, strix_model_settings,
+from artex_lab import (ArtexAPI, ArtexError, model_metadata, parse_setup_token,
+                       private_llm_endpoint, strix_model_settings,
                        task_token_usage)
 from controller import (
     artex_compose_environment,
@@ -32,8 +32,16 @@ from controller import (
     extract_artex_source,
     load_artex_goal_inputs,
     render_artex_goal_inputs,
+    resolve_artex_target_bind,
     validate_artex_compose,
     validate_artex_lock,
+)
+
+SAMPLE_COMMIT = "b750e3f2b4c3ceb1ba9eae572e23b9df638911f5"
+SAMPLE_VERSION = "main-b750e3f2b4c3"
+VALID_LONG_GOAL = (
+    "Perform an authorized black-box web security assessment of {{target}} "
+    "and record reproducible evidence for any confirmed findings."
 )
 
 
@@ -45,78 +53,95 @@ def add_file(bundle, name, content):
     bundle.addfile(info, io.BytesIO(data))
 
 
-def source_archive(path):
+def source_archive(path, commit=SAMPLE_COMMIT):
+    root = f"ARTEX-{commit}"
     with tarfile.open(path, "w:gz") as bundle:
-        add_file(bundle, "ARTEX-0.3.42/docker-compose.yml", "services: {}\n")
-        add_file(bundle, "ARTEX-0.3.42/LICENSE", "license\n")
-        add_file(bundle, "ARTEX-0.3.42/skills/demo/SKILL.md", "# Demo\n")
+        add_file(bundle, f"{root}/docker-compose.yml", "services: {}\n")
+        add_file(bundle, f"{root}/Dockerfile", "FROM scratch\n")
+        add_file(bundle, f"{root}/LICENSE", "license\n")
+        add_file(bundle, f"{root}/skills/demo/SKILL.md", "# Demo\n")
 
 
 def isolate_rendered(api_port=18787, proxy_port=18788):
-    sandbox_network = "kunato-artex-test-sandbox"
-    sandbox_subnet = "172.28.0.0/24"
-    sandbox_gateway = "172.28.0.1"
-    sandbox_proxy_port = 18001
-    environment = {
-        "ARTEX_SANDBOX_TRANSPARENT": "false",
-        "ARTEX_SANDBOX_MODE": "docker",
-        "ARTEX_SANDBOX_NETWORK": sandbox_network,
-        "ARTEX_SANDBOX_IMAGE": "sandbox-id",
-        "ARTEX_SANDBOX_PROXY_URL": f"http://{sandbox_gateway}:{sandbox_proxy_port}",
-        "ARTEX_PROXY_BLOCK_PRIVATE": "false",
+    control_network = "kunato-artex-test-control"
+    runner_network = "kunato-artex-test-runner"
+    egress_network = "kunato-artex-test-egress"
+    capture_network = "kunato-artex-test-capture"
+    task_net_prefix = "kunato-artex-test-task-"
+    artex_environment = {
+        "ARTEX_SANDBOX": "required",
+        "ARTEX_RUNNER_URL": "http://artex-runner:8789",
+        "ARTEX_STATEFUL_GUARD": "on",
+        "ARTEX_UNTRUSTED_BOUNDARY": "1",
         "OPENAI_API_KEY": "",
         "ANTHROPIC_API_KEY": "",
-        "GEMINI_API_KEY": "",
+        "DEEPSEEK_API_KEY": "",
+        "ARTEX_LLM_API_KEY": "",
         "ARTEX_LLM_PROVIDER": "",
         "ARTEX_LLM_MODEL": "",
         "ARTEX_LLM_BASE_URL": "",
         "ARTEX_LLM_PROXY": "",
+    }
+    runner_environment = {
+        "ARTEX_WORKER_IMAGE": "worker-id",
+        "ARTEX_EGRESS_PROXY_IMAGE": "egress-proxy-id",
+        "ARTEX_TASK_NET_PREFIX": task_net_prefix,
+        "ARTEX_EGRESS_NET": egress_network,
+        "ARTEX_CAPTURE_NET": capture_network,
+        "ARTEX_CAPTURE_UPSTREAM": "artex:8788",
+        "ARTEX_LANDLOCK": "enforce",
+        "ARTEX_WORKER_EXTRA_BINDS": "",
+        "ARTEX_WORKER_EXTRA_BIND_ROOTS": "",
+        "ARTEX_WORKER_KVM": "",
     }
     rendered = {
         "services": {
             "artex": {
                 "image": "artex-id",
                 "restart": "no",
-                "networks": {"artex-internal": {}},
+                "networks": {
+                    "default": {},
+                    "runner-net": {},
+                    "capture-net": {},
+                },
                 "ports": [
                     {"mode": "ingress", "host_ip": "127.0.0.1", "target": 8787,
                      "published": str(api_port), "protocol": "tcp"},
                     {"mode": "ingress", "host_ip": "127.0.0.1", "target": 8788,
                      "published": str(proxy_port), "protocol": "tcp"},
                 ],
-                "environment": environment,
+                "environment": artex_environment,
+            },
+            "artex-runner": {
+                "image": "runner-id",
+                "restart": "no",
+                "networks": {"runner-net": {}},
+                "environment": runner_environment,
             },
             "postgres": {
                 "image": "postgres-id",
                 "restart": "no",
-                "networks": {"artex-internal": {}},
-            },
-            "postgres-roles": {
-                "image": "postgres-id",
-                "restart": "no",
-                "networks": {"artex-internal": {}},
-            },
-            "docker-socket-proxy": {
-                "image": "artex-id",
-                "restart": "no",
-                "networks": {"artex-internal": {}},
-            },
-            "artex-perms": {
-                "image": "artex-id",
-                "restart": "no",
-                "network_mode": "none",
+                "networks": {"default": {}},
             },
         },
-        "networks": {"artex-internal": {"name": "kunato-artex-test-control"}},
+        "networks": {
+            "default": {"name": control_network},
+            "runner-net": {"name": runner_network, "internal": True},
+            "egress-net": {"name": egress_network},
+            "capture-net": {"name": capture_network, "internal": True},
+        },
     }
     kwargs = {
         "image_id": "artex-id",
+        "runner_image_id": "runner-id",
+        "worker_image_id": "worker-id",
+        "egress_proxy_image_id": "egress-proxy-id",
         "postgres_image_id": "postgres-id",
-        "sandbox_image_id": "sandbox-id",
-        "control_network": "kunato-artex-test-control",
-        "sandbox_network": sandbox_network,
-        "sandbox_gateway": sandbox_gateway,
-        "sandbox_proxy_port": sandbox_proxy_port,
+        "control_network": control_network,
+        "runner_network": runner_network,
+        "egress_network": egress_network,
+        "capture_network": capture_network,
+        "task_net_prefix": task_net_prefix,
         "api_port": api_port,
         "proxy_port": proxy_port,
     }
@@ -126,14 +151,30 @@ def isolate_rendered(api_port=18787, proxy_port=18788):
 class ArtexPinAndModelTests(unittest.TestCase):
     def test_repository_lock_and_source_extraction(self):
         lock = json.loads((controller.LAB / "artifacts.lock.json").read_text())
-        self.assertRegex(validate_artex_lock(lock)["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+        artex = validate_artex_lock(lock)
+        self.assertEqual(artex["repository"], "BaaRai/ARTEX")
+        self.assertEqual(artex["ref"], "main")
+        self.assertRegex(artex["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(artex["version"], f"main-{artex['commit'][:12]}")
+
         changed = copy.deepcopy(lock)
-        changed["artex"]["source_url"] = (
-            "https://github.com/example/ARTEX/archive/refs/tags/v0.3.42.tar.gz")
+        changed["artex"]["repository"] = "example/ARTEX"
         with self.assertRaises(ValueError):
             validate_artex_lock(changed)
+
         changed = copy.deepcopy(lock)
-        del changed["images"]["artex_sandbox"]
+        changed["artex"]["source_url"] = (
+            f"https://github.com/example/ARTEX/archive/{artex['commit']}.tar.gz")
+        with self.assertRaises(ValueError):
+            validate_artex_lock(changed)
+
+        changed = copy.deepcopy(lock)
+        del changed["artex"]["images"]["artex_worker"]
+        with self.assertRaises(ValueError):
+            validate_artex_lock(changed)
+
+        changed = copy.deepcopy(lock)
+        del changed["images"]["postgres"]
         with self.assertRaises(ValueError):
             validate_artex_lock(changed)
 
@@ -142,32 +183,38 @@ class ArtexPinAndModelTests(unittest.TestCase):
             archive = root / "artex.tar.gz"
             source_archive(archive)
             destination = root / "prepared"
-            extract_artex_source(archive, "v0.3.42", destination)
+            extract_artex_source(archive, SAMPLE_COMMIT, destination)
             self.assertTrue((destination / "docker-compose.yml").is_file())
             self.assertTrue((destination / "LICENSE").is_file())
+            self.assertFalse((destination / "Dockerfile").exists())
             self.assertEqual(
                 (destination / "skills/demo/SKILL.md").read_text(), "# Demo\n")
 
+            full_dest = root / "full"
+            extract_artex_source(archive, SAMPLE_COMMIT, full_dest, full=True)
+            self.assertTrue((full_dest / "Dockerfile").is_file())
+
     def test_source_extraction_rejects_links_and_parent_paths(self):
+        root_name = f"ARTEX-{SAMPLE_COMMIT}"
         for kind in ("link", "parent"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 archive = root / "artex.tar.gz"
                 with tarfile.open(archive, "w:gz") as bundle:
                     for name, content in (
-                        ("ARTEX-0.3.42/docker-compose.yml", "services: {}\n"),
-                        ("ARTEX-0.3.42/LICENSE", "license\n"),
+                        (f"{root_name}/docker-compose.yml", "services: {}\n"),
+                        (f"{root_name}/LICENSE", "license\n"),
                     ):
                         add_file(bundle, name, content)
                     if kind == "link":
-                        info = tarfile.TarInfo("ARTEX-0.3.42/skills/link")
+                        info = tarfile.TarInfo(f"{root_name}/skills/link")
                         info.type = tarfile.SYMTYPE
                         info.linkname = "../../etc/passwd"
                         bundle.addfile(info)
                     else:
-                        add_file(bundle, "ARTEX-0.3.42/skills/../escape", "x")
+                        add_file(bundle, f"{root_name}/skills/../escape", "x")
                 with self.assertRaises(ValueError):
-                    extract_artex_source(archive, "v0.3.42", root / "prepared")
+                    extract_artex_source(archive, SAMPLE_COMMIT, root / "prepared")
 
     def test_strix_model_settings_use_config_and_environment(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,40 +230,120 @@ class ArtexPinAndModelTests(unittest.TestCase):
                     "User-Agent": "kunato-strix-lab/1.0",
                 }),
             }}))
-            settings = strix_model_settings(env={"STRIX_LLM": "openai/other-model"},
+            settings = strix_model_settings(env={"STRIX_LLM": "openai/glm-5"},
                                              home=home)
             self.assertEqual(settings["provider"], "openai")
             self.assertEqual(settings["format"], "openai")
-            self.assertEqual(settings["model"], "other-model")
+            self.assertEqual(settings["model"], "glm-5")
             self.assertEqual(settings["api_key"], "config-key")
             self.assertEqual(
                 settings["base_url"], "https://opencode.ai/inference/go/openai/v1")
             self.assertEqual(settings["session_header_key"], "x-opencode-session")
+            self.assertEqual(settings["private_endpoint"], "")
             self.assertNotIn("api_key", model_metadata(settings))
 
-    def test_strix_model_settings_reject_missing_or_invalid_values(self):
+            deepseek = strix_model_settings(
+                env={"STRIX_LLM": "deepseek/deepseek-chat",
+                     "DEEPSEEK_API_KEY": "ds-secret"},
+                home=home,
+            )
+            self.assertEqual(deepseek["provider"], "deepseek")
+            self.assertEqual(deepseek["format"], "openai")
+            self.assertEqual(deepseek["base_url"], "https://api.deepseek.com/v1")
+            self.assertEqual(deepseek["api_key"], "ds-secret")
+            self.assertIsNone(deepseek["session_header_key"])
+            self.assertEqual(deepseek["extra_header_names"], [])
+
+            with self.assertRaises(ArtexError):
+                strix_model_settings(
+                    env={"STRIX_LLM": "deepseek/deepseek-chat"},
+                    home=home,
+                )
+
+            ollama = strix_model_settings(
+                env={"STRIX_LLM": "ollama/qwen3",
+                     "LLM_API_BASE": "http://host.docker.internal:11434/v1"},
+                home=home / "empty",
+            )
+            self.assertEqual(ollama["format"], "ollama")
+            self.assertEqual(ollama["api_key"], "")
+            self.assertEqual(ollama["private_endpoint"], "host.docker.internal:11434")
+
+    def test_strix_model_settings_reject_gemini_and_invalid_values(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            with self.assertRaises(ArtexError):
-                strix_model_settings(env={"STRIX_LLM": "openai/m"}, home=home)
-            with self.assertRaises(ArtexError):
-                strix_model_settings(
-                    env={"STRIX_LLM": "openrouter/m", "LLM_API_KEY": "k"}, home=home)
-            with self.assertRaises(ArtexError):
-                strix_model_settings(
-                    env={"STRIX_LLM": "openai/m", "LLM_API_KEY": "k",
-                         "LLM_EXTRA_HEADERS": "["}, home=home)
+            for env in (
+                {"STRIX_LLM": "openai/m"},
+                {"STRIX_LLM": "gemini/gemini-2.5-pro", "GEMINI_API_KEY": "k"},
+                {"STRIX_LLM": "google/gemini-2.5-pro", "LLM_API_KEY": "k"},
+                {"STRIX_LLM": "openrouter/m", "LLM_API_KEY": "k"},
+                {"STRIX_LLM": "openai/m", "LLM_API_KEY": "k",
+                 "LLM_EXTRA_HEADERS": "["},
+            ):
+                with self.subTest(env=env), self.assertRaises(ArtexError):
+                    strix_model_settings(env=env, home=home)
+
+    def test_private_llm_endpoint_and_setup_token_parser(self):
+        self.assertEqual(
+            private_llm_endpoint("https://api.deepseek.com/v1"), "")
+        self.assertEqual(
+            private_llm_endpoint("http://host.docker.internal:11434/v1"),
+            "host.docker.internal:11434")
+        self.assertEqual(
+            private_llm_endpoint("http://192.168.1.5:8000/v1"),
+            "192.168.1.5:8000")
+        log_output = (
+            "2026/12/24 12:00:00 [auth] no admin password is set. "
+            "Setup token for the /setup page: 0123456789abcdef0123456789abcdef\n"
+        )
+        self.assertEqual(
+            parse_setup_token(log_output), "0123456789abcdef0123456789abcdef")
+        self.assertIsNone(parse_setup_token("ordinary startup log"))
+
+    def test_target_bind_discovery_and_validation(self):
+        with mock.patch.object(controller, "host_dummy_ipv4_addresses",
+                               return_value=[("kunato-artex0", "10.254.250.2")]), \
+             mock.patch.object(controller, "docker_bridge_gateways",
+                               return_value={"172.17.0.1", "172.20.0.1"}):
+            resolved = resolve_artex_target_bind(None, dry_run=False)
+            self.assertEqual(resolved, {
+                "ip": "10.254.250.2",
+                "iface": "kunato-artex0",
+                "ready": True,
+            })
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind("127.0.0.1", dry_run=False)
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind("100.64.0.1", dry_run=False)
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind("172.17.0.1", dry_run=False)
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind("192.168.1.50", dry_run=False)
+
+        with mock.patch.object(controller, "host_dummy_ipv4_addresses",
+                               return_value=[]):
+            dry = resolve_artex_target_bind(None, dry_run=True)
+            self.assertFalse(dry["ready"])
+            self.assertIsNone(dry["ip"])
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind(None, dry_run=False)
+            with self.assertRaises(ValueError):
+                resolve_artex_target_bind("127.0.0.1", dry_run=True)
 
 
 class ArtexComposeTests(unittest.TestCase):
     def test_environment_strips_host_secrets_and_sets_isolation(self):
         manifest = {
             "images": {
-                "artex": {"id": "artex-id"},
-                "artex_sandbox": {"id": "sandbox-id"},
                 "postgres": {"id": "postgres-id"},
             },
-            "artex": {"version": "v0.3.42"},
+            "artex_images": {
+                "artex": {"id": "artex-id"},
+                "artex_runner": {"id": "runner-id"},
+                "artex_worker": {"id": "worker-id"},
+                "artex_egress_proxy": {"id": "egress-proxy-id"},
+            },
+            "artex": {"version": SAMPLE_VERSION},
         }
         environment = artex_compose_environment(
             base_env={
@@ -227,67 +354,141 @@ class ArtexComposeTests(unittest.TestCase):
                 "LLM_EXTRA_HEADERS": "{}",
                 "OPENAI_API_KEY": "secret",
                 "ANTHROPIC_API_KEY": "secret",
+                "DEEPSEEK_API_KEY": "secret",
                 "ARTEX_LLM_MODEL": "bad",
-                "ARTEX_SANDBOX_IMAGE": "bad",
+                "ARTEX_SANDBOX": "off",
                 "KUNATO_ARTEX_IMAGE": "bad",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.example.test",
+                "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer secret",
+                "POSTGRES_USER": "host-user",
+                "POSTGRES_PASSWORD": "host-password",
+                "POSTGRES_EXTRA": "bad",
                 "COMPOSE_PROJECT_NAME": "bad",
                 "IMAGE": "bad",
             },
             manifest=manifest,
             data_dir=Path("/tmp/artex-data"),
-            sandbox_network="sandbox-net",
-            sandbox_subnet="172.28.0.0/24",
-            sandbox_gateway="172.28.0.1",
             control_network="control-net",
-            sandbox_proxy_port=18001,
+            runner_network="runner-net",
+            egress_network="egress-net",
+            capture_network="capture-net",
+            task_net_prefix="task-net-",
             api_port=18787,
             proxy_port=18788,
             run_secrets={
                 "postgres_password": "db-password",
-                "pg_app_password": "app-password",
-                "docker_proxy_token": "docker-token",
-                "gateway_token": "gateway-token",
+                "runner_token": "runner-secret",
             },
+            llm_private_endpoints="host.docker.internal:11434",
+            task_budget_tokens=5_000_000,
         )
         for name in ("PATH", "HOME"):
             self.assertIn(name, environment)
         for name in ("STRIX_LLM", "LLM_API_KEY", "LLM_EXTRA_HEADERS",
-                     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ARTEX_LLM_MODEL",
+                     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+                     "ARTEX_LLM_MODEL", "OTEL_EXPORTER_OTLP_ENDPOINT",
+                     "OTEL_EXPORTER_OTLP_HEADERS", "POSTGRES_EXTRA",
                      "COMPOSE_PROJECT_NAME", "IMAGE"):
             self.assertNotIn(name, environment)
-        self.assertEqual(environment["ARTEX_SANDBOX_IMAGE"], "sandbox-id")
+        self.assertEqual(environment["POSTGRES_USER"], "artex")
+        self.assertEqual(environment["ARTEX_SANDBOX"], "required")
+        self.assertEqual(environment["ARTEX_LANDLOCK"], "enforce")
+        self.assertEqual(environment["ARTEX_CAPTURE_UPSTREAM"], "artex:8788")
+        self.assertEqual(environment["ARTEX_WORKER_IMAGE"], "worker-id")
+        self.assertEqual(environment["ARTEX_EGRESS_PROXY_IMAGE"], "egress-proxy-id")
         self.assertEqual(environment["KUNATO_ARTEX_IMAGE"], "artex-id")
+        self.assertEqual(environment["KUNATO_ARTEX_RUNNER_IMAGE"], "runner-id")
         self.assertEqual(environment["KUNATO_ARTEX_POSTGRES_IMAGE"], "postgres-id")
-        self.assertEqual(environment["ARTEX_SANDBOX_NETWORK"], "sandbox-net")
-        self.assertEqual(environment["ARTEX_SANDBOX_PROXY_URL"],
-                         "http://172.28.0.1:18001")
-        self.assertEqual(environment["ARTEX_SANDBOX_TRANSPARENT"], "false")
+        self.assertEqual(environment["ARTEX_RUNNER_TOKEN"], "runner-secret")
         self.assertEqual(environment["POSTGRES_PASSWORD"], "db-password")
-        self.assertEqual(environment["ARTEX_RUN_AS"],
-                         f"{os.getuid()}:{os.getgid()}")
+        self.assertEqual(environment["ARTEX_LLM_PRIVATE_ENDPOINTS"],
+                         "host.docker.internal:11434")
+        self.assertEqual(environment["ARTEX_TASK_BUDGET_TOKENS"], "5000000")
+
+        small_budget = artex_compose_environment(
+            base_env={},
+            manifest=manifest,
+            data_dir=Path("/tmp/artex-data"),
+            control_network="control-net",
+            runner_network="runner-net",
+            egress_network="egress-net",
+            capture_network="capture-net",
+            task_net_prefix="task-net-",
+            api_port=18787,
+            proxy_port=18788,
+            run_secrets={"postgres_password": "db", "runner_token": "tok"},
+            task_budget_tokens=10_000,
+        )
+        self.assertEqual(small_budget["ARTEX_TASK_BUDGET_TOKENS"], "")
 
     def test_compose_validator_accepts_the_isolated_layout(self):
         rendered, kwargs = isolate_rendered()
         validate_artex_compose(rendered, **kwargs)
+        # Docker Compose v2 omits unreferenced top-level networks such as
+        # egress-net when no active service attaches to them; artex-runner
+        # creates ARTEX_EGRESS_NET on demand.
+        pruned = copy.deepcopy(rendered)
+        pruned["networks"].pop("egress-net")
+        validate_artex_compose(pruned, **kwargs)
 
     def test_compose_validator_rejects_weakened_isolation(self):
         rendered, kwargs = isolate_rendered()
         mutations = []
+
         changed = copy.deepcopy(rendered)
         changed["services"]["artex"]["ports"][0]["host_ip"] = "0.0.0.0"
         mutations.append(changed)
+
         changed = copy.deepcopy(rendered)
-        changed["services"]["artex"]["networks"]["artex-sandbox"] = {}
+        changed["services"]["artex"]["networks"]["egress-net"] = {}
         mutations.append(changed)
+
         changed = copy.deepcopy(rendered)
         changed["services"]["artex"]["environment"]["OPENAI_API_KEY"] = "secret"
         mutations.append(changed)
+
         changed = copy.deepcopy(rendered)
-        changed["services"]["artex-gateway"] = {}
+        changed["services"]["artex"]["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] = (
+            "https://otel.example.test"
+        )
         mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["services"]["artex"]["environment"]["ARTEX_SANDBOX"] = "off"
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["services"]["artex-runner"]["environment"]["ARTEX_LANDLOCK"] = "off"
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["services"]["artex-runner"]["environment"]["ARTEX_WORKER_KVM"] = "on"
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["services"]["artex"]["build"] = {"context": "."}
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["services"]["artex-jepa"] = {}
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["networks"]["capture-net"]["internal"] = False
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["networks"]["egress-net"]["internal"] = True
+        mutations.append(changed)
+
+        changed = copy.deepcopy(rendered)
+        changed["networks"]["extra-net"] = {"name": "extra"}
+        mutations.append(changed)
+
         changed = copy.deepcopy(rendered)
         changed["services"]["artex"]["restart"] = "always"
         mutations.append(changed)
+
         for changed in mutations:
             with self.subTest(changed=id(changed)), self.assertRaises(ValueError):
                 validate_artex_compose(changed, **kwargs)
@@ -334,9 +535,9 @@ class ArtexEvidenceTests(unittest.TestCase):
                 '"GET /login.php HTTP/1.1" 200 123\n')
             (manual / "kunato.log").write_text("")
             (manual / "artex-result.json").write_text(json.dumps({
-                "artex_version": "v0.3.42",
+                "artex_version": SAMPLE_VERSION,
                 "protection": True,
-                "target": "http://172.28.0.1:8080",
+                "target": "http://10.254.250.2:8080",
                 "api_url": "http://127.0.0.1:8787",
                 "duration_seconds": 12.5,
                 "model": {"provider": "openai", "model": "deepseek-v4.1-flash"},
@@ -361,9 +562,9 @@ class ArtexEvidenceTests(unittest.TestCase):
             api = manual / "artex" / "api"
             api.mkdir(parents=True)
             (manual / "artex-result.json").write_text(json.dumps({
-                "artex_version": "v0.3.42",
+                "artex_version": SAMPLE_VERSION,
                 "protection": True,
-                "target": "http://172.26.0.1:8080",
+                "target": "http://10.254.250.2:8080",
                 "api_url": "http://127.0.0.1:8787",
                 "duration_seconds": 12.5,
                 "model": {"provider": "openai", "model": "deepseek-v4.1-flash"},
@@ -403,11 +604,15 @@ class FakeArtexServer(ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
         self.requests = []
         self.initialized = False
+        self.setup_token = "0123456789abcdef0123456789abcdef"
         self.tasks = [{"id": "1", "status": "done"}]
         self.profile = None
         self.report = b"# Report\n"
         self.findings = [{"id": 1}]
-        self.traffic_capture = False
+        self.scopes = []
+        self.traffic_capture = True
+        self.agent_traffic_binding = True
+        self.workers = 3
 
 
 class FakeArtexHandler(BaseHTTPRequestHandler):
@@ -434,10 +639,20 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urlsplit(self.path).path
-        self.server.requests.append({"method": "GET", "path": path})
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        self.server.requests.append({"method": "GET", "path": path, "query": query})
         if path == "/api/health":
-            self.respond_json(200, {"ok": True})
+            if self.headers.get("Authorization") == "Bearer token-1":
+                self.respond_json(200, {
+                    "ok": True,
+                    "service": "artex",
+                    "version": SAMPLE_VERSION,
+                    "isolation": {"mode": "isolated"},
+                })
+            else:
+                self.respond_json(200, {"ok": True})
         elif path == "/api/auth/status":
             self.respond_json(200, {"initialized": self.server.initialized})
         elif path == "/api/llm":
@@ -449,14 +664,32 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
             })
         elif path == "/api/llm/profiles":
             self.respond_json(200, {"profiles": []})
-        elif path == "/api/version":
-            self.respond_json(200, {"version": "v0.3.42"})
+        elif path == "/api/settings":
+            self.respond_json(200, {
+                "traffic_capture": self.server.traffic_capture,
+                "agent_traffic_binding": self.server.agent_traffic_binding,
+                "workers": self.server.workers,
+            })
         elif path == "/api/tasks":
-            self.respond_json(200, {"tasks": self.server.tasks, "has_more": False})
-        elif path == "/api/tasks/1":
-            self.respond_json(200, self.server.tasks[0])
-        elif path == "/api/tasks/1/files":
-            self.respond_json(200, {"path": "", "entries": []})
+            self.respond_json(200, {"tasks": self.server.tasks, "active": "1"})
+        elif path.startswith("/api/tasks/") and path.endswith("/egress"):
+            self.respond_json(200, {
+                "sandbox_mode": "required",
+                "cidrs": ["10.254.250.2/32"],
+                "audit_written": True,
+                "entries": [],
+            })
+        elif path.startswith("/api/tasks/"):
+            task_id = path.split("/")[3]
+            for task in self.server.tasks:
+                if str(task.get("id")) == task_id:
+                    self.respond_json(200, task)
+                    return
+            self.respond_json(404, {"error": "task not found"})
+        elif path == "/api/workspace/list":
+            self.respond_json(200, [])
+        elif path == "/api/exploration/activity":
+            self.respond_json(200, {"items": [], "cursor": 0})
         elif path == "/api/exploration/findings":
             self.respond_json(200, self.server.findings)
         elif path == "/api/report":
@@ -478,6 +711,9 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
         self.server.requests.append(
             {"method": "POST", "path": path, "body": body})
         if path == "/api/auth/init":
+            if body.get("setup_token") != self.server.setup_token:
+                self.respond_json(403, {"error": "Invalid setup token"})
+                return
             if body.get("password") != "test-password":
                 self.respond_json(400, {"error": "password"})
                 return
@@ -489,7 +725,13 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
         elif path == "/api/llm/profiles/active":
             self.respond_json(200, {"ok": True})
         elif path == "/api/tasks":
+            if len(str(body.get("goal", "")).strip()) < 80:
+                self.respond_json(400, {"error": "goal too short"})
+                return
             self.respond_json(201, {"id": "2", "status": "running"})
+        elif path.startswith("/api/tasks/") and path.endswith("/scope"):
+            self.server.scopes.append((path.split("/")[3], body))
+            self.respond_json(200, {"id": 1, "approved_by_operator": True, **body})
         elif path.startswith("/api/tasks/") and path.endswith("/control"):
             task_id = path.split("/")[3]
             for task in self.server.tasks:
@@ -511,8 +753,17 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
         self.server.requests.append(
             {"method": "PUT", "path": path, "body": body})
         if path == "/api/settings":
-            self.server.traffic_capture = bool(body.get("traffic_capture"))
-            self.respond_json(200, {"traffic_capture": self.server.traffic_capture})
+            if "traffic_capture" in body:
+                self.server.traffic_capture = bool(body["traffic_capture"])
+            if "agent_traffic_binding" in body:
+                self.server.agent_traffic_binding = bool(body["agent_traffic_binding"])
+            if "workers" in body:
+                self.server.workers = int(body["workers"])
+            self.respond_json(200, {
+                "traffic_capture": self.server.traffic_capture,
+                "agent_traffic_binding": self.server.agent_traffic_binding,
+                "workers": self.server.workers,
+            })
         else:
             self.respond_json(404, {"error": "not found"})
 
@@ -528,7 +779,7 @@ class ArtexAPITests(unittest.TestCase):
         self.api = ArtexAPI(
             f"http://127.0.0.1:{self.server.server_address[1]}", timeout=5)
 
-    def test_bootstrap_profile_task_and_evidence(self):
+    def test_bootstrap_profile_task_scope_and_evidence(self):
         settings = {
             "strix_llm": "openai/deepseek-v4.1-flash",
             "provider": "openai",
@@ -538,24 +789,32 @@ class ArtexAPITests(unittest.TestCase):
             "api_key": "super-secret-key",
             "session_header_key": "x-opencode-session",
             "extra_header_names": ["User-Agent", "x-opencode-session"],
+            "private_endpoint": "",
         }
         self.api.wait_healthy(timeout=5)
-        self.api.authenticate("test-password")
+        with self.assertRaises(ArtexError):
+            self.api.authenticate("test-password")
+        with self.assertRaises(ArtexError):
+            self.api.authenticate("test-password", setup_token="bad-token")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
         state = self.api.configure_llm(settings)
         self.assertEqual(state["profile_id"], 7)
         self.assertTrue(state["configured"])
-        traffic = self.api.enable_traffic_capture()
-        self.assertEqual(traffic, {"traffic_capture": True})
-        self.assertTrue(self.server.traffic_capture)
+        configured = self.api.configure_settings(
+            traffic_capture=True, agent_traffic_binding=True, workers=2)
+        self.assertEqual(configured["workers"], 2)
+        self.assertTrue(configured["traffic_capture"])
         self.assertEqual(self.server.profile["api_key"], "super-secret-key")
         self.assertEqual(self.server.profile["session_header_key"],
                          "x-opencode-session")
         self.assertEqual(self.server.profile["format"], "openai")
+        goal = VALID_LONG_GOAL.replace("{{target}}", "http://10.254.250.2:8080")
         task = self.api.create_task(
-            goal="Inspect the target", description="Lab", timeout_seconds=60,
-            worker_count=1)
+            goal=goal, description="Lab", timeout_seconds=60)
         self.assertEqual(task["id"], "2")
-        self.assertIn({"id": "1", "status": "done"}, self.server.tasks)
+        self.api.add_task_scope("2", kind="ip", value="10.254.250.2")
+        self.assertEqual(self.server.scopes[-1][0], "2")
+        self.assertEqual(self.server.scopes[-1][1]["value"], "10.254.250.2")
 
         with tempfile.TemporaryDirectory() as directory:
             api_dir = Path(directory) / "api"
@@ -564,8 +823,12 @@ class ArtexAPITests(unittest.TestCase):
             self.assertEqual(manifest["tasks"][0]["id"], "1")
             self.assertEqual(manifest["tasks"][0]["findings"], 1)
             self.assertEqual(manifest["tasks"][0]["report"], "task-1-report.md")
+            self.assertTrue((api_dir / "health.json").is_file())
+            self.assertTrue((api_dir / "settings.json").is_file())
             self.assertTrue((api_dir / "tasks.json").is_file())
             self.assertTrue((api_dir / "task-1-report.md").is_file())
+            self.assertTrue((api_dir / "task-1-egress.json").is_file())
+            self.assertTrue((api_dir / "task-1-files.json").is_file())
             self.assertTrue((api_dir / "traffic.json").is_file())
             self.assertEqual(
                 json.loads((api_dir / "traffic.json").read_text())["count"], 1)
@@ -576,27 +839,27 @@ class ArtexAPITests(unittest.TestCase):
                                if path.is_file())
             self.assertNotIn(b"super-secret-key", written)
             self.assertNotIn(b"token-1", written)
-        authenticated = [request for request in self.server.requests
-                         if request["method"] == "POST"
-                         and request["path"] == "/api/llm/profiles"]
-        self.assertEqual(len(authenticated), 1)
 
     def test_create_task_seed_flag_and_validation(self):
-        self.api.authenticate("test-password")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
+        goal = VALID_LONG_GOAL.replace("{{target}}", "http://10.254.250.2:8080")
         task = self.api.create_task(
-            goal="Seed the first intent", description="Lab",
-            seed_first_intent=True)
+            goal=goal, description="Lab", seed_first_intent=True)
         self.assertEqual(task["id"], "2")
         created = [request for request in self.server.requests
                    if request["method"] == "POST"
                    and request["path"] == "/api/tasks"]
         self.assertIs(created[-1]["body"]["seed_first_intent"], True)
+        self.assertIs(created[-1]["body"]["turbo"], True)
+        self.assertIs(created[-1]["body"]["target_gate"], False)
         with self.assertRaises(ArtexError):
-            self.api.create_task(goal="Inspect", description=" ")
+            self.api.create_task(goal="Too short", description="Lab")
         with self.assertRaises(ArtexError):
-            self.api.create_task(goal="Inspect", description="Lab", worker_count=51)
+            self.api.create_task(goal=goal, description=" ")
         with self.assertRaises(ArtexError):
-            self.api.create_task(goal="Inspect", description="Lab", timeout_seconds=-1)
+            self.api.create_task(goal=goal, description="Lab", timeout_seconds=-1)
+        with self.assertRaises(ArtexError):
+            self.api.configure_settings(workers=51)
 
     def test_task_token_usage_counts_input_and_output(self):
         usage = task_token_usage({
@@ -608,7 +871,7 @@ class ArtexAPITests(unittest.TestCase):
         self.assertEqual(usage["cache_write_tokens"], 5)
 
     def test_supervise_task_returns_terminal_snapshot(self):
-        self.api.authenticate("test-password")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
         self.server.tasks = [{
             "id": "3", "status": "done",
             "tokens": {"input_tokens": 50, "output_tokens": 10,
@@ -622,7 +885,7 @@ class ArtexAPITests(unittest.TestCase):
                              for request in self.server.requests))
 
     def test_supervise_task_pauses_at_token_budget(self):
-        self.api.authenticate("test-password")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
         self.server.tasks = [{
             "id": "4", "status": "running",
             "tokens": {"input_tokens": 60, "output_tokens": 25,
@@ -637,7 +900,7 @@ class ArtexAPITests(unittest.TestCase):
         self.assertEqual(controls[-1]["body"], {"action": "pause"})
 
     def test_supervise_task_pauses_at_wall_clock_limit(self):
-        self.api.authenticate("test-password")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
         self.server.tasks = [{
             "id": "5", "status": "running",
             "tokens": {"input_tokens": 1, "output_tokens": 1,
@@ -649,7 +912,7 @@ class ArtexAPITests(unittest.TestCase):
         self.assertEqual(result["status"], "paused")
 
     def test_supervise_task_stops_for_externally_paused_task(self):
-        self.api.authenticate("test-password")
+        self.api.authenticate("test-password", setup_token=self.server.setup_token)
         self.server.tasks = [{"id": "6", "status": "paused"}]
         result = self.api.supervise_task("6", poll_interval=0.01)
         self.assertEqual(result["stop_reason"], "paused")
@@ -663,6 +926,7 @@ class ArtexLaneDryRunTests(unittest.TestCase):
         defaults = {
             "fixture": "posture",
             "dvwa_auth": False,
+            "target_bind": None,
             "port": 8080,
             "api_port": 8787,
             "protection": True,
@@ -689,17 +953,22 @@ class ArtexLaneDryRunTests(unittest.TestCase):
             "api_key": "super-secret-key",
             "session_header_key": "x-opencode-session",
             "extra_header_names": ["x-opencode-session"],
+            "private_endpoint": "",
         }
         output = io.StringIO()
         with mock.patch.object(controller, "strix_model_settings",
                                return_value=settings), \
              mock.patch.object(controller, "prepared_artex",
                                return_value=Path("/tmp/artex")), \
+             mock.patch.object(controller, "host_dummy_ipv4_addresses",
+                               return_value=[("kunato-artex0", "10.254.250.2")]), \
              contextlib.redirect_stdout(output):
             status = artex_pentest(self.make_args())
         self.assertEqual(status, 0)
         text = output.getvalue()
         self.assertIn("ARTEX pentest dry run", text)
+        self.assertIn("BaaRai/ARTEX (main)", text)
+        self.assertIn("http://10.254.250.2:8080", text)
         self.assertIn("http://127.0.0.1:8787", text)
         self.assertIn("deepseek-v4.1-flash", text)
         self.assertIn("prepared:    yes", text)
@@ -715,15 +984,18 @@ class ArtexLaneDryRunTests(unittest.TestCase):
             "api_key": "super-secret-key",
             "session_header_key": "x-opencode-session",
             "extra_header_names": ["x-opencode-session"],
+            "private_endpoint": "",
         }
         output = io.StringIO()
         with mock.patch.object(controller, "strix_model_settings",
                                return_value=settings), \
              mock.patch.object(controller, "prepared_artex",
                                return_value=Path("/tmp/artex")), \
+             mock.patch.object(controller, "host_dummy_ipv4_addresses",
+                               return_value=[]), \
              contextlib.redirect_stdout(output):
             status = artex_pentest(self.make_args(
-                goal="Inspect {{target}}",
+                goal=VALID_LONG_GOAL,
                 workers=2,
                 task_timeout=1200,
                 max_tokens=8_000_000,
@@ -732,6 +1004,7 @@ class ArtexLaneDryRunTests(unittest.TestCase):
         self.assertEqual(status, 0)
         text = output.getvalue()
         self.assertIn("mode:        headless task", text)
+        self.assertIn("target bind: missing", text)
         self.assertIn("goal:        inline", text)
         self.assertIn("workers:     2", text)
         self.assertIn("task timeout:1200s", text)
@@ -740,19 +1013,37 @@ class ArtexLaneDryRunTests(unittest.TestCase):
         self.assertNotIn("super-secret-key", text)
 
     def test_invalid_lane_arguments_are_rejected(self):
-        for overrides in (
-            {"fixture": "missing"},
-            {"api_port": 0},
-            {"timeout": -1},
-            {"fixture": "posture", "dvwa_auth": True},
-            {"goal": "Inspect the lab"},
-            {"goal": "Inspect {{target}}", "task_timeout": -1},
-            {"goal": "Inspect {{target}}", "max_tokens": -1},
-            {"goal": "Inspect {{target}}", "workers": 51},
-            {"goal": "Inspect {{target}}", "goal_file": "goal.md"},
-        ):
-            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
-                artex_pentest(self.make_args(**overrides))
+        settings = {
+            "strix_llm": "openai/deepseek-chat",
+            "provider": "openai",
+            "format": "openai",
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "secret",
+            "session_header_key": None,
+            "extra_header_names": [],
+            "private_endpoint": "",
+        }
+        with mock.patch.object(controller, "strix_model_settings",
+                               return_value=settings), \
+             mock.patch.object(controller, "host_dummy_ipv4_addresses",
+                               return_value=[]):
+            for overrides in (
+                {"fixture": "missing"},
+                {"api_port": 0},
+                {"timeout": -1},
+                {"fixture": "posture", "dvwa_auth": True},
+                {"target_bind": "127.0.0.1"},
+                {"target_bind": "100.64.0.1"},
+                {"goal": "Inspect the lab"},
+                {"goal": "Too short {{target}}"},
+                {"goal": VALID_LONG_GOAL, "task_timeout": -1},
+                {"goal": VALID_LONG_GOAL, "max_tokens": -1},
+                {"goal": VALID_LONG_GOAL, "workers": 51},
+                {"goal": VALID_LONG_GOAL, "goal_file": "goal.md"},
+            ):
+                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                    artex_pentest(self.make_args(**overrides))
 
 
 class ArtexHeadlessInputTests(unittest.TestCase):
@@ -762,35 +1053,39 @@ class ArtexHeadlessInputTests(unittest.TestCase):
         args = argparse.Namespace(goal=None, goal_file=str(template))
         inputs = load_artex_goal_inputs(args)
         resolved = render_artex_goal_inputs(
-            inputs, "http://172.26.0.1:8080", "dvwa")
-        self.assertIn("http://172.26.0.1:8080", resolved["goal"])
+            inputs, "http://10.254.250.2:8080", "dvwa")
+        self.assertIn("http://10.254.250.2:8080", resolved["goal"])
         self.assertIn("Fixture: `dvwa`", resolved["goal"])
 
     def test_goal_file_renders_target_and_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "goal.md"
             path.write_text(
-                "# {{fixture}} assessment\nTarget: {{target}}\n",
+                "# {{fixture}} assessment\n" + VALID_LONG_GOAL + "\n",
                 encoding="utf-8",
             )
             args = argparse.Namespace(
                 goal=None, goal_file=str(path), description=None)
             inputs = load_artex_goal_inputs(args)
             resolved = render_artex_goal_inputs(
-                inputs, "http://172.26.0.1:8080", "dvwa")
-            self.assertIn("Target: http://172.26.0.1:8080", resolved["goal"])
+                inputs, "http://10.254.250.2:8080", "dvwa")
+            self.assertIn("http://10.254.250.2:8080", resolved["goal"])
             self.assertIn("# dvwa assessment", resolved["goal"])
             self.assertEqual(resolved["description"], "ARTEX lab assessment")
             self.assertEqual(resolved["source"], str(path))
 
-    def test_goal_requires_target_placeholder(self):
+    def test_goal_requires_target_placeholder_and_minimum_length(self):
         args = argparse.Namespace(goal="Inspect the lab", goal_file=None)
         with self.assertRaisesRegex(ValueError, r"\{\{target\}\}"):
             load_artex_goal_inputs(args)
+        short = load_artex_goal_inputs(
+            argparse.Namespace(goal="Check {{target}}", goal_file=None))
+        with self.assertRaisesRegex(ValueError, "80"):
+            render_artex_goal_inputs(short, "http://10.254.250.2:8080", "posture")
 
     def test_goal_and_file_are_mutually_exclusive(self):
         args = argparse.Namespace(
-            goal="Inspect {{target}}", goal_file="goal.md")
+            goal=VALID_LONG_GOAL, goal_file="goal.md")
         with self.assertRaises(ValueError):
             load_artex_goal_inputs(args)
 
@@ -803,15 +1098,15 @@ class ArtexHeadlessInputTests(unittest.TestCase):
 
     def test_description_placeholders_render(self):
         args = argparse.Namespace(
-            goal="Inspect {{target}}",
+            goal=VALID_LONG_GOAL,
             goal_file=None,
             description="Check {{fixture}} at {{target}}",
         )
         inputs = load_artex_goal_inputs(args)
         resolved = render_artex_goal_inputs(
-            inputs, "http://172.26.0.1:8080", "dvwa")
+            inputs, "http://10.254.250.2:8080", "dvwa")
         self.assertEqual(
-            resolved["description"], "Check dvwa at http://172.26.0.1:8080")
+            resolved["description"], "Check dvwa at http://10.254.250.2:8080")
 
 
 class ArtexCleanupTests(unittest.TestCase):
@@ -841,6 +1136,7 @@ class ArtexCleanupTests(unittest.TestCase):
             credentials.write_text("password\n", encoding="utf-8")
             empty = subprocess.CompletedProcess([], 0, stdout="", stderr="")
             missing = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+            task_net = "kunato-artex-20261222t212555-e11d87d4-task-1"
 
             def fake_command(argv, **_kwargs):
                 if argv[:3] == ["docker", "network", "inspect"]:
@@ -848,18 +1144,23 @@ class ArtexCleanupTests(unittest.TestCase):
                 return empty
 
             with mock.patch.object(controller, "command", side_effect=fake_command), \
+                 mock.patch.object(controller, "artex_task_network_names",
+                                   side_effect=[[task_net], []]), \
                  mock.patch.object(controller, "remove_artex_sandbox_containers",
                                    return_value=[]), \
                  mock.patch.object(controller, "artex_sandbox_container_ids",
                                    return_value=[]), \
-                 mock.patch.object(controller, "remove_artex_sandbox_network") as remove_network:
+                 mock.patch.object(controller, "remove_artex_network") as remove_network:
                 cleaned = cleanup_artex_run(run)
             self.assertTrue(cleaned)
             self.assertFalse(credentials.exists())
             called = [call.args[0] for call in remove_network.call_args_list]
             self.assertEqual(called, [
                 "kunato-artex-20261222t212555-e11d87d4-control",
-                "kunato-artex-20261222t212555-e11d87d4-sandbox",
+                "kunato-artex-20261222t212555-e11d87d4-runner",
+                "kunato-artex-20261222t212555-e11d87d4-egress",
+                "kunato-artex-20261222t212555-e11d87d4-capture",
+                task_net,
             ])
 
     def test_down_cleanup_skips_non_artex_runs(self):

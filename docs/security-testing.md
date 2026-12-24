@@ -140,11 +140,13 @@ The pentest lane (`scripts/security-lab.sh pentest`) keeps the receipt fixture
 (or DVWA with `--fixture dvwa`) behind Kunato for an external attacker such as
 Shannon or Strix, and `scripts/security-lab.sh strix` drives Strix directly
 with the same Docker bridge relay and evidence collection. The ARTEX lane
-(`scripts/security-lab.sh artex`) starts the pinned RuoJi6/ARTEX environment
-with a loopback-only UI/API and a per-run internal sandbox network whose target
-relay and recording-proxy forwarders bind that sandbox gateway. It can run
+(`scripts/security-lab.sh artex`) starts the pinned `BaaRai/ARTEX` (`main`)
+environment with `ARTEX_SANDBOX=required`, Linux Landlock, a loopback-only
+UI/API, isolated per-task worker bridges, authenticated traffic capture over
+`capture-net`, and a target relay bound to a non-LAN host Linux `dummy`
+interface IPv4. It can run
 interactively or create and supervise a headless task from a goal file with
-bounded task time and token limits. The pentest
+operator-approved target IP scope and bounded task time and token limits. The pentest
 and Strix lanes publish on a Docker bridge gateway instead of loopback, because
 a containerized attacker cannot reach host loopback. All three record origin
 receipts, Kunato blocks, and decoy events and write `breach.md` on stop; the

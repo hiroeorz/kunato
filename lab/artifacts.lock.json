@@ -32,17 +32,36 @@
     "crs": "owasp/modsecurity-crs@sha256:e387db49158de654328b5cc5eff9588ff03131d9b081ddfae29a953ecf92b66a",
     "httpd": "httpd@sha256:dcba0d12e2362fb0c50ec524ae8aa1cca4a4ba7216617a57e7bbca20767e79cc",
     "k6": "grafana/k6@sha256:e66db15b860113878fa74670e31f5e274830b7b6e42c8bff28b2f2d86a257603",
-    "artex": "ruoji6/artex@sha256:a10154ce1b98eaa596e02aed5b04fffba2f84f9797e9aae19f12cc236947d0a4",
-    "artex_sandbox": "ruoji6/artex-sandbox@sha256:94d71f6980fdd066bd2ea395177ee627d91f6a82e8e2210e861ab6a6ea162a6a",
-    "postgres": "postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+    "postgres": "postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
   },
   "artex": {
-    "version": "v0.3.42",
-    "source_url": "https://github.com/RuoJi6/ARTEX/archive/refs/tags/v0.3.42.tar.gz",
-    "source_sha256": "a51573840d790ecabbb2b8f6e41ff7d6bb74861f2bbb8bcdb5bb6e1fe6f22583",
-    "compose_sha256": "0025aa7ae8350d38b17b2c942ab2a4171a34a783997fcf78aa5ab37540bbfb9f",
-    "skills_sha256": "8a536367d0a6cf3054f0b18b4a851f43b73e445070a3fdafbd4167c7cd8fe3d9",
-    "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+    "repository": "BaaRai/ARTEX",
+    "ref": "main",
+    "commit": "b750e3f2b4c3ceb1ba9eae572e23b9df638911f5",
+    "version": "main-b750e3f2b4c3",
+    "source_url": "https://github.com/BaaRai/ARTEX/archive/b750e3f2b4c3ceb1ba9eae572e23b9df638911f5.tar.gz",
+    "source_sha256": "85e7fa94af5bc39b555ed153baf56dad139fb9dbd0496eb6191ac1704fd922a0",
+    "compose_sha256": "28429165251effd8fc9e8486d7ac2dfd76a5d39cffde72116321031b684c0821",
+    "skills_sha256": "0744834be68acba9c65936ecd22b212719ecb771c2feb54520e922ff8fc284ff",
+    "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+    "images": {
+      "artex": {
+        "dockerfile": "Dockerfile",
+        "image_tag": "kunato-lab/artex:main-b750e3f2b4c3"
+      },
+      "artex_runner": {
+        "dockerfile": "Dockerfile.runner",
+        "image_tag": "kunato-lab/artex-runner:main-b750e3f2b4c3"
+      },
+      "artex_worker": {
+        "dockerfile": "Dockerfile.worker",
+        "image_tag": "kunato-lab/artex-worker:main-b750e3f2b4c3"
+      },
+      "artex_egress_proxy": {
+        "dockerfile": "Dockerfile.egress-proxy",
+        "image_tag": "kunato-lab/artex-egress-proxy:main-b750e3f2b4c3"
+      }
+    }
   },
   "fixtures": {
     "httpd_cve_2021_41773": {
