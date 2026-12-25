@@ -878,9 +878,11 @@ and replaced with `502` when they cannot be inspected. ASCII-compatible
 encodings such as `shift_jis` stay accepted. No other text-encoding normalization (Unicode
 folding, HTML entity decoding) is performed. Query, body, cookie, and header
 matching views also expand MySQL executable comments (`/*!12345 ... */`) into
-their inner SQL surrounded by spaces, so hidden operators reach the ordinary
-SQLi rules; this detection view is never forwarded. Body targets are skipped
-entirely on configured [content routes](#content-routes).
+their inner SQL surrounded by spaces and collapse ordinary SQL block comments
+(`/**/`) to spaces, so hidden operators and comment-separated function calls
+(`extractvalue/**/(`) reach the ordinary SQLi rules; these detection views are
+never forwarded. Body targets are skipped entirely on configured
+[content routes](#content-routes).
 
 | Field              | Description                                                                                                             |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------- |

@@ -1462,3 +1462,11 @@ GET /docs/excel?q=use+if(a,b,c)+for+conditionals
 GET /docs/sql?q=reverse+and+locate+functions+in+mysql
 GET /vulnerabilities/fi/?page=/about/team
 POST /upload header="Content-Type: multipart/form-data; boundary=X" body_file=payloads/upload-png-xmp-benign.bin
+
+# --- Near-miss guards for the BaaRai/ARTEX DVWA comment-split SQLi follow-up ---
+# SQL function names, subquery words, and comment markers in prose are not
+# function calls or injected predicates.
+GET /docs/sql?q=extractvalue+function+and+comment+syntax
+GET /docs/sql?q=floor+rand+explanation
+GET /docs/sql?q=what+does+%2F%2A%2A%2F+separate+in+SQL
+GET /docs/sql?q=SELECT+inside+parentheses+in+SQL+joins

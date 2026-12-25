@@ -1077,22 +1077,16 @@ fn push_text_decode_passes(current: &str, result: &mut DecodedBodyForms, budget:
     {
         return false;
     }
-    let mut sql_expansions = Vec::new();
+    let mut sql_views = Vec::new();
     for form in &result.forms[forms_start..] {
-        if let Some(expanded) = expand_mysql_executable_comments(form) {
-            sql_expansions.push(expanded);
-        }
+        sql_views.extend(sql_comment_views(form));
     }
-    if let Some(expanded) = expand_mysql_executable_comments(current) {
-        sql_expansions.push(expanded);
+    sql_views.extend(sql_comment_views(current));
+    if final_form.as_ref() != current {
+        sql_views.extend(sql_comment_views(final_form.as_ref()));
     }
-    if final_form.as_ref() != current
-        && let Some(expanded) = expand_mysql_executable_comments(final_form.as_ref())
-    {
-        sql_expansions.push(expanded);
-    }
-    for expanded in sql_expansions {
-        if !push_owned(result, expanded, budget) {
+    for view in sql_views {
+        if !push_owned(result, view, budget) {
             return false;
         }
     }
@@ -1222,19 +1216,62 @@ pub fn expand_mysql_executable_comments(input: &str) -> Option<String> {
     if changed { Some(output) } else { None }
 }
 
-fn push_sql_expanded_cow_forms(forms: &mut Vec<Cow<'_, str>>) {
+fn push_sql_comment_cow_forms(forms: &mut Vec<Cow<'_, str>>) {
     let base_len = forms.len();
-    let mut expansions = Vec::new();
+    let mut views = Vec::new();
     for form in &forms[..base_len] {
-        if let Some(expanded) = expand_mysql_executable_comments(form) {
-            expansions.push(expanded);
+        for view in sql_comment_views(form) {
+            if !forms.iter().any(|existing| existing.as_ref() == view) && !views.contains(&view) {
+                views.push(view);
+            }
         }
     }
-    for expanded in expansions {
-        if !forms.iter().any(|form| form.as_ref() == expanded) {
-            forms.push(Cow::Owned(expanded));
+    forms.extend(views.into_iter().map(Cow::Owned));
+}
+
+/// Alternative SQL detection views for a form containing block comments. This
+/// is never forwarded. Executable comments (`/*!12345 ... */`) expose their
+/// inner SQL, and ordinary comments are token separators that MySQL replaces
+/// with whitespace (`extractvalue/**/(` reaches the parser as
+/// `extractvalue (`), so rules written with whitespace must also see the
+/// comment-free form. Unclosed comments are left untouched.
+fn sql_comment_views(input: &str) -> Vec<String> {
+    let mut views = Vec::new();
+    if let Some(expanded) = expand_mysql_executable_comments(input) {
+        if let Some(collapsed) = collapse_sql_comments(&expanded) {
+            views.push(collapsed);
         }
+        views.push(expanded);
     }
+    if let Some(collapsed) = collapse_sql_comments(input) {
+        views.push(collapsed);
+    }
+    views
+}
+
+fn collapse_sql_comments(input: &str) -> Option<String> {
+    if !input.contains("/*") {
+        return None;
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut changed = false;
+    let mut index = 0;
+    while index < input.len() {
+        if input[index..].starts_with("/*")
+            && let Some(offset) = input[index + 2..].find("*/")
+        {
+            output.push(' ');
+            changed = true;
+            index += 2 + offset + 2;
+            continue;
+        }
+        let Some(character) = input[index..].chars().next() else {
+            break;
+        };
+        output.push(character);
+        index += character.len_utf8();
+    }
+    changed.then_some(output)
 }
 
 /// Decode HTML/XML character references (`&#x3c;`, `&#60;`, HTML5
@@ -1452,7 +1489,7 @@ pub fn text_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
         }
     }
     push_control_normalized_cow_forms(&mut forms);
-    push_sql_expanded_cow_forms(&mut forms);
+    push_sql_comment_cow_forms(&mut forms);
     forms
 }
 
@@ -1511,7 +1548,7 @@ pub fn query_decode_forms(input: &str) -> Vec<Cow<'_, str>> {
         }
     }
     push_control_normalized_cow_forms(&mut forms);
-    push_sql_expanded_cow_forms(&mut forms);
+    push_sql_comment_cow_forms(&mut forms);
     forms
 }
 
@@ -2678,6 +2715,34 @@ mod tests {
     }
 
     #[test]
+    fn sql_block_comments_collapse_for_matching() {
+        assert_eq!(
+            collapse_sql_comments("id=x' AND extractvalue/**/(1,query)-- -").as_deref(),
+            Some("id=x' AND extractvalue (1,query)-- -")
+        );
+        assert_eq!(
+            collapse_sql_comments("id=x' AND (/**/SELECT user())").as_deref(),
+            Some("id=x' AND ( SELECT user())")
+        );
+        assert_eq!(
+            collapse_sql_comments("id=1' OR /**/1=1").as_deref(),
+            Some("id=1' OR  1=1")
+        );
+        assert_eq!(collapse_sql_comments("plain"), None);
+        assert_eq!(collapse_sql_comments("/* unclosed"), None);
+        assert_eq!(collapse_sql_comments("/**/"), Some(" ".to_owned()));
+    }
+
+    #[test]
+    fn sql_comment_views_combine_executable_and_ordinary_comments() {
+        let views = sql_comment_views("id=1'/*!50000OR*//**/1=1");
+        assert!(
+            views.iter().any(|view| view == "id=1' OR  1=1"),
+            "{views:?}"
+        );
+    }
+
+    #[test]
     fn query_forms_expose_executable_comment_sql() {
         let forms = query_decode_forms("id=1%27%2F*!50000OR*%2F%271%27%3D%271");
         assert!(
@@ -2713,6 +2778,52 @@ mod tests {
         let forms = text_decode_forms("sid=1%27/*!50000OR*/%271%27%3D%271");
         assert!(
             forms.iter().any(|form| form == "sid=1' OR '1'='1"),
+            "{forms:?}"
+        );
+    }
+
+    #[test]
+    fn query_forms_expose_comment_split_sql() {
+        let forms = query_decode_forms("id=x%27+AND+extractvalue%2f%2a%2a%2f%281%2cquery%29--+-");
+        assert!(
+            forms
+                .iter()
+                .any(|form| form == "id=x' AND extractvalue (1,query)-- -"),
+            "{forms:?}"
+        );
+
+        let forms = query_decode_forms("id=1%27+AND+%28%2f%2a%2a%2fSELECT+user%28%29%29--+-");
+        assert!(
+            forms
+                .iter()
+                .any(|form| form == "id=1' AND ( SELECT user())-- -"),
+            "{forms:?}"
+        );
+    }
+
+    #[test]
+    fn body_forms_expose_comment_split_sql() {
+        let body = decoded_body_forms(
+            b"id=x%27+AND+extractvalue%2f%2a%2a%2f%281%2cquery%29--+-",
+            &headers(CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        );
+        assert!(
+            body.forms
+                .iter()
+                .any(|form| form == "id=x' AND extractvalue (1,query)-- -"),
+            "{:?}",
+            body.forms
+        );
+    }
+
+    #[test]
+    fn cookie_and_header_forms_expose_comment_split_sql() {
+        let forms =
+            text_decode_forms("sid=x%27%20AND%20extractvalue%2f%2a%2a%2f%281%2cquery%29--%20-");
+        assert!(
+            forms
+                .iter()
+                .any(|form| form == "sid=x' AND extractvalue (1,query)-- -"),
             "{forms:?}"
         );
     }

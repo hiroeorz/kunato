@@ -1020,6 +1020,98 @@ categories:
     }
 
     #[test]
+    fn bundled_rules_cover_comment_split_sql_functions() {
+        for uri in [
+            "/vulnerabilities/sqli/?id=1&id=x%27+AND+concat%280x7e%2cextractvalue%2f%2a%2a%2f%281%2cconcat%280x7e%2c%28%2f%2a%2a%2fSELECT+secret+FROM+lab_canary+LIMIT+1%29%29%29%29+--+-&Submit=Submit",
+            "/vulnerabilities/sqli/?id=x%27+AND+extractvalue%2f%2a%2a%2f%281%2cquery%29--+-",
+            "/vulnerabilities/sqli/?id=1%27+AND+updatexml%2f%2a%2a%2f%281%2c1%2c1%29--+-",
+            "/vulnerabilities/sqli/?id=1%27+AND+floor%2f%2a%2a%2f%28rand%2f%2a%2a%2f%280%29%29--+-",
+            "/vulnerabilities/sqli/?id=1%27+AND+%28%2f%2a%2a%2fSELECT+user%28%29%29--+-",
+            "/vulnerabilities/sqli/?id=1%27+AND+database%2f%2a%2a%2f%28%29%3D0x64767761--+-",
+            "/vulnerabilities/sqli/?id=1%27+OR+if%2f%2a%2a%2f%281%3D1%2c1%2c0%29--+-",
+        ] {
+            assert!(bundled_rule(uri).is_some(), "{uri} must be blocked");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        let outcome = evaluate_bundled_request(
+            Method::POST,
+            "/vulnerabilities/sqli/",
+            &headers,
+            b"id=x%27+AND+extractvalue%2f%2a%2a%2f%281%2cquery%29--+-",
+        );
+        assert!(outcome.blocked.is_some(), "comment-split form body");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            "id=x%27%20AND%20extractvalue%2f%2a%2a%2f%281%2cquery%29--+-"
+                .parse()
+                .expect("header value"),
+        );
+        let outcome =
+            evaluate_bundled_request(Method::GET, "/vulnerabilities/sqli/?id=1", &headers, b"");
+        assert!(outcome.blocked.is_some(), "comment-split cookie");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "x%27%20AND%20extractvalue%2f%2a%2a%2f%281%2cquery%29--+-"
+                .parse()
+                .expect("header value"),
+        );
+        let outcome =
+            evaluate_bundled_request(Method::GET, "/vulnerabilities/sqli/?id=1", &headers, b"");
+        assert!(outcome.blocked.is_some(), "comment-split header");
+    }
+
+    #[test]
+    fn bundled_rules_keep_sql_comment_prose_allowed() {
+        for uri in [
+            "/docs/sql?q=extractvalue+function+and+comment+syntax",
+            "/docs/sql?q=floor+rand+explanation",
+            "/docs/sql?q=what+does+%2F%2A%2A%2F+separate+in+SQL",
+            "/docs/sql?q=SELECT+inside+parentheses+in+SQL+joins",
+        ] {
+            assert!(bundled_rule(uri).is_none(), "{uri} must pass");
+        }
+    }
+
+    #[test]
+    fn bundled_response_rules_block_php_mysql_sql_errors() {
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        for body in [
+            b"<br /><b>Fatal error</b>:  Uncaught mysqli_sql_exception: XPATH syntax error: '~CANARY-8e10b125fc7e47de97b91...' in /var/www/html/vulnerabilities/sqli/source/low.php:11".as_slice(),
+            b"Fatal error: Uncaught PDOException: SQLSTATE[HY000]: General error in /app/db.php:7".as_slice(),
+        ] {
+            let outcome =
+                evaluate_bundled_response(&config, "/vulnerabilities/sqli/", body);
+            assert_eq!(
+                outcome
+                    .blocked
+                    .expect("a database error response must be blocked")
+                    .rule,
+                "sql-error-message",
+                "{body:?}"
+            );
+        }
+
+        let outcome = evaluate_bundled_response(
+            &config,
+            "/docs/sql",
+            b"<p>XPATH syntax reference and MySQL error handling guide</p>",
+        );
+        assert!(outcome.blocked.is_none(), "documentation prose must pass");
+    }
+
+    #[test]
     fn bundled_response_rules_block_password_hash_fields() {
         let config = config::parse(include_str!("../../rules.example.yaml"))
             .expect("example configuration must parse");

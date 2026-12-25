@@ -267,7 +267,7 @@ categories:
       - name: zte-web-shell-command
         match: { path: '(?i)^/web_shell_cmd\.gch$' }
       - name: sql-error-based-functions
-        match: { regex: '(?i)(updatexml\s*\(|extractvalue\s*\(|floor\s*\(\s*rand)', in: [query, body] }
+        match: { regex: '(?i)(updatexml\s*\(|extractvalue\s*\(|floor\s*\(\s*rand)', in: [query, body, cookies, headers] }
       - name: netsweeper-webadmin
         match: { path: '(?i)^/webadmin/' }
 
@@ -2851,7 +2851,10 @@ categories:
         match: { regex: '(?i)(traceback \(most recent call last\)|stack backtrace:|panic: runtime error:)' }
       - name: sql-error-message     # blocks: SQL errors leak schema and query text
         action: BLOCK
-        match: { regex: '(?i)(sql syntax.*(mysql|mariadb)|ORA-[0-9]{5}|postgresql.*(error|exception)|sqlite3\.OperationalError)' }
+        # PHP 8 reports mysqli failures as `Uncaught mysqli_sql_exception`
+        # and MySQL error-based extraction as `XPATH syntax error`; neither
+        # contains "sql syntax", so the legacy pattern missed the canary leak.
+        match: { regex: '(?i)(sql syntax.*(mysql|mariadb)|ORA-[0-9]{5}|postgresql.*(error|exception)|sqlite3\.OperationalError|mysqli_sql_exception|PDOException|SQLSTATE\[[0-9A-Z]{5}\]|XPATH syntax error)' }
       # Django's technical 404/500 page dumps settings, the SECRET_KEY, SQL,
       # and source while DEBUG = True; never forward it.
       - name: django-debug-page
