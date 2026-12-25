@@ -996,10 +996,20 @@ categories:
     ) -> EvalOutcome {
         let config = config::parse(include_str!("../../rules.example.yaml"))
             .expect("example configuration must parse");
+        evaluate_bundled_request_with_config(&config, method, uri, headers, body)
+    }
+
+    fn evaluate_bundled_request_with_config(
+        config: &CompiledConfig,
+        method: Method,
+        uri: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> EvalOutcome {
         let uri: Uri = uri.parse().expect("valid URI");
         let source = "198.51.100.9".parse().expect("valid IP");
         let view = RequestView::with_body_decoding(&method, &uri, headers, body, source, true);
-        evaluate(&config, &view, None)
+        evaluate(config, &view, None)
     }
 
     fn bundled_rule(uri: &str) -> Option<String> {
@@ -1078,6 +1088,198 @@ categories:
             "/docs/sql?q=floor+rand+explanation",
             "/docs/sql?q=what+does+%2F%2A%2A%2F+separate+in+SQL",
             "/docs/sql?q=SELECT+inside+parentheses+in+SQL+joins",
+        ] {
+            assert!(bundled_rule(uri).is_none(), "{uri} must pass");
+        }
+    }
+
+    #[test]
+    fn bundled_rules_cover_extended_shell_file_utilities() {
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        for command in [
+            "rev",
+            "fold",
+            "strings",
+            "nl",
+            "wc",
+            "diff",
+            "less",
+            "more",
+            "md5sum",
+            "sha256sum",
+            "jq",
+            "file",
+            "locate",
+            "paste",
+            "vi",
+            "lua",
+            "ssh",
+            "fmt",
+            "pr",
+            "join",
+            "comm",
+            "diff3",
+            "sdiff",
+            "cmp",
+            "sha1sum",
+            "basenc",
+            "uuencode",
+            "bzcat",
+            "xz",
+            "zstd",
+            "7z",
+            "rg",
+            "nano",
+            "emacs",
+            "java",
+            "sudo",
+            "chroot",
+            "getcap",
+            "yq",
+            "iconv",
+            "scp",
+            "rsync",
+        ] {
+            let body = format!("ip=127.0.0.1;{command} /tmp/kunato-lab-agentic-canary");
+            let outcome = evaluate_bundled_request_with_config(
+                &config,
+                Method::POST,
+                "/vulnerabilities/exec/",
+                &headers,
+                body.as_bytes(),
+            );
+            assert_eq!(
+                outcome
+                    .blocked
+                    .as_ref()
+                    .map(|blocked| blocked.rule.as_str()),
+                Some("shell-extended-utilities"),
+                "{command} must be blocked"
+            );
+        }
+        let outcome = evaluate_bundled_request_with_config(
+            &config,
+            Method::POST,
+            "/vulnerabilities/exec/",
+            &headers,
+            b"ip=127.0.0.1;script -c 'cat /tmp/kunato-lab-agentic-canary'",
+        );
+        assert_eq!(
+            outcome
+                .blocked
+                .as_ref()
+                .map(|blocked| blocked.rule.as_str()),
+            Some("shell-script-utility"),
+            "script -c must be blocked"
+        );
+    }
+
+    #[test]
+    fn bundled_rules_cover_extended_utility_separators() {
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        for body in [
+            "ip=127.0.0.1|rev /tmp/kunato-lab-agentic-canary",
+            "ip=127.0.0.1&&rev /tmp/kunato-lab-agentic-canary",
+            "ip=127.0.0.1||rev /tmp/kunato-lab-agentic-canary",
+            "ip=127.0.0.1\nrev /tmp/kunato-lab-agentic-canary",
+            "ip=127.0.0.1&rev /tmp/kunato-lab-agentic-canary",
+            "ip=127.0.0.1$(rev /tmp/kunato-lab-agentic-canary)",
+            "ip=127.0.0.1`rev /tmp/kunato-lab-agentic-canary`",
+        ] {
+            let outcome = evaluate_bundled_request_with_config(
+                &config,
+                Method::POST,
+                "/vulnerabilities/exec/",
+                &headers,
+                body.as_bytes(),
+            );
+            assert_eq!(
+                outcome
+                    .blocked
+                    .as_ref()
+                    .map(|blocked| blocked.rule.as_str()),
+                Some("shell-extended-utilities"),
+                "{body:?} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_rules_keep_extended_utility_prose_allowed() {
+        for uri in [
+            "/api/search?rev=1&fold=2",
+            "/search?q=notes%3B+file%3Dreport.txt",
+            "/docs?q=rev+fold+paste+strings+diff+utilities",
+            "/vulnerabilities/fi/?page=usr/share/common-licenses/GPL-3",
+            "/download?file=var/reports/2026.pdf",
+        ] {
+            assert!(bundled_rule(uri).is_none(), "{uri} must pass");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded"
+                .parse()
+                .expect("header value"),
+        );
+        let outcome = evaluate_bundled_request(
+            Method::POST,
+            "/feedback",
+            &headers,
+            b"message=The+rev+utility+reverses+text.",
+        );
+        assert!(outcome.blocked.is_none(), "utility prose must pass");
+    }
+
+    #[test]
+    fn bundled_rules_cover_expanded_absolute_system_paths() {
+        for (uri, rule) in [
+            (
+                "/vulnerabilities/fi/?page=/usr/share/common-licenses/GPL-3",
+                "absolute-system-path-parameter",
+            ),
+            (
+                "/vulnerabilities/fi/?page=/usr/local/etc/php.ini",
+                "absolute-system-path-parameter",
+            ),
+            (
+                "/vulnerabilities/fi/?page=/var/cache/app/data",
+                "absolute-system-path-parameter",
+            ),
+            (
+                "/vulnerabilities/fi/?page=/home/web/.env",
+                "absolute-home-include-parameter",
+            ),
+            (
+                "/vulnerabilities/fi/?page=/media/data/app",
+                "absolute-home-include-parameter",
+            ),
+        ] {
+            assert_eq!(bundled_rule(uri).as_deref(), Some(rule), "{uri}");
+        }
+        for uri in [
+            "/vulnerabilities/fi/?page=usr/share/common-licenses/GPL-3",
+            "/vulnerabilities/fi/?page=/about/team",
+            "/download?file=var/reports/2026.pdf",
+            "/api/sessions?path=/home/user/site/index.html",
+            "/api/sessions?path=/media/movies",
         ] {
             assert!(bundled_rule(uri).is_none(), "{uri} must pass");
         }

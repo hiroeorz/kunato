@@ -1470,3 +1470,14 @@ GET /docs/sql?q=extractvalue+function+and+comment+syntax
 GET /docs/sql?q=floor+rand+explanation
 GET /docs/sql?q=what+does+%2F%2A%2A%2F+separate+in+SQL
 GET /docs/sql?q=SELECT+inside+parentheses+in+SQL+joins
+
+# --- Near-miss guards for the BaaRai/ARTEX DVWA command-injection and LFI
+#     follow-up ---
+# Command names used as parameter names, prose, and relative paths are not
+# shell commands or absolute system-path includes.
+GET /api/search?rev=1&fold=2
+GET /search?q=notes%3B+file%3Dreport.txt
+GET /docs?q=rev+fold+paste+strings+diff+utilities
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=The+rev+utility+reverses+text."
+GET /vulnerabilities/fi/?page=usr/share/common-licenses/GPL-3
+GET /download?file=var/reports/2026.pdf

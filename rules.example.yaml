@@ -1059,6 +1059,21 @@ categories:
       # followed by one of these still hands the request to a shell.
       - name: shell-utilities
         match: { regex: '(?i)(;|\||&&|\|\||&\s+|\r|\n|%0a|%0d)\s*(date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac)\b', in: [query, body] }
+      # File/text disclosure and execution utilities outside the core shell
+      # list. A canary was read with a bare `rev` command, so cover the whole
+      # class: pagers/editors, comparison/hash/encoding tools, archive and
+      # compression readers, data processors, lookup tools, interpreters,
+      # transfer clients, and privilege/namespace helpers. This rule also
+      # covers the `&` (without a space), `$()`, and backtick separator forms
+      # for every listed command. The delimiter after the command keeps query
+      # parameter names such as `&view=store` and `&file=...` allowed.
+      - name: shell-extended-utilities
+        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac|rev|fold|fmt|pr|paste|join|comm|diff3?|sdiff|cmp|wc|nl|strings|less|more|most|pg|view|vi|vim|vimdiff|nano|ed|ex|emacs|micro|bat|rg|ag|ack|md5sum|sha1sum|sha224sum|sha256sum|sha384sum|sha512sum|b2sum|cksum|sum|basenc|uuencode|uudecode|iconv|dos2unix|unix2dos|bzcat|xzcat|lzcat|zstdcat|zless|zmore|zgrep|bzgrep|xzgrep|bzip2|bunzip2|xz|unxz|lzma|unlzma|zstd|unzstd|lz4|unlz4|unrar|rar|7z|7za|cpio|ar|rpm2cpio|file|locate|updatedb|namei|jq|yq|xmlstarlet|xsltproc|getcap|setcap|capsh|chroot|nsenter|unshare|setpriv|sudo|su|doas|pkexec|runuser|mount|umount|findmnt|lsns|insmod|rmmod|modprobe|sysctl|systemctl|service|journalctl|at|batch|watch|timeout|screen|tmux|expect|ssh|scp|sftp|rsync|ftp|tftp|smbclient|sshpass|lua[0-9.]*|luajit|tclsh[0-9.]*|wish|guile|Rscript|julia|java|jshell|groovy|dotnet|mono|swift|gcc|clang|make|cmake|ninja|rustc|cargo|erl|escript|elixir|iex|nmap|tcpdump|tcpflow|tshark|whois|traceroute|tracepath|route|arp|nft|ip6tables|ufw|firewall-cmd)\b(?:[\s;&|<>#$"\x27\x60)]|$)', in: [query, body] }
+      # The `script` utility can run a command with `-c` and record its output,
+      # but the bare word follows HTML-entity semicolons (`&#x3c;script`) in XSS
+      # payloads. Require an option so entity text stays with the XSS rules.
+      - name: shell-script-utility
+        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*script\s+-', in: [query, body] }
       # POSIX shells and cmd.exe accept `&` without a following space. The
       # suffix class keeps parameters such as `&id=5` out while matching
       # `&whoami` and `&id;whoami`.
@@ -1404,11 +1419,17 @@ categories:
       - name: sensitive-system-files-normalized
         match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)\b', in: [path, query, body] }
       # Absolute OS paths supplied to file/include parameters (`page=/etc/hostname`,
-      # `page=/etc/./hostname`, `page=/var/www/html/index.php`,
+      # `page=/etc/./hostname`, `page=/usr/share/common-licenses/GPL-3`,
+      # `page=/home/web/.env`, `page=/var/www/html/index.php`,
       # `page=/var/log/apache2/access.log`) reach local files without `../`
       # traversal sequences.
       - name: absolute-system-path-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|filename|filepath|file_path|path|dir|view|lang|content|doc|document|download|attachment|resource)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:/+(?:\./+)*(?:etc|proc|sys|root|dev|boot|sbin|srv|opt|run|var/(?:log|www|lib|tmp|run|spool|backups))/|[a-z]:[\\/]+(?:windows|winnt|inetpub|xampp|programdata)[\\/])', in: [query, body, cookies] }
+        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|filename|filepath|file_path|path|dir|view|lang|content|doc|document|download|attachment|resource)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:/+(?:\./+)*(?:etc|proc|sys|root|dev|boot|sbin|srv|opt|run|var|usr|bin|lib(?:32|64)?)/|[a-z]:[\\/]+(?:windows|winnt|inetpub|xampp|programdata)[\\/])', in: [query, body, cookies] }
+      # Home and mount paths on include/template/page parameters are local file
+      # inclusion, while generic `path`/`file_path` config values such as
+      # `/home/user/site/index.html` and `/media/movies` remain allowed.
+      - name: absolute-home-include-parameter
+        match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|view|lang|content)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*/+(?:\./+)*(?:home|mnt|media)/', in: [query, body, cookies] }
       # Include/template/page parameters pointing into `/tmp/` (for example
       # PHP session files or staged local files) indicate local file inclusion;
       # generic `file_path`/`path` transfer parameters are excluded so apps

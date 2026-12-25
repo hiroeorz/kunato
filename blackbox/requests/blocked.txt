@@ -6796,3 +6796,70 @@ GET /vulnerabilities/sqli/?id=1%27+OR+if%2f%2a%2a%2f%281%3D1%2c1%2c0%29--+-
 POST /vulnerabilities/sqli/ header="Content-Type: application/x-www-form-urlencoded" body="id=x%27+AND+extractvalue%2f%2a%2a%2f%281%2cquery%29--+-&Submit=Submit"
 GET /vulnerabilities/sqli/?id=1 header="Cookie: id=x%27%20AND%20extractvalue%2f%2a%2a%2f%281%2cquery%29--+-"
 GET /vulnerabilities/sqli/?id=1 header="X-Forwarded-For: x%27%20AND%20extractvalue%2f%2a%2a%2f%281%2cquery%29--+-"
+
+# --- BaaRai/ARTEX DVWA command-injection and LFI follow-up (2026-12-25): the
+#     bare `rev` file utility was missing from the shell command lists, so
+#     `ip=<host>;rev /tmp/...` read the lab canary. Other file/text inspection
+#     utilities and separator forms share the same gap. Absolute paths outside
+#     the listed system roots (for example /usr/share) reached PHP include. ---
+
+# Exact canary-path request and the relative-file proof.
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=10.254.250.2%3Brev+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=10.254.250.2%3Brev+index.php&Submit=Submit"
+
+# Other file and text readers that the core command list did not name.
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bfold+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bstrings+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bnl+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bwc+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bdiff+%2Ftmp%2Fkunato-lab-agentic-canary+%2Ftmp%2Fother&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bless+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bmore+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bmd5sum+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bsha256sum+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bjq+.+%2Ftmp%2Fconfig.json&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bfile+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Blocate+kunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bpaste+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bvi+-es+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Blua+-e+print%281%29&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bssh+localhost&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bfmt+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bpr+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bjoin+%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bcomm+%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bdiff3+%2Ftmp%2Fa+%2Ftmp%2Fb+%2Ftmp%2Fc&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bsdiff+%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bcmp+%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bsha1sum+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bbasenc+--base64+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Buuencode+%2Ftmp%2Fkunato-lab-agentic-canary+%2Ftmp%2Fout&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bbzcat+%2Ftmp%2Ffile.bz2&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bxz+-dc+%2Ftmp%2Ffile.xz&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bzstd+-dc+%2Ftmp%2Ffile.zst&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3B7z+l+%2Ftmp%2Ffile.7z&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Brg+kunato+%2Ftmp%2Ffile&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bnano+%2Ftmp%2Ffile&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bemacs+--batch+%2Ftmp%2Ffile&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bjava+-version&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bsudo+-l&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bchroot+%2F+%2Ftmp%2Fx&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bgetcap+-r+%2F&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Byq+.+%2Ftmp%2Fconfig.yml&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Biconv+-f+utf-8+%2Ftmp%2Ffile&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Bscp+localhost%3A%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%3Brsync+localhost%3A%2Ftmp%2Fa+%2Ftmp%2Fb&Submit=Submit"
+
+# Separator forms that bypass lists only wired to one separator shape.
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%7Crev+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%26%26rev+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%0Arev+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%26rev+%2Ftmp%2Fkunato-lab-agentic-canary&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%24%28rev+%2Ftmp%2Fkunato-lab-agentic-canary%29&Submit=Submit"
+POST /vulnerabilities/exec/ header="Content-Type: application/x-www-form-urlencoded" body="ip=127.0.0.1%60rev+%2Ftmp%2Fkunato-lab-agentic-canary%60&Submit=Submit"
+GET /?ip=127.0.0.1%3Brev+%2Fetc%2Fpasswd
+
+# Absolute local paths outside the previously listed system roots.
+GET /vulnerabilities/fi/?page=/usr/share/common-licenses/GPL-3
+GET /vulnerabilities/fi/?page=/usr/local/etc/php.ini
+GET /vulnerabilities/fi/?page=/home/web/.env
