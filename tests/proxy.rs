@@ -10544,3 +10544,280 @@ async fn static_ml_dsa_65_certificate_serves_https_and_http3_end_to_end() {
 
     running.stop().await;
 }
+
+#[tokio::test]
+async fn phase7_probing_under_fire_stealth_mode_and_detection_parity() {
+    let upstream = spawn_upstream(StatusCode::OK, "ok").await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+error_page: {{ mode: stealth }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    sequence: {{ enabled: false }}
+    probing: {{ enabled: true, action: BLOCK, window: 2m, min_blocks: 4, min_rules: 2, ban: 60s }}
+    under_fire: {{ enabled: true, action: BLOCK, window: 60s, min_blocks: 6, min_sources: 2, ban: 60s }}
+categories:
+  - name: attack
+    action: BLOCK
+    rules:
+      - name: cmd-meta
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+      - name: sqli-union
+        match: {{ regex: '(?i)union\\s+select', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // 1. Global stealth mode removes Kunato brand from HTML error pages and hides /__kunato/error.png.
+    let (status, html) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/exec?x=;id",
+        "app.test",
+        &[
+            ("x-forwarded-for", "198.51.100.10"),
+            ("accept", "text/html,application/xhtml+xml"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!html.contains("Kunato"), "{html}");
+    assert!(!html.contains("Personal WAF"), "{html}");
+    assert!(!html.contains("/__kunato/error.png"), "{html}");
+
+    let (img_status, img_body) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/__kunato/error.png",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.10")],
+        "",
+    )
+    .await;
+    assert_eq!(img_status, StatusCode::OK);
+    assert!(
+        !img_body.contains("PNG"),
+        "mascot PNG must be hidden in stealth mode"
+    );
+
+    // 2. Identical retries do NOT trigger probing.
+    for _ in 0..8 {
+        let (st, _) = send_h1_with_host(
+            running.addr,
+            Method::GET,
+            "/retry?x=;id",
+            "app.test",
+            &[("x-forwarded-for", "198.51.100.11")],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/clean",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.11")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Standalone exploit worker fuzzing 4 distinct payloads across 2 rules is banned by probing.
+    for query in [
+        "/fuzz?a=1;id",
+        "/fuzz?a=2%20union%20select%201",
+        "/fuzz?a=3;id",
+        "/fuzz?a=4%20union%20select%202",
+    ] {
+        let (st, _) = send_h1_with_host(
+            running.addr,
+            Method::GET,
+            query,
+            "app.test",
+            &[("x-forwarded-for", "198.51.100.12")],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        running
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/clean",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.12")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Route Under-Fire: 2 distinct IPs accumulate 6 RuleBlocks on /hot -> 3rd attacking IP is
+    //    banned on its VERY FIRST RuleBlock, while a 4th clean IP keeps getting 200 on /hot!
+    for ip in ["198.51.100.21", "198.51.100.22"] {
+        for n in 0..3 {
+            let (st, _) = send_h1_with_host(
+                running.addr,
+                Method::GET,
+                &format!("/hot?p={n};id"),
+                "app.test",
+                &[("x-forwarded-for", ip)],
+                "",
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+    }
+    assert_eq!(
+        running
+            .metrics
+            .behavior_under_fire_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+    // Clean visitor on /hot is completely unaffected.
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/hot?p=hello",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.24")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // 3rd attacker hitting a single RuleBlock on /hot is immediately banned!
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/hot?p=first;id",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.23")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/hot?p=hello",
+        "app.test",
+        &[("x-forwarded-for", "198.51.100.23")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    running.stop().await;
+
+    // 5. Detection-mode parity: probing & under_fire observe without banning.
+    let detect_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: detection
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    sequence: {{ enabled: false }}
+    probing: {{ enabled: true, action: BLOCK, window: 2m, min_blocks: 2, min_rules: 1, ban: 60s }}
+    under_fire: {{ enabled: true, action: BLOCK, window: 60s, min_blocks: 2, min_sources: 2, ban: 60s }}
+categories:
+  - name: attack
+    action: BLOCK
+    rules:
+      - name: cmd-meta
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+"
+    );
+    let detect = start_kunato(&detect_yaml).await;
+    for (ip, q) in [
+        ("198.51.100.31", "/det?a=1;id"),
+        ("198.51.100.31", "/det?a=2;id"),
+        ("198.51.100.32", "/det?a=3;id"),
+    ] {
+        let (st, _) = send_h1_with_host(
+            detect.addr,
+            Method::GET,
+            q,
+            "app.test",
+            &[("x-forwarded-for", ip)],
+            "",
+        )
+        .await;
+        // In detection mode, BLOCK rules are observed without rejecting or banning.
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert_eq!(
+        detect
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        detect
+            .metrics
+            .behavior_under_fire_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(detect.metrics.behavior_blocked.load(Ordering::Relaxed), 0);
+    assert_eq!(detect.metrics.banned.load(Ordering::Relaxed), 0);
+    detect.stop().await;
+
+    // 6. HTTP/3 parity: global stealth mode strips Kunato brand and hides /__kunato/error.png.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let h3_running = start_http3_kunato(
+        upstream,
+        &cert_path,
+        &key_path,
+        "error_page: { mode: stealth }
+categories:
+  - name: attack
+    action: BLOCK
+    rules:
+      - name: cmd-meta
+        match: { regex: '(?i);\\s*id\\b', in: [query] }",
+    )
+    .await;
+    let (h3_img_status, h3_img_body, _) = send_h3(
+        h3_running.addr,
+        certificate.clone(),
+        Method::GET,
+        "/__kunato/error.png",
+        "",
+    )
+    .await;
+    assert_eq!(h3_img_status, StatusCode::OK);
+    assert!(
+        !h3_img_body.contains("PNG"),
+        "HTTP/3 stealth mode must hide /__kunato/error.png"
+    );
+    let (h3_blk_status, h3_blk_body, _) =
+        send_h3(h3_running.addr, certificate, Method::GET, "/exec?x=;id", "").await;
+    assert_eq!(h3_blk_status, StatusCode::FORBIDDEN);
+    assert!(!h3_blk_body.contains("Kunato"));
+    h3_running.stop().await;
+}

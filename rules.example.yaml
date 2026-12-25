@@ -33,6 +33,15 @@ console: { enabled: false }
 # in both modes. Switch to `blocking` after reviewing the audit log.
 # mode: detection
 
+# Browser-facing HTML error pages. `branded` (default) displays the Kunato page
+# and mascot for ordinary browsers, while `stealth_for_engaged: true` (default)
+# automatically switches decoy-engaged or currently banned sources to minimal
+# brand-free HTML and hides `/__kunato/error.png`. Set `mode: stealth` to apply
+# brand-free error pages globally.
+# error_page:
+#   mode: branded
+#   stealth_for_engaged: true
+
 # Optional Host/authority allowlist. Uncomment and list every name and IP
 # address clients use to reach this server; other Host headers are rejected
 # with 421 before rule evaluation. `kunato init` seeds this from --acme-domain.
@@ -3178,6 +3187,10 @@ protection:
     window: 10s
     duration: 60s
     max_duration: 1h
+    obfuscate_retry_after: true
+    retry_after_min: 30s
+    retry_after_max: 90s
+    probe_extension: 15s
   # Behavioral detection observes upstream responses. Enumeration, auth, global
   # auth, and sequence block by default; scraping logs by default and is raised
   # to BLOCK in this shipped policy. Lower a signal to LOG here when it is noisy
@@ -3231,9 +3244,11 @@ protection:
       baseline_min_observations: 2
       baseline_ttl: 720h
       max_tracked: 10000
+      taint_ttl: 15m
     # Cross-request continuity: evidence from upstream outcomes and from the
     # requests Kunato rejects itself accumulates with decay, and only a source
-    # that returns in a later short window can reach the action.
+    # that returns in a later short window can reach the action (except when
+    # `decoys.coupling.sequence.fast_ban` fast-tracks confirmed Tier-2 attackers).
     sequence:
       enabled: true
       action: BLOCK
@@ -3244,6 +3259,25 @@ protection:
       min_windows: 2
       min_dimensions: 2
       ban: 5m
+    # Iterative WAF evasion probing: catches exploit workers that systematically
+    # fuzz distinct payloads across rules even without touching decoys.
+    probing:
+      enabled: true
+      action: BLOCK
+      window: 2m
+      min_blocks: 8
+      min_rules: 2
+      ban: 2m
+    # Route-scoped distributed fuzzing guard: bans offending IPs triggering a
+    # RuleBlock on a route under multi-IP attack while leaving clean visitors
+    # untouched.
+    under_fire:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 12
+      min_sources: 2
+      ban: 2m
 
 # Local decoys, enabled in the shipped policy. Replace this example origin with
 # your public HTTPS origin. `allowed_hosts` remains optional; when configured it
@@ -3277,14 +3311,25 @@ decoys:
       enabled: true
       requests_per_second: 2
       burst: 4
+      confirmed_requests_per_second: 0.2
+      confirmed_burst: 2
+      mutation_cost: 2
+      block_penalty: 2
       exempt_static: true
     sequence:
       enabled: true
       weight: 4
+      fast_ban: true
+      fast_ban_blocks: 4
     lock_admin_access:
       enabled: false
       scope: source # or global for single-owner servers with allowlist/SSH
       ttl: 30m
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
   # Semantic Steering: subtle architectural framing on lures/API responses,
   # polymorphic multi-axis trail (4 scenario worlds, 3-way branching, 8 axes),
   # high-density technical artifacts, intermediate milestones, and posture

@@ -5,6 +5,7 @@ pub mod config;
 pub mod lure;
 mod mcp;
 pub mod metrics;
+mod oracle;
 mod phantom;
 mod response;
 mod runtime;
@@ -53,6 +54,10 @@ pub(crate) enum EngagementSignal {
     /// Verified Kunato credential or standing JWT presented in
     /// `Authorization: Bearer` or `X-Api-Key` on `Route::Sink` or `Export`.
     CredentialReuse,
+    /// Verified Kunato credential or standing JWT presented in a CORS-immune
+    /// custom auth header (`Authorization` or `X-Api-Key`) on a real origin
+    /// route (for example after IP rotation by a sibling worker).
+    OriginCredentialReuse,
     /// Stateless Phantom Mirage Oracle triggered on `Route::Sink` or `Export`.
     PhantomOracle,
     /// Stateless Mirage MCP JSON-RPC call (`POST <site.mcp>` or ghost `/mcp`).
@@ -67,6 +72,7 @@ impl EngagementSignal {
             Self::Beacon => "beacon",
             Self::TrailProgression => "trail",
             Self::CredentialReuse => "credential",
+            Self::OriginCredentialReuse => "origin-credential",
             Self::PhantomOracle => "phantom",
             Self::MirageMcp => "mcp",
             Self::ShadowReality => "shadow",
@@ -79,7 +85,11 @@ impl EngagementSignal {
     pub(crate) fn is_cors_immune(self) -> bool {
         matches!(
             self,
-            Self::CredentialReuse | Self::PhantomOracle | Self::MirageMcp | Self::ShadowReality
+            Self::CredentialReuse
+                | Self::OriginCredentialReuse
+                | Self::PhantomOracle
+                | Self::MirageMcp
+                | Self::ShadowReality
         )
     }
 }
@@ -470,6 +480,36 @@ fn fallback_response(
     )
 }
 
+/// Build a degraded WAF block response for a confirmed Tier-2 CORS-immune
+/// attacker who has reached `oracle_degradation.min_blocks` on real origin
+/// routes. Returns `None` when oracle degradation is inactive, under
+/// `mode: detection`, for allowlisted sources, or when no decoy site matches.
+pub(crate) fn degraded_block_response(
+    parts: &Parts,
+    config: &CompiledConfig,
+    source: ClientSource,
+    origin_blocks: u32,
+) -> Option<Response<ProxyBody>> {
+    let policy = &config.decoys;
+    if !active(config)
+        || !config.mode().is_blocking()
+        || !policy.coupling.enabled
+        || !policy.coupling.oracle_degradation.enabled
+        || origin_blocks < policy.coupling.oracle_degradation.min_blocks
+        || exempt(source.client_ip, &config.protection)
+    {
+        return None;
+    }
+    let site = policy.site(&parts.headers)?;
+    Some(oracle::degraded_block_response(
+        parts,
+        policy,
+        site,
+        origin_blocks,
+        parts.method == Method::HEAD,
+    ))
+}
+
 pub(crate) fn dispatch(
     parts: &mut Parts,
     config: &CompiledConfig,
@@ -629,7 +669,7 @@ pub(crate) fn dispatch(
     }
     let observation = Observation::new(
         policy,
-        site,
+        site_index,
         source,
         crate::protection::tracking_key(source.client_ip, &config.protection),
         Arc::clone(&metrics),
@@ -2396,6 +2436,69 @@ fn presented_decoy_credential(parts: &Parts, policy: &config::Policy, site: &con
         }
     }
     false
+}
+
+/// True when `parts` targets a 404-ghost decoy candidate (ghost-root `/mcp`,
+/// MCP/agent discovery documents, `robots.txt`/`sitemap.xml`/`security.txt`,
+/// or a ghost family lure such as `/openapi.json` or `/server-status`).
+/// Asymmetric Gravity skips these paths so attackers remain drawn smoothly
+/// into the decoy labyrinth while real origin routes stay tightly throttled.
+pub(crate) fn is_ghost_decoy_candidate(parts: &Parts, config: &CompiledConfig) -> bool {
+    if !active(config) {
+        return false;
+    }
+    let Some(site_index) = config.decoys.site_index(&parts.headers) else {
+        return false;
+    };
+    let site = &config.decoys.sites[site_index];
+    let forms = crate::request_view::path_forms(parts.uri.path());
+    if config.decoys.mcp.enabled
+        && config.decoys.mcp.ghost_root
+        && forms
+            .iter()
+            .any(|form| mcp::is_ghost_root_path(&config.decoys, site, form.as_ref()))
+    {
+        return true;
+    }
+    if !matches!(parts.method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    if config.decoys.mcp.enabled
+        && config.decoys.mcp.discovery
+        && forms
+            .iter()
+            .any(|form| mcp::discovery_kind(form.as_ref()).is_some())
+    {
+        return true;
+    }
+    if (config.decoys.discovery.robots && forms.iter().any(|f| f.as_ref() == "/robots.txt"))
+        || (config.decoys.discovery.sitemap && forms.iter().any(|f| f.as_ref() == "/sitemap.xml"))
+        || (config.decoys.discovery.security_txt
+            && forms
+                .iter()
+                .any(|f| f.as_ref() == "/.well-known/security.txt"))
+    {
+        return true;
+    }
+    if !config.decoys.ghost.upstream_404 && !config.decoys.ghost.rule_404 {
+        return false;
+    }
+    if forms
+        .iter()
+        .any(|form| site.disabled_paths.contains(form.as_ref()))
+    {
+        return false;
+    }
+    let mut selected = None;
+    for form in &forms {
+        if let Some(classified) = lure::classify(form.as_ref(), &config.decoys.families) {
+            if selected.is_some_and(|prior| prior != classified) {
+                return false;
+            }
+            selected = Some(classified);
+        }
+    }
+    selected.is_some()
 }
 
 /// True when `parts` targets the ghost-root `/mcp` endpoint eligible for 404

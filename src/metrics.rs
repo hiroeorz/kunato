@@ -51,6 +51,8 @@ pub struct Metrics {
     pub behavior_scraping_flags: AtomicU64,
     pub behavior_sequence_events: AtomicU64,
     pub behavior_sequence_flags: AtomicU64,
+    pub behavior_probing_flags: AtomicU64,
+    pub behavior_under_fire_flags: AtomicU64,
     pub behavior_blocked: AtomicU64,
     pub overloaded: AtomicU64,
     pub upstream_connect_errors: AtomicU64,
@@ -142,6 +144,8 @@ impl Metrics {
             behavior_scraping_flags: AtomicU64::new(0),
             behavior_sequence_events: AtomicU64::new(0),
             behavior_sequence_flags: AtomicU64::new(0),
+            behavior_probing_flags: AtomicU64::new(0),
+            behavior_under_fire_flags: AtomicU64::new(0),
             behavior_blocked: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             upstream_connect_errors: AtomicU64::new(0),
@@ -389,6 +393,18 @@ impl Metrics {
         );
         counter(
             &mut out,
+            "kunato_behavior_probing_flags_total",
+            "Sources flagged for iterative WAF evasion probing (transitions, not every observation).",
+            self.behavior_probing_flags.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "kunato_behavior_under_fire_flags_total",
+            "Route-level distributed fuzzing under-fire triggers.",
+            self.behavior_under_fire_flags.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
             "kunato_behavior_blocked_total",
             "Behavioral flags that applied a ban.",
             self.behavior_blocked.load(Ordering::Relaxed),
@@ -617,6 +633,8 @@ mod tests {
         assert!(text.contains("kunato_behavior_scraping_flags_total 0"));
         assert!(text.contains("kunato_behavior_sequence_events_total 0"));
         assert!(text.contains("kunato_behavior_sequence_flags_total 0"));
+        assert!(text.contains("kunato_behavior_probing_flags_total 0"));
+        assert!(text.contains("kunato_behavior_under_fire_flags_total 0"));
         assert!(text.contains("kunato_behavior_global_auth_flags_total 0"));
         assert!(text.contains("kunato_behavior_blocked_total 0"));
         assert!(text.contains("# TYPE kunato_active_connections gauge"));

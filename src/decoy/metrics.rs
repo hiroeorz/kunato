@@ -8,6 +8,9 @@ pub(crate) const COUPLING_GRAVITY_DETECTED: usize = 2;
 pub(crate) const COUPLING_SEQUENCE_SCORED: usize = 3;
 pub(crate) const COUPLING_ADMIN_LOCKED: usize = 4;
 pub(crate) const COUPLING_ADMIN_DETECTED: usize = 5;
+pub(crate) const COUPLING_FAST_BANNED: usize = 6;
+pub(crate) const COUPLING_FAST_BAN_DETECTED: usize = 7;
+pub(crate) const COUPLING_ORACLE_DEGRADED: usize = 8;
 
 pub(crate) const STEERING_MILESTONE_1: usize = 0;
 pub(crate) const STEERING_MILESTONE_2: usize = 1;
@@ -50,8 +53,9 @@ pub struct Metrics {
     /// jwt-probe, jwt-adapt, jwt-grant, jwt-use, sqli-error, sqli-boolean, sqli-union,
     /// ssti-eval, ssti-sandbox, idor-read, idor-miss
     pub phantom: [AtomicU64; 11],
-    /// engaged, gravity-throttled, gravity-detected, sequence-scored, admin-locked, admin-detected
-    pub coupling: [AtomicU64; 6],
+    /// engaged, gravity-throttled, gravity-detected, sequence-scored, admin-locked,
+    /// admin-detected, fast-banned, fast-ban-detected, oracle-degraded
+    pub coupling: [AtomicU64; 9],
     /// milestone-1, milestone-2, milestone-3, artifact, deterrence
     pub steering: [AtomicU64; 5],
     /// discovery, initialize, tools-list, resources, tool-call, tool-exploit
@@ -130,6 +134,9 @@ impl Metrics {
                     "sequence-scored",
                     "admin-locked",
                     "admin-detected",
+                    "fast-banned",
+                    "fast-ban-detected",
+                    "oracle-degraded",
                 ][..],
                 &self.coupling[..],
             ),

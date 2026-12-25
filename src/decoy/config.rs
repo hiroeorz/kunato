@@ -286,6 +286,19 @@ pub struct Gravity {
     pub enabled: bool,
     pub requests_per_second: f64,
     pub burst: f64,
+    /// Tighter origin-only refill rate once a source crosses Tier-2
+    /// CORS-immune engagement (verified credential reuse, Phantom Oracle, or
+    /// Mirage MCP). Defaults to `min(0.2, requests_per_second)`.
+    pub confirmed_requests_per_second: Option<f64>,
+    /// Tighter origin-only burst cap once a source crosses Tier-2 CORS-immune
+    /// engagement. Defaults to `min(2.0, burst)`.
+    pub confirmed_burst: Option<f64>,
+    /// Extra Gravity token cost for mutating HTTP methods (`POST`, `PUT`,
+    /// `PATCH`, `DELETE`) on real origin routes.
+    pub mutation_cost: f64,
+    /// Extra Gravity tokens deducted when an engaged source triggers a
+    /// real-origin WAF rule block or structural rejection.
+    pub block_penalty: f64,
     pub exempt_static: bool,
 }
 
@@ -295,19 +308,42 @@ impl Default for Gravity {
             enabled: true,
             requests_per_second: 2.0,
             burst: 4.0,
+            confirmed_requests_per_second: None,
+            confirmed_burst: None,
+            mutation_cost: 2.0,
+            block_penalty: 2.0,
             exempt_static: true,
         }
     }
 }
 
+impl Gravity {
+    /// Effective Tier-2 origin refill rate for CORS-immune engaged sources.
+    pub fn effective_confirmed_rps(&self) -> f64 {
+        self.confirmed_requests_per_second
+            .unwrap_or_else(|| 0.2_f64.min(self.requests_per_second))
+    }
+
+    /// Effective Tier-2 origin burst cap for CORS-immune engaged sources.
+    pub fn effective_confirmed_burst(&self) -> f64 {
+        self.confirmed_burst
+            .unwrap_or_else(|| 2.0_f64.min(self.burst))
+    }
+}
+
 /// Conditional `SequenceKind::DecoyEngagement` continuity dimension. Deduplicated
 /// to at most one contribution per `sequence.short_window`, so decoy-only
-/// exploration never crosses `min_dimensions: 2` on its own.
+/// exploration never crosses `min_dimensions: 2` on its own. When `fast_ban`
+/// is enabled, a Tier-2 CORS-immune engaged source that also triggers
+/// `fast_ban_blocks` real-origin WAF blocks or structural rejections bypasses
+/// `sequence.min_windows`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CouplingSequence {
     pub enabled: bool,
     pub weight: f64,
+    pub fast_ban: bool,
+    pub fast_ban_blocks: u32,
 }
 
 impl Default for CouplingSequence {
@@ -315,6 +351,56 @@ impl Default for CouplingSequence {
         Self {
             enabled: true,
             weight: 4.0,
+            fast_ban: true,
+            fast_ban_blocks: 4,
+        }
+    }
+}
+
+/// Response strategy when degrading the WAF block oracle for confirmed
+/// Tier-2 CORS-immune attackers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OracleDegradationMode {
+    /// Replace crisp `403` rule blocks with neutral application-like `200`/`422`
+    /// responses plus optional backstory-consistent decoy breadcrumbs.
+    #[default]
+    Camouflage,
+    /// Present a seamless Shadow Reality / Mirage MCP handoff on repeated
+    /// real-origin blocks for confirmed attackers.
+    Shadow,
+}
+
+impl OracleDegradationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Camouflage => "camouflage",
+            Self::Shadow => "shadow",
+        }
+    }
+}
+
+/// Stateless WAF-oracle degradation for confirmed Tier-2 CORS-immune
+/// attackers. Activates strictly on requests that already matched a blocking
+/// WAF rule, replacing the binary `403` signal with ambiguous application-like
+/// responses and cross-worker decoy breadcrumbs so multi-worker Planners pivot
+/// exploitation workers back toward the decoy labyrinth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OracleDegradation {
+    pub enabled: bool,
+    pub min_blocks: u32,
+    pub mode: OracleDegradationMode,
+    pub breadcrumb_headers: bool,
+}
+
+impl Default for OracleDegradation {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_blocks: 2,
+            mode: OracleDegradationMode::Camouflage,
+            breadcrumb_headers: true,
         }
     }
 }
@@ -366,8 +452,9 @@ impl Default for AdminLockdown {
 
 /// Asymmetric Defense Coupling between active decoy engagement and Kunato's
 /// real-origin protection layers (origin-only Gravity throttling, `sequence`
-/// continuity scoring, and opt-in `admin_access` auto-lockdown). Omitting the
-/// block keeps coupling disabled for backward compatibility.
+/// continuity scoring, opt-in `admin_access` auto-lockdown, and confirmed-
+/// attacker WAF oracle degradation). Omitting the block keeps coupling
+/// disabled for backward compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Coupling {
@@ -377,6 +464,7 @@ pub struct Coupling {
     pub gravity: Gravity,
     pub sequence: CouplingSequence,
     pub lock_admin_access: AdminLockdown,
+    pub oracle_degradation: OracleDegradation,
 }
 
 impl Default for Coupling {
@@ -387,6 +475,7 @@ impl Default for Coupling {
             gravity: Gravity::default(),
             sequence: CouplingSequence::default(),
             lock_admin_access: AdminLockdown::default(),
+            oracle_degradation: OracleDegradation::default(),
         }
     }
 }
@@ -396,7 +485,7 @@ impl Coupling {
         if !self.enabled {
             return "off".to_owned();
         }
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(4);
         if self.gravity.enabled {
             parts.push(format!(
                 "gravity({}rps/{})",
@@ -411,6 +500,13 @@ impl Coupling {
                 "admin-lock({},{}s)",
                 self.lock_admin_access.scope.as_str(),
                 self.lock_admin_access.ttl.as_secs()
+            ));
+        }
+        if self.oracle_degradation.enabled {
+            parts.push(format!(
+                "oracle({},{})",
+                self.oracle_degradation.mode.as_str(),
+                self.oracle_degradation.min_blocks
             ));
         }
         parts.join(",")
@@ -920,9 +1016,14 @@ impl Policy {
             error("phantom.enabled requires at least one oracle (jwt, sqli, ssti, or idor)");
         }
         let c = spec.coupling;
-        if c.enabled && !(c.gravity.enabled || c.sequence.enabled || c.lock_admin_access.enabled) {
+        if c.enabled
+            && !(c.gravity.enabled
+                || c.sequence.enabled
+                || c.lock_admin_access.enabled
+                || c.oracle_degradation.enabled)
+        {
             error(
-                "coupling.enabled requires at least one mechanism (gravity, sequence, or lock_admin_access)",
+                "coupling.enabled requires at least one mechanism (gravity, sequence, lock_admin_access, or oracle_degradation)",
             );
         }
         if !(60..=86400).contains(&c.engagement_ttl.as_secs())
@@ -938,13 +1039,43 @@ impl Policy {
         if !c.gravity.burst.is_finite() || !(1.0..=100.0).contains(&c.gravity.burst) {
             error("coupling.gravity.burst must be finite in 1.0..=100.0");
         }
+        if let Some(confirmed_rps) = c.gravity.confirmed_requests_per_second
+            && (!confirmed_rps.is_finite()
+                || !(0.05..=100.0).contains(&confirmed_rps)
+                || confirmed_rps > c.gravity.requests_per_second)
+        {
+            error(
+                "coupling.gravity.confirmed_requests_per_second must be finite in 0.05..=requests_per_second",
+            );
+        }
+        if let Some(confirmed_burst) = c.gravity.confirmed_burst
+            && (!confirmed_burst.is_finite()
+                || !(1.0..=100.0).contains(&confirmed_burst)
+                || confirmed_burst > c.gravity.burst)
+        {
+            error("coupling.gravity.confirmed_burst must be finite in 1.0..=burst");
+        }
+        if !c.gravity.mutation_cost.is_finite() || !(1.0..=10.0).contains(&c.gravity.mutation_cost)
+        {
+            error("coupling.gravity.mutation_cost must be finite in 1.0..=10.0");
+        }
+        if !c.gravity.block_penalty.is_finite() || !(0.0..=10.0).contains(&c.gravity.block_penalty)
+        {
+            error("coupling.gravity.block_penalty must be finite in 0.0..=10.0");
+        }
         if !c.sequence.weight.is_finite() || !(0.5..=12.0).contains(&c.sequence.weight) {
             error("coupling.sequence.weight must be finite in 0.5..=12.0");
+        }
+        if !(1..=100).contains(&c.sequence.fast_ban_blocks) {
+            error("coupling.sequence.fast_ban_blocks must be in 1..=100");
         }
         if !(60..=14400).contains(&c.lock_admin_access.ttl.as_secs())
             || c.lock_admin_access.ttl.subsec_nanos() != 0
         {
             error("coupling.lock_admin_access.ttl must be whole seconds in 1m..4h");
+        }
+        if !(1..=100).contains(&c.oracle_degradation.min_blocks) {
+            error("coupling.oracle_degradation.min_blocks must be in 1..=100");
         }
         let s = spec.steering;
         if !(2..=4).contains(&s.branching) {

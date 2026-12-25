@@ -1508,7 +1508,8 @@ async fn handle_request_inner(
         .as_ref()
         .copied()
         .unwrap_or_else(|_| ClientSource::direct(peer));
-    let result = if image_request {
+    let serve_image = image_request && !stealth_error_page(&context, &config, source);
+    let result = if serve_image {
         Ok(error_page::image_response())
     } else if let Err(err) = resolved {
         Err(err)
@@ -1568,7 +1569,7 @@ async fn handle_request_inner(
     };
     let mut response = match result {
         Ok(response) => response,
-        Err(err) => rejected(source, &err, accepts_html),
+        Err(err) => rejected_for(&context, &config, source, &err, accepts_html),
     };
     config.response_headers.apply(response.headers_mut());
     crate::decoy::finalize(&mut response);
@@ -1623,7 +1624,7 @@ pub(crate) fn finish_local_decoy_body(
         &context.protection,
     );
     if let Some(event) = outcome.engagement {
-        apply_decoy_coupling(context, config, source, event);
+        apply_decoy_coupling(context, config, source, Some(parts), event);
     }
     let mut response = outcome.response;
     drop(parts.extensions.remove::<crate::decoy::Observation>());
@@ -1719,16 +1720,38 @@ pub(crate) fn decoy_head(
     } else {
         None
     };
-    let outcome = crate::decoy::dispatch(
+    let Some(outcome) = crate::decoy::dispatch(
         parts,
         config,
         source,
         Arc::clone(&context.metrics),
         Arc::clone(&context.protection),
         inspection,
-    )?;
+    ) else {
+        // Proposal 6a: when a verified decoy token/JWT is replayed inside a
+        // CORS-immune authentication header on a real origin route (e.g., by
+        // a sibling worker on a rotated IP), escalate that source into Tier-2
+        // coupling immediately while keeping passive occurrence accounting intact.
+        if let Some(site_index) = parts
+            .extensions
+            .get::<crate::decoy::Observation>()
+            .and_then(|obs| obs.origin_auth_engagement())
+        {
+            apply_decoy_coupling(
+                context,
+                config,
+                source,
+                Some(parts),
+                crate::decoy::EngagementEvent {
+                    signal: crate::decoy::EngagementSignal::OriginCredentialReuse,
+                    site_index,
+                },
+            );
+        }
+        return None;
+    };
     if let Some(event) = outcome.engagement {
-        apply_decoy_coupling(context, config, source, event);
+        apply_decoy_coupling(context, config, source, Some(parts), event);
     }
     let mut response = outcome.response;
     drop(parts.extensions.remove::<crate::decoy::Observation>());
@@ -1752,6 +1775,7 @@ fn apply_decoy_coupling(
     context: &Context,
     config: &CompiledConfig,
     source: ClientSource,
+    parts: Option<&http::request::Parts>,
     event: crate::decoy::EngagementEvent,
 ) {
     let coupling = &config.decoys.coupling;
@@ -1763,6 +1787,9 @@ fn apply_decoy_coupling(
     }
     let site = &config.decoys.sites[event.site_index];
     let cors_immune = event.signal.is_cors_immune();
+    if cors_immune && let Some(parts) = parts {
+        taint_session_from_parts(context, source, parts, config);
+    }
     let update = context.protection.record_decoy_engagement(
         source.client_ip,
         &config.protection,
@@ -1798,7 +1825,7 @@ fn apply_decoy_coupling(
             );
         }
         if let Some(flag) = outcome.flag {
-            record_sequence_flag(context, source, config, "/__decoy/engagement", flag);
+            record_sequence_flag(context, source, config, parts, "/__decoy/engagement", flag);
         }
     }
     if coupling.lock_admin_access.enabled && config.admin_access.enabled && cors_immune {
@@ -1866,6 +1893,7 @@ pub(crate) fn decoy_gravity_error(
     if !crate::decoy::active(config)
         || !config.decoys.coupling.enabled
         || !config.decoys.coupling.gravity.enabled
+        || crate::decoy::is_ghost_decoy_candidate(parts, config)
     {
         return None;
     }
@@ -1879,7 +1907,11 @@ pub(crate) fn decoy_gravity_error(
         &config.decoys.coupling,
     ) {
         GravityDecision::Allow => None,
-        GravityDecision::Throttled { retry_after, log } => {
+        GravityDecision::Throttled {
+            retry_after,
+            limit_rps,
+            log,
+        } => {
             crate::decoy::metrics::bump(
                 &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_THROTTLED],
             );
@@ -1896,7 +1928,7 @@ pub(crate) fn decoy_gravity_error(
                     status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
                     retry_after_ms = duration_millis(retry_after),
                     suppressed = report.suppressed,
-                    limit_rps = config.decoys.coupling.gravity.requests_per_second,
+                    limit_rps,
                     enforced = true,
                     method = parts.method.as_str(),
                     path = %crate::decoy::log_path(parts.uri.path()),
@@ -1909,7 +1941,11 @@ pub(crate) fn decoy_gravity_error(
                 retry_after,
             ))
         }
-        GravityDecision::Detected { retry_after, log } => {
+        GravityDecision::Detected {
+            retry_after,
+            limit_rps,
+            log,
+        } => {
             crate::decoy::metrics::bump(
                 &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_DETECTED],
             );
@@ -1921,7 +1957,7 @@ pub(crate) fn decoy_gravity_error(
                     status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
                     retry_after_ms = duration_millis(retry_after),
                     suppressed = report.suppressed,
-                    limit_rps = config.decoys.coupling.gravity.requests_per_second,
+                    limit_rps,
                     enforced = false,
                     method = parts.method.as_str(),
                     path = %crate::decoy::log_path(parts.uri.path()),
@@ -2143,8 +2179,9 @@ pub(crate) fn admin_access_response(
                 parts.uri.path(),
                 Some(function),
             );
+            let stealth = stealth_error_page(context, config, source);
             let mut response = if error_page::accepts_html(&parts.headers) {
-                error_page::page(StatusCode::NOT_FOUND).expect("admin 404 page")
+                error_page::page_for(StatusCode::NOT_FOUND, stealth).expect("admin 404 page")
             } else {
                 forward::error_response(StatusCode::NOT_FOUND, "not found")
             };
@@ -2549,7 +2586,7 @@ pub(crate) fn protection_error(
                 ("protection.ban", "client temporarily banned", retry_after)
             }
             _ => {
-                return protection_http_error(context, decision);
+                return protection_http_error(context, source, config, decision);
             }
         };
         if event == "protection.ban" {
@@ -2592,10 +2629,15 @@ pub(crate) fn protection_error(
             None,
         );
     }
-    protection_http_error(context, decision)
+    protection_http_error(context, source, config, decision)
 }
 
-fn protection_http_error(context: &Context, decision: Decision) -> Option<HttpError> {
+fn protection_http_error(
+    context: &Context,
+    source: ClientSource,
+    config: &CompiledConfig,
+    decision: Decision,
+) -> Option<HttpError> {
     match decision {
         Decision::Allow => None,
         Decision::RateLimited { retry_after } => {
@@ -2610,10 +2652,15 @@ fn protection_http_error(context: &Context, decision: Decision) -> Option<HttpEr
         Decision::Banned { retry_after } => {
             crate::observations::reject(crate::console::model::RejectionReason::Ban);
             context.metrics.banned.fetch_add(1, Ordering::Relaxed);
+            let wire_retry_after = context.protection.wire_ban_retry_after(
+                source.client_ip,
+                &config.protection,
+                retry_after,
+            );
             Some(HttpError::with_retry_after(
                 StatusCode::TOO_MANY_REQUESTS,
                 "client temporarily banned",
-                retry_after,
+                wire_retry_after,
             ))
         }
         Decision::Overloaded { retry_after } => {
@@ -2770,10 +2817,41 @@ fn graphql_error(violation: crate::graphql::Violation) -> HttpError {
     }
 }
 
-pub(crate) fn rejected(
+/// Return whether error pages and `/__kunato/error.png` should use stealth
+/// mode for `source` (global `error_page.mode: stealth`, or automatic stealth
+/// for decoy-engaged / banned sources when `stealth_for_engaged: true`).
+pub(crate) fn stealth_error_page(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+) -> bool {
+    if config.error_page.mode == crate::config::ErrorPageMode::Stealth {
+        return true;
+    }
+    config.error_page.stealth_for_engaged
+        && context.protection.is_engaged_or_banned(
+            source.client_ip,
+            &config.protection,
+            &config.decoys.coupling,
+        )
+}
+
+pub(crate) fn rejected_for(
+    context: &Context,
+    config: &CompiledConfig,
     source: ClientSource,
     err: &HttpError,
     accepts_html: bool,
+) -> Response<ProxyBody> {
+    let stealth = stealth_error_page(context, config, source);
+    rejected_inner(source, err, accepts_html, stealth)
+}
+
+fn rejected_inner(
+    source: ClientSource,
+    err: &HttpError,
+    accepts_html: bool,
+    stealth: bool,
 ) -> Response<ProxyBody> {
     if let Some(reason) = err.rejection_reason {
         crate::observations::reject(reason);
@@ -2799,7 +2877,7 @@ pub(crate) fn rejected(
             "request rejected"
         );
     }
-    forward::error_response_for(err, accepts_html)
+    forward::error_response_for_with_stealth(err, accepts_html, stealth)
 }
 
 pub(crate) async fn process_payload(
@@ -2813,7 +2891,7 @@ pub(crate) async fn process_payload(
     let accepts_html = error_page::accepts_html(&parts.headers);
     match process(parts, payload, source, config, context, None, inspection).await {
         Ok(response) => response,
-        Err(err) => rejected(source, &err, accepts_html),
+        Err(err) => rejected_for(context, config, source, &err, accepts_html),
     }
 }
 
@@ -3019,7 +3097,7 @@ fn record_behavior(
     }
 
     if let Some(flag) = outcome.sequence {
-        record_sequence_flag(context, source, config, parts.uri.path(), flag);
+        record_sequence_flag(context, source, config, Some(parts), parts.uri.path(), flag);
     }
 }
 
@@ -3031,9 +3109,23 @@ fn record_sequence(
     path: &str,
     category: Option<&str>,
 ) {
-    let outcome = context.protection.observe_sequence(
+    record_sequence_with_coupling(context, source, config, None, kind, path, category);
+}
+
+fn record_sequence_with_coupling(
+    context: &Context,
+    source: ClientSource,
+    config: &CompiledConfig,
+    parts: Option<&http::request::Parts>,
+    kind: SequenceKind,
+    path: &str,
+    category: Option<&str>,
+) -> crate::protection::SequenceOutcome {
+    let coupling = crate::decoy::active(config).then_some(&config.decoys.coupling);
+    let outcome = context.protection.observe_sequence_with_coupling(
         source.client_ip,
         &config.protection,
+        coupling,
         kind,
         path,
         category,
@@ -3045,8 +3137,116 @@ fn record_sequence(
             .fetch_add(1, Ordering::Relaxed);
     }
     if let Some(flag) = outcome.flag {
-        record_sequence_flag(context, source, config, path, flag);
+        record_sequence_flag(context, source, config, parts, path, flag);
     }
+    outcome
+}
+
+fn observe_probing_and_under_fire(
+    context: &Context,
+    source: ClientSource,
+    config: &CompiledConfig,
+    parts: &http::request::Parts,
+    inspected_body: &[u8],
+    category: &str,
+    rule: &str,
+) {
+    let payload_fp = crate::protection::probe_fingerprint(
+        &parts.method,
+        parts.uri.path(),
+        parts.uri.query(),
+        inspected_body,
+    );
+    let rule_key = format!("{category}/{rule}");
+    if let Some(flag) = context.protection.observe_probing(
+        source.client_ip,
+        &config.protection,
+        parts.uri.path(),
+        &rule_key,
+        payload_fp,
+    ) {
+        context
+            .metrics
+            .behavior_probing_flags
+            .fetch_add(1, Ordering::Relaxed);
+        let enforced = flag.ban.is_some();
+        let ban_seconds = flag.ban.map(|duration| duration.as_secs()).unwrap_or(0);
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            signal = "probing",
+            path = %crate::decoy::log_path(parts.uri.path()),
+            blocks = flag.blocks,
+            distinct_probes = flag.distinct_probes,
+            distinct_rules = flag.distinct_rules,
+            action = flag.action.as_str(),
+            blocked = enforced,
+            ban_seconds,
+            "behavior evasion probing threshold reached"
+        );
+        if enforced {
+            context
+                .metrics
+                .behavior_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            taint_session_from_parts(context, source, parts, config);
+        }
+    }
+    if let Some(flag) = context.protection.observe_under_fire(
+        source.client_ip,
+        &config.protection,
+        parts.uri.path(),
+    ) {
+        if flag.newly_triggered {
+            context
+                .metrics
+                .behavior_under_fire_flags
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let enforced = flag.ban.is_some();
+        let ban_seconds = flag.ban.map(|duration| duration.as_secs()).unwrap_or(0);
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            signal = "under-fire",
+            path = %crate::decoy::log_path(parts.uri.path()),
+            route_blocks = flag.route_blocks,
+            distinct_sources = flag.distinct_sources,
+            newly_triggered = flag.newly_triggered,
+            action = flag.action.as_str(),
+            blocked = enforced,
+            ban_seconds,
+            "route under-fire distributed fuzzing mitigation active"
+        );
+        if enforced {
+            context
+                .metrics
+                .behavior_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            taint_session_from_parts(context, source, parts, config);
+        }
+    }
+}
+
+fn taint_session_from_parts(
+    context: &Context,
+    source: ClientSource,
+    parts: &http::request::Parts,
+    config: &CompiledConfig,
+) {
+    if !config.protection.behavior.session.enabled
+        || config.protection.behavior.session.taint_ttl.is_zero()
+    {
+        return;
+    }
+    let cookies = crate::request_view::cookie_pairs(&parts.headers);
+    if cookies.is_empty() {
+        return;
+    }
+    context.protection.taint_session(
+        &session_host(parts),
+        &cookies,
+        source.client_ip,
+        &config.protection,
+    );
 }
 
 fn session_host(parts: &http::request::Parts) -> String {
@@ -3075,31 +3275,51 @@ fn record_session_request(
         return;
     }
     let cookies = crate::request_view::cookie_pairs(&parts.headers);
+    let host = session_host(parts);
     let country = config.geoip.lookup(source.client_ip);
-    let Some(evidence) = context.protection.observe_session_request(
-        &session_host(parts),
+    if let Some(evidence) =
+        context
+            .protection
+            .observe_session_request(&host, &cookies, country, &config.protection)
+    {
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            session = %evidence.fingerprint(),
+            from = %evidence.from,
+            to = %evidence.to,
+            path = %crate::decoy::log_path(parts.uri.path()),
+            "session country mismatch recorded as sequence evidence"
+        );
+        record_sequence(
+            context,
+            source,
+            config,
+            SequenceKind::SessionCountryMismatch,
+            parts.uri.path(),
+            None,
+        );
+    }
+    if let Some(taint) = context.protection.observe_session_taint(
+        &host,
         &cookies,
-        country,
+        source.client_ip,
         &config.protection,
-    ) else {
-        return;
-    };
-    warn!(
-        client = %source.client_ip, peer = %source.peer,
-        session = %evidence.fingerprint(),
-        from = %evidence.from,
-        to = %evidence.to,
-        path = %crate::decoy::log_path(parts.uri.path()),
-        "session country mismatch recorded as sequence evidence"
-    );
-    record_sequence(
-        context,
-        source,
-        config,
-        SequenceKind::SessionCountryMismatch,
-        parts.uri.path(),
-        None,
-    );
+    ) {
+        warn!(
+            client = %source.client_ip, peer = %source.peer,
+            session = %taint.fingerprint(),
+            path = %crate::decoy::log_path(parts.uri.path()),
+            "cross-IP session taint recorded as sequence evidence"
+        );
+        record_sequence(
+            context,
+            source,
+            config,
+            SequenceKind::SessionTaint,
+            parts.uri.path(),
+            None,
+        );
+    }
 }
 
 fn record_session_response(
@@ -3124,6 +3344,7 @@ fn record_sequence_flag(
     context: &Context,
     source: ClientSource,
     config: &CompiledConfig,
+    parts: Option<&http::request::Parts>,
     path: &str,
     flag: SequenceFlag,
 ) {
@@ -3133,6 +3354,14 @@ fn record_sequence_flag(
         .fetch_add(1, Ordering::Relaxed);
     let blocked = flag.ban.is_some();
     let ban_seconds = flag.ban.map(|duration| duration.as_secs()).unwrap_or(0);
+    if flag.fast_track {
+        let idx = if blocked {
+            crate::decoy::metrics::COUPLING_FAST_BANNED
+        } else {
+            crate::decoy::metrics::COUPLING_FAST_BAN_DETECTED
+        };
+        crate::decoy::metrics::bump(&context.metrics.decoys.coupling[idx]);
+    }
     warn!(
         client = %source.client_ip, peer = %source.peer,
         signal = "sequence",
@@ -3141,6 +3370,7 @@ fn record_sequence_flag(
         score_short = flag.score_short,
         kinds = flag.kinds,
         windows = flag.windows,
+        fast_track = flag.fast_track,
         threshold = config.protection.behavior.sequence.threshold,
         min_windows = config.protection.behavior.sequence.min_windows,
         min_dimensions = config.protection.behavior.sequence.min_dimensions,
@@ -3154,6 +3384,9 @@ fn record_sequence_flag(
             .metrics
             .behavior_blocked
             .fetch_add(1, Ordering::Relaxed);
+        if let Some(parts) = parts {
+            taint_session_from_parts(context, source, parts, config);
+        }
     }
 }
 
@@ -3194,25 +3427,30 @@ async fn process(
     upgrade: Option<Upgrade>,
     inspection: InspectionGuard,
 ) -> Result<Response<ProxyBody>, HttpError> {
-    let sequence_uri = config
-        .protection
-        .behavior
-        .sequence
-        .enabled
+    let sequence_uri = (config.protection.behavior.sequence.enabled
+        || (crate::decoy::active(config) && config.decoys.coupling.enabled))
         .then(|| parts.uri.clone());
     let result = process_inner(parts, payload, source, config, context, upgrade, inspection).await;
     if let (Some(uri), Err(error)) = (sequence_uri, &result)
         && error.status.is_client_error()
         && error.status != StatusCode::TOO_MANY_REQUESTS
     {
-        record_sequence(
+        record_sequence_with_coupling(
             context,
             source,
             config,
+            None,
             SequenceKind::StructuralReject,
             uri.path(),
             None,
         );
+        if crate::decoy::active(config) {
+            context.protection.penalize_decoy_gravity(
+                source.client_ip,
+                &config.protection,
+                &config.decoys.coupling,
+            );
+        }
     }
     result
 }
@@ -4008,6 +4246,32 @@ async fn process_inner(
         );
     }
 
+    if outcome.blocked.is_none()
+        && let Some(detected) = outcome
+            .detections
+            .iter()
+            .find(|record| !record.rate_limited)
+    {
+        record_sequence_with_coupling(
+            context,
+            source,
+            config,
+            Some(&parts),
+            SequenceKind::RuleBlock,
+            parts.uri.path(),
+            Some(detected.category.as_str()),
+        );
+        observe_probing_and_under_fire(
+            context,
+            source,
+            config,
+            &parts,
+            inspected_body.as_ref(),
+            &detected.category,
+            &detected.rule,
+        );
+    }
+
     if let Some(blocked) = &outcome.blocked {
         crate::observations::rule_match(crate::console::model::Phase::Request, false);
         crate::observations::dimension_match(
@@ -4040,15 +4304,60 @@ async fn process_inner(
             path = %crate::decoy::log_path(parts.uri.path()),
             "request blocked"
         );
-        record_sequence(
+        let seq_outcome = record_sequence_with_coupling(
             context,
             source,
             config,
+            Some(&parts),
             SequenceKind::RuleBlock,
             parts.uri.path(),
             Some(blocked.category.as_str()),
         );
-        let response = forward::block_response(&blocked.response, accepts_html);
+        if crate::decoy::active(config) {
+            context.protection.penalize_decoy_gravity(
+                source.client_ip,
+                &config.protection,
+                &config.decoys.coupling,
+            );
+        }
+        if !blocked.rate_limited {
+            observe_probing_and_under_fire(
+                context,
+                source,
+                config,
+                &parts,
+                inspected_body.as_ref(),
+                &blocked.category,
+                &blocked.rule,
+            );
+            if let Some(degraded) = crate::decoy::degraded_block_response(
+                &parts,
+                config,
+                source,
+                seq_outcome.decoy_origin_blocks,
+            ) {
+                crate::decoy::metrics::bump(
+                    &context.metrics.decoys.coupling
+                        [crate::decoy::metrics::COUPLING_ORACLE_DEGRADED],
+                );
+                info!(
+                    event = "decoy.oracle_degraded",
+                    client = %source.client_ip, peer = %source.peer,
+                    method = %parts.method,
+                    path = %crate::decoy::log_path(parts.uri.path()),
+                    origin_blocks = seq_outcome.decoy_origin_blocks,
+                    mode = config.decoys.coupling.oracle_degradation.mode.as_str(),
+                    status = degraded.status().as_u16(),
+                    "replaced WAF block with degraded decoy oracle response"
+                );
+                return Ok(degraded);
+            }
+        }
+        let response = forward::block_response_with_stealth(
+            &blocked.response,
+            accepts_html,
+            stealth_error_page(context, config, source),
+        );
         if let Some(ghost) = crate::decoy::ghost(
             &parts,
             payload.prefix.as_ref(),
@@ -4060,7 +4369,7 @@ async fn process_inner(
             true,
         ) {
             if let Some(event) = ghost.engagement {
-                apply_decoy_coupling(context, config, source, event);
+                apply_decoy_coupling(context, config, source, Some(&parts), event);
             }
             return Ok(ghost.response);
         }
@@ -4190,6 +4499,7 @@ async fn process_inner(
                     source,
                     response,
                     response_inspection,
+                    stealth_error_page(context, config, source),
                 )
                 .await
             }
@@ -4261,7 +4571,7 @@ async fn process_inner(
                 record_behavior(context, source, &parts, upstream_status_code, config);
             }
             if let Some(event) = ghost.engagement {
-                apply_decoy_coupling(context, config, source, event);
+                apply_decoy_coupling(context, config, source, Some(&parts), event);
             }
             return Ok(ghost.response);
         }
@@ -4291,6 +4601,7 @@ async fn process_inner(
         source,
         response,
         response_inspection,
+        stealth_error_page(context, config, source),
     )
     .await?;
     let rule_generated = response
@@ -4314,7 +4625,7 @@ async fn process_inner(
             record_behavior(context, source, &parts, upstream_status_code, config);
         }
         if let Some(event) = ghost.engagement {
-            apply_decoy_coupling(context, config, source, event);
+            apply_decoy_coupling(context, config, source, Some(&parts), event);
         }
         return Ok(ghost.response);
     }
@@ -5286,6 +5597,7 @@ categories:
             ClientSource::direct("127.0.0.1:1234".parse().expect("peer")),
             Response::new(full_body("ok")),
             inspection,
+            false,
         )
         .await
         .expect("inspected response");

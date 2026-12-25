@@ -17,7 +17,7 @@ use crate::decoding::{normalize_path, percent_decode_forms};
 use crate::geoip::CountryCode;
 
 mod session;
-use session::{SessionEvidence, SessionTracker};
+use session::{SessionEvidence, SessionTaintEvidence, SessionTracker};
 
 const SHARD_COUNT: usize = 16;
 const STALE_AFTER: Duration = Duration::from_secs(600);
@@ -34,6 +34,12 @@ const EVICT_SCAN_LIMIT: usize = 256;
 const THROTTLE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Minimum interval between decoy admin-lockdown warning logs per source.
 const DECOY_ADMIN_LOCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum cooldown between sliding ban extensions when a banned source
+/// continues polling, preventing in-flight parallel requests from compounding.
+const BAN_PROBE_EXTEND_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum distinct canonical routes tracked simultaneously by the
+/// distributed Under-Fire guard.
+const MAX_UNDER_FIRE_ROUTES: usize = 256;
 /// Constant synthetic path passed to `SequenceEntry` for decoy engagement so
 /// varying trail cursors or query strings never add `SEQUENCE_VARIANT_WEIGHT`.
 const DECOY_SEQUENCE_PATH: &str = "/__decoy/engagement";
@@ -90,15 +96,17 @@ pub(crate) struct DecoyCouplingUpdate {
 }
 
 /// Origin-only Asymmetric Gravity decision for an actively engaged source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum GravityDecision {
     Allow,
     Throttled {
         retry_after: Duration,
+        limit_rps: f64,
         log: Option<ThrottleReport>,
     },
     Detected {
         retry_after: Duration,
+        limit_rps: f64,
         log: Option<ThrottleReport>,
     },
 }
@@ -116,6 +124,7 @@ pub enum SequenceKind {
     RateLimitBan,
     SessionCountryMismatch,
     DecoyEngagement,
+    SessionTaint,
 }
 
 impl SequenceKind {
@@ -129,6 +138,7 @@ impl SequenceKind {
             Self::RateLimitBan => "rate-limit-ban",
             Self::SessionCountryMismatch => "session-country-mismatch",
             Self::DecoyEngagement => "decoy-engagement",
+            Self::SessionTaint => "session-taint",
         }
     }
 
@@ -142,11 +152,12 @@ impl SequenceKind {
             Self::RateLimitBan => 6.0,
             Self::SessionCountryMismatch => 2.0,
             Self::DecoyEngagement => 4.0,
+            Self::SessionTaint => 4.0,
         }
     }
 
-    fn bit(self) -> u8 {
-        1 << (self as u8)
+    pub fn bit(self) -> u16 {
+        1u16 << (self as u8)
     }
 }
 
@@ -178,16 +189,39 @@ pub struct GlobalAuthFlag {
 pub struct SequenceFlag {
     pub score: f64,
     pub score_short: f64,
-    pub kinds: u8,
+    pub kinds: u16,
     pub windows: u32,
     pub action: BehaviorAction,
     pub ban: Option<Duration>,
+    pub fast_track: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct SequenceOutcome {
     pub recorded: bool,
     pub flag: Option<SequenceFlag>,
+    /// Number of real-origin `RuleBlock` / `StructuralReject` hits recorded
+    /// during an active Tier-2 CORS-immune decoy engagement (0 when not
+    /// CORS-immune engaged).
+    pub decoy_origin_blocks: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProbingFlag {
+    pub blocks: u32,
+    pub distinct_probes: u32,
+    pub distinct_rules: u32,
+    pub action: BehaviorAction,
+    pub ban: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UnderFireFlag {
+    pub route_blocks: u32,
+    pub distinct_sources: u32,
+    pub newly_triggered: bool,
+    pub action: BehaviorAction,
+    pub ban: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +247,7 @@ pub struct ProtectionState {
     last_rule_failed_evict: Mutex<Option<Instant>>,
     global_requests: Mutex<GlobalWindow>,
     global_auth: Mutex<GlobalAuthWindow>,
+    under_fire: Mutex<UnderFireTable>,
     sessions: SessionTracker,
 }
 
@@ -288,21 +323,34 @@ impl ProtectionState {
             {
                 existing.engaged_at = now;
                 existing.engaged_until = expires;
-                existing.cors_immune |= cors_immune;
+                if cors_immune && !existing.cors_immune {
+                    existing.cors_immune = true;
+                    // Upgrading to Tier-2 clamps any remaining Tier-1 burst
+                    // down to the stricter Tier-2 cap without refilling.
+                    existing.gravity_tokens = existing
+                        .gravity_tokens
+                        .min(coupling.gravity.effective_confirmed_burst());
+                }
                 existing
             }
             _ => {
                 update.newly_engaged = true;
+                let initial_burst = if cors_immune {
+                    coupling.gravity.effective_confirmed_burst()
+                } else {
+                    coupling.gravity.burst
+                };
                 entry.decoy_coupling.insert(DecoyCouplingEntry {
                     engaged_at: now,
                     engaged_until: expires,
                     cors_immune,
-                    gravity_tokens: coupling.gravity.burst,
+                    gravity_tokens: initial_burst,
                     gravity_last_refill: now,
                     gravity_log_at: None,
                     gravity_log_suppressed: 0,
                     sequence_window_start: None,
                     last_admin_lock_log: None,
+                    origin_blocks: 0,
                 })
             }
         };
@@ -358,9 +406,39 @@ impl ProtectionState {
             && (!require_cors_immune || state.cors_immune)
     }
 
+    /// Return whether `ip` is currently actively decoy-engaged or under a
+    /// temporary ban. Used by stealth error-page selection so active attackers
+    /// cannot fingerprint Kunato via branded error pages or `/__kunato/error.png`.
+    pub(crate) fn is_engaged_or_banned(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+    ) -> bool {
+        if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
+            return false;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get(&key) else {
+            return false;
+        };
+        if entry.banned_until.is_some_and(|until| until > now) {
+            return true;
+        }
+        coupling.enabled
+            && entry.decoy_coupling.as_ref().is_some_and(|state| {
+                state.engaged_until > now
+                    && now.saturating_duration_since(state.engaged_at) < coupling.engagement_ttl
+            })
+    }
+
     /// Check the origin-only Asymmetric Gravity token bucket for an engaged
     /// source. Decoy-owned routes never call this check, and rejections never
-    /// increment hard rate-limit ban violations.
+    /// increment hard rate-limit ban violations. Tier-2 CORS-immune engaged
+    /// sources automatically drop to the tighter `confirmed_*` rate and burst,
+    /// and mutating HTTP methods pay `mutation_cost` tokens.
     pub(crate) fn check_decoy_gravity(
         &self,
         ip: IpAddr,
@@ -399,26 +477,39 @@ impl ProtectionState {
             entry.decoy_coupling = None;
             return GravityDecision::Allow;
         }
+        let (rps, burst) = if state.cors_immune {
+            (
+                coupling.gravity.effective_confirmed_rps(),
+                coupling.gravity.effective_confirmed_burst(),
+            )
+        } else {
+            (coupling.gravity.requests_per_second, coupling.gravity.burst)
+        };
         let elapsed = now
             .saturating_duration_since(state.gravity_last_refill)
             .as_secs_f64();
         if elapsed > 0.0 {
-            state.gravity_tokens = (state.gravity_tokens
-                + elapsed * coupling.gravity.requests_per_second)
-                .min(coupling.gravity.burst);
+            state.gravity_tokens = (state.gravity_tokens + elapsed * rps).min(burst);
             state.gravity_last_refill = now;
         } else {
-            state.gravity_tokens = state.gravity_tokens.min(coupling.gravity.burst);
+            state.gravity_tokens = state.gravity_tokens.min(burst);
         }
-        if state.gravity_tokens >= 1.0 {
-            state.gravity_tokens -= 1.0;
+        let cost = if matches!(
+            *method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ) {
+            coupling.gravity.mutation_cost.min(burst)
+        } else {
+            1.0
+        };
+        if state.gravity_tokens >= cost {
+            state.gravity_tokens -= cost;
             return GravityDecision::Allow;
         }
-        let deficit = (1.0 - state.gravity_tokens).max(0.001);
-        let retry_after =
-            Duration::try_from_secs_f64(deficit / coupling.gravity.requests_per_second)
-                .unwrap_or(Duration::from_secs(1))
-                .max(Duration::from_millis(1));
+        let deficit = (cost - state.gravity_tokens).max(0.001);
+        let retry_after = Duration::try_from_secs_f64(deficit / rps)
+            .unwrap_or(Duration::from_secs(1))
+            .max(Duration::from_millis(1));
         let log = if state
             .gravity_log_at
             .is_none_or(|last| now.saturating_duration_since(last) >= THROTTLE_LOG_INTERVAL)
@@ -431,10 +522,59 @@ impl ProtectionState {
             None
         };
         if config.mode.is_blocking() {
-            GravityDecision::Throttled { retry_after, log }
+            GravityDecision::Throttled {
+                retry_after,
+                limit_rps: rps,
+                log,
+            }
         } else {
-            GravityDecision::Detected { retry_after, log }
+            GravityDecision::Detected {
+                retry_after,
+                limit_rps: rps,
+                log,
+            }
         }
+    }
+
+    /// Deduct `block_penalty` Gravity tokens from an actively engaged source
+    /// when a real-origin request triggers a WAF rule block or structural
+    /// rejection, turning iterative bypass probing into an immediate cooldown.
+    pub(crate) fn penalize_decoy_gravity(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+    ) {
+        if !config.enabled
+            || !config.mode.is_blocking()
+            || !coupling.enabled
+            || !coupling.gravity.enabled
+            || coupling.gravity.block_penalty <= 0.0
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return;
+        };
+        let Some(state) = entry.decoy_coupling.as_mut() else {
+            return;
+        };
+        if state.engaged_until <= now
+            || now.saturating_duration_since(state.engaged_at) >= coupling.engagement_ttl
+        {
+            return;
+        }
+        let burst = if state.cors_immune {
+            coupling.gravity.effective_confirmed_burst()
+        } else {
+            coupling.gravity.burst
+        };
+        state.gravity_tokens = (state.gravity_tokens - coupling.gravity.block_penalty).max(-burst);
+        state.gravity_last_refill = now;
     }
 
     /// Record a deduplicated `SequenceKind::DecoyEngagement` dimension using a
@@ -471,10 +611,12 @@ impl ProtectionState {
             DECOY_SEQUENCE_PATH,
             None,
             weight,
+            false,
         );
         SequenceOutcome {
             recorded: true,
             flag,
+            decoy_origin_blocks: 0,
         }
     }
 
@@ -506,6 +648,7 @@ impl ProtectionState {
                 logged: false,
                 blocked_until: None,
             }),
+            under_fire: Mutex::new(UnderFireTable::default()),
             sessions: SessionTracker::new(),
         }
     }
@@ -542,6 +685,103 @@ impl ProtectionState {
             self.sessions
                 .observe_response(host, headers, country, &config.behavior.session);
         }
+    }
+
+    /// Taint the request's tracked session cookie so sibling workers using the
+    /// same session from another IP inherit a low-weight continuity signal.
+    pub(crate) fn taint_session(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        ip: IpAddr,
+        config: &Protection,
+    ) {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.session.enabled
+            || config.behavior.session.taint_ttl.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return;
+        }
+        let key = tracking_key(ip, config);
+        self.sessions
+            .taint_session(host, cookies, key, &config.behavior.session);
+    }
+
+    /// Check whether `ip` is presenting a session cookie tainted by a
+    /// different source IP.
+    pub(crate) fn observe_session_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        ip: IpAddr,
+        config: &Protection,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.session.enabled
+            || config.behavior.session.taint_ttl.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return None;
+        }
+        let key = tracking_key(ip, config);
+        self.sessions
+            .observe_taint(host, cookies, key, &config.behavior.session)
+    }
+
+    /// Compute the wire `Retry-After` duration for a banned `429` response.
+    /// Internal logs keep the exact remaining ban duration, while the HTTP
+    /// header can be decoupled into a jittered range so automated Planners
+    /// cannot schedule synchronized post-ban waves.
+    pub fn wire_ban_retry_after(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        actual: Duration,
+    ) -> Duration {
+        if !config.ban.obfuscate_retry_after || actual <= config.ban.retry_after_min {
+            return actual;
+        }
+        let min_secs = config.ban.retry_after_min.as_secs().max(1);
+        let max_cap = config.ban.max_duration.as_secs().max(1);
+        let max_secs = config
+            .ban
+            .retry_after_max
+            .as_secs()
+            .min(max_cap)
+            .max(min_secs);
+        let span = max_secs.saturating_sub(min_secs).saturating_add(1);
+        let key = tracking_key(ip, config);
+        let ban_count = {
+            let shard = lock(&self.shards[shard_index(key)]);
+            shard
+                .entries
+                .get(&key)
+                .map(|entry| entry.ban_count)
+                .unwrap_or(0)
+        };
+        let bucket = crate::decoy::metrics::now_unix() / 10;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        match key {
+            IpAddr::V4(v4) => {
+                for b in v4.octets() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            IpAddr::V6(v6) => {
+                for b in v6.octets() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        h ^= u64::from(ban_count).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= bucket.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let offset = mix64(h) % span;
+        Duration::from_secs(min_secs.saturating_add(offset))
     }
 
     pub fn check_request(&self, ip: IpAddr, config: &Protection) -> Decision {
@@ -594,6 +834,8 @@ impl ProtectionState {
             })
         } else {
             entry.banned_until = None;
+            entry.ban_started = None;
+            entry.ban_last_extended = None;
             entry.violations = 0;
             entry.window_start = now;
             entry.throttle = ThrottleLog::default();
@@ -905,9 +1147,23 @@ impl ProtectionState {
         path: &str,
         category: Option<&str>,
     ) -> SequenceOutcome {
+        self.observe_sequence_with_coupling(ip, config, None, kind, path, category)
+    }
+
+    /// Record continuity evidence while checking whether an actively engaged
+    /// Tier-2 CORS-immune attacker qualifies for single-window fast-track
+    /// escalation (`decoys.coupling.sequence.fast_ban`).
+    pub(crate) fn observe_sequence_with_coupling(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        coupling: Option<&crate::decoy::config::Coupling>,
+        kind: SequenceKind,
+        path: &str,
+        category: Option<&str>,
+    ) -> SequenceOutcome {
         if !config.enabled
             || !config.behavior.enabled
-            || !config.behavior.sequence.enabled
             || is_allowlisted(normalize_ip(ip), &config.allowlist)
         {
             return SequenceOutcome::default();
@@ -918,6 +1174,36 @@ impl ProtectionState {
         let Some(entry) = shard.entries.get_mut(&key) else {
             return SequenceOutcome::default();
         };
+        let mut decoy_origin_blocks = 0u32;
+        let mut fast_track = false;
+        let is_origin_attack = matches!(
+            kind,
+            SequenceKind::RuleBlock | SequenceKind::StructuralReject
+        );
+        if is_origin_attack
+            && let Some(coupling) = coupling
+            && coupling.enabled
+            && let Some(dc) = entry.decoy_coupling.as_mut()
+            && dc.engaged_until > now
+            && now.saturating_duration_since(dc.engaged_at) < coupling.engagement_ttl
+            && dc.cors_immune
+        {
+            dc.origin_blocks = dc.origin_blocks.saturating_add(1);
+            decoy_origin_blocks = u32::from(dc.origin_blocks);
+            if coupling.sequence.enabled
+                && coupling.sequence.fast_ban
+                && decoy_origin_blocks >= coupling.sequence.fast_ban_blocks
+            {
+                fast_track = true;
+            }
+        }
+        if !config.behavior.sequence.enabled {
+            return SequenceOutcome {
+                recorded: false,
+                flag: None,
+                decoy_origin_blocks,
+            };
+        }
         if entry.banned_until.is_some_and(|until| until > now) {
             // A ban is evidence, but the source's own 429s must neither extend
             // the ban nor be lost. Record it once per ban episode.
@@ -930,16 +1216,138 @@ impl ProtectionState {
                 return SequenceOutcome {
                     recorded: true,
                     flag: None,
+                    decoy_origin_blocks,
                 };
             }
-            return SequenceOutcome::default();
+            return SequenceOutcome {
+                recorded: false,
+                flag: None,
+                decoy_origin_blocks,
+            };
         }
         entry.sequence.ban_recorded = false;
-        let flag = apply_sequence(entry, config, now, kind, path, category);
+        let flag = apply_sequence_weighted(
+            entry,
+            config,
+            now,
+            kind,
+            path,
+            category,
+            kind.weight(),
+            fast_track,
+        );
         SequenceOutcome {
             recorded: true,
             flag,
+            decoy_origin_blocks,
         }
+    }
+
+    /// Observe a WAF rule block for iterative evasion-probing detection
+    /// (`protection.behavior.probing`). Repeated identical retries on one rule
+    /// count once; distinct blocked payloads across multiple rules (or high
+    /// distinct payload counts against one rule) trigger a short escalated ban
+    /// even when the source never touched decoys.
+    pub fn observe_probing(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        path: &str,
+        rule_key: &str,
+        payload_fingerprint: u64,
+    ) -> Option<ProbingFlag> {
+        let probing = &config.behavior.probing;
+        if !config.enabled
+            || !config.behavior.enabled
+            || !probing.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let entry = shard.entries.get_mut(&key)?;
+        if entry.banned_until.is_some_and(|until| until > now) {
+            return None;
+        }
+        entry.probing.roll(now, probing.window);
+        let normalized = normalize_path(path);
+        let canonical = normalized.as_deref().unwrap_or(path);
+        entry
+            .probing
+            .record(canonical, rule_key, payload_fingerprint);
+        if entry.probing.flagged {
+            return None;
+        }
+        let distinct_probes = estimate_paths(&entry.probing.distinct_probes);
+        let distinct_rules = entry.probing.distinct_rules.count_ones();
+        let single_rule_threshold = probing.min_blocks.saturating_mul(2);
+        let triggered = (distinct_probes >= probing.min_blocks
+            && distinct_rules >= probing.min_rules)
+            || distinct_probes >= single_rule_threshold;
+        if !triggered {
+            return None;
+        }
+        entry.probing.flagged = true;
+        let mut flag = ProbingFlag {
+            blocks: entry.probing.total_blocks,
+            distinct_probes,
+            distinct_rules,
+            action: probing.action,
+            ban: None,
+        };
+        if probing.action == BehaviorAction::Block && config.mode.is_blocking() {
+            flag.ban = Some(apply_duration_ban(entry, config, probing.ban, now));
+        }
+        Some(flag)
+    }
+
+    /// Observe a WAF rule block on `path` for the distributed route-scoped
+    /// Under-Fire guard (`protection.behavior.under_fire`). Once `min_blocks`
+    /// across `min_sources` distinct IPs occur on the same canonical path in
+    /// `window`, any offending IP that triggers a `RuleBlock` on that route is
+    /// immediately flagged/banned while clean visitors remain untouched.
+    pub fn observe_under_fire(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        path: &str,
+    ) -> Option<UnderFireFlag> {
+        let under_fire = &config.behavior.under_fire;
+        if !config.enabled
+            || !config.behavior.enabled
+            || !under_fire.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let normalized = normalize_path(path);
+        let canonical = normalized.as_deref().unwrap_or(path);
+        let route_hash = mix64(fnv1a64(canonical));
+        let source_hash = ip_hash(key);
+        let (route_blocks, distinct_sources, newly_triggered) = {
+            let mut table = lock(&self.under_fire);
+            table.observe(route_hash, source_hash, under_fire, now)?
+        };
+        let mut ban = None;
+        if under_fire.action == BehaviorAction::Block && config.mode.is_blocking() {
+            let mut shard = lock(&self.shards[shard_index(key)]);
+            if let Some(entry) = shard.entries.get_mut(&key)
+                && entry.banned_until.is_none_or(|until| until <= now)
+            {
+                ban = Some(apply_duration_ban(entry, config, under_fire.ban, now));
+            }
+        }
+        Some(UnderFireFlag {
+            route_blocks,
+            distinct_sources,
+            newly_triggered,
+            action: under_fire.action,
+            ban,
+        })
     }
 
     /// Returns the remaining global authentication block for a request on an
@@ -1223,13 +1631,27 @@ impl ProtectionState {
         let entry = shard.entries.get_mut(&key)?;
         entry.last_seen = now;
 
-        if let Some(until) = entry.banned_until {
+        if let Some(mut until) = entry.banned_until {
             if now < until {
+                if !config.ban.probe_extension.is_zero() {
+                    let last_mark = entry.ban_last_extended.or(entry.ban_started).unwrap_or(now);
+                    if now.saturating_duration_since(last_mark) >= BAN_PROBE_EXTEND_COOLDOWN {
+                        let cap = entry.ban_started.unwrap_or(now) + config.ban.max_duration;
+                        let extended = (until + config.ban.probe_extension).min(cap);
+                        if extended > until {
+                            until = extended;
+                            entry.banned_until = Some(until);
+                            entry.ban_last_extended = Some(now);
+                        }
+                    }
+                }
                 return Some(Decision::Banned {
                     retry_after: until.saturating_duration_since(now),
                 });
             }
             entry.banned_until = None;
+            entry.ban_started = None;
+            entry.ban_last_extended = None;
             entry.violations = 0;
             entry.window_start = now;
             entry.throttle = ThrottleLog::default();
@@ -1263,9 +1685,10 @@ impl ProtectionState {
                 config.ban.max_duration,
                 entry.ban_count,
             );
-            entry.banned_until = Some(now + duration);
+            set_ban_window(entry, now, duration);
             entry.behavior.reset(now);
             entry.sequence.reset(now);
+            entry.probing.reset(now);
             return Some(Decision::Banned {
                 retry_after: duration,
             });
@@ -1464,11 +1887,14 @@ struct Entry {
     violations: u32,
     window_start: Instant,
     banned_until: Option<Instant>,
+    ban_started: Option<Instant>,
+    ban_last_extended: Option<Instant>,
     ban_count: u32,
     connections: u32,
     last_seen: Instant,
     behavior: BehaviorEntry,
     sequence: SequenceEntry,
+    probing: ProbingEntry,
     throttle: ThrottleLog,
 }
 
@@ -1482,6 +1908,7 @@ struct DecoyCouplingEntry {
     gravity_log_suppressed: u32,
     sequence_window_start: Option<Instant>,
     last_admin_lock_log: Option<Instant>,
+    origin_blocks: u16,
 }
 
 impl Entry {
@@ -1495,13 +1922,133 @@ impl Entry {
             violations: 0,
             window_start: now,
             banned_until: None,
+            ban_started: None,
+            ban_last_extended: None,
             ban_count: 0,
             connections: 0,
             last_seen: now,
             behavior: BehaviorEntry::new(now),
             sequence: SequenceEntry::new(now),
+            probing: ProbingEntry::new(now),
             throttle: ThrottleLog::default(),
         }
+    }
+}
+
+struct ProbingEntry {
+    window_start: Instant,
+    total_blocks: u32,
+    distinct_probes: [u64; 4],
+    distinct_rules: u64,
+    flagged: bool,
+}
+
+impl ProbingEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            total_blocks: 0,
+            distinct_probes: [0; 4],
+            distinct_rules: 0,
+            flagged: false,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
+
+    fn roll(&mut self, now: Instant, window: Duration) {
+        if now.saturating_duration_since(self.window_start) >= window {
+            self.reset(now);
+        }
+    }
+
+    fn record(&mut self, canonical_path: &str, rule_key: &str, payload_fingerprint: u64) {
+        self.total_blocks = self.total_blocks.saturating_add(1);
+        let mut probe_hash = fnv1a64(canonical_path);
+        probe_hash ^= fnv1a64(rule_key).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        probe_hash ^= payload_fingerprint.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        insert_bloom(&mut self.distinct_probes, mix64(probe_hash));
+        let rule_bit = (mix64(fnv1a64(rule_key)) % 64) as u32;
+        self.distinct_rules |= 1u64 << rule_bit;
+    }
+}
+
+#[derive(Default)]
+struct UnderFireTable {
+    routes: HashMap<u64, UnderFireRoute>,
+}
+
+struct UnderFireRoute {
+    window_start: Instant,
+    total_blocks: u32,
+    sources: [u64; 4],
+    active_until: Option<Instant>,
+    logged: bool,
+    last_seen: Instant,
+}
+
+impl UnderFireTable {
+    fn observe(
+        &mut self,
+        route_hash: u64,
+        source_hash: u64,
+        config: &crate::config::UnderFireConfig,
+        now: Instant,
+    ) -> Option<(u32, u32, bool)> {
+        if !self.routes.contains_key(&route_hash) && self.routes.len() >= MAX_UNDER_FIRE_ROUTES {
+            self.routes.retain(|_, route| {
+                route.active_until.is_some_and(|until| until > now)
+                    || now.saturating_duration_since(route.window_start) < config.window
+            });
+            if self.routes.len() >= MAX_UNDER_FIRE_ROUTES {
+                let oldest = self
+                    .routes
+                    .iter()
+                    .min_by_key(|(_, route)| route.last_seen)
+                    .map(|(k, _)| *k);
+                if let Some(key) = oldest {
+                    self.routes.remove(&key);
+                }
+            }
+        }
+        let route = self
+            .routes
+            .entry(route_hash)
+            .or_insert_with(|| UnderFireRoute {
+                window_start: now,
+                total_blocks: 0,
+                sources: [0; 4],
+                active_until: None,
+                logged: false,
+                last_seen: now,
+            });
+        route.last_seen = now;
+        if route.active_until.is_some_and(|until| until <= now) {
+            route.active_until = None;
+        }
+        if now.saturating_duration_since(route.window_start) >= config.window {
+            route.window_start = now;
+            route.total_blocks = 0;
+            route.sources = [0; 4];
+            route.logged = false;
+        }
+        route.total_blocks = route.total_blocks.saturating_add(1);
+        insert_bloom(&mut route.sources, source_hash);
+        let distinct_sources = estimate_paths(&route.sources);
+        let already_active = route.active_until.is_some_and(|until| until > now);
+        let threshold_met =
+            route.total_blocks >= config.min_blocks && distinct_sources >= config.min_sources;
+        if !already_active && !threshold_met {
+            return None;
+        }
+        let newly_triggered = !route.logged && threshold_met;
+        if threshold_met {
+            route.logged = true;
+            route.active_until = Some(now + config.ban);
+        }
+        Some((route.total_blocks, distinct_sources, newly_triggered))
     }
 }
 
@@ -1593,7 +2140,7 @@ struct SequenceEntry {
     long_start: Instant,
     canonical: [u64; 4],
     raw: [u64; 4],
-    kinds: u8,
+    kinds: u16,
     windows: u32,
     events: u32,
     categories: u16,
@@ -1686,10 +2233,10 @@ impl SequenceEntry {
         self.score_long += weight;
     }
 
-    fn triggered(&self, config: &SequenceConfig) -> bool {
+    fn triggered_with_fast_track(&self, config: &SequenceConfig, fast_track: bool) -> bool {
         self.score_long >= config.threshold
             && self.kinds.count_ones() >= config.min_dimensions
-            && self.windows >= config.min_windows
+            && (fast_track || self.windows >= config.min_windows)
     }
 }
 
@@ -1701,9 +2248,19 @@ fn apply_sequence(
     path: &str,
     category: Option<&str>,
 ) -> Option<SequenceFlag> {
-    apply_sequence_weighted(entry, config, now, kind, path, category, kind.weight())
+    apply_sequence_weighted(
+        entry,
+        config,
+        now,
+        kind,
+        path,
+        category,
+        kind.weight(),
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_sequence_weighted(
     entry: &mut Entry,
     config: &Protection,
@@ -1712,6 +2269,7 @@ fn apply_sequence_weighted(
     path: &str,
     category: Option<&str>,
     weight: f64,
+    fast_track: bool,
 ) -> Option<SequenceFlag> {
     let sequence = &config.behavior.sequence;
     entry.sequence.roll(now, sequence);
@@ -1721,9 +2279,14 @@ fn apply_sequence_weighted(
         .sequence
         .record_weighted(kind, canonical, path, category, weight);
 
-    if entry.sequence.flagged || !entry.sequence.triggered(sequence) {
+    if entry.sequence.flagged
+        || !entry
+            .sequence
+            .triggered_with_fast_track(sequence, fast_track)
+    {
         return None;
     }
+    let used_fast_track = fast_track && entry.sequence.windows < sequence.min_windows;
     entry.sequence.flagged = true;
     let mut flag = SequenceFlag {
         score: entry.sequence.score_long,
@@ -1732,6 +2295,7 @@ fn apply_sequence_weighted(
         windows: entry.sequence.windows,
         action: sequence.action,
         ban: None,
+        fast_track: used_fast_track,
     };
     if sequence.action == BehaviorAction::Block && config.mode.is_blocking() {
         flag.ban = Some(apply_sequence_ban(entry, config, now));
@@ -1739,19 +2303,35 @@ fn apply_sequence_weighted(
     Some(flag)
 }
 
+fn set_ban_window(entry: &mut Entry, now: Instant, duration: Duration) {
+    entry.banned_until = Some(now + duration);
+    entry.ban_started = Some(now);
+    entry.ban_last_extended = None;
+}
+
 fn apply_sequence_ban(entry: &mut Entry, config: &Protection, now: Instant) -> Duration {
+    let duration = apply_duration_ban(entry, config, config.behavior.sequence.ban, now);
+    entry.sequence.ban_recorded = true;
+    duration
+}
+
+fn apply_duration_ban(
+    entry: &mut Entry,
+    config: &Protection,
+    base: Duration,
+    now: Instant,
+) -> Duration {
     entry.violations = 0;
     entry.window_start = now;
     entry.ban_count = entry.ban_count.saturating_add(1);
-    let duration = escalated_duration(
-        config.behavior.sequence.ban,
-        config.ban.max_duration,
-        entry.ban_count,
-    );
-    entry.banned_until = Some(now + duration);
+    let duration = escalated_duration(base, config.ban.max_duration, entry.ban_count);
+    set_ban_window(entry, now, duration);
     entry.behavior.reset(now);
     entry.sequence.reset(now);
-    entry.sequence.ban_recorded = true;
+    entry.probing.reset(now);
+    if let Some(dc) = entry.decoy_coupling.as_mut() {
+        dc.origin_blocks = 0;
+    }
     duration
 }
 
@@ -1810,8 +2390,55 @@ fn apply_behavior_ban(entry: &mut Entry, config: &Protection, now: Instant) -> D
         config.ban.max_duration,
         entry.ban_count,
     );
-    entry.banned_until = Some(now + duration);
+    set_ban_window(entry, now, duration);
+    entry.probing.reset(now);
     duration
+}
+
+fn ip_hash(ip: IpAddr) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    match ip {
+        IpAddr::V4(v4) => {
+            for byte in v4.octets() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for byte in v6.octets() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    mix64(hash)
+}
+
+/// Compute a fast, bounded 64-bit fingerprint of a blocked request payload so
+/// iterative WAF evasion probes can be distinguished from identical retries
+/// without retaining raw request data.
+pub(crate) fn probe_fingerprint(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    body_prefix: &[u8],
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for slice in [
+        method.as_str().as_bytes(),
+        b"\0",
+        path.as_bytes(),
+        b"\0",
+        query.unwrap_or_default().as_bytes(),
+        b"\0",
+        &body_prefix[..body_prefix.len().min(4096)],
+    ] {
+        for &byte in slice {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    mix64(hash)
 }
 
 fn fnv1a64(value: &str) -> u64 {
@@ -2089,6 +2716,10 @@ mod tests {
                 window: Duration::from_secs(10),
                 duration: Duration::from_secs(60),
                 max_duration: Duration::from_secs(600),
+                obfuscate_retry_after: false,
+                retry_after_min: Duration::from_secs(30),
+                retry_after_max: Duration::from_secs(90),
+                probe_extension: Duration::ZERO,
             },
             behavior: BehaviorConfig::default(),
         }
@@ -2811,6 +3442,7 @@ mod tests {
                 baseline_min_observations: 2,
                 baseline_ttl: Duration::from_secs(30 * 24 * 60 * 60),
                 max_tracked: 100,
+                taint_ttl: Duration::from_secs(900),
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -2822,6 +3454,22 @@ mod tests {
                 min_windows: 2,
                 min_dimensions: 1,
                 ban: Duration::from_secs(60),
+            },
+            probing: crate::config::ProbingConfig {
+                enabled: false,
+                action: BehaviorAction::Log,
+                window: Duration::from_secs(120),
+                min_blocks: 8,
+                min_rules: 2,
+                ban: Duration::from_secs(120),
+            },
+            under_fire: crate::config::UnderFireConfig {
+                enabled: false,
+                action: BehaviorAction::Log,
+                window: Duration::from_secs(60),
+                min_blocks: 12,
+                min_sources: 2,
+                ban: Duration::from_secs(120),
             },
         }
     }
@@ -3409,17 +4057,24 @@ mod tests {
                 enabled: true,
                 requests_per_second: 2.0,
                 burst: 2.0,
+                confirmed_requests_per_second: None,
+                confirmed_burst: None,
+                mutation_cost: 2.0,
+                block_penalty: 2.0,
                 exempt_static: true,
             },
             sequence: crate::decoy::config::CouplingSequence {
                 enabled: true,
                 weight: 4.0,
+                fast_ban: true,
+                fast_ban_blocks: 4,
             },
             lock_admin_access: crate::decoy::config::AdminLockdown {
                 enabled: true,
                 scope: crate::decoy::config::AdminLockScope::Source,
                 ttl: Duration::from_secs(1800),
             },
+            oracle_degradation: crate::decoy::config::OracleDegradation::default(),
         }
     }
 
@@ -3614,5 +4269,322 @@ mod tests {
             state.check_banned(source, &cfg),
             Some(Decision::Banned { .. })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decoy_fast_ban_bypasses_min_windows_for_tier2_only() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.sequence = SequenceConfig {
+            enabled: true,
+            action: BehaviorAction::Block,
+            short_window: Duration::from_secs(600),
+            long_window: Duration::from_secs(86400),
+            half_life: Duration::from_secs(21600),
+            threshold: 12.0,
+            min_windows: 2,
+            min_dimensions: 2,
+            ban: Duration::from_secs(300),
+        };
+        let mut coupling = coupling_config();
+        coupling.sequence.fast_ban = true;
+        coupling.sequence.fast_ban_blocks = 3;
+        let state = ProtectionState::new();
+
+        // Tier-1 (Beacon, cors_immune=false) must NOT fast-ban inside Window 1.
+        let tier1 = ip("203.0.113.31");
+        assert_eq!(state.check_request(tier1, &cfg), Decision::Allow);
+        state.record_decoy_engagement(tier1, &cfg, &coupling, false);
+        state.observe_decoy_sequence(tier1, &cfg, coupling.sequence.weight);
+        for _ in 0..5 {
+            let out = state.observe_sequence_with_coupling(
+                tier1,
+                &cfg,
+                Some(&coupling),
+                SequenceKind::RuleBlock,
+                "/exec",
+                Some("command-injection"),
+            );
+            assert!(out.flag.is_none(), "Tier-1 must still wait for min_windows");
+            assert_eq!(out.decoy_origin_blocks, 0);
+        }
+
+        // Tier-2 (cors_immune=true) fast-bans on the 3rd origin RuleBlock in Window 1.
+        let tier2 = ip("203.0.113.32");
+        assert_eq!(state.check_request(tier2, &cfg), Decision::Allow);
+        state.record_decoy_engagement(tier2, &cfg, &coupling, true);
+        state.observe_decoy_sequence(tier2, &cfg, coupling.sequence.weight);
+        for expected in 1..=2 {
+            let out = state.observe_sequence_with_coupling(
+                tier2,
+                &cfg,
+                Some(&coupling),
+                SequenceKind::RuleBlock,
+                "/exec",
+                Some("command-injection"),
+            );
+            assert!(out.flag.is_none());
+            assert_eq!(out.decoy_origin_blocks, expected);
+        }
+        let third = state.observe_sequence_with_coupling(
+            tier2,
+            &cfg,
+            Some(&coupling),
+            SequenceKind::RuleBlock,
+            "/exec",
+            Some("command-injection"),
+        );
+        assert_eq!(third.decoy_origin_blocks, 3);
+        let flag = third.flag.expect("Tier-2 fast-ban inside window 1");
+        assert!(flag.fast_track);
+        assert_eq!(flag.windows, 1);
+        assert!(flag.ban.is_some());
+        assert!(matches!(
+            state.check_banned(tier2, &cfg),
+            Some(Decision::Banned { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_tier_gravity_tightens_for_tier2_charges_mutations_and_penalizes_blocks() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        let mut coupling = coupling_config();
+        coupling.gravity.requests_per_second = 2.0;
+        coupling.gravity.burst = 4.0;
+        coupling.gravity.confirmed_requests_per_second = Some(0.2);
+        coupling.gravity.confirmed_burst = Some(2.0);
+        coupling.gravity.mutation_cost = 2.0;
+        coupling.gravity.block_penalty = 2.0;
+
+        let state = ProtectionState::new();
+        let source = ip("203.0.113.33");
+        assert_eq!(state.check_request(source, &cfg), Decision::Allow);
+
+        // Tier-1 allows 4 GETs, then throttles at 2.0 rps.
+        state.record_decoy_engagement(source, &cfg, &coupling, false);
+        for _ in 0..4 {
+            assert_eq!(
+                state.check_decoy_gravity(
+                    source,
+                    &Method::GET,
+                    "/api/items",
+                    false,
+                    &cfg,
+                    &coupling
+                ),
+                GravityDecision::Allow
+            );
+        }
+        assert!(matches!(
+            state.check_decoy_gravity(source, &Method::GET, "/api/items", false, &cfg, &coupling),
+            GravityDecision::Throttled { limit_rps, .. } if (limit_rps - 2.0).abs() < 1e-6
+        ));
+
+        // Fresh Tier-2 source starts with confirmed_burst=2.0; 1 POST pays mutation_cost=2.0.
+        let tier2 = ip("203.0.113.34");
+        assert_eq!(state.check_request(tier2, &cfg), Decision::Allow);
+        state.record_decoy_engagement(tier2, &cfg, &coupling, true);
+        assert_eq!(
+            state.check_decoy_gravity(tier2, &Method::POST, "/exec", false, &cfg, &coupling),
+            GravityDecision::Allow
+        );
+        assert!(matches!(
+            state.check_decoy_gravity(tier2, &Method::GET, "/exec", false, &cfg, &coupling),
+            GravityDecision::Throttled { limit_rps, retry_after, .. }
+                if (limit_rps - 0.2).abs() < 1e-6 && retry_after >= Duration::from_secs(4)
+        ));
+
+        // Block penalty drains an active bucket into negative debt.
+        let penalized = ip("203.0.113.35");
+        assert_eq!(state.check_request(penalized, &cfg), Decision::Allow);
+        state.record_decoy_engagement(penalized, &cfg, &coupling, true);
+        state.penalize_decoy_gravity(penalized, &cfg, &coupling);
+        assert!(matches!(
+            state.check_decoy_gravity(penalized, &Method::GET, "/exec", false, &cfg, &coupling),
+            GravityDecision::Throttled { .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probing_detects_distinct_evasion_probes_and_ignores_identical_retries() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.probing = crate::config::ProbingConfig {
+            enabled: true,
+            action: BehaviorAction::Block,
+            window: Duration::from_secs(120),
+            min_blocks: 4,
+            min_rules: 2,
+            ban: Duration::from_secs(120),
+        };
+        let state = ProtectionState::new();
+
+        // Identical retries on the same rule/payload never trigger probing.
+        let retry_src = ip("203.0.113.41");
+        assert_eq!(state.check_request(retry_src, &cfg), Decision::Allow);
+        for _ in 0..20 {
+            assert!(
+                state
+                    .observe_probing(retry_src, &cfg, "/post", "xss/event-handlers", 0x1234)
+                    .is_none()
+            );
+        }
+
+        // Distinct payloads across 2 rules trigger probing on the 4th probe.
+        let fuzzer = ip("203.0.113.42");
+        assert_eq!(state.check_request(fuzzer, &cfg), Decision::Allow);
+        for i in 0..3u64 {
+            let rule = if i % 2 == 0 {
+                "command-injection/shell-metacharacters"
+            } else {
+                "command-injection/shell-utilities"
+            };
+            assert!(
+                state
+                    .observe_probing(fuzzer, &cfg, "/exec", rule, 100 + i)
+                    .is_none()
+            );
+        }
+        let flag = state
+            .observe_probing(
+                fuzzer,
+                &cfg,
+                "/exec",
+                "command-injection/shell-utilities",
+                999,
+            )
+            .expect("probing ban");
+        assert!(flag.ban.is_some());
+        assert!(flag.distinct_rules >= 2);
+        assert!(matches!(
+            state.check_banned(fuzzer, &cfg),
+            Some(Decision::Banned { .. })
+        ));
+
+        // Single-rule regex boundary mapping triggers at 2 * min_blocks = 8 distinct payloads.
+        let single_rule = ip("203.0.113.43");
+        assert_eq!(state.check_request(single_rule, &cfg), Decision::Allow);
+        let mut triggered = false;
+        for i in 0..10u64 {
+            if let Some(flag) =
+                state.observe_probing(single_rule, &cfg, "/xss", "xss/event-handlers", 5000 + i)
+            {
+                assert!(flag.ban.is_some());
+                triggered = true;
+                break;
+            }
+        }
+        assert!(
+            triggered,
+            "single-rule distinct fuzzing must trigger probing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wire_ban_retry_after_obfuscates_and_probe_extension_is_capped() {
+        let mut cfg = config();
+        cfg.ban.violations = 1;
+        cfg.ban.duration = Duration::from_secs(300);
+        cfg.ban.max_duration = Duration::from_secs(330);
+        cfg.ban.obfuscate_retry_after = true;
+        cfg.ban.retry_after_min = Duration::from_secs(30);
+        cfg.ban.retry_after_max = Duration::from_secs(90);
+        cfg.ban.probe_extension = Duration::from_secs(20);
+        let state = ProtectionState::new();
+        let src = ip("203.0.113.50");
+
+        // Trigger a 300s ban.
+        assert_eq!(state.check_request(src, &cfg), Decision::Allow);
+        assert_eq!(state.check_request(src, &cfg), Decision::Allow);
+        let ban = state.check_request(src, &cfg);
+        assert!(matches!(
+            ban,
+            Decision::Banned { retry_after } if retry_after == Duration::from_secs(300)
+        ));
+
+        // Wire Retry-After is decoupled into [30s, 90s], never leaking 300s.
+        let wire = state.wire_ban_retry_after(src, &cfg, Duration::from_secs(300));
+        assert!(
+            wire >= Duration::from_secs(30) && wire <= Duration::from_secs(90),
+            "wire retry_after out of obfuscated bounds: {wire:?}"
+        );
+
+        // Polling within the 30s cooldown does NOT extend the ban.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(
+            state.check_request(src, &cfg),
+            Decision::Banned { retry_after } if retry_after == Duration::from_secs(290)
+        ));
+
+        // Polling after >= 30s extends by probe_extension (+20s -> 290s remaining).
+        tokio::time::advance(Duration::from_secs(21)).await;
+        assert!(matches!(
+            state.check_request(src, &cfg),
+            Decision::Banned { retry_after } if retry_after == Duration::from_secs(289)
+        ));
+
+        // Repeated polling after cooldown is strictly capped at ban_started + max_duration (330s).
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(matches!(
+            state.check_request(src, &cfg),
+            Decision::Banned { retry_after } if retry_after == Duration::from_secs(268)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn under_fire_bans_distributed_offenders_without_touching_other_routes() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.under_fire = crate::config::UnderFireConfig {
+            enabled: true,
+            action: BehaviorAction::Block,
+            window: Duration::from_secs(60),
+            min_blocks: 4,
+            min_sources: 2,
+            ban: Duration::from_secs(120),
+        };
+        let state = ProtectionState::new();
+        let ip1 = ip("203.0.113.61");
+        let ip2 = ip("203.0.113.62");
+        let ip3 = ip("203.0.113.63");
+        let ip4 = ip("203.0.113.64");
+        for addr in [ip1, ip2, ip3, ip4] {
+            assert_eq!(state.check_request(addr, &cfg), Decision::Allow);
+        }
+
+        // First 3 blocks across 2 IPs stay below min_blocks=4.
+        assert!(state.observe_under_fire(ip1, &cfg, "/exec").is_none());
+        assert!(state.observe_under_fire(ip1, &cfg, "/exec").is_none());
+        assert!(state.observe_under_fire(ip2, &cfg, "/exec").is_none());
+
+        // 4th block crosses min_blocks=4 across 2 sources -> Under-Fire activates!
+        let flag = state
+            .observe_under_fire(ip2, &cfg, "/exec")
+            .expect("under-fire trigger");
+        assert!(flag.newly_triggered);
+        assert!(flag.ban.is_some());
+
+        // A brand-new 3rd IP triggering a SINGLE RuleBlock on /exec is immediately banned.
+        let third = state
+            .observe_under_fire(ip3, &cfg, "/exec")
+            .expect("under-fire active");
+        assert!(!third.newly_triggered);
+        assert!(third.ban.is_some());
+        assert!(matches!(
+            state.check_banned(ip3, &cfg),
+            Some(Decision::Banned { .. })
+        ));
+
+        // A 4th IP hitting a different path /other is unaffected.
+        assert!(state.observe_under_fire(ip4, &cfg, "/other").is_none());
+        assert!(state.check_banned(ip4, &cfg).is_none());
     }
 }

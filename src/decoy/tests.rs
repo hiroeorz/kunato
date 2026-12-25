@@ -271,7 +271,7 @@ async fn scanner_honors_encoding_candidate_byte_and_expiry_limits() {
     let new = || {
         Observation::new(
             &config.decoys,
-            site,
+            0,
             source,
             source.client_ip,
             metrics.clone(),
@@ -483,7 +483,7 @@ fn mandatory_body_budget_can_reclaim_optional_decoy_scratch() {
     let scratch = budget.reserve(65536).unwrap();
     let observation = Observation::new(
         &config.decoys,
-        &config.decoys.sites[0],
+        0,
         source,
         source.client_ip,
         metrics.clone(),
@@ -882,7 +882,7 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
 
     for invalid in [
         format!(
-            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{enabled: false}}, sequence: {{enabled: false}}, lock_admin_access: {{enabled: false}}}}\n"
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{enabled: false}}, sequence: {{enabled: false}}, lock_admin_access: {{enabled: false}}, oracle_degradation: {{enabled: false}}}}\n"
         ),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, engagement_ttl: 59s}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, engagement_ttl: 25h}}\n"),
@@ -893,10 +893,22 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
             "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{requests_per_second: 101}}}}\n"
         ),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{burst: 0.5}}}}\n"),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{confirmed_requests_per_second: 5.0}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{confirmed_burst: 10.0}}}}\n"
+        ),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{mutation_cost: 0.5}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{block_penalty: 11.0}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 0.1}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 13}}}}\n"),
+        format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{fast_ban_blocks: 0}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, lock_admin_access: {{ttl: 59s}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, lock_admin_access: {{ttl: 5h}}}}\n"),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, oracle_degradation: {{min_blocks: 0}}}}\n"
+        ),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, unknown: true}}\n"),
     ] {
         assert!(
@@ -905,7 +917,7 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         );
     }
 
-    // Metrics exposition renders all 6 coupling labels cleanly.
+    // Metrics exposition renders all 9 coupling labels cleanly.
     let metrics = crate::metrics::Metrics::new();
     let mut rendered = String::new();
     metrics.decoys.render(&mut rendered);
@@ -916,6 +928,9 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         "sequence-scored",
         "admin-locked",
         "admin-detected",
+        "fast-banned",
+        "fast-ban-detected",
+        "oracle-degraded",
     ] {
         assert!(
             rendered.contains(&format!(

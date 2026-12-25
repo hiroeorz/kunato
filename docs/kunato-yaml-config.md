@@ -56,6 +56,10 @@ listen: "[::]:443"
 upstream: http://127.0.0.1:8080
 mode: blocking
 
+error_page:
+  mode: branded
+  stealth_for_engaged: true
+
 sandbox:
   mode: auto
 
@@ -211,6 +215,10 @@ protection:
     window: 10s
     duration: 60s
     max_duration: 1h
+    obfuscate_retry_after: true
+    retry_after_min: 30s
+    retry_after_max: 90s
+    probe_extension: 15s
   behavior:
     enabled: true
     window: 60s
@@ -246,6 +254,7 @@ protection:
       baseline_min_observations: 2
       baseline_ttl: 720h
       max_tracked: 10000
+      taint_ttl: 15m
     sequence:
       enabled: true
       action: BLOCK
@@ -256,6 +265,20 @@ protection:
       min_windows: 2
       min_dimensions: 2
       ban: 5m
+    probing:
+      enabled: true
+      action: BLOCK
+      window: 2m
+      min_blocks: 8
+      min_rules: 2
+      ban: 2m
+    under_fire:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 12
+      min_sources: 2
+      ban: 2m
 
 admin:
   enabled: true
@@ -363,9 +386,26 @@ decoys:
   coupling:
     enabled: true
     engagement_ttl: 15m
-    gravity: { enabled: true, requests_per_second: 2, burst: 4, exempt_static: true }
-    sequence: { enabled: true, weight: 4 }
+    gravity:
+      enabled: true
+      requests_per_second: 2
+      burst: 4
+      confirmed_requests_per_second: 0.2
+      confirmed_burst: 2
+      mutation_cost: 2
+      block_penalty: 2
+      exempt_static: true
+    sequence:
+      enabled: true
+      weight: 4
+      fast_ban: true
+      fast_ban_blocks: 4
     lock_admin_access: { enabled: false, scope: source, ttl: 30m }
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
   steering:
     enabled: true
     world: auto
@@ -409,6 +449,8 @@ decoys:
 | `listen` | `"[::]:443"` | TCP address and port for the main listener. The default binds dual-stack and falls back to `0.0.0.0:443` when a dual-stack IPv6 socket cannot be created or bound; set `0.0.0.0:443` to force IPv4. IPv6 literals must be quoted. |
 | `upstream` | `http://127.0.0.1:8080` | Base URL of the upstream HTTP server. |
 | `mode` | `blocking` | `blocking` enforces `BLOCK` actions and behavioral bans; `detection` records them and forwards traffic. Availability controls stay enforced in both modes. |
+| `error_page.mode` | `branded` | `branded` serves Kunato's mascot HTML error page to browser clients; `stealth` serves minimal brand-free HTML without `Kunato`, repository links, or `/__kunato/error.png` (and hides `/__kunato/error.png` globally). |
+| `error_page.stealth_for_engaged` | `true` | Automatically switches HTML error pages to stealth and hides `/__kunato/error.png` for decoy-engaged or currently banned sources even when `error_page.mode` is `branded`. |
 | `sandbox` | `mode: auto` | In-process Landlock/seccomp sandbox. Omitted means `mode: auto`. See the sandbox table below. |
 | `allowed_hosts` | `host` only | Additional Host names and IP literals. The primary `host` is always accepted. An explicit empty list or null is invalid. |
 | `client_ip` | absent | Trusted-proxy client identity resolution. See the client-IP table below. |
@@ -559,6 +601,10 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.ban.window` | `10s` | Violation counting window. |
 | `protection.ban.duration` | `60s` | Initial ban duration. |
 | `protection.ban.max_duration` | `1h` | Maximum escalated ban duration. |
+| `protection.ban.obfuscate_retry_after` | `true` | Emit a deterministic jittered wire `Retry-After` inside `[retry_after_min, retry_after_max]` on banned `429` responses while keeping exact remaining ban time in internal logs. |
+| `protection.ban.retry_after_min` | `30s` | Minimum obfuscated wire `Retry-After` duration. |
+| `protection.ban.retry_after_max` | `90s` | Maximum obfuscated wire `Retry-After` duration (must be `>= retry_after_min`). |
+| `protection.ban.probe_extension` | `15s` | Sliding ban extension applied (at most once per 30s cooldown, capped at `ban_started + max_duration`) when a banned source repeatedly polls during its ban (`0s` disables). |
 | `protection.behavior.enabled` | `true` | Per-source and global behavioral observation. |
 | `protection.behavior.window` | `60s` | Behavior window. |
 | `protection.behavior.min_requests` | `30` | Minimum requests before enumeration scoring. |
@@ -585,6 +631,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.session.baseline_min_observations` | `2` | Request-side baseline observations. |
 | `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
 | `protection.behavior.session.max_tracked` | `10000` | Bounded session table. |
+| `protection.behavior.session.taint_ttl` | `15m` | Cross-IP session taint lifetime after a source using the session triggers Tier-2 decoy engagement or a probing/sequence/under-fire ban (`0s` disables). Contributes `SessionTaint` (`weight: 4`) sequence evidence to other IPs presenting that cookie without GeoIP. |
 | `protection.behavior.sequence.enabled` | `true` | Cross-window continuity scoring. |
 | `protection.behavior.sequence.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.sequence.short_window` | `10m` | Short evidence window. |
@@ -594,6 +641,18 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.sequence.min_windows` | `2` | Minimum active short windows. |
 | `protection.behavior.sequence.min_dimensions` | `2` | Minimum distinct evidence kinds. |
 | `protection.behavior.sequence.ban` | `5m` | Ban duration after a sequence block. |
+| `protection.behavior.probing.enabled` | `true` | Iterative WAF evasion-probing detector (distinct blocked payloads/rules per source). |
+| `protection.behavior.probing.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.probing.window` | `2m` | Rolling evasion-probing window. |
+| `protection.behavior.probing.min_blocks` | `8` | Distinct blocked request fingerprints required alongside `min_rules` (or `2 * min_blocks` on a single rule). |
+| `protection.behavior.probing.min_rules` | `2` | Minimum distinct WAF rules hit inside `window`. |
+| `protection.behavior.probing.ban` | `2m` | Initial ban duration when probing triggers. |
+| `protection.behavior.under_fire.enabled` | `true` | Route-scoped distributed fuzzing guard across distinct attacking sources. |
+| `protection.behavior.under_fire.action` | `BLOCK` | `LOG` or `BLOCK`. |
+| `protection.behavior.under_fire.window` | `60s` | Per-route block counting window. |
+| `protection.behavior.under_fire.min_blocks` | `12` | Total non-rate-limited `RuleBlock`s on the same canonical path required to mark the route under fire. |
+| `protection.behavior.under_fire.min_sources` | `2` | Minimum distinct attacking IPs required on the same canonical path. |
+| `protection.behavior.under_fire.ban` | `2m` | Ban applied to offending IPs triggering a `RuleBlock` on an under-fire route (clean visitors remain unaffected). |
 
 ## Console
 
@@ -732,15 +791,25 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.phantom.idor` | `true` | IDOR metadata oracle. |
 | `decoys.coupling.enabled` | `true` | Turn active decoy engagement into origin-only throttling and sequence evidence. |
 | `decoys.coupling.engagement_ttl` | `15m` | Engagement lifetime, 1m..24h. |
-| `decoys.coupling.gravity.enabled` | `true` | Soft `429` throttling for engaged sources on origin paths. |
-| `decoys.coupling.gravity.requests_per_second` | `2` | Engaged-source rate, 0.1..100. |
-| `decoys.coupling.gravity.burst` | `4` | Engaged-source bucket, 1..100. |
+| `decoys.coupling.gravity.enabled` | `true` | Soft `429` throttling for engaged sources on origin paths (owned decoy routes and ghost-decoy candidates stay exempt). |
+| `decoys.coupling.gravity.requests_per_second` | `2` | Tier-1 engaged-source rate, 0.1..100. |
+| `decoys.coupling.gravity.burst` | `4` | Tier-1 engaged-source bucket, 1..100. |
+| `decoys.coupling.gravity.confirmed_requests_per_second` | `min(0.2, requests_per_second)` | Tighter Tier-2 origin refill rate for CORS-immune engaged sources (`CredentialReuse`, `OriginCredentialReuse`, `PhantomOracle`, `MirageMcp`, `ShadowReality`), 0.05..100. |
+| `decoys.coupling.gravity.confirmed_burst` | `min(2, burst)` | Tighter Tier-2 origin burst cap for CORS-immune engaged sources, 1..100. |
+| `decoys.coupling.gravity.mutation_cost` | `2` | Extra Gravity token cost for mutating origin methods (`POST`, `PUT`, `PATCH`, `DELETE`), 1..10 (clamped to effective burst). |
+| `decoys.coupling.gravity.block_penalty` | `2` | Extra Gravity tokens deducted on real-origin `RuleBlock` or `StructuralReject` (clamped at `-burst`), 0..10. |
 | `decoys.coupling.gravity.exempt_static` | `true` | Exempt static `GET`/`HEAD` requests. |
 | `decoys.coupling.sequence.enabled` | `true` | Feed one deduplicated sequence dimension per short window. |
 | `decoys.coupling.sequence.weight` | `4` | Continuity weight, 0.5..12. |
+| `decoys.coupling.sequence.fast_ban` | `true` | Allow Tier-2 CORS-immune engaged sources to bypass `sequence.min_windows` once `fast_ban_blocks` real-origin rule/structural blocks occur in window 1. |
+| `decoys.coupling.sequence.fast_ban_blocks` | `4` | Minimum real-origin `RuleBlock`/`StructuralReject` hits needed for single-window fast-path coupling, 1..100. |
 | `decoys.coupling.lock_admin_access.enabled` | `false` | Opt-in automatic `admin_access` lockdown. |
 | `decoys.coupling.lock_admin_access.scope` | `source` | `source` or `global`. |
 | `decoys.coupling.lock_admin_access.ttl` | `30m` | Lockdown lifetime, 1m..4h. |
+| `decoys.coupling.oracle_degradation.enabled` | `true` | Replace repeated non-rate-limited real-origin `RuleBlock` `403`s for confirmed Tier-2 CORS-immune attackers with zero-execution application-like responses. |
+| `decoys.coupling.oracle_degradation.min_blocks` | `2` | Minimum real-origin `RuleBlock`/`StructuralReject` hits before oracle degradation activates, 1..100. |
+| `decoys.coupling.oracle_degradation.mode` | `camouflage` | `camouflage` (deterministic `200`/`422` JSON/HTML) or `shadow` (`200` `elevation_required` Shadow/MCP handoff). |
+| `decoys.coupling.oracle_degradation.breadcrumb_headers` | `true` | Attach backstory-consistent `X-Ops-Gateway`, `X-Diagnostic-Console`, `X-Api-Schema`, and `X-Request-Id` headers and hints. |
 | `decoys.steering.enabled` | `true` | Enable Semantic Steering and polymorphic trails. |
 | `decoys.steering.world` | `auto` | `auto`, `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook`. |
 | `decoys.steering.posture` | `retention` | `retention` (budget/dwell-time drain; defers SIEM warnings and recirculates Shadow privilege attempts) or `deterrence` (earlier SIEM/audit discrepancy notices). |

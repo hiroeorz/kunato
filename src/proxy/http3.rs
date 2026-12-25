@@ -339,17 +339,17 @@ async fn handle_request(
             .as_ref()
             .copied()
             .unwrap_or_else(|_| ClientSource::direct(peer));
-        if image_request {
+        if image_request && !server::stealth_error_page(&context, &config, source) {
             return crate::error_page::image_response();
         }
         if let Err(err) = resolved {
-            server::rejected(source, &err, accepts_html)
+            server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(err) = server::admission_error(&context, source, &parts, &config) {
-            server::rejected(source, &err, accepts_html)
+            server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(err) = server::host_policy_error(&context, &config, &mut parts, source) {
-            server::rejected(source, &err, accepts_html)
+            server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(err) = server::request_head_error(&config, &parts) {
-            server::rejected(source, &err, accepts_html)
+            server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(response) = server::maintenance_response(&context, &parts) {
             response
         } else if let Some(target) = crate::decoy::match_shadow_route(
@@ -389,18 +389,24 @@ async fn handle_request(
             response
         } else if let Some(err) = server::decoy_gravity_error(&context, &config, source, &parts) {
             recv.stop_sending(Code::H3_NO_ERROR);
-            server::rejected(source, &err, accepts_html)
+            server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(inspection) = server::request_inspection(&context, source, &parts) {
             match read_prefix(recv, &config, source, inspection, &context).await {
                 Ok((payload, inspection)) => {
                     server::process_payload(parts, payload, source, &config, &context, inspection)
                         .await
                 }
-                Err(err) => server::rejected(source, &err, accepts_html),
+                Err(err) => server::rejected_for(&context, &config, source, &err, accepts_html),
             }
         } else {
             context.record_overloaded();
-            server::rejected(source, &server::inspection_capacity_error(), accepts_html)
+            server::rejected_for(
+                &context,
+                &config,
+                source,
+                &server::inspection_capacity_error(),
+                accepts_html,
+            )
         }
     })
     .await;
@@ -438,7 +444,13 @@ async fn handle_local_decoy_h3(
         ) else {
             context.record_overloaded();
             recv.stop_sending(Code::H3_NO_ERROR);
-            return server::rejected(source, &server::inspection_capacity_error(), accepts_html);
+            return server::rejected_for(
+                context,
+                config,
+                source,
+                &server::inspection_capacity_error(),
+                accepts_html,
+            );
         };
         let deadline = tokio::time::Instant::now() + config.timeouts.body_read;
         let mut buf = Vec::new();
@@ -446,7 +458,9 @@ async fn handle_local_decoy_h3(
             match tokio::time::timeout_at(deadline, recv.recv_data()).await {
                 Err(_) => {
                     recv.stop_sending(Code::H3_NO_ERROR);
-                    return server::rejected(
+                    return server::rejected_for(
+                        context,
+                        config,
                         source,
                         &HttpError::new(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
                         accepts_html,
@@ -454,7 +468,9 @@ async fn handle_local_decoy_h3(
                 }
                 Ok(Err(_)) => {
                     recv.stop_sending(Code::H3_NO_ERROR);
-                    return server::rejected(
+                    return server::rejected_for(
+                        context,
+                        config,
                         source,
                         &HttpError::new(StatusCode::BAD_REQUEST, "malformed request body"),
                         accepts_html,

@@ -118,6 +118,28 @@ const PAGE: &str = r#"<!doctype html>
 </html>
 "#;
 
+const STEALTH_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{STATUS}} {{TITLE}}</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, -apple-system, sans-serif; color: #222; background: #fff; }
+  main { text-align: center; padding: 2rem; }
+  h1 { margin: 0 0 0.5rem; font-size: 1.5rem; font-weight: 600; }
+  p { margin: 0; color: #555; font-size: 0.95rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>{{STATUS}} {{TITLE}}</h1>
+  <p>{{MESSAGE}}</p>
+</main>
+</body>
+</html>
+"#;
+
 /// Return true when the request is explicitly asking for an HTML page.
 pub fn accepts_html(headers: &HeaderMap) -> bool {
     headers.get_all(ACCEPT).iter().any(|value| {
@@ -152,12 +174,30 @@ pub fn image_response() -> Response<ProxyBody> {
 /// Build a generic HTML page for a status, or `None` when this status does not
 /// have a themed WAF error page.
 pub fn page(status: StatusCode) -> Option<Response<ProxyBody>> {
+    page_for(status, false)
+}
+
+/// Build a neutral brand-free HTML error page (no Kunato brand, repository
+/// link, or `/__kunato/error.png` asset) so automated attackers cannot
+/// fingerprint the WAF ruleset.
+pub fn stealth_page(status: StatusCode) -> Option<Response<ProxyBody>> {
+    page_for(status, true)
+}
+
+/// Build either the branded or stealth HTML error page for `status`.
+pub fn page_for(status: StatusCode, stealth: bool) -> Option<Response<ProxyBody>> {
     let (title, message) = message(status)?;
-    let body = PAGE
-        .replace("{{IMAGE_PATH}}", IMAGE_PATH)
-        .replace("{{STATUS}}", &status.as_u16().to_string())
-        .replace("{{TITLE}}", title)
-        .replace("{{MESSAGE}}", message);
+    let body = if stealth {
+        STEALTH_PAGE
+            .replace("{{STATUS}}", &status.as_u16().to_string())
+            .replace("{{TITLE}}", title)
+            .replace("{{MESSAGE}}", message)
+    } else {
+        PAGE.replace("{{IMAGE_PATH}}", IMAGE_PATH)
+            .replace("{{STATUS}}", &status.as_u16().to_string())
+            .replace("{{TITLE}}", title)
+            .replace("{{MESSAGE}}", message)
+    };
     let mut response = Response::new(full_body(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -168,9 +208,11 @@ pub fn page(status: StatusCode) -> Option<Response<ProxyBody>> {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
-        ),
+        HeaderValue::from_static(if stealth {
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        } else {
+            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        }),
     );
     headers.insert(
         "x-content-type-options",
@@ -289,5 +331,36 @@ mod tests {
             .expect("body")
             .to_bytes();
         assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[tokio::test]
+    async fn stealth_page_hides_brand_repo_link_and_mascot() {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let response = stealth_page(status).expect("stealth page");
+            assert_eq!(response.status(), status);
+            let csp = response
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .expect("csp")
+                .to_str()
+                .expect("utf-8");
+            assert!(!csp.contains("img-src"));
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let body = std::str::from_utf8(&body).expect("utf-8");
+            assert!(body.contains(&status.as_u16().to_string()));
+            assert!(!body.contains("Kunato"));
+            assert!(!body.contains("Personal WAF"));
+            assert!(!body.contains("github.com"));
+            assert!(!body.contains(IMAGE_PATH));
+        }
     }
 }

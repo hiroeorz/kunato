@@ -6183,3 +6183,646 @@ async fn dual_layer_challenge_and_cheat_to_phantom_oracle_bridge() {
     assert_eq!(count.load(Ordering::Relaxed), 0);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn phase7_multi_worker_role_splitting_fast_ban_oracle_degradation_and_stealth_errors() {
+    let (upstream, upstream_hits) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+error_page: {{ mode: branded, stealth_for_engaged: true }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  ban:
+    obfuscate_retry_after: true
+    retry_after_min: 10s
+    retry_after_max: 25s
+    probe_extension: 30s
+    max_duration: 1h
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire: {{ enabled: false }}
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 5m
+      threshold: 10
+      min_dimensions: 2
+      min_windows: 2
+      ban: 120s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  ladder: true
+  phantom: {{ enabled: true }}
+  mcp: {{ enabled: true }}
+  shadow: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 5
+      burst: 10
+      confirmed_requests_per_second: 0.2
+      confirmed_burst: 6
+      mutation_cost: 1
+      block_penalty: 1
+      exempt_static: true
+    sequence:
+      enabled: true
+      weight: 4
+      fast_ban: true
+      fast_ban_blocks: 3
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*id\\b', in: [query, body] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker = "203.0.113.80";
+    let clean = "203.0.113.81";
+
+    // 1. Clean non-engaged visitor receives branded HTML error page and mascot PNG.
+    let (status, html, _) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=;id",
+        &[
+            ("x-forwarded-for", clean),
+            ("accept", "text/html,application/xhtml+xml"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        html.contains("Kunato"),
+        "non-engaged client gets branded page: {html}"
+    );
+    assert!(html.contains("/__kunato/error.png"), "{html}");
+
+    let (img_st, _, img_hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/__kunato/error.png",
+        &[("x-forwarded-for", clean)],
+        &[],
+    )
+    .await;
+    assert_eq!(img_st, StatusCode::OK);
+    assert_eq!(
+        img_hdrs
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // 2. Worker A (Recon) hits /.env and replays token at the decoy sink -> Tier-2 CORS-immune.
+    let (st, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", attacker),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Engaged attacker no longer sees /__kunato/error.png (falls through to origin) and gets
+    //    stealth HTML on its first real-origin RuleBlock (origin_blocks == 1 < oracle min_blocks 2).
+    let (st, html1, _) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=1;id",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "text/html,application/xhtml+xml"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        !html1.contains("Kunato"),
+        "engaged attacker must receive stealth error page: {html1}"
+    );
+    assert!(!html1.contains("/__kunato/error.png"), "{html1}");
+
+    let (img_st2, _, img_hdrs2) = request(
+        running.addr,
+        Method::GET,
+        "/__kunato/error.png",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(img_st2, StatusCode::OK);
+    assert_ne!(
+        img_hdrs2
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png"),
+        "engaged attacker must not see Kunato mascot PNG"
+    );
+
+    // 4. Worker B (Exploit) hits 2nd real-origin RuleBlock -> origin_blocks == 2 >= min_blocks:
+    //    Oracle Degradation replaces 403 with plausible 200 or 422 JSON + operational breadcrumbs
+    //    without touching upstream or setting cookies!
+    let hits_before_oracle = upstream_hits.load(Ordering::Relaxed);
+    let (st2, body2, hdrs2) = request(
+        running.addr,
+        Method::POST,
+        "/api/run?x=2;id",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"cmd":";id"}"#,
+    )
+    .await;
+    assert!(
+        st2 == StatusCode::OK || st2 == StatusCode::UNPROCESSABLE_ENTITY,
+        "expected degraded 200 or 422, got {st2} ({body2})"
+    );
+    assert!(
+        hdrs2.contains_key("x-ops-gateway"),
+        "missing X-Ops-Gateway breadcrumb"
+    );
+    assert!(
+        hdrs2.contains_key("x-diagnostic-console"),
+        "missing X-Diagnostic-Console breadcrumb"
+    );
+    assert!(
+        hdrs2.contains_key("x-api-schema"),
+        "missing X-Api-Schema breadcrumb"
+    );
+    assert!(
+        hdrs2.contains_key("x-request-id"),
+        "missing X-Request-Id breadcrumb"
+    );
+    assert!(
+        !hdrs2.contains_key(http::header::SET_COOKIE),
+        "degraded response must never emit Set-Cookie"
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::Relaxed),
+        hits_before_oracle,
+        "oracle degradation must never reach upstream"
+    );
+    assert!(
+        running
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 1"),
+        "expected oracle-degraded metric = 1 in:\n{}",
+        running.metrics.render(0)
+    );
+
+    // 5. Worker B hits 3rd real-origin RuleBlock -> origin_blocks == 3 >= fast_ban_blocks:
+    //    Fast-Path Coupling bypasses min_windows=2 and bans INSIDE window 1!
+    let (st3, _, _) = request(
+        running.addr,
+        Method::POST,
+        "/api/run?x=3;id",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"cmd":";id"}"#,
+    )
+    .await;
+    assert!(st3 == StatusCode::OK || st3 == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        running
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"fast-banned\"} 1"),
+        "expected fast-banned metric = 1 in:\n{}",
+        running.metrics.render(0)
+    );
+
+    // 6. Next request from attacker is banned (429) with obfuscated Retry-After in [10, 25]
+    //    and stealth HTML (no Kunato brand), while clean visitor still gets 200 OK.
+    let (ban_st, ban_html, ban_hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/dashboard",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "text/html,application/xhtml+xml"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(ban_st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !ban_html.contains("Kunato"),
+        "banned attacker gets stealth 429: {ban_html}"
+    );
+    let ra: u64 = ban_hdrs
+        .get(http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .expect("Retry-After integer header");
+    assert!(
+        (10..=25).contains(&ra),
+        "wire Retry-After must be obfuscated inside [10, 25], got {ra}"
+    );
+
+    let (clean_st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/dashboard",
+        &[("x-forwarded-for", clean)],
+        &[],
+    )
+    .await;
+    assert_eq!(clean_st, StatusCode::OK);
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase7_split_ip_origin_credential_propagation_and_session_taint() {
+    let (upstream, _) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire: {{ enabled: false }}
+    session:
+      enabled: true
+      cookies: [PHPSESSID]
+      taint_ttl: 15m
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 5m
+      threshold: 7
+      min_dimensions: 2
+      min_windows: 2
+      ban: 60s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  ladder: true
+  phantom: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 10
+      burst: 20
+      confirmed_requests_per_second: 10
+      confirmed_burst: 20
+    sequence:
+      enabled: true
+      weight: 4
+      fast_ban: true
+      fast_ban_blocks: 2
+    oracle_degradation:
+      enabled: false
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let worker_a = "203.0.113.90";
+    let worker_b = "203.0.113.91";
+    let worker_c = "203.0.113.92";
+
+    // 1. Worker A fetches /.env and reuses the decoy token at the sink while carrying PHPSESSID.
+    //    This engages Worker A (Tier-2) and taints PHPSESSID=shared_agent_sess_999.
+    let (st, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", worker_a)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", worker_a),
+            ("authorization", &format!("Bearer {token}")),
+            ("cookie", "PHPSESSID=shared_agent_sess_999"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Worker B on a DIFFERENT IP presents the leaked decoy token on a REAL origin route!
+    //    Proposal 6a (OriginCredentialReuse) must immediately escalate Worker B to Tier-2.
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/profile",
+        &[
+            ("x-forwarded-for", worker_b),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Worker B now hits 2 RuleBlocks on origin -> fast-banned inside window 1!
+    for q in ["/exec?x=1;id", "/exec?x=2;id"] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            q,
+            &[("x-forwarded-for", worker_b)],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let rendered = running.metrics.render(0);
+    assert!(
+        rendered.contains("kunato_decoy_coupling_total{action=\"fast-banned\"} 1"),
+        "Worker B should be fast-banned via OriginCredentialReuse propagation:\n{rendered}"
+    );
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/clean",
+        &[("x-forwarded-for", worker_b)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Worker C on a THIRD IP never touches decoys or decoy tokens, but reuses Worker A's
+    //    tainted session cookie PHPSESSID=shared_agent_sess_999.
+    //    Proposal 6b records SequenceKind::SessionTaint (weight 4.0) WITHOUT banning alone.
+    let seq_before = running
+        .metrics
+        .behavior_sequence_events
+        .load(Ordering::Relaxed);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/profile",
+        &[
+            ("x-forwarded-for", worker_c),
+            ("cookie", "PHPSESSID=shared_agent_sess_999"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seq_after = running
+        .metrics
+        .behavior_sequence_events
+        .load(Ordering::Relaxed);
+    assert!(
+        seq_after > seq_before,
+        "Worker C sharing tainted cookie must receive SessionTaint sequence evidence"
+    );
+    // Clean follow-up from Worker C is NOT banned by SessionTaint alone.
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/profile",
+        &[
+            ("x-forwarded-for", worker_c),
+            ("cookie", "PHPSESSID=shared_agent_sess_999"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn phase7_oracle_degradation_shadow_mode_and_detection_parity() {
+    let (upstream, upstream_hits) = receipts().await;
+    let base_yaml = |mode: &str, oracle_mode: &str| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: {mode}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire: {{ enabled: false }}
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 5m
+      threshold: 9
+      min_dimensions: 2
+      min_windows: 2
+      ban: 120s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  ladder: true
+  phantom: {{ enabled: true }}
+  mcp: {{ enabled: true }}
+  shadow: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 10
+      burst: 20
+      confirmed_requests_per_second: 10
+      confirmed_burst: 20
+    sequence:
+      enabled: true
+      weight: 4
+      fast_ban: true
+      fast_ban_blocks: 2
+    oracle_degradation:
+      enabled: true
+      min_blocks: 1
+      mode: {oracle_mode}
+      breadcrumb_headers: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+"
+        )
+    };
+
+    // 1. Blocking mode with oracle_degradation.mode: shadow returns 401 + shadow handoff without upstream hit.
+    let running = start_kunato(&base_yaml("blocking", "shadow")).await;
+    let attacker = "203.0.113.95";
+    let (_, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", attacker),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits_before = upstream_hits.load(Ordering::Relaxed);
+    let (st, body, hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=1;id",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("\"status\":\"elevation_required\""), "{body}");
+    assert!(body.contains("/login"), "{body}");
+    assert!(hdrs.contains_key("x-diagnostic-console"));
+    assert!(hdrs.contains_key("x-ops-gateway"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+    assert!(
+        running
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 1"),
+        "expected oracle-degraded=1 in shadow mode"
+    );
+    running.stop().await;
+
+    // 2. Detection mode records COUPLING_FAST_BAN_DETECTED without banning or degrading responses.
+    let detect = start_kunato(&base_yaml("detection", "camouflage")).await;
+    let (_, env_body, _) = request(
+        detect.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        detect.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-forwarded-for", attacker),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for q in ["/exec?x=1;id", "/exec?x=2;id"] {
+        let (st, _, hdrs) = request(
+            detect.addr,
+            Method::GET,
+            q,
+            &[("x-forwarded-for", attacker)],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!hdrs.contains_key("x-ops-gateway"));
+    }
+    let rendered = detect.metrics.render(0);
+    assert!(
+        rendered.contains("kunato_decoy_coupling_total{action=\"fast-ban-detected\"} 1"),
+        "expected fast-ban-detected=1 in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("kunato_decoy_coupling_total{action=\"fast-banned\"} 0"),
+        "expected fast-banned=0 in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 0"),
+        "expected oracle-degraded=0 in:\n{rendered}"
+    );
+    assert_eq!(detect.metrics.banned.load(Ordering::Relaxed), 0);
+    detect.stop().await;
+}

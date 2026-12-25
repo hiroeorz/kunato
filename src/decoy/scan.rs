@@ -4,7 +4,7 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
 use http::request::Parts;
 
 use super::{
-    config::{Policy, ReuseAction, Site},
+    config::{Policy, ReuseAction},
     metrics::bump,
     token::{self, Invalid, MASKED_BODY_LEN, MAX_PREFIX_BYTES, Parsed, TokenPurpose},
 };
@@ -45,6 +45,7 @@ struct State {
     evidence: Option<Evidence>,
     runtime: Arc<super::Runtime>,
     site: [u8; 16],
+    site_index: usize,
     token_prefix: [u8; MAX_PREFIX_BYTES],
     token_prefix_len: u8,
     token_len: usize,
@@ -422,13 +423,14 @@ impl Observation {
 
     pub(crate) fn new(
         policy: &Policy,
-        site: &Site,
+        site_index: usize,
         source: ClientSource,
         key: std::net::IpAddr,
         metrics: Arc<Metrics>,
         protection: Arc<ProtectionState>,
         inspection: Option<crate::proxy::server::InspectionGuard>,
     ) -> Self {
+        let site = &policy.sites[site_index];
         let mut token_prefix = [0u8; MAX_PREFIX_BYTES];
         let prefix_bytes = site.token_prefix.as_bytes();
         let prefix_len = prefix_bytes.len().min(MAX_PREFIX_BYTES);
@@ -443,6 +445,7 @@ impl Observation {
             evidence: None,
             runtime: Arc::clone(&policy.runtime),
             site: site.id,
+            site_index,
             token_prefix,
             token_prefix_len: prefix_len as u8,
             token_len: prefix_len + MASKED_BODY_LEN,
@@ -531,6 +534,19 @@ impl Observation {
             return (Some(purpose), unavailable);
         }
         (None, unavailable)
+    }
+
+    /// Return `Some(site_index)` when a verified Kunato masked token or
+    /// standing JWT was presented in a CORS-immune custom authentication
+    /// header (`Authorization` or `X-Api-Key`), allowing cross-IP Tier-2
+    /// coupling even when replayed on a real origin route.
+    pub(crate) fn origin_auth_engagement(&self) -> Option<usize> {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .evidence
+            .as_ref()
+            .is_some_and(|e| matches!(e.location, "authentication" | "basic"))
+            .then_some(state.site_index)
     }
 
     /// True when the request carried a valid credential outside a qualified
@@ -710,7 +726,7 @@ decoys:
         let protection = Arc::new(ProtectionState::new());
         let obs = Observation::new(
             &cfg.decoys,
-            &cfg.decoys.sites[0],
+            0,
             source,
             ip,
             Arc::clone(&metrics),

@@ -578,11 +578,45 @@ pub struct ConfigSpec {
     #[serde(default)]
     pub response_headers: ResponseHeadersSpec,
     #[serde(default)]
+    pub error_page: ErrorPageSpec,
+    #[serde(default)]
     pub php: PhpSpec,
     /// In-process Landlock/seccomp policy. Omitted means `mode: auto`.
     #[serde(default)]
     pub sandbox: SandboxSpec,
 }
+
+/// Presentation policy for Kunato's browser-facing HTML error pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorPageMode {
+    /// Serve the embedded mascot page and `/__kunato/error.png`.
+    #[default]
+    Branded,
+    /// Serve minimal brand-free HTML error pages and hide `/__kunato/error.png`.
+    Stealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ErrorPageSpec {
+    pub mode: ErrorPageMode,
+    /// Automatically serve stealth error pages (and hide `/__kunato/error.png`)
+    /// to sources that are actively decoy-engaged or currently banned, even
+    /// when `mode` is `branded`.
+    pub stealth_for_engaged: bool,
+}
+
+impl Default for ErrorPageSpec {
+    fn default() -> Self {
+        Self {
+            mode: ErrorPageMode::Branded,
+            stealth_for_engaged: true,
+        }
+    }
+}
+
+pub type ErrorPageConfig = ErrorPageSpec;
 
 pub const DEFAULT_RULES_URL: &str =
     "https://raw.githubusercontent.com/hiroeorz/kunato/main/dist/rules.yaml";
@@ -1427,6 +1461,19 @@ pub struct BanSpec {
     pub duration: Duration,
     #[serde(default = "hours1", deserialize_with = "de_duration")]
     pub max_duration: Duration,
+    /// Decouple the wire `Retry-After` header on banned `429` responses from
+    /// the true remaining ban duration so automated Planners cannot schedule
+    /// synchronized post-ban waves.
+    #[serde(default = "default_true")]
+    pub obfuscate_retry_after: bool,
+    #[serde(default = "secs30", deserialize_with = "de_duration")]
+    pub retry_after_min: Duration,
+    #[serde(default = "secs90", deserialize_with = "de_duration")]
+    pub retry_after_max: Duration,
+    /// Sliding ban extension applied (at most once per 30s cooldown, capped at
+    /// `max_duration`) when a banned source repeatedly polls during its ban.
+    #[serde(default = "secs15", deserialize_with = "de_duration")]
+    pub probe_extension: Duration,
 }
 
 impl Default for BanSpec {
@@ -1436,6 +1483,10 @@ impl Default for BanSpec {
             window: secs10(),
             duration: secs60(),
             max_duration: hours1(),
+            obfuscate_retry_after: true,
+            retry_after_min: secs30(),
+            retry_after_max: secs90(),
+            probe_extension: secs15(),
         }
     }
 }
@@ -1478,6 +1529,10 @@ pub struct BehaviorSpec {
     pub session: SessionSpec,
     #[serde(default)]
     pub sequence: SequenceSpec,
+    #[serde(default)]
+    pub probing: ProbingSpec,
+    #[serde(default)]
+    pub under_fire: UnderFireSpec,
 }
 
 impl Default for BehaviorSpec {
@@ -1492,6 +1547,75 @@ impl Default for BehaviorSpec {
             scraping: ScrapingSpec::default(),
             session: SessionSpec::default(),
             sequence: SequenceSpec::default(),
+            probing: ProbingSpec::default(),
+            under_fire: UnderFireSpec::default(),
+        }
+    }
+}
+
+/// Iterative WAF evasion-probing detection: bans sources that systematically
+/// fuzz distinct attack payloads or multiple rule signatures within a short
+/// window, even when they never touch decoys or other continuity dimensions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbingSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: BehaviorAction,
+    #[serde(default = "minutes2", deserialize_with = "de_duration")]
+    pub window: Duration,
+    #[serde(default = "default_probing_min_blocks")]
+    pub min_blocks: u32,
+    #[serde(default = "default_probing_min_rules")]
+    pub min_rules: u32,
+    #[serde(default = "minutes2", deserialize_with = "de_duration")]
+    pub ban: Duration,
+}
+
+impl Default for ProbingSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            action: BehaviorAction::Block,
+            window: minutes2(),
+            min_blocks: default_probing_min_blocks(),
+            min_rules: default_probing_min_rules(),
+            ban: minutes2(),
+        }
+    }
+}
+
+/// Route-scoped distributed fuzzing guard: when multiple distinct sources
+/// trigger a burst of WAF rule blocks on the same canonical route, subsequent
+/// rule blocks on that route immediately ban the offending source while
+/// leaving clean visitors untouched.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnderFireSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: BehaviorAction,
+    #[serde(default = "secs60", deserialize_with = "de_duration")]
+    pub window: Duration,
+    #[serde(default = "default_under_fire_min_blocks")]
+    pub min_blocks: u32,
+    #[serde(default = "default_under_fire_min_sources")]
+    pub min_sources: u32,
+    #[serde(default = "minutes2", deserialize_with = "de_duration")]
+    pub ban: Duration,
+}
+
+impl Default for UnderFireSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            action: BehaviorAction::Block,
+            window: secs60(),
+            min_blocks: default_under_fire_min_blocks(),
+            min_sources: default_under_fire_min_sources(),
+            ban: minutes2(),
         }
     }
 }
@@ -1686,6 +1810,11 @@ pub struct SessionSpec {
     pub baseline_ttl: Duration,
     #[serde(default = "default_max_tracked_sessions")]
     pub max_tracked: usize,
+    /// How long a session remains tainted across IPs after one source using it
+    /// triggers Tier-2 decoy engagement or a probing/sequence ban (`0s`
+    /// disables cross-IP session taint propagation).
+    #[serde(default = "minutes15", deserialize_with = "de_duration")]
+    pub taint_ttl: Duration,
 }
 
 impl Default for SessionSpec {
@@ -1696,6 +1825,7 @@ impl Default for SessionSpec {
             baseline_min_observations: default_session_min_observations(),
             baseline_ttl: days30(),
             max_tracked: default_max_tracked_sessions(),
+            taint_ttl: minutes15(),
         }
     }
 }
@@ -1719,6 +1849,38 @@ fn default_session_min_observations() -> u32 {
 
 fn default_max_tracked_sessions() -> usize {
     10_000
+}
+
+fn default_probing_min_blocks() -> u32 {
+    8
+}
+
+fn default_probing_min_rules() -> u32 {
+    2
+}
+
+fn default_under_fire_min_blocks() -> u32 {
+    12
+}
+
+fn default_under_fire_min_sources() -> u32 {
+    2
+}
+
+fn secs15() -> Duration {
+    Duration::from_secs(15)
+}
+
+fn secs90() -> Duration {
+    Duration::from_secs(90)
+}
+
+fn minutes2() -> Duration {
+    Duration::from_secs(120)
+}
+
+fn minutes15() -> Duration {
+    Duration::from_secs(15 * 60)
 }
 
 fn days30() -> Duration {
@@ -2532,6 +2694,8 @@ pub struct BehaviorConfig {
     pub scraping: ScrapingConfig,
     pub session: SessionConfig,
     pub sequence: SequenceConfig,
+    pub probing: ProbingConfig,
+    pub under_fire: UnderFireConfig,
 }
 
 impl BehaviorConfig {
@@ -2572,6 +2736,7 @@ impl BehaviorConfig {
                 baseline_min_observations: default_session_min_observations(),
                 baseline_ttl: days30(),
                 max_tracked: default_max_tracked_sessions(),
+                taint_ttl: Duration::ZERO,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -2583,6 +2748,22 @@ impl BehaviorConfig {
                 min_windows: default_sequence_min_windows(),
                 min_dimensions: default_sequence_min_dimensions(),
                 ban: minutes5(),
+            },
+            probing: ProbingConfig {
+                enabled: false,
+                action: BehaviorAction::Log,
+                window: minutes2(),
+                min_blocks: default_probing_min_blocks(),
+                min_rules: default_probing_min_rules(),
+                ban: minutes2(),
+            },
+            under_fire: UnderFireConfig {
+                enabled: false,
+                action: BehaviorAction::Log,
+                window: secs60(),
+                min_blocks: default_under_fire_min_blocks(),
+                min_sources: default_under_fire_min_sources(),
+                ban: minutes2(),
             },
         }
     }
@@ -2634,6 +2815,7 @@ pub struct SessionConfig {
     pub baseline_min_observations: u32,
     pub baseline_ttl: Duration,
     pub max_tracked: usize,
+    pub taint_ttl: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2667,11 +2849,35 @@ pub struct SequenceConfig {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct ProbingConfig {
+    pub enabled: bool,
+    pub action: BehaviorAction,
+    pub window: Duration,
+    pub min_blocks: u32,
+    pub min_rules: u32,
+    pub ban: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UnderFireConfig {
+    pub enabled: bool,
+    pub action: BehaviorAction,
+    pub window: Duration,
+    pub min_blocks: u32,
+    pub min_sources: u32,
+    pub ban: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct BanConfig {
     pub violations: u32,
     pub window: Duration,
     pub duration: Duration,
     pub max_duration: Duration,
+    pub obfuscate_retry_after: bool,
+    pub retry_after_min: Duration,
+    pub retry_after_max: Duration,
+    pub probe_extension: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -2746,6 +2952,7 @@ pub struct CompiledConfig {
     pub tls: Option<Tls>,
     pub http3: Http3,
     pub response_headers: ResponseHeaders,
+    pub error_page: ErrorPageConfig,
     pub php: Php,
     pub rules_file: Option<PathBuf>,
     pub overrides_file: Option<PathBuf>,
@@ -3899,6 +4106,7 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         }),
         http3: Http3::from_spec(&spec.http3, &spec.tls),
         response_headers,
+        error_page: spec.error_page,
         php,
         rules_file: sources.rules_file,
         overrides_file: sources.overrides_file,
@@ -5390,6 +5598,10 @@ fn compile_protection(
             window: spec.ban.window,
             duration: spec.ban.duration,
             max_duration: spec.ban.max_duration,
+            obfuscate_retry_after: spec.ban.obfuscate_retry_after,
+            retry_after_min: spec.ban.retry_after_min,
+            retry_after_max: spec.ban.retry_after_max,
+            probe_extension: spec.ban.probe_extension,
         },
         behavior,
     }
@@ -5488,6 +5700,44 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
                 "protection.behavior.session.max_tracked must be between 1 and {MAX_SESSION_TRACKED}"
             ));
         }
+        if spec.session.taint_ttl > hours24() {
+            issues.push("protection.behavior.session.taint_ttl must be at most 24h".to_owned());
+        }
+    }
+    let probing = &spec.probing;
+    if probing.window < secs10() || probing.window > MAX_BEHAVIOR_WINDOW {
+        issues.push("protection.behavior.probing.window must be between 10s and 1h".to_owned());
+    }
+    if !(2..=1000).contains(&probing.min_blocks) {
+        issues.push("protection.behavior.probing.min_blocks must be between 2 and 1000".to_owned());
+    }
+    if !(1..=64).contains(&probing.min_rules) {
+        issues.push("protection.behavior.probing.min_rules must be between 1 and 64".to_owned());
+    }
+    if probing.ban.is_zero() || probing.ban > MAX_SEQUENCE_WINDOW {
+        issues.push(
+            "protection.behavior.probing.ban must be greater than zero and at most 7d".to_owned(),
+        );
+    }
+    let under_fire = &spec.under_fire;
+    if under_fire.window < secs10() || under_fire.window > MAX_BEHAVIOR_WINDOW {
+        issues.push("protection.behavior.under_fire.window must be between 10s and 1h".to_owned());
+    }
+    if !(2..=10_000).contains(&under_fire.min_blocks) {
+        issues.push(
+            "protection.behavior.under_fire.min_blocks must be between 2 and 10000".to_owned(),
+        );
+    }
+    if !(1..=1000).contains(&under_fire.min_sources) {
+        issues.push(
+            "protection.behavior.under_fire.min_sources must be between 1 and 1000".to_owned(),
+        );
+    }
+    if under_fire.ban.is_zero() || under_fire.ban > MAX_BEHAVIOR_WINDOW {
+        issues.push(
+            "protection.behavior.under_fire.ban must be greater than zero and at most 1h"
+                .to_owned(),
+        );
     }
     let sequence = &spec.sequence;
     if sequence.short_window.is_zero()
@@ -5584,6 +5834,7 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             baseline_min_observations: spec.session.baseline_min_observations,
             baseline_ttl: spec.session.baseline_ttl,
             max_tracked: spec.session.max_tracked,
+            taint_ttl: spec.session.taint_ttl,
         },
         sequence: SequenceConfig {
             enabled: spec.sequence.enabled,
@@ -5595,6 +5846,22 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             min_windows: spec.sequence.min_windows,
             min_dimensions: spec.sequence.min_dimensions,
             ban: spec.sequence.ban,
+        },
+        probing: ProbingConfig {
+            enabled: spec.probing.enabled,
+            action: spec.probing.action,
+            window: spec.probing.window,
+            min_blocks: spec.probing.min_blocks,
+            min_rules: spec.probing.min_rules,
+            ban: spec.probing.ban,
+        },
+        under_fire: UnderFireConfig {
+            enabled: spec.under_fire.enabled,
+            action: spec.under_fire.action,
+            window: spec.under_fire.window,
+            min_blocks: spec.under_fire.min_blocks,
+            min_sources: spec.under_fire.min_sources,
+            ban: spec.under_fire.ban,
         },
     }
 }
@@ -5762,6 +6029,19 @@ fn validate_protection(spec: &ProtectionSpec, issues: &mut Vec<String>) {
     }
     if spec.ban.max_duration < spec.ban.duration {
         issues.push("protection.ban.max_duration must not be shorter than duration".to_owned());
+    }
+    if spec.ban.retry_after_min.is_zero() || spec.ban.retry_after_min > hours1() {
+        issues.push(
+            "protection.ban.retry_after_min must be greater than zero and at most 1h".to_owned(),
+        );
+    }
+    if spec.ban.retry_after_max < spec.ban.retry_after_min || spec.ban.retry_after_max > hours1() {
+        issues.push(
+            "protection.ban.retry_after_max must be between retry_after_min and 1h".to_owned(),
+        );
+    }
+    if spec.ban.probe_extension > minutes10() {
+        issues.push("protection.ban.probe_extension must be at most 10m".to_owned());
     }
     if let Some(allowlist) = &spec.allowlist {
         for value in allowlist {
@@ -10545,5 +10825,71 @@ console: { enabled: true }
             config.console.auth.expect("auth").token_file,
             std::path::PathBuf::from("/var/lib/kunato/console/console-token")
         );
+    }
+
+    #[test]
+    fn phase7_multi_agent_defense_defaults_and_bounds() {
+        let cfg = parse_with(BASE, "").expect("default config");
+        assert_eq!(cfg.error_page.mode, ErrorPageMode::Branded);
+        assert!(cfg.error_page.stealth_for_engaged);
+        assert!(cfg.protection.ban.obfuscate_retry_after);
+        assert_eq!(cfg.protection.ban.retry_after_min, Duration::from_secs(30));
+        assert_eq!(cfg.protection.ban.retry_after_max, Duration::from_secs(90));
+        assert_eq!(cfg.protection.ban.probe_extension, Duration::from_secs(15));
+        assert!(cfg.protection.behavior.probing.enabled);
+        assert_eq!(cfg.protection.behavior.probing.min_blocks, 8);
+        assert_eq!(cfg.protection.behavior.probing.min_rules, 2);
+        assert!(cfg.protection.behavior.under_fire.enabled);
+        assert_eq!(cfg.protection.behavior.under_fire.min_blocks, 12);
+        assert_eq!(cfg.protection.behavior.under_fire.min_sources, 2);
+        assert_eq!(
+            cfg.protection.behavior.session.taint_ttl,
+            Duration::from_secs(15 * 60)
+        );
+
+        let custom = parse_with(
+            BASE,
+            "error_page: { mode: stealth, stealth_for_engaged: false }
+protection:
+  ban:
+    obfuscate_retry_after: false
+    retry_after_min: 10s
+    retry_after_max: 45s
+    probe_extension: 0s
+  behavior:
+    session: { taint_ttl: 0s }
+    probing: { enabled: true, action: LOG, window: 60s, min_blocks: 5, min_rules: 1, ban: 90s }
+    under_fire: { enabled: true, action: LOG, window: 30s, min_blocks: 6, min_sources: 3, ban: 60s }
+",
+        )
+        .expect("custom phase 7 config");
+        assert_eq!(custom.error_page.mode, ErrorPageMode::Stealth);
+        assert!(!custom.error_page.stealth_for_engaged);
+        assert!(!custom.protection.ban.obfuscate_retry_after);
+        assert_eq!(custom.protection.ban.probe_extension, Duration::ZERO);
+        assert_eq!(custom.protection.behavior.session.taint_ttl, Duration::ZERO);
+        assert_eq!(
+            custom.protection.behavior.probing.action,
+            BehaviorAction::Log
+        );
+        assert_eq!(custom.protection.behavior.under_fire.min_sources, 3);
+
+        for invalid in [
+            "error_page: { mode: unknown }\n",
+            "protection: { ban: { retry_after_min: 0s } }\n",
+            "protection: { ban: { retry_after_min: 60s, retry_after_max: 30s } }\n",
+            "protection: { ban: { probe_extension: 11m } }\n",
+            "protection: { behavior: { session: { taint_ttl: 25h } } }\n",
+            "protection: { behavior: { probing: { window: 5s } } }\n",
+            "protection: { behavior: { probing: { min_blocks: 1 } } }\n",
+            "protection: { behavior: { probing: { min_rules: 0 } } }\n",
+            "protection: { behavior: { probing: { ban: 0s } } }\n",
+            "protection: { behavior: { under_fire: { window: 5s } } }\n",
+            "protection: { behavior: { under_fire: { min_blocks: 1 } } }\n",
+            "protection: { behavior: { under_fire: { min_sources: 0 } } }\n",
+            "protection: { behavior: { under_fire: { ban: 2h } } }\n",
+        ] {
+            assert!(parse_with(BASE, invalid).is_err(), "accepted: {invalid}");
+        }
     }
 }

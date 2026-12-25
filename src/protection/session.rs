@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -27,21 +28,36 @@ pub(crate) struct SessionEvidence {
 
 impl SessionEvidence {
     pub(crate) fn fingerprint(&self) -> String {
-        self.key[..4]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        format_fingerprint(&self.key)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionTaintEvidence {
+    pub(crate) key: [u8; 16],
+}
+
+impl SessionTaintEvidence {
+    pub(crate) fn fingerprint(&self) -> String {
+        format_fingerprint(&self.key)
+    }
+}
+
+fn format_fingerprint(key: &[u8; 16]) -> String {
+    key[..4].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 struct Entry {
     identity: [u8; 16],
-    baseline: CountryCode,
+    baseline: Option<CountryCode>,
     observations: u32,
     confirmed: bool,
     ambiguous: bool,
     seen: Vec<CountryCode>,
     seen_overflow: bool,
+    tainted_until: Option<Instant>,
+    tainted_by: Option<IpAddr>,
+    taint_scored: Vec<IpAddr>,
     updated: Instant,
 }
 
@@ -85,6 +101,115 @@ impl SessionTracker {
         self.observe_response_at(host, headers, country, config, Instant::now());
     }
 
+    /// Mark the request's configured session cookie as tainted by `source_key`
+    /// so a different IP presenting the same session cookie can inherit a
+    /// low-weight cross-IP continuity signal. Works even without GeoIP.
+    pub(crate) fn taint_session(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+    ) {
+        self.taint_session_at(host, cookies, source_key, config, Instant::now());
+    }
+
+    /// Observe whether `source_key` is presenting a session cookie tainted by
+    /// a different IP. Returns at most one evidence record per `(session, ip)`
+    /// per taint episode.
+    pub(crate) fn observe_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+    ) -> Option<SessionTaintEvidence> {
+        self.observe_taint_at(host, cookies, source_key, config, Instant::now())
+    }
+
+    fn taint_session_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+        now: Instant,
+    ) {
+        if !config.enabled || config.taint_ttl.is_zero() {
+            return;
+        }
+        let Some((name, value)) = selected_cookie(cookies, &config.cookies) else {
+            return;
+        };
+        if value.len() > MAX_COOKIE_VALUE_BYTES {
+            return;
+        }
+        let key = session_key(host, name, value);
+        let expires = now + config.taint_ttl;
+        let mut shard = lock(&self.shards[shard_index(&key)]);
+        self.prune(&mut shard, &key, config, now);
+        if let Some(entry) = shard.entries.get_mut(&key) {
+            entry.updated = now;
+            if entry.tainted_until.is_none_or(|until| until <= now) {
+                entry.taint_scored.clear();
+            }
+            entry.tainted_until = Some(expires);
+            entry.tainted_by = Some(source_key);
+            return;
+        }
+        let entry = Entry {
+            identity: session_identity(host, name),
+            baseline: None,
+            observations: 0,
+            confirmed: false,
+            ambiguous: false,
+            seen: Vec::new(),
+            seen_overflow: false,
+            tainted_until: Some(expires),
+            tainted_by: Some(source_key),
+            taint_scored: Vec::new(),
+            updated: now,
+        };
+        self.insert(&mut shard, key, entry, config.max_tracked);
+    }
+
+    fn observe_taint_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+        now: Instant,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled || config.taint_ttl.is_zero() {
+            return None;
+        }
+        let (name, value) = selected_cookie(cookies, &config.cookies)?;
+        if value.len() > MAX_COOKIE_VALUE_BYTES {
+            return None;
+        }
+        let key = session_key(host, name, value);
+        let mut shard = lock(&self.shards[shard_index(&key)]);
+        self.prune(&mut shard, &key, config, now);
+        let entry = shard.entries.get_mut(&key)?;
+        entry.updated = now;
+        let until = entry.tainted_until?;
+        if until <= now {
+            entry.tainted_until = None;
+            entry.tainted_by = None;
+            entry.taint_scored.clear();
+            return None;
+        }
+        if entry.tainted_by == Some(source_key)
+            || entry.taint_scored.contains(&source_key)
+            || entry.taint_scored.len() >= MAX_SEEN_COUNTRIES
+        {
+            return None;
+        }
+        entry.taint_scored.push(source_key);
+        Some(SessionTaintEvidence { key })
+    }
+
     fn observe_request_at(
         &self,
         host: &str,
@@ -108,8 +233,14 @@ impl SessionTracker {
             if entry.ambiguous {
                 return None;
             }
+            let Some(baseline) = entry.baseline else {
+                entry.baseline = Some(country);
+                entry.observations = 1;
+                entry.confirmed = config.baseline_min_observations <= 1;
+                return None;
+            };
             if !entry.confirmed {
-                if country == entry.baseline {
+                if country == baseline {
                     entry.observations = entry.observations.saturating_add(1);
                     if entry.observations >= config.baseline_min_observations {
                         entry.confirmed = true;
@@ -119,7 +250,7 @@ impl SessionTracker {
                 }
                 return None;
             }
-            if country == entry.baseline || entry.seen.contains(&country) {
+            if country == baseline || entry.seen.contains(&country) {
                 return None;
             }
             if entry.seen_overflow || entry.seen.len() >= MAX_SEEN_COUNTRIES {
@@ -128,7 +259,7 @@ impl SessionTracker {
             }
             entry.seen.push(country);
             return Some(SessionEvidence {
-                from: entry.baseline,
+                from: baseline,
                 to: country,
                 key,
             });
@@ -136,12 +267,15 @@ impl SessionTracker {
 
         let entry = Entry {
             identity: session_identity(host, name),
-            baseline: country,
+            baseline: Some(country),
             observations: 1,
             confirmed: config.baseline_min_observations <= 1,
             ambiguous: false,
             seen: Vec::new(),
             seen_overflow: false,
+            tainted_until: None,
+            tainted_by: None,
+            taint_scored: Vec::new(),
             updated: now,
         };
         self.insert(&mut shard, key, entry, config.max_tracked);
@@ -183,7 +317,8 @@ impl SessionTracker {
                 // response. Do not let a refresh from another country move an
                 // established baseline; that would let a stolen cookie's new
                 // source become the baseline and reverse the verdict.
-                if entry.baseline == country {
+                if entry.baseline.is_none() || entry.baseline == Some(country) {
+                    entry.baseline = Some(country);
                     entry.observations = config.baseline_min_observations.max(1);
                     entry.confirmed = true;
                     entry.ambiguous = false;
@@ -193,12 +328,15 @@ impl SessionTracker {
             }
             let entry = Entry {
                 identity: session_identity(host, name),
-                baseline: country,
+                baseline: Some(country),
                 observations: config.baseline_min_observations.max(1),
                 confirmed: true,
                 ambiguous: false,
                 seen: Vec::new(),
                 seen_overflow: false,
+                tainted_until: None,
+                tainted_by: None,
+                taint_scored: Vec::new(),
                 updated: now,
             };
             self.insert(&mut shard, key, entry, config.max_tracked);
@@ -362,6 +500,7 @@ mod tests {
             baseline_min_observations: 2,
             baseline_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             max_tracked: 100,
+            taint_ttl: Duration::from_secs(900),
         }
     }
 
@@ -580,5 +719,72 @@ mod tests {
             now + Duration::from_secs(1),
         );
         assert!(tracker.tracked.load(Ordering::Relaxed) <= 1);
+    }
+
+    #[test]
+    fn cross_ip_session_taint_propagates_without_geoip_and_respects_ttl() {
+        let tracker = SessionTracker::new();
+        let mut cfg = config();
+        cfg.taint_ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        let ip_a: IpAddr = "203.0.113.10".parse().expect("ip");
+        let ip_b: IpAddr = "203.0.113.11".parse().expect("ip");
+        let ip_c: IpAddr = "203.0.113.12".parse().expect("ip");
+
+        // Tainting works even when no GeoIP baseline exists for the session.
+        tracker.taint_session_at("example.test", &cookies("sess1"), ip_a, &cfg, now);
+
+        // Same IP is never self-scored.
+        assert!(
+            tracker
+                .observe_taint_at("example.test", &cookies("sess1"), ip_a, &cfg, now)
+                .is_none()
+        );
+
+        // Different IP gets one taint observation per episode.
+        let evidence = tracker
+            .observe_taint_at(
+                "example.test",
+                &cookies("sess1"),
+                ip_b,
+                &cfg,
+                now + Duration::from_secs(5),
+            )
+            .expect("cross-IP taint");
+        assert_eq!(evidence.fingerprint().len(), 8);
+        assert!(
+            tracker
+                .observe_taint_at(
+                    "example.test",
+                    &cookies("sess1"),
+                    ip_b,
+                    &cfg,
+                    now + Duration::from_secs(10),
+                )
+                .is_none(),
+            "same second IP is scored at most once per taint episode"
+        );
+
+        // After taint_ttl expires, another IP does not inherit stale taint.
+        assert!(
+            tracker
+                .observe_taint_at(
+                    "example.test",
+                    &cookies("sess1"),
+                    ip_c,
+                    &cfg,
+                    now + Duration::from_secs(61),
+                )
+                .is_none()
+        );
+
+        // Zero taint_ttl disables cross-IP session tainting cleanly.
+        cfg.taint_ttl = Duration::ZERO;
+        tracker.taint_session_at("example.test", &cookies("sess2"), ip_a, &cfg, now);
+        assert!(
+            tracker
+                .observe_taint_at("example.test", &cookies("sess2"), ip_b, &cfg, now)
+                .is_none()
+        );
     }
 }

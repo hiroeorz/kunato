@@ -10,8 +10,31 @@ Related documents:
 - [Experimental decoy design](decoy-design.md)
 - [Phase 1 detailed design: Surgical stealth upgrade](decoy-phase1-stealth.md)
 - [Phase 2 detailed design: Phantom vulnerabilities (Mirage Oracle)](decoy-phase2-phantom.md)
+- [Phase 7 detailed design: Multi-agent and role-splitting AI defense](decoy-phase7-multi-agent-defense.md)
 - [Behavioral detection](behavioral-detection.md)
 - [Development and configuration reference](development.md)
+
+> **Phase 7 extensions (implemented):** [Phase 7](decoy-phase7-multi-agent-defense.md)
+> extends Asymmetric Defense Coupling with:
+> 1. **Fast-Path Coupling** (`coupling.sequence.fast_ban`, `fast_ban_blocks: 4`):
+>    Tier-2 CORS-immune engaged sources that also trigger real-origin
+>    `RuleBlock`/`StructuralReject` hits bypass `sequence.min_windows` and ban
+>    inside window 1 (`kunato_decoy_coupling_total{action="fast-banned|fast-ban-detected"}`).
+> 2. **Two-Tier Dynamic Gravity** (`confirmed_requests_per_second`,
+>    `confirmed_burst`, `mutation_cost`, `block_penalty`): tightens Tier-2
+>    origin budgets (`0.2 rps` / burst `2`) while keeping Tier-1 NAT-safe
+>    (`2 rps` / burst `4`), penalizing mutating methods and origin rule blocks,
+>    and exempting 404-ghost decoy candidates (`/mcp`, `/openapi.json`,
+>    `/robots.txt`, etc.) from Gravity.
+> 3. **Confirmed-Attacker Oracle Degradation**
+>    (`coupling.oracle_degradation`): stateless zero-execution replacement of
+>    repeated non-rate-limited real-origin `RuleBlock` `403`s for Tier-2
+>    attackers (`camouflage` `200`/`422` or `shadow` handoff + cross-worker
+>    breadcrumb headers, `kunato_decoy_coupling_total{action="oracle-degraded"}`).
+> 4. **Origin-Route Decoy Credential Propagation**
+>    (`EngagementSignal::OriginCredentialReuse`): presenting a verified decoy
+>    token in `Authorization` or `X-Api-Key` on a real origin route propagates
+>    Tier-2 engagement across rotated IPs.
 
 ---
 

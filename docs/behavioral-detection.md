@@ -28,6 +28,27 @@ Related documents:
 - Add one low-weight evidence kind for a confirmed **session country
   mismatch**: the source IP presenting a known session from a new country is
   scored, never the session's original IP or the session itself.
+- Propagate **cross-IP session taint** (`behavior.session.taint_ttl`, default
+  `15m`, works even without GeoIP): when a source carrying a tracked session
+  cookie triggers Tier-2 decoy engagement or a probing/sequence/under-fire ban,
+  other IPs presenting that same session cookie receive a single
+  `SequenceKind::SessionTaint` (weight `4`) continuity evidence — never banning
+  a clean IP on its own.
+- Detect **iterative WAF evasion probing** (`behavior.probing`, default
+  `BLOCK`): a bounded 256-bit fingerprint Bloom filter and 64-bit rule bitset
+  per source flag systematic payload fuzzing across distinct rules (`min_blocks`
+  and `min_rules`, or `2 * min_blocks` on one rule) while ignoring identical
+  retries — catching exploit workers that never touch decoys.
+- Activate a **route-scoped Under-Fire guard** (`behavior.under_fire`, default
+  `BLOCK`): a bounded 256-route table detects distributed rule-block bursts from
+  multiple sources on the same canonical path and bans subsequent offending IPs
+  on their first `RuleBlock` on that route while leaving clean visitors
+  untouched.
+- Obfuscate wire `Retry-After` headers on banned `429` responses
+  (`protection.ban.obfuscate_retry_after`, `retry_after_min`, `retry_after_max`)
+  and optionally extend bans when a banned source repeatedly polls
+  (`probe_extension`, cooldown 30s, capped at `ban_started + max_duration`),
+  while keeping exact remaining durations in internal logs.
 - Default enumeration, authentication, global authentication, and sequence to
   `BLOCK`; keep scraping at `LOG` so legitimate crawlers are not banned. The
   shipped config raises scraping to `BLOCK`. A `BLOCK` flag bans the source
@@ -1154,6 +1175,43 @@ Phase 1 updated these files:
     path exists. A row becomes `Covered` only when the bundled default stops the
     attack without that caveat.
 - `docs/cve-coverage.md`: no change; CVEs remain the intake path for signatures.
+
+## 15. Phase 7 extensions: multi-agent and role-splitting defense
+
+Phase 7 (`docs/decoy-phase7-multi-agent-defense.md`) extends behavioral
+protection to counter multi-worker and role-splitting AI agents (such as a
+Planner delegating reconnaissance and exploitation across separate workers or
+IPs):
+
+- **`protection.behavior.probing`**: Adds a fixed-size `ProbingEntry` to each
+  tracked source (`256`-bit payload fingerprint Bloom filter + `64`-bit distinct
+  rule bitset) observing non-rate-limited `RuleBlock`s (and detections under
+  `mode: detection`). Identical retries collapse to one fingerprint; distinct
+  fuzzing mutations across `min_rules` (default `2`) and `min_blocks` (default
+  `8`), or `2 * min_blocks` distinct mutations on one rule, trigger
+  `kunato_behavior_probing_flags_total` and a `probing.ban` (default `2m`)
+  even when the worker never touches decoys.
+- **`protection.behavior.under_fire`**: Adds a bounded `UnderFireTable`
+  (`MAX_UNDER_FIRE_ROUTES = 256`, keyed by canonical path hash) tracking
+  distributed `RuleBlock` bursts across distinct sources (`min_blocks: 12`,
+  `min_sources: 2`, `window: 60s`). Once a route is under fire, any source that
+  triggers a `RuleBlock` on that path is immediately banned (`under_fire.ban`,
+  default `2m`) and counted in `kunato_behavior_under_fire_flags_total`; clean
+  visitors sending normal requests to the same route are never affected.
+- **Cross-IP `behavior.session.taint_ttl`**: Extends the bounded session table
+  to record `tainted_until` / `tainted_by` whenever a source carrying a tracked
+  session cookie reaches Tier-2 decoy engagement or a probing/sequence/
+  under-fire ban (without requiring GeoIP). Other IPs presenting that cookie
+  before `taint_ttl` expires receive one `SequenceKind::SessionTaint` (bit 8,
+  weight `4.0`) continuity dimension.
+- **Anti-Planner `protection.ban` wire controls**: `obfuscate_retry_after`
+  (default `true`) decouples the HTTP `Retry-After` header on banned `429`
+  responses from true remaining ban time using a deterministic value in
+  `[retry_after_min, retry_after_max]` (defaults `30s..=90s`), while
+  `probe_extension` (default `15s`, cooldown `30s`, capped at
+  `ban_started + max_duration`) penalizes continuous ban polling. Internal
+  `Decision::Banned` values and structured logs (`retry_after_ms`) retain the
+  exact remaining time.
 
 ## 12. Rollout
 

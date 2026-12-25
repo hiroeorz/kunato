@@ -88,6 +88,7 @@ pub async fn buffer_prefix(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect(
     config: &CompiledConfig,
     metrics: &Metrics,
@@ -96,6 +97,7 @@ pub(crate) async fn inspect(
     source: ClientSource,
     response: Response<ProxyBody>,
     mut inspection: InspectionGuard,
+    stealth_error: bool,
 ) -> Result<Response<ProxyBody>, HttpError> {
     if config.php.matches(request) && config.php.rejects_response(response.headers()) {
         crate::observations::reject(crate::console::model::RejectionReason::PhpResponse);
@@ -346,9 +348,10 @@ pub(crate) async fn inspect(
             status = buffered.parts.status.as_u16(),
             "response blocked"
         );
-        let mut response = forward::block_response(
+        let mut response = forward::block_response_with_stealth(
             &blocked.response,
             crate::error_page::accepts_html(&request.headers),
+            stealth_error,
         );
         response.extensions_mut().insert(RuleGenerated);
         return Ok(response);

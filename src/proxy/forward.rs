@@ -73,7 +73,15 @@ pub fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> 
 }
 
 pub fn error_response_for(error: &HttpError, accepts_html: bool) -> Response<ProxyBody> {
-    if accepts_html && let Some(mut response) = crate::error_page::page(error.status) {
+    error_response_for_with_stealth(error, accepts_html, false)
+}
+
+pub fn error_response_for_with_stealth(
+    error: &HttpError,
+    accepts_html: bool,
+    stealth: bool,
+) -> Response<ProxyBody> {
+    if accepts_html && let Some(mut response) = crate::error_page::page_for(error.status, stealth) {
         if let Some(retry_after) = error.retry_after
             && let Ok(value) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string())
         {
@@ -91,10 +99,18 @@ pub fn error_response_for(error: &HttpError, accepts_html: bool) -> Response<Pro
 }
 
 pub fn block_response(spec: &ResponseSpec, accepts_html: bool) -> Response<ProxyBody> {
+    block_response_with_stealth(spec, accepts_html, false)
+}
+
+pub fn block_response_with_stealth(
+    spec: &ResponseSpec,
+    accepts_html: bool,
+    stealth: bool,
+) -> Response<ProxyBody> {
     let status = StatusCode::from_u16(spec.status).unwrap_or(StatusCode::FORBIDDEN);
     if accepts_html
         && spec.body.is_none()
-        && let Some(response) = crate::error_page::page(status)
+        && let Some(response) = crate::error_page::page_for(status, stealth)
     {
         return response;
     }

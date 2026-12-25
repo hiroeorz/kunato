@@ -110,6 +110,7 @@ docs/
   decoy-phase4-steering.md # Detailed design for Phase 4 Semantic Steering, polymorphic multi-axis trail, and high-CoT artifacts
   decoy-phase5-telemetry.md # Detailed design and verification for Phase 5 AI Adaptivity Telemetry & Console/EDR Integration
   decoy-phase6-shadow-mcp.md # Detailed design for Phase 6 Shadow Reality & Mirage MCP server
+  decoy-phase7-multi-agent-defense.md # Detailed design for Phase 7 multi-agent & role-splitting AI defense
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status
@@ -381,9 +382,10 @@ rule-set updates.
   `docs/development.md`, "Experimental decoys", `docs/decoy-design.md`,
   `docs/decoy-phase1-stealth.md`, `docs/decoy-phase2-phantom.md`,
   `docs/decoy-phase3-coupling.md`, `docs/decoy-phase4-steering.md`, and
-  `docs/decoy-phase5-telemetry.md`, and `docs/decoy-phase6-shadow-mcp.md` for
-  the token protocol, adaptivity telemetry, Mirage MCP, Shadow Reality, and
-  limits. Phase 5 adds fixed-memory (`MAX_DECOY_SESSIONS = 128`, top 32
+  `docs/decoy-phase5-telemetry.md`, `docs/decoy-phase6-shadow-mcp.md`, and
+  `docs/decoy-phase7-multi-agent-defense.md` for
+  the token protocol, adaptivity telemetry, Mirage MCP, Shadow Reality,
+  multi-agent defense, and limits. Phase 5 adds fixed-memory (`MAX_DECOY_SESSIONS = 128`, top 32
   exported per snapshot) adaptivity session tracking (`AdaptivityTier`:
   `blind`/`scripted`/`adaptive`), Prometheus
   `kunato_decoy_adaptivity_total{tier}`, v4 `AdditionalMeasurements.decoy_activity`,
@@ -402,6 +404,22 @@ rule-set updates.
   the real admin interface, with zero upstream traffic, zero `Set-Cookie`, zero
   OS/DB execution, and strict protection for `protection.allowlist`, `mode:
   detection`, and manual `--client` open overrides.
+  Phase 7 adds multi-agent and role-splitting AI defenses: single-window
+  Fast-Path Coupling (`decoys.coupling.sequence.{fast_ban, fast_ban_blocks}`),
+  Two-Tier Dynamic Gravity (`decoys.coupling.gravity.{confirmed_requests_per_second,
+  confirmed_burst, mutation_cost, block_penalty}` with 404-ghost decoy
+  exemption), stateless zero-execution WAF Oracle Degradation
+  (`decoys.coupling.oracle_degradation.{enabled, min_blocks, mode,
+  breadcrumb_headers}`), stealth error pages (`error_page.{mode,
+  stealth_for_engaged}`) and anti-Planner wire `Retry-After` obfuscation /
+  capped `probe_extension` (`protection.ban.{obfuscate_retry_after,
+  retry_after_min, retry_after_max, probe_extension}`), origin-route decoy
+  credential escalation (`EngagementSignal::OriginCredentialReuse`), cross-IP
+  session cookie tainting (`protection.behavior.session.taint_ttl`,
+  `SequenceKind::SessionTaint`), iterative WAF evasion-probing detection
+  (`protection.behavior.probing`, `kunato_behavior_probing_flags_total`), and
+  distributed route-level under-fire protection
+  (`protection.behavior.under_fire`, `kunato_behavior_under_fire_flags_total`).
 - `protection.behavior` enables per-source behavioral detection over upstream
   responses: enumeration (`404` ratio and distinct paths), authentication
   failures (`401`/`403` on login/token/session/MFA/SSO paths), scraping, and

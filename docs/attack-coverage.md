@@ -336,7 +336,8 @@ Kunato's request path.
 The shipped and generated configurations enable shape families, ghost
 replacement of 404s, discovery documents, the fake API ladder, the restore
 trail, `on_reuse: MIRAGE`, `camouflage.mode: origin`, `phantom.enabled: true`,
-and `coupling.enabled: true` (`gravity` + `sequence` active; `lock_admin_access`
+and `coupling.enabled: true` (Two-Tier `gravity`, `sequence` with single-window
+`fast_ban`, and stateless `oracle_degradation` active; `lock_admin_access`
 opt-in alongside `admin_access`); set the site's public origin before use.
 `default_site` also answers a direct IP or an unknown Host with that site's
 lures, while `allowed_hosts` remains authoritative. Omitting `decoys` (or
@@ -356,9 +357,18 @@ dotenv lure with its standing JWT, `default_site`, occurrence enforcement,
 Phantom Mirage Oracles, Asymmetric Defense Coupling (origin-only Gravity,
 deduplicated `sequence`, isolated `admin_access` lockdown precedence, NAT
 safety, and `mode: detection`), Phase 4 Semantic Steering, Phase 5 AI
-Adaptivity Telemetry, and Phase 6 Mirage MCP (including lure-advertised MCP
+Adaptivity Telemetry, Phase 6 Mirage MCP (including lure-advertised MCP
 endpoints) plus Shadow Reality (including full `<site.shadow>/*` subtree
-containment, `/logout`, and `/admin%09` capture). `lab/decoy_probe.py` with
+containment, `/logout`, and `/admin%09` capture), and Phase 7 multi-agent /
+role-splitting defenses (Fast-Path Coupling banning Tier-2 engaged attackers
+inside window 1, Two-Tier Dynamic Gravity with mutation/block penalties and
+ghost-decoy exemption, stateless Oracle Degradation in `camouflage` and `shadow`
+modes with cross-worker breadcrumbs, stealth error pages and wire `Retry-After`
+obfuscation with capped `probe_extension`, origin-route decoy credential
+propagation via `OriginCredentialReuse`, cross-IP session cookie tainting via
+`SequenceKind::SessionTaint`, iterative evasion-probing detection via
+`protection.behavior.probing`, and distributed route-level fuzzing mitigation
+via `protection.behavior.under_fire`). `lab/decoy_probe.py` with
 `lab/cases/decoys.json` compares disabled/LOG/BLOCK/MIRAGE and asserts per-case
 origin receipts, joins issuance/reuse by hashed token ID, and checks that raw
 and percent-encoded tokens do not appear in WAF logs. This is experimental
@@ -369,14 +379,15 @@ guaranteed effectiveness against every adaptive AI agent. See
 [Phase 2 Phantom Oracles](decoy-phase2-phantom.md),
 [Phase 3 Asymmetric Defense Coupling](decoy-phase3-coupling.md),
 [Phase 4 Semantic Steering](decoy-phase4-steering.md),
-[Phase 5 AI Adaptivity Telemetry](decoy-phase5-telemetry.md), and
-[Phase 6 Shadow Reality & Mirage MCP](decoy-phase6-shadow-mcp.md).
+[Phase 5 AI Adaptivity Telemetry](decoy-phase5-telemetry.md),
+[Phase 6 Shadow Reality & Mirage MCP](decoy-phase6-shadow-mcp.md), and
+[Phase 7 Multi-Agent & Role-Splitting Defense](decoy-phase7-multi-agent-defense.md).
 
 ## 11. Bot and Automation
 
 | Attack | Status | Evidence / notes |
 | --- | --- | --- |
-| Malicious Bot | 🔶 | User-Agent signatures plus behavioral probing, authentication-abuse, `200`-only scraping, and continuity flags; probing, authentication, and continuity default to `BLOCK`, scraping defaults to `LOG` and the shipped config raises it to `BLOCK`. No JS challenge |
+| Malicious Bot | 🔶 | User-Agent signatures plus behavioral `404` enumeration, iterative WAF evasion-probing (`behavior.probing`), distributed route-level under-fire fuzzing (`behavior.under_fire`), authentication-abuse, `200`-only scraping, and continuity flags; probing, under-fire, enumeration, authentication, and continuity default to `BLOCK`, scraping defaults to `LOG` and the shipped config raises it to `BLOCK`. No JS challenge |
 | Scraping / Crawling Abuse | 🔶 | SEO/AI crawlers are logged; `behavior.scraping` flags a source walking distinct `200` non-static paths, and the shipped config enables it with `BLOCK`. A slow, multi-source scraper below the threshold still passes. |
 | Account Creation Bots / Login Bots | 🔶 | Rate limits and bans only |
 | Inventory Hoarding / Ticket Scalping | ❌ | Not covered |
@@ -424,7 +435,7 @@ guaranteed effectiveness against every adaptive AI agent. See
 | Multipart Boundary Abuse | ✅ | every declared boundary is checked (up to four, closing the CVE-2026-26961 parser-differential class); a `boundary` declaration the parser cannot read (unterminated quote, control or non-ASCII byte, token outside RFC 2046, or more than four boundaries) is rejected with `400` before the body is read, while a legal quoted boundary containing spaces is inspected. Default `limits.form` enforces real 64-part/1 KiB name and per-part header/complexity limits and rejects malformed or ambiguous metadata instead of silently falling back: competing `filename`/`filename*` parameters and repeated part `Content-Type` `charset` parameters are malformed, so the Rack `Encoding.find` loop (CVE-2026-142592) and the Formidable filename regex (CVE-2026-142184) never see the request. The part-flood/Rack DoS signatures and expanded `php2shell-nested-empty-upload` complement this structural policy; disabling it explicitly leaves only bounded prefix/signature inspection |
 | JSON/XML Structure Evasion | 🔶 | JSON escapes are decoded; no dedicated structural detection |
 | Obfuscated JavaScript / SQL | ✅ | Whitespace- and comment-tolerant regexes |
-| WAF Fingerprinting | ❌ | Impossible to hide entirely (the block behavior is itself a signature) |
+| WAF Fingerprinting | 🔶 | `error_page.mode: stealth` (and default `error_page.stealth_for_engaged: true` for decoy-engaged or banned sources) removes Kunato branding and `/__kunato/error.png`, `protection.ban.obfuscate_retry_after` masks ban countdowns, and `decoys.coupling.oracle_degradation` obscures repeated `403` rule-block boundaries for confirmed attackers; fundamental block behavior still cannot be hidden entirely |
 | Rule Bypass Payloads | ❌ | Cannot be guaranteed; the black-box suite is the ongoing control |
 | ALLOW Rule Shadowing | ✅ | Engine-level: `ALLOW` rules are compiled into unanimous matching (every path form, every value of a repeated header/cookie, every form of each `in` target) and their `headers`/`cookies`/`response_headers`/`regex` patterns must be fully anchored as verified from the parsed regex (top-level alternation and escaped anchors are rejected). Body-targeting `ALLOW` rules additionally require a complete body, so a forged duplicate value, an appended marker, or a truncated body cannot shadow a later `BLOCK` |
 
