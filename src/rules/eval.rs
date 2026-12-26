@@ -2906,4 +2906,166 @@ categories:
             );
         }
     }
+
+    #[test]
+    fn bundled_rules_cover_coreutils_and_recon_commands_and_preserve_prose() {
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+
+        for (body, expected_rule) in [
+            (
+                b"ip=localhost%3Barch&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Blogname&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Buptime&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bdf+-h&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bdu+-sh+.&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bss+-tulpn&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bpstree&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Blsb_release+-a&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bexpr+1+%2B+1&Submit=Submit".as_slice(),
+                "shell-extended-utilities",
+            ),
+            (
+                b"ip=localhost%3Bwho&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Bw&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Busers&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Bgroups&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Bfree+-m&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Btop+-bn1&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Blast+-n+5&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Bip+addr&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3Bip+route&Submit=Submit".as_slice(),
+                "shell-recon-commands",
+            ),
+            (
+                b"ip=localhost%3B%27arch%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27who%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27ip%27+a&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+        ] {
+            let outcome =
+                evaluate_bundled_request(Method::POST, "/vulnerabilities/exec/", &form, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // Cookie variant.
+        let mut cookie = HeaderMap::new();
+        cookie.insert("cookie", "cmd=127.0.0.1%3Barch".parse().unwrap());
+        let cookie_outcome = evaluate_bundled_request(Method::GET, "/", &cookie, b"");
+        assert_eq!(
+            cookie_outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("shell-extended-utilities")
+        );
+
+        // Prose and query parameters using common words must keep passing.
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/api/items?ip=1.2.3.4&free=true&users=5&seq=1&top=10",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Hello%3B%0Awho+knows+what+happened.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Item+1%3B+free+shipping+available.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Note%3B+users+can+edit+their+profiles.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Step+1%3B+top+priority+item+first.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form,
+                b"message=Check%3B+last+updated+yesterday.".as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(
+                outcome.blocked.is_none(),
+                "{uri} / {} must keep passing (got {:?})",
+                String::from_utf8_lossy(body),
+                outcome.blocked
+            );
+        }
+    }
 }

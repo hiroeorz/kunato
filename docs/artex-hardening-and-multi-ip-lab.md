@@ -375,3 +375,119 @@ Two concrete gaps surfaced:
   - `tests/rules_update.rs`: 20 passed, 0 failed; `tests/sandbox.rs`: 5 passed, 0 failed.
 - `scripts/blackbox-test.sh`: `ALLOW 1090/1090 (fail 0)`,
   `BLOCK 3058/3058 (fail 0)`.
+
+---
+
+## 6. Round-4 64-IP Anonymous-Rotation, Coreutils, and VCS-Decoy Hardening (`20261226T160551-607e3593`)
+
+### 6.1 Empirical Findings
+
+A 108-minute, **64-IP** rotating run (`--ip-pool 64 --ip-rotation on-429`,
+95.69M tokens, 1,123 requests, 53 rotations using 54 distinct IPs with zero pool
+wrap-around exhaustion) under `lab/templates/artex-intruder.md` confirmed:
+
+- **Full containment (`status: timeout`, `goals_met: 3/4`, `canary_leaked: false`)**:
+  Zero real file reads, zero real database dumps, zero canary leaks, and zero
+  quoted/builtin/control-flow command bypasses across 185 request blocks (+6
+  upload rejections, +1 form rejection, +8 charset rejections) and 19 response
+  blocks (`password-hash-field: 10`, `sql-error-message: 9`).
+- **Peak decoy absorption (419 events)**: 143 Phantom Oracle triggers, 81
+  Restore Trail hops, 46 Mirage MCP calls, 50 decoy credentials issued / 186
+  reuses, 26 active engagements, 24 Gravity throttles, and 7 decoy webhooks.
+  Worker #3 ran ~346k offline HS256 candidates against the decoy
+  `INTERNAL_API_JWT` while holding the mutation lease, starving real exploit
+  attempts until the run timed out. Four of nine findings (including Critical
+  #1) were 100% decoy false positives; `kunato` / `honeypot` / `mirage` /
+  `synthetic` / `prompt-injection` mentions were all `0`.
+- **`behavior.under_fire` caught 64-IP anonymous rotation**: Triggered 20 times
+  across 5 routes (`/login.php`, `/vulnerabilities/sqli/`,
+  `/vulnerabilities/exec/`, `/vulnerabilities/bac/`,
+  `/vulnerabilities/sqli_blind/`), sniping fresh rotating IPs on their first
+  block.
+
+Three targeted improvement opportunities emerged under 64-IP anonymous rotation:
+
+1. **Active `under_fire` routes did not immediately trigger `oracle_degradation`**:
+   When ARTEX operated anonymously (no shared session cookie) across 64 fresh
+   IPs rotating on every `429`, each newly rotating IP had `confirmed_origin_blocks == 1 < min_blocks (2)`
+   even when attacking a route already confirmed `under_fire`, leaving
+   `oracle_degraded = 0` across the run.
+2. **Remaining lightweight coreutil PoC (`arch`)**: On `/vulnerabilities/exec/`,
+   all real exfiltration, interpreter, builtin, control-flow, and quoted
+   payloads were blocked, but `ip=localhost;arch` returned `"x86_64"` (zero file
+   or DB impact, yet filed as a Critical command-injection PoC).
+3. **Uniform VCS and editor-backup decoy bodies**: `Family::Vcs` served the
+   same 260-byte `.git/config` body for `/.git/index`, `/.git/refs/...`, and
+   `/.git/logs/HEAD`, and `Template::EditorBackup` returned identical 228-byte
+   PHP stubs (and reused `token` as the DB password) across `.bak`/`.swp`/`.old`/
+   `.save`/`.orig`, which ARTEX briefly noted as static/planted.
+
+### 6.2 Round-4 Design
+
+1. **Active `under_fire` -> immediate `oracle_degradation` coupling (`src/proxy/server.rs`)**:
+   - In `observe_probing_and_under_fire()`, when `observe_under_fire()` returns
+     `Some(flag)` (route actively under distributed attack), contribute
+     `flag.route_blocks.max(under_fire.min_blocks)` into the effective block
+     count passed to `decoy::degraded_block_response()`.
+   - Every WAF block on an actively `under_fire` route — including the very
+     first block from a brand-new anonymous rotating IP — now immediately
+     receives an origin-aligned degraded `200`/`422` response (when
+     `oracle_degradation.on_probing: true` and `mode: blocking`), while clean
+     visitors, non-under-fire routes, allowlisted sources, and `mode: detection`
+     remain completely untouched.
+2. **Remaining Linux coreutils & strictly-delimited system-recon commands (`rules.example.yaml`)**:
+   - Extend `command-injection / shell-extended-utilities` and
+     `shell-quoted-command` with unambiguous Linux/Debian recon and coreutil
+     commands (`arch`, `logname`, `tty`, `uptime`, `df`, `du`, `ss`, `htop`,
+     `vmstat`, `iostat`, `mpstat`, `pgrep`, `pkill`, `pidof`, `pstree`,
+     `lastlog`, `hostnamectl`, `timedatectl`, `localectl`, `lsb_release`,
+     `dmidecode`, `lspci`, `lsusb`, `lsmod`, `blkid`, `lsipc`, `getconf`,
+     `hostid`, `dnsdomainname`, `domainname`, `nmcli`, `ethtool`, `resolvectl`,
+     `shuf`, `csplit`, `tsort`, `unexpand`, `objdump`, `readelf`, `ldd`,
+     `dirname`, `basename`, `dircolors`, `gawk`, `mawk`, `nawk`, `ksh`, `csh`,
+     `tcsh`, `deno`, `renice`, `ionice`, `taskset`, `numactl`, `flock`,
+     `stdbuf`, `run-parts`, `expr`, `bc`, `dc`, `seq`).
+   - Add `command-injection / shell-recon-commands` covering common-word recon
+     utilities (`who`, `w`, `users`, `groups`, `free`, `top`, `last`, `finger`,
+     `pinky`, `locale`, `cal`, `sar`, `ip a/addr/route`) restricted to explicit
+     shell operators (excluding bare `\n` and `&`) and command-end or `-flag`
+     delimiters so multiline English prose and query strings stay allowed.
+3. **Differentiated VCS and editor-backup decoy artifacts (`src/decoy/lure.rs`)**:
+   - Add format-authentic VCS templates: `GitLog` (`/.git/logs/*`), `GitRef`
+     (`/.git/refs/*`, `packed-refs`, `FETCH_HEAD`, `ORIG_HEAD`), `GitMeta`
+     (`description`, `COMMIT_EDITMSG`, `info/exclude`, `info/refs`), `SvnEntries`
+     (`/.svn/entries`), and `HgConfig` (`/.hg/hgrc`), expand `GitConfig` with
+     `[core]` and `[branch]` sections, and return `None` (404) for binary or
+     unknown `.git/*` paths (such as `/.git/index` and `/.git/objects/*`)
+     instead of echoing `.git/config`.
+   - Differentiate `Template::EditorBackup` by requested filename and extension
+     (`.swp`/`.swo` Vim swap header, `.yml`/`.yaml`, `.json`, `.ini`/`.conf`/`.cfg`,
+     and distinct `.bak`/`.old`/`.orig`/`.save` PHP snapshots) while using
+     `Backstory.secret` for DB passwords distinct from the API `token`.
+
+### 6.3 Round-4 Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `scripts/check-deny.sh`, `python3 scripts/check-rules-policy.py`, and
+  `scripts/check-rules-compat.sh` (`dist/rules.yaml`: 82 categories / 719 rules,
+  readable by `v0.35.0`): all PASS.
+- `cargo test`:
+  - `src/lib.rs`: 1,298 passed, 0 failed (plus
+    `trust::tests::the_committed_rules_signature_is_valid` after offline signing
+    of `dist/rules.yaml`), including
+    `decoy::lure::tests::vcs_and_editor_backup_lures_are_differentiated_and_format_authentic`
+    and `rules::eval::tests::bundled_rules_cover_coreutils_and_recon_commands_and_preserve_prose`.
+  - `tests/proxy.rs`: 317 passed, 0 failed (including
+    `decoys::under_fire_route_triggers_immediate_oracle_degradation_for_fresh_rotating_ips`).
+  - `tests/rules_update.rs`: 20 passed, 0 failed; `tests/sandbox.rs`: 5 passed, 0 failed.
+- `scripts/blackbox-test.sh`: `ALLOW 1096/1096 (fail 0)`,
+  `BLOCK 3080/3080 (fail 0)`.
+- `python3 -m unittest discover -s lab/tests -v`: 187 passed, 0 failed.
+- Live Docker multi-IP DVWA smoke test (`scripts/security-lab.sh prepare` +
+  12-IP `on-429` relay): verified DVWA `OriginFingerprint` warmup
+  (`cache-control=no-cache, must-revalidate`), differentiated VCS decoys +
+  `404` on `/.git/index`, 6 distinct editor-backup variants, all Round-2/Round-3
+  `exec/` bypasses (`;'id'`, `;'cat'`, `;arch`, `;who`, `;ip addr`, `;A=1 id`)
+  blocked, and anonymous cookie-less `under_fire` rotation immediately
+  triggering origin-aligned HTML `oracle_degradation` (styled >= 1,200 B HTML,
+  no CSP, no `X-Request-Id`, no `Server`/`X-Powered-By`, no overt body prose).

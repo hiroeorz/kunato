@@ -1507,3 +1507,11 @@ GET /search?a=1&x=1+cat+video
 GET /api/items?note=alpha%3B+%27hello%27
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Note%3B+%27example%27+and+%22hello%22+are+quoted."
 GET /items?a=1 header="Cookie: a=1; id=42; theme=dark"
+
+# --- Near-miss guards for coreutils and system-recon shell command rules ---
+GET /api/items?ip=1.2.3.4&free=true&users=5&seq=1&top=10
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Hello%3B%0Awho+knows+what+happened."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Item+1%3B+free+shipping+available."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Note%3B+users+can+edit+their+profiles."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Step+1%3B+top+priority+item+first."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Check%3B+last+updated+yesterday."

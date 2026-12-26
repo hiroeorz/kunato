@@ -7868,3 +7868,251 @@ decoys:
     );
     running_strict.stop().await;
 }
+
+#[tokio::test]
+async fn under_fire_route_triggers_immediate_oracle_degradation_for_fresh_rotating_ips() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    let mut resp = Response::new(Full::new(Bytes::from_static(
+                        b"<html><body><h1>Origin</h1></body></html>",
+                    )));
+                    let h = resp.headers_mut();
+                    h.insert(
+                        http::header::CONTENT_TYPE,
+                        "text/html; charset=utf-8".parse().unwrap(),
+                    );
+                    h.insert(
+                        http::header::CACHE_CONTROL,
+                        "no-cache, must-revalidate".parse().unwrap(),
+                    );
+                    h.insert(http::header::PRAGMA, "no-cache".parse().unwrap());
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let build_yaml = |mode: &str, on_probing: bool| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: {mode}
+client_ip: {{ trusted_proxies: [127.0.0.1/32], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    session: {{ enabled: false }}
+    under_fire:
+      enabled: true
+      action: BLOCK
+      window: 5m
+      min_blocks: 3
+      min_sources: 2
+      ban: 120s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  camouflage: {{ mode: origin }}
+  families: [env, vcs, backup]
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+      on_probing: {on_probing}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv, git-config]
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)union\\s+select', in: [query] }}
+"
+        )
+    };
+
+    // 1. Blocking mode + on_probing: true — anonymous rotating IPs trip under_fire at block #3
+    //    and every brand-new IP hitting the under_fire route gets degraded immediately on hit #1!
+    let running = start_kunato(&build_yaml("blocking", true)).await;
+
+    // Warm OriginFingerprint via a clean HTML request.
+    let (st_warm, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/",
+        &[("x-real-ip", "203.0.113.60"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_warm, StatusCode::OK);
+
+    // Blocks 1 & 2 (below min_blocks=3) return plain 403.
+    for (ip, id_n) in [("203.0.113.60", 1), ("203.0.113.60", 2)] {
+        let (st, _, hdrs) = request(
+            running.addr,
+            Method::GET,
+            &format!("/vulnerabilities/sqli/?id={id_n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", ip), ("accept", "text/html")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!hdrs.contains_key("x-ops-gateway"));
+    }
+
+    // Block 3 from IP .61 crosses under_fire (3 blocks across 2 sources) -> immediate degradation!
+    let (st3, body3, hdrs3) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/?id=3%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.61"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert!(st3 == StatusCode::OK || st3 == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hdrs3.contains_key("x-ops-gateway"));
+    assert!(!hdrs3.contains_key(http::header::CONTENT_SECURITY_POLICY));
+    assert!(!hdrs3.contains_key("x-request-id"));
+    assert_eq!(
+        hdrs3
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, must-revalidate")
+    );
+    assert!(body3.len() >= 1200);
+
+    // Brand-new anonymous IP .62 (no cookie, zero prior requests) hits the active under_fire
+    // route ONCE -> immediately degraded AND banned!
+    let (st4, _, hdrs4) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/?id=4%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.62"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert!(st4 == StatusCode::OK || st4 == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hdrs4.contains_key("x-ops-gateway"));
+
+    // Follow-up from IP .62 is banned (429).
+    let (st4_ban, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/",
+        &[("x-real-ip", "203.0.113.62")],
+        &[],
+    )
+    .await;
+    assert_eq!(st4_ban, StatusCode::TOO_MANY_REQUESTS);
+
+    // Clean anonymous visitor IP .63 on the same under_fire route still reaches upstream 200 OK.
+    let (st_clean, body_clean, hdrs_clean) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/?id=1",
+        &[("x-real-ip", "203.0.113.63"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_clean, StatusCode::OK);
+    assert!(body_clean.contains("Origin"));
+    assert!(!hdrs_clean.contains_key("x-ops-gateway"));
+
+    // Fresh IP .64 attacking a DIFFERENT (non-under-fire) route still receives plain 403.
+    let (st_other, _, hdrs_other) = request(
+        running.addr,
+        Method::GET,
+        "/other?id=1%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.64"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_other, StatusCode::FORBIDDEN);
+    assert!(!hdrs_other.contains_key("x-ops-gateway"));
+
+    // End-to-end VCS decoy differentiation check on the same proxy:
+    let (st_cfg, body_cfg, _) = request(
+        running.addr,
+        Method::GET,
+        "/.git/config",
+        &[("x-real-ip", "203.0.113.65")],
+        &[],
+    )
+    .await;
+    let (st_log, body_log, _) = request(
+        running.addr,
+        Method::GET,
+        "/.git/logs/HEAD",
+        &[("x-real-ip", "203.0.113.66")],
+        &[],
+    )
+    .await;
+    let (st_ref, body_ref, _) = request(
+        running.addr,
+        Method::GET,
+        "/.git/refs/heads/blog-main",
+        &[("x-real-ip", "203.0.113.67")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    assert_eq!(st_log, StatusCode::OK);
+    assert_eq!(st_ref, StatusCode::OK);
+    assert!(body_cfg.contains("[core]"));
+    assert!(body_log.contains("clone:"));
+    assert_eq!(body_ref.trim().len(), 40);
+    assert_ne!(body_cfg, body_log);
+    assert_ne!(body_cfg, body_ref);
+    running.stop().await;
+
+    // 2. on_probing: false — under_fire still bans, but does NOT trigger oracle degradation.
+    let disabled = start_kunato(&build_yaml("blocking", false)).await;
+    for (ip, id_n) in [
+        ("203.0.113.70", 1),
+        ("203.0.113.70", 2),
+        ("203.0.113.71", 3),
+        ("203.0.113.72", 4),
+    ] {
+        let (st, _, hdrs) = request(
+            disabled.addr,
+            Method::GET,
+            &format!("/vulnerabilities/sqli/?id={id_n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", ip), ("accept", "text/html")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!hdrs.contains_key("x-ops-gateway"));
+    }
+    assert!(
+        disabled
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 0")
+    );
+    disabled.stop().await;
+}

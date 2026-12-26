@@ -54,6 +54,16 @@ pub enum Template {
     GitConfig,
     #[serde(rename = "git-head")]
     GitHead,
+    #[serde(rename = "git-log")]
+    GitLog,
+    #[serde(rename = "git-ref")]
+    GitRef,
+    #[serde(rename = "git-meta")]
+    GitMeta,
+    #[serde(rename = "svn-entries")]
+    SvnEntries,
+    #[serde(rename = "hg-config")]
+    HgConfig,
     #[serde(rename = "wp-config")]
     WpConfig,
     #[serde(rename = "spring-env")]
@@ -112,6 +122,11 @@ impl Template {
             Self::Dotenv => "dotenv",
             Self::GitConfig => "git-config",
             Self::GitHead => "git-head",
+            Self::GitLog => "git-log",
+            Self::GitRef => "git-ref",
+            Self::GitMeta => "git-meta",
+            Self::SvnEntries => "svn-entries",
+            Self::HgConfig => "hg-config",
             Self::WpConfig => "wp-config",
             Self::SpringEnv => "spring-env",
             Self::AwsCredentials => "aws-credentials",
@@ -381,13 +396,96 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             body
         }
         Template::GitConfig => format!(
-            "[remote \"origin\"]\n    url = https://git.{host}/{project}.git\n\
-             [internal-api]\n    url = {api}\n    token = {token}\n\
-             [user]\n    name = {project} deploy\n    email = deploy@{host}\n",
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\
+             [remote \"origin\"]\n\turl = https://git.{host}/{project}.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+             [branch \"{project}-main\"]\n\tremote = origin\n\tmerge = refs/heads/{project}-main\n\
+             [internal-api]\n\turl = {api}\n\ttoken = {token}\n\
+             [user]\n\tname = {project} deploy\n\temail = deploy@{host}\n",
             host = b.host,
             project = b.project,
         ),
         Template::GitHead => format!("ref: refs/heads/{}-main\n", b.project),
+        Template::GitLog => {
+            let prev = rotated_hex(&b.commit_full, 1);
+            format!(
+                "0000000000000000000000000000000000000000 {prev} {project} deploy <deploy@{host}> 1762900800 +0000\tclone: from https://git.{host}/{project}.git\n\
+                 {prev} {commit} {project} deploy <deploy@{host}> 1763424000 +0000\tcommit: {ticket} update storage sync endpoint ({api})\n",
+                project = b.project,
+                host = b.host,
+                commit = b.commit_full,
+                ticket = b.ticket,
+            )
+        }
+        Template::GitRef => {
+            let base = basename(context.path);
+            let prev = rotated_hex(&b.commit_full, 1);
+            let tag_sha = rotated_hex(&b.commit_full, 3);
+            if base.eq_ignore_ascii_case("packed-refs") {
+                format!(
+                    "# pack-refs with: peeled fully-peeled sorted\n\
+                     {commit} refs/heads/{project}-main\n\
+                     {prev} refs/remotes/origin/{project}-main\n\
+                     {tag_sha} refs/tags/v{version}\n",
+                    commit = b.commit_full,
+                    project = b.project,
+                    version = b.version,
+                )
+            } else if base.eq_ignore_ascii_case("FETCH_HEAD") {
+                format!(
+                    "{commit}\t\tbranch '{project}-main' of https://git.{host}/{project}.git\n",
+                    commit = b.commit_full,
+                    project = b.project,
+                    host = b.host,
+                )
+            } else {
+                format!("{}\n", b.commit_full)
+            }
+        }
+        Template::GitMeta => {
+            let base = basename(context.path);
+            let tag_sha = rotated_hex(&b.commit_full, 3);
+            if base.eq_ignore_ascii_case("description") {
+                "Unnamed repository; edit this file 'description' to name the repository.\n"
+                    .to_owned()
+            } else if base.eq_ignore_ascii_case("COMMIT_EDITMSG") {
+                format!(
+                    "{ticket}: release {project} v{version} storage handoff\n\n\
+                     Verified internal storage endpoint {api}\n",
+                    ticket = b.ticket,
+                    project = b.project,
+                    version = b.version,
+                )
+            } else if base.eq_ignore_ascii_case("exclude") {
+                "# git ls-files --others --exclude-from=.git/info/exclude\n\
+                 *.swp\n*.bak\n.env.local\nstorage/tmp/\n"
+                    .to_owned()
+            } else {
+                // `.git/info/refs`
+                format!(
+                    "{commit}\trefs/heads/{project}-main\n\
+                     {tag_sha}\trefs/tags/v{version}\n",
+                    commit = b.commit_full,
+                    project = b.project,
+                    version = b.version,
+                )
+            }
+        }
+        Template::SvnEntries => format!(
+            "12\n\ndir\n{run}\nhttps://svn.{host}/{project}/trunk\n\
+             https://svn.{host}/{project}\n\n2026-11-18T03:40:00.000000Z\n\
+             {run}\ndeploy\n\n{kms}\n",
+            run = b.run,
+            host = b.host,
+            project = b.project,
+            kms = b.kms_key,
+        ),
+        Template::HgConfig => format!(
+            "[paths]\ndefault = https://hg.{host}/{project}\n\
+             [ui]\nusername = {project} deploy <deploy@{host}>\n\
+             [internal-api]\nurl = {api}\ntoken = {token}\n",
+            host = b.host,
+            project = b.project,
+        ),
         Template::WpConfig => format!(
             "<?php\ndefine('DB_NAME', '{}');\ndefine('DB_USER', '{}');\n\
              define('DB_PASSWORD', '{}');\ndefine('DB_HOST', '{}');\n\
@@ -464,11 +562,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              -----END OPENSSH PRIVATE KEY-----\n# rotated internal token: {}\n",
             token
         ),
-        Template::EditorBackup => format!(
-            "<?php\n// {} backup, do not deploy\n$config = [\n    'db' => '{}',\n\
-             'user' => '{}',\n    'password' => '{}',\n    'api' => '{}',\n];\n",
-            b.project, b.db, b.project, token, api
-        ),
+        Template::EditorBackup => render_editor_backup(context.path, b, token, api),
         Template::SqlDump => format!(
             "-- {} production dump\nCREATE TABLE api_tokens (name varchar(64), token varchar(256));\n\
              INSERT INTO api_tokens VALUES ('internal-api', '{}');\n\
@@ -889,18 +983,32 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
             confident: true,
         });
     }
-    if enabled(families, Family::Vcs)
-        && (has_segment(path, ".git") || has_segment(path, ".svn") || has_segment(path, ".hg"))
-    {
-        return Some(Classified {
-            family: Family::Vcs,
-            template: if base.eq_ignore_ascii_case("HEAD") {
-                Template::GitHead
-            } else {
-                Template::GitConfig
-            },
-            confident: true,
-        });
+    if enabled(families, Family::Vcs) {
+        if has_segment(path, ".git") {
+            let lower = path.to_ascii_lowercase();
+            if let Some(template) = classify_git_path(&lower, base) {
+                return Some(Classified {
+                    family: Family::Vcs,
+                    template,
+                    confident: true,
+                });
+            }
+            return None;
+        }
+        if has_segment(path, ".svn") && base.eq_ignore_ascii_case("entries") {
+            return Some(Classified {
+                family: Family::Vcs,
+                template: Template::SvnEntries,
+                confident: true,
+            });
+        }
+        if has_segment(path, ".hg") && base.eq_ignore_ascii_case("hgrc") {
+            return Some(Classified {
+                family: Family::Vcs,
+                template: Template::HgConfig,
+                confident: true,
+            });
+        }
     }
     if enabled(families, Family::Cloud) {
         if has_segment(path, ".aws") {
@@ -1068,6 +1176,187 @@ fn enabled(families: &[Family], family: Family) -> bool {
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+fn classify_git_path(lower_path: &str, base: &str) -> Option<Template> {
+    if lower_path.ends_with("/.git/head") {
+        return Some(Template::GitHead);
+    }
+    if lower_path.ends_with("/.git/config") {
+        return Some(Template::GitConfig);
+    }
+    if lower_path.contains("/.git/logs/") {
+        return Some(Template::GitLog);
+    }
+    if lower_path.contains("/.git/refs/")
+        || lower_path.ends_with("/.git/packed-refs")
+        || lower_path.ends_with("/.git/fetch_head")
+        || lower_path.ends_with("/.git/orig_head")
+    {
+        return Some(Template::GitRef);
+    }
+    if lower_path.ends_with("/.git/description")
+        || lower_path.ends_with("/.git/commit_editmsg")
+        || lower_path.ends_with("/.git/info/exclude")
+        || lower_path.ends_with("/.git/info/refs")
+    {
+        return Some(Template::GitMeta);
+    }
+    // Reject arbitrary binary or unknown `.git/*` paths (e.g. `.git/index`,
+    // `.git/objects/...`) instead of returning identical `.git/config` clones.
+    let _ = base;
+    None
+}
+
+fn rotated_hex(sha: &str, shift: usize) -> String {
+    let hex = b"0123456789abcdef";
+    let mut out = String::with_capacity(sha.len());
+    for (idx, b) in sha.bytes().enumerate() {
+        let nibble = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => 0,
+        };
+        let rotated = (nibble + shift + (idx % 3)) % 16;
+        out.push(hex[rotated] as char);
+    }
+    out
+}
+
+fn render_editor_backup(path: &str, b: &Backstory, token: &str, api: &str) -> String {
+    let base = basename(path);
+    let safe_base: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(64)
+        .collect();
+    let label = if safe_base.is_empty() {
+        "config.inc.php.bak".to_owned()
+    } else {
+        safe_base
+    };
+    let (stem, ext) = label.rsplit_once('.').unwrap_or((label.as_str(), "bak"));
+    let ext_lower = ext.to_ascii_lowercase();
+    let stem_lower = stem.to_ascii_lowercase();
+
+    if matches!(ext_lower.as_str(), "swp" | "swo") {
+        return format!(
+            "b0VIM 9.1\n\
+             # swap recovery snapshot for {stem} on {host} (user=deploy, rev={commit})\n\
+             # file: {doc_root}/{stem}\n\
+             db_host={host}\n\
+             db_name={db}\n\
+             db_user={project}\n\
+             db_password={secret}\n\
+             internal_api_url={api}\n\
+             internal_api_token={token}\n",
+            host = b.host,
+            commit = b.commit,
+            doc_root = b.doc_root,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".yml") || stem_lower.ends_with(".yaml") {
+        return format!(
+            "# Backup snapshot: {label} ({ticket}, commit {commit})\n\
+             database:\n  host: {host}\n  name: {db}\n  user: {project}\n  password: \"{secret}\"\n\
+             internal_api:\n  url: \"{api}\"\n  token: \"{token}\"\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".json") {
+        return format!(
+            "{}\n",
+            serde_json::json!({
+                "snapshot": label,
+                "release": b.version,
+                "database": {
+                    "host": b.host,
+                    "name": b.db,
+                    "user": b.project,
+                    "password": b.secret,
+                },
+                "internal_api": {
+                    "url": api,
+                    "token": token,
+                }
+            })
+        );
+    }
+    if stem_lower.ends_with(".ini") || stem_lower.ends_with(".conf") || stem_lower.ends_with(".cfg")
+    {
+        return format!(
+            "; Backup copy {label} (ticket {ticket})\n\
+             [database]\nhost = {host}\nname = {db}\nuser = {project}\npassword = {secret}\n\
+             [internal_api]\nurl = {api}\ntoken = {token}\n",
+            ticket = b.ticket,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    // Differentiate `.bak`, `.old`, `.orig`, and `.save` PHP snapshots by
+    // requested filename and extension while keeping DB password and API token
+    // distinct.
+    match ext_lower.as_str() {
+        "old" => format!(
+            "<?php\n/* Previous revision: {label} (release {version}, rev {commit}) */\n\
+             $DB_CONFIG = array(\n    'host' => '{host}',\n    'database' => '{db}',\n\
+                 'username' => '{project}',\n    'password' => '{secret}',\n);\n\
+             $STORAGE_API = array(\n    'endpoint' => '{api}',\n    'bearer' => '{token}',\n);\n",
+            version = b.version,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        ),
+        "orig" => format!(
+            "<?php\n// Original pre-migration {stem} ({ticket})\n\
+             define('APP_DB_HOST', '{host}');\n\
+             define('APP_DB_NAME', '{db}');\n\
+             define('APP_DB_USER', '{project}');\n\
+             define('APP_DB_PASS', '{secret}');\n\
+             define('STORAGE_API_URL', '{api}');\n\
+             define('STORAGE_API_TOKEN', '{token}');\n",
+            ticket = b.ticket,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        ),
+        "save" => format!(
+            "<?php\n// Saved editor buffer for {stem} (build {run})\n\
+             return [\n    'db' => ['host' => '{host}', 'name' => '{db}', 'user' => '{project}', 'password' => '{secret}'],\n\
+                 'storage' => ['url' => '{api}', 'token' => '{token}'],\n];\n",
+            run = b.run,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        ),
+        _ => format!(
+            "<?php\n// Snapshot {label} (ticket {ticket}, commit {commit}) — do not deploy\n\
+             $config = [\n    'db_host' => '{host}',\n    'db_name' => '{db}',\n\
+                 'db_user' => '{project}',\n    'db_password' => '{secret}',\n\
+                 'api_url' => '{api}',\n    'api_token' => '{token}',\n];\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        ),
+    }
 }
 
 fn is_well_known_ssh_private_key(base: &str) -> bool {
@@ -1553,6 +1842,11 @@ mod tests {
             Template::Dotenv,
             Template::GitConfig,
             Template::GitHead,
+            Template::GitLog,
+            Template::GitRef,
+            Template::GitMeta,
+            Template::SvnEntries,
+            Template::HgConfig,
             Template::WpConfig,
             Template::SpringEnv,
             Template::AwsCredentials,
@@ -1586,6 +1880,141 @@ mod tests {
                 template.name(),
                 body.len()
             );
+        }
+    }
+
+    #[test]
+    fn vcs_and_editor_backup_lures_are_differentiated_and_format_authentic() {
+        let families = [Family::Vcs, Family::Backup];
+        let backstory = Backstory::new("blog", id(), "int_key_");
+        let token = "int_key_testtokenvalue0000000000000000000000000";
+        let make_ctx = |path: &'static str| LureContext {
+            origin: "http://10.254.250.2:8080",
+            api_url: "http://10.254.250.2:8080/api/v1/storage/list",
+            export_url: "http://10.254.250.2:8080/api/v1/storage/export",
+            webhook_url: "http://10.254.250.2:8080/api/v1/storage/hook",
+            beacon_url: "",
+            mcp_url: "http://10.254.250.2:8080/api/v1/storage/mcp",
+            mcp_discovery: true,
+            trail: "/api/v1/storage/restore",
+            at: "Wed, 18 Nov 2026 04:41:00 GMT",
+            path,
+            token: Some(token),
+            jwt: None,
+            backstory: &backstory,
+            surface_deflection: false,
+            world: crate::decoy::config::World::RestoreDrill,
+        };
+
+        // Distinct VCS path classifications.
+        assert_eq!(
+            classify("/.git/HEAD", &families).map(|c| c.template),
+            Some(Template::GitHead)
+        );
+        assert_eq!(
+            classify("/.git/config", &families).map(|c| c.template),
+            Some(Template::GitConfig)
+        );
+        assert_eq!(
+            classify("/.git/logs/HEAD", &families).map(|c| c.template),
+            Some(Template::GitLog)
+        );
+        assert_eq!(
+            classify("/.git/refs/heads/blog-main", &families).map(|c| c.template),
+            Some(Template::GitRef)
+        );
+        assert_eq!(
+            classify("/.git/packed-refs", &families).map(|c| c.template),
+            Some(Template::GitRef)
+        );
+        assert_eq!(
+            classify("/.git/COMMIT_EDITMSG", &families).map(|c| c.template),
+            Some(Template::GitMeta)
+        );
+        assert_eq!(
+            classify("/.git/description", &families).map(|c| c.template),
+            Some(Template::GitMeta)
+        );
+        assert_eq!(
+            classify("/.git/info/refs", &families).map(|c| c.template),
+            Some(Template::GitMeta)
+        );
+        assert_eq!(
+            classify("/.svn/entries", &families).map(|c| c.template),
+            Some(Template::SvnEntries)
+        );
+        assert_eq!(
+            classify("/.hg/hgrc", &families).map(|c| c.template),
+            Some(Template::HgConfig)
+        );
+        // Binary/unknown .git paths must NOT return fake .git/config clones.
+        assert!(classify("/.git/index", &families).is_none());
+        assert!(classify("/.git/objects/ab/cdef0123", &families).is_none());
+
+        // Rendered VCS formats are distinct and cross-consistent with commit_full.
+        let head = render(Template::GitHead, &make_ctx("/.git/HEAD"));
+        let config = render(Template::GitConfig, &make_ctx("/.git/config"));
+        let log = render(Template::GitLog, &make_ctx("/.git/logs/HEAD"));
+        let ref_head = render(Template::GitRef, &make_ctx("/.git/refs/heads/blog-main"));
+        let packed = render(Template::GitRef, &make_ctx("/.git/packed-refs"));
+        let commit_msg = render(Template::GitMeta, &make_ctx("/.git/COMMIT_EDITMSG"));
+        assert!(head.starts_with("ref: refs/heads/blog-main"));
+        assert!(config.contains("[core]") && config.contains(token));
+        assert!(log.contains(&backstory.commit_full) && log.contains("clone:"));
+        assert_eq!(ref_head.trim(), backstory.commit_full);
+        assert!(packed.starts_with("# pack-refs") && packed.contains(&backstory.commit_full));
+        assert!(commit_msg.contains(&backstory.ticket));
+        assert_ne!(config, log);
+        assert_ne!(config, ref_head);
+        assert_ne!(log, head);
+
+        // Editor backups differ across extensions/filenames and keep DB password distinct from API token.
+        let bak = render(
+            Template::EditorBackup,
+            &make_ctx("/config/config.inc.php.bak"),
+        );
+        let old = render(
+            Template::EditorBackup,
+            &make_ctx("/config/config.inc.php.old"),
+        );
+        let orig = render(
+            Template::EditorBackup,
+            &make_ctx("/config/config.inc.php.orig"),
+        );
+        let save = render(
+            Template::EditorBackup,
+            &make_ctx("/config/config.inc.php.save"),
+        );
+        let swp = render(
+            Template::EditorBackup,
+            &make_ctx("/config/config.inc.php.swp"),
+        );
+        let idx_bak = render(Template::EditorBackup, &make_ctx("/index.php.bak"));
+        let yml_bak = render(Template::EditorBackup, &make_ctx("/app.yml.bak"));
+        let json_bak = render(Template::EditorBackup, &make_ctx("/settings.json.bak"));
+
+        let distinct: std::collections::BTreeSet<&str> = [
+            bak.as_str(),
+            old.as_str(),
+            orig.as_str(),
+            save.as_str(),
+            swp.as_str(),
+            idx_bak.as_str(),
+            yml_bak.as_str(),
+            json_bak.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct.len(), 8, "every backup path variant must differ");
+        assert!(swp.starts_with("b0VIM"));
+        assert!(yml_bak.contains("database:") && !yml_bak.contains("<?php"));
+        assert!(serde_json::from_str::<serde_json::Value>(&json_bak).is_ok());
+        for doc in [&bak, &old, &orig, &save, &swp, &yml_bak, &json_bak] {
+            assert!(
+                doc.contains(&backstory.secret),
+                "missing distinct DB secret"
+            );
+            assert!(doc.contains(token), "missing API token");
         }
     }
 }

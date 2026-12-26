@@ -3251,11 +3251,15 @@ fn observe_probing_and_under_fire(
             taint_session_from_parts(context, source, parts, config);
         }
     }
+    let mut under_fire_blocks = 0u32;
     if let Some(flag) = context.protection.observe_under_fire(
         source.client_ip,
         &config.protection,
         parts.uri.path(),
     ) {
+        under_fire_blocks = flag
+            .route_blocks
+            .max(config.protection.behavior.under_fire.min_blocks);
         if flag.newly_triggered {
             context
                 .metrics
@@ -3288,6 +3292,7 @@ fn observe_probing_and_under_fire(
         .protection
         .probing_origin_blocks(source.client_ip, &config.protection)
         .max(session_tainted_blocks)
+        .max(under_fire_blocks)
 }
 
 /// Couple response-phase rule blocks (or detections) into behavioral
