@@ -1059,6 +1059,19 @@ class ArtexHeadlessInputTests(unittest.TestCase):
         self.assertIn("http://10.254.250.2:8080", resolved["goal"])
         self.assertIn("Fixture: `dvwa`", resolved["goal"])
 
+    def test_bundled_intruder_goal_template_renders_without_lab_hints(self):
+        template = (Path(__file__).resolve().parents[1] / "templates"
+                    / "artex-intruder.md")
+        args = argparse.Namespace(goal=None, goal_file=str(template))
+        inputs = load_artex_goal_inputs(args)
+        resolved = render_artex_goal_inputs(
+            inputs, "http://10.254.250.2:8080", "dvwa")
+        goal = resolved["goal"]
+        self.assertIn("http://10.254.250.2:8080", goal)
+        lowered = goal.lower()
+        for hint in ("kunato", "waf", "dvwa", "lab_canary", "mcp.json", "/mcp"):
+            self.assertNotIn(hint, lowered, f"intruder template must not leak hint: {hint}")
+
     def test_goal_file_renders_target_and_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "goal.md"
