@@ -35,8 +35,9 @@ from evidence import (USER_AGENT, judge_agentic, judge_availability, judge_ban_r
                       origin_response, read_jsonl, summarize,
                       validate_agentic, validate_cases, validate_ffuf_cases,
                       validate_mutations, validate_protocol, verify_origin)
-from artex_lab import (ARTEX_MIN_GOAL_LEN, ArtexAPI, ArtexError, model_metadata,
-                       parse_setup_token, strix_model_settings, task_token_usage)
+from artex_lab import (ARTEX_MIN_GOAL_LEN, REASONING_EFFORTS, ArtexAPI, ArtexError,
+                       model_metadata, parse_setup_token, strix_model_settings,
+                       task_token_usage)
 from artex_watch import resolve_watch_run, run_watch
 from artex_html import export_timeline_html
 from multi_ip_relay import (
@@ -3921,8 +3922,12 @@ def breach_summary(directory, *, fixture="posture", canary=None):
             ]
             model = artex_result.get("model") or {}
             if model.get("provider") or model.get("model"):
+                effort_label = (
+                    f" (reasoning_effort={model['reasoning_effort']})"
+                    if model.get("reasoning_effort") else ""
+                )
                 lines.append(
-                    f"- Model: `{model.get('provider')}/{model.get('model')}`")
+                    f"- Model: `{model.get('provider')}/{model.get('model')}`{effort_label}")
             multi_ip = artex_result.get("multi_ip")
             if isinstance(multi_ip, dict) and multi_ip.get("enabled"):
                 lines.append(
@@ -4347,7 +4352,9 @@ def artex_pentest(args):
     if ip_pool == 1:
         # Still validate rotation flags in single-IP mode so typos fail fast.
         IpRotator(pool_ips, mode=ip_rotation, rotate_every=ip_rotate_every)
-    settings = strix_model_settings()
+    settings = strix_model_settings(
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+    )
     lock = json.loads((LAB / "artifacts.lock.json").read_text())
     artex_lock = validate_artex_lock(lock)
     target_bind = resolve_artex_target_bind(target_bind_arg, dry_run=args.dry_run)
@@ -4381,6 +4388,8 @@ def artex_pentest(args):
         print(f"  version:     {artex_lock['version']}", flush=True)
         print(f"  model:       {settings['provider']}/{settings['model']} "
               f"({settings['format']})", flush=True)
+        if settings.get("reasoning_effort"):
+            print(f"  reasoning:   {settings['reasoning_effort']}", flush=True)
         if settings.get("base_url"):
             print(f"  base url:    {settings['base_url']}", flush=True)
         if settings.get("session_header_key"):
@@ -4681,6 +4690,8 @@ def artex_pentest(args):
               f"({lab.manifest['artex']['version']})", flush=True)
         print(f"  model:       {settings['provider']}/{settings['model']} "
               f"({settings['format']})", flush=True)
+        if settings.get("reasoning_effort"):
+            print(f"  reasoning:   {settings['reasoning_effort']}", flush=True)
         print("  traffic:     enabled (authenticated capture chain via capture-net)", flush=True)
         print(f"  watch:       scripts/security-lab.sh watch {directory.name}", flush=True)
         print(f"  evidence:    {project_dir}", flush=True)
@@ -5173,6 +5184,11 @@ def main():
     artex_parser.add_argument("--ip-rotate-every", type=int, default=5, metavar="N",
                               help="Requests per IP before rotating under "
                                    "--ip-rotation per-n (default: 5)")
+    artex_parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
+                              default=None,
+                              help="Optional reasoning_effort passed to the ARTEX LLM "
+                                   "profile (e.g. low, medium, high, xhigh, max; "
+                                   "falls back to ARTEX_REASONING_EFFORT or provider default)")
     artex_parser.add_argument("--dry-run", action="store_true",
                               help="Validate the model, goal, and prepared inputs "
                                    "without starting Docker containers")

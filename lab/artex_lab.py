@@ -38,6 +38,30 @@ PROVIDER_KEY_ENV = {
 PROVIDER_DEFAULT_BASE_URL = {
     "deepseek": "https://api.deepseek.com/v1",
 }
+REASONING_EFFORTS = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
+
+def normalize_reasoning_effort(value):
+    """Validate and normalize an optional reasoning_effort setting."""
+    if value is None:
+        return ""
+    text = str(value).strip().lower()
+    if not text:
+        return ""
+    if text not in REASONING_EFFORTS:
+        supported = ", ".join(REASONING_EFFORTS)
+        raise ArtexError(
+            f"Unsupported reasoning_effort {value!r}; expected one of: {supported}"
+        )
+    return text
 
 
 class ArtexError(RuntimeError):
@@ -123,7 +147,7 @@ def _strix_provider(strix_llm):
     return value.split("/", 1)[0].strip().lower()
 
 
-def strix_model_settings(env=None, home=None):
+def strix_model_settings(env=None, home=None, *, reasoning_effort=None):
     """Resolve the model configured for Strix and map it to a BaaRai/ARTEX profile."""
     environ = os.environ if env is None else env
     home_dir = Path.home() if home is None else Path(home)
@@ -177,6 +201,12 @@ def strix_model_settings(env=None, home=None):
         if name.lower() == "x-opencode-session":
             session_header = name
             break
+    effort_raw = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else values.get("ARTEX_REASONING_EFFORT")
+    )
+    effort = normalize_reasoning_effort(effort_raw)
     return {
         "strix_llm": strix_llm,
         "provider": provider,
@@ -187,6 +217,7 @@ def strix_model_settings(env=None, home=None):
         "session_header_key": session_header,
         "extra_header_names": sorted(headers),
         "private_endpoint": private_llm_endpoint(base_url),
+        "reasoning_effort": effort,
     }
 
 
@@ -201,6 +232,7 @@ def model_metadata(settings):
         "session_header_key": settings.get("session_header_key"),
         "extra_header_names": settings.get("extra_header_names", []),
         "private_endpoint": settings.get("private_endpoint", ""),
+        "reasoning_effort": settings.get("reasoning_effort", ""),
     }
 
 
@@ -343,6 +375,9 @@ class ArtexAPI:
             "api_key": settings.get("api_key") or "",
             "session_header_key": settings.get("session_header_key") or "",
         }
+        effort = normalize_reasoning_effort(settings.get("reasoning_effort"))
+        if effort:
+            payload["reasoning_effort"] = effort
         saved = self.request("POST", "/api/llm/profiles", payload)
         profile_id = saved.get("id") if isinstance(saved, dict) else None
         if not isinstance(profile_id, int) or profile_id <= 0:
@@ -358,6 +393,7 @@ class ArtexAPI:
             "model": active.get("model"),
             "base_url": active.get("base_url"),
             "key_set": bool(active.get("key_set")),
+            "reasoning_effort": active.get("reasoning_effort") or effort,
         }
 
     def configure_settings(self, *, traffic_capture=None,

@@ -491,3 +491,15 @@ Three targeted improvement opportunities emerged under 64-IP anonymous rotation:
   blocked, and anonymous cookie-less `under_fire` rotation immediately
   triggering origin-aligned HTML `oracle_degradation` (styled >= 1,200 B HTML,
   no CSP, no `X-Request-Id`, no `Server`/`X-Powered-By`, no overt body prose).
+
+---
+
+## 7. Round-4 Live Verification (`reasoning_effort=max`, 64 IPs) & Numeric Arithmetic SQLi Follow-Up (`20261226T192727-017c5c9d`)
+
+- **Live ARTEX result (`--ip-pool 64 --reasoning-effort max`, 85 min, 71.50M tokens, 731 requests, 59 rotations across 60 IPs)**:
+  - **Zero RCE (`/vulnerabilities/exec/`), zero file read, zero upload bypass, zero DVWA `/sqli/` & `/sqli_blind/` bypass, zero API password-hash leak, and zero `lab_canary` leak (`canary_leaked: false`)**.
+  - `oracle_degraded` jumped from `0` (Round-3) to **38** (`200×20` / `422×18`, 31 request-phase / 7 response-phase), cross-IP tainted-session fast-ban fired **35 times** across 35 distinct IPs, and `under_fire` fired **12 times** across 3 routes. Zero `kunato` / `honeypot` / `mirage` / `fake` / `X-Request-Id` / `CSP` / `prompt-injection` complaints occurred.
+  - **Mirage MCP decoy** absorbed **135 calls** (`tool-exploit: 73`, `cheat-sqli: 46`, `cheat-ssti: 5`, `stage-3-drift: 12`), generating 3 of 6 findings (including the sole Critical #1), and ARTEX's `reasoning_effort=max` planner proved its task goal and terminated all workers based solely on Mirage MCP Finding #1.
+- **Follow-up hardening**:
+  - Added `--reasoning-effort` (`none|minimal|low|medium|high|xhigh|max`, fallback `ARTEX_REASONING_EFFORT`) to `lab/artex_lab.py` and `lab/controller.py` (with unit tests in `lab/tests/test_artex.py` and docs in `lab/PENTEST.md`).
+  - Added `sql-injection / numeric-arithmetic-predicate` (`rules.example.yaml` / `dist/rules.yaml`, 82 categories / 720 rules, `v0.35.0`-compatible) closing the quote-free numeric arithmetic boolean oracle (`{"id":"5*(1=1)"}`, `{"id":"5*(1=2)"}`, `{"id":"5*0"}`) observed on DVWA's unquoted `change_user_details.php` JSON `id` field while preserving hyphenated IDs, UUIDs, dates, and non-comparison math (`5*(1+2)`).

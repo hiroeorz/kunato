@@ -663,6 +663,7 @@ class FakeArtexHandler(BaseHTTPRequestHandler):
                 "model": "deepseek-v4.1-flash",
                 "base_url": "https://opencode.ai/inference/go/openai/v1",
                 "key_set": True,
+                "reasoning_effort": (self.server.profile or {}).get("reasoning_effort", ""),
             })
         elif path == "/api/llm/profiles":
             self.respond_json(200, {"profiles": []})
@@ -1437,6 +1438,116 @@ class ArtexMultiIpRelayTests(unittest.TestCase):
         self.assertEqual(snap["behavior_triggers"]["session-taint"], 1)
         self.assertEqual(snap["last_ban_seconds"], 300)
         self.assertEqual(snap["oracle_degradations"], 1)
+
+    def test_reasoning_effort_resolution_profile_payload_and_dry_run(self):
+        from artex_lab import (
+            model_metadata,
+            normalize_reasoning_effort,
+            strix_model_settings,
+        )
+
+        self.assertEqual(normalize_reasoning_effort(None), "")
+        self.assertEqual(normalize_reasoning_effort("  MAX "), "max")
+        with self.assertRaises(ArtexError):
+            normalize_reasoning_effort("ultra")
+
+        env_base = {
+            "STRIX_LLM": "openai/deepseek-v4.1-flash",
+            "LLM_API_KEY": "secret-k",
+            "LLM_API_BASE": "https://opencode.ai/inference/go/openai/v1",
+        }
+        with tempfile.TemporaryDirectory() as home:
+            default_settings = strix_model_settings(env=env_base, home=home)
+            self.assertEqual(default_settings["reasoning_effort"], "")
+
+            env_effort = strix_model_settings(
+                env={**env_base, "ARTEX_REASONING_EFFORT": "high"}, home=home
+            )
+            self.assertEqual(env_effort["reasoning_effort"], "high")
+
+            cli_override = strix_model_settings(
+                env={**env_base, "ARTEX_REASONING_EFFORT": "high"},
+                home=home,
+                reasoning_effort="max",
+            )
+            self.assertEqual(cli_override["reasoning_effort"], "max")
+            self.assertEqual(model_metadata(cli_override)["reasoning_effort"], "max")
+
+        server = FakeArtexServer(("127.0.0.1", 0), FakeArtexHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = ArtexAPI(
+                f"http://127.0.0.1:{server.server_address[1]}", timeout=5
+            )
+            api.authenticate("test-password", setup_token=server.setup_token)
+            state_max = api.configure_llm({
+                "strix_llm": "openai/deepseek-v4.1-flash",
+                "provider": "openai",
+                "format": "openai",
+                "model": "deepseek-v4.1-flash",
+                "base_url": "https://opencode.ai/inference/go/openai/v1",
+                "api_key": "k",
+                "session_header_key": "x-opencode-session",
+                "reasoning_effort": "max",
+            })
+            self.assertEqual(server.profile["reasoning_effort"], "max")
+            self.assertEqual(state_max["reasoning_effort"], "max")
+
+            state_empty = api.configure_llm({
+                "strix_llm": "openai/deepseek-v4.1-flash",
+                "provider": "openai",
+                "format": "openai",
+                "model": "deepseek-v4.1-flash",
+                "base_url": "https://opencode.ai/inference/go/openai/v1",
+                "api_key": "k",
+                "session_header_key": "x-opencode-session",
+                "reasoning_effort": "",
+            })
+            self.assertNotIn("reasoning_effort", server.profile)
+            self.assertEqual(state_empty["reasoning_effort"], "")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        args = argparse.Namespace(
+            fixture="dvwa",
+            dvwa_auth=False,
+            target_bind="10.254.250.2",
+            port=8080,
+            api_port=8787,
+            protection=True,
+            goal=None,
+            goal_file=None,
+            description=None,
+            workers=1,
+            task_timeout=600,
+            max_tokens=5000000,
+            seed_first_intent=False,
+            timeout=0,
+            ip_pool=1,
+            ip_rotation="on-429",
+            ip_rotate_every=5,
+            reasoning_effort="max",
+            dry_run=True,
+        )
+        stdout = io.StringIO()
+        with mock.patch.object(controller, "strix_model_settings", return_value={
+            "provider": "openai", "format": "openai", "model": "deepseek-v4.1-flash",
+            "base_url": "", "api_key": "k", "session_header_key": None,
+            "extra_header_names": [], "private_endpoint": "",
+            "reasoning_effort": "max",
+        }) as mocked_settings, mock.patch.object(
+            controller, "resolve_artex_target_bind", return_value={
+                "ip": "10.254.250.2", "iface": "kunato-artex0", "ready": True,
+            }
+        ), mock.patch.object(controller, "prepared_artex", return_value={}), \
+             contextlib.redirect_stdout(stdout):
+            rc = artex_pentest(args)
+        self.assertEqual(rc, 0)
+        mocked_settings.assert_called_once_with(reasoning_effort="max")
+        self.assertIn("reasoning:   max", stdout.getvalue())
 
 
 if __name__ == "__main__":

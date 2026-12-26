@@ -3068,4 +3068,75 @@ categories:
             );
         }
     }
+
+    #[test]
+    fn bundled_rules_cover_numeric_arithmetic_sqli_and_preserve_benign_ids() {
+        let mut json_hdr = HeaderMap::new();
+        json_hdr.insert("content-type", "application/json".parse().unwrap());
+
+        for body in [
+            br#"{"id":"5*(1=1)","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            br#"{"id":"5*(1=2)","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            br#"{"id":"(1=1)*5","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            br#"{"id":"5*(1)","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            br#"{"id":"5*0","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            br#"{"id":"5*(user_id>1)","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+        ] {
+            let outcome = evaluate_bundled_request(
+                Method::POST,
+                "/vulnerabilities/authbypass/change_user_details.php",
+                &json_hdr,
+                body,
+            );
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("numeric-arithmetic-predicate"),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let query_outcome =
+            evaluate_bundled_request(Method::GET, "/api/user?id=5*(1=1)", &HeaderMap::new(), b"");
+        assert_eq!(
+            query_outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("numeric-arithmetic-predicate")
+        );
+
+        // Benign IDs (numeric, hyphenated, UUID, date) and arithmetic without comparisons pass.
+        for (method, uri, headers, body) in [
+            (
+                Method::POST,
+                "/api/user",
+                json_hdr.clone(),
+                br#"{"id":"42","first_name":"Bob","surname":"Smith"}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/order",
+                json_hdr.clone(),
+                br#"{"order_id":"100-200","status":"open"}"#.as_slice(),
+            ),
+            (
+                Method::POST,
+                "/api/item",
+                json_hdr,
+                br#"{"id":"550e8400-e29b-41d4-a716-446655440000"}"#.as_slice(),
+            ),
+            (
+                Method::GET,
+                "/search?q=5*(1%2B2)&date=2026-12-26",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(
+                outcome.blocked.is_none(),
+                "{uri} / {} must keep passing (got {:?})",
+                String::from_utf8_lossy(body),
+                outcome.blocked
+            );
+        }
+    }
 }

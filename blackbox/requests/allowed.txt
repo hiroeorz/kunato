@@ -1515,3 +1515,8 @@ POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="me
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Note%3B+users+can+edit+their+profiles."
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Step+1%3B+top+priority+item+first."
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Check%3B+last+updated+yesterday."
+
+# --- Near-miss guards for quote-free numeric arithmetic SQLi rule ---
+POST /api/order header="Content-Type: application/json" body="{\"order_id\":\"100-200\",\"status\":\"open\"}"
+POST /api/item header="Content-Type: application/json" body="{\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}"
+GET /search?q=5*(1%2B2)&date=2026-12-26
