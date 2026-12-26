@@ -374,6 +374,7 @@ class WatchStats:
         self.gravity_hits = 0
         self.gravity_rps = None
         self.admin_locks = 0
+        self.oracle_degradations = 0
 
         self.highlights = deque(maxlen=6)
 
@@ -463,12 +464,16 @@ class WatchStats:
                 self.rate_limits += 1
             elif msg in ("behavior threshold reached",
                          "behavior sequence threshold reached",
+                         "behavior evasion probing threshold reached",
+                         "route under-fire distributed fuzzing mitigation active",
                          "behavioral global authentication abuse detected"):
                 sig = str(fields.get("signal") or "behavior")
                 self.behavior_triggers[sig] += 1
                 ban_s = fields.get("ban_seconds")
                 if isinstance(ban_s, (int, float)) and ban_s > 0:
                     self.last_ban_seconds = int(ban_s)
+            elif event_name == "decoy.oracle_degraded" or msg == "replaced WAF block with degraded decoy oracle response":
+                self.oracle_degradations += 1
             elif msg == "decoy credential issued":
                 self.lures_issued += 1
                 tmpl = str(fields.get("template") or "lure")
@@ -559,6 +564,7 @@ class WatchStats:
                 "beacons_webhooks": self.beacons_webhooks,
                 "engagement_active": self.engagement_active,
                 "engagement_signals": Counter(self.engagement_signals),
+                "oracle_degradations": self.oracle_degradations,
                 "gravity_hits": self.gravity_hits,
                 "gravity_rps": self.gravity_rps,
                 "admin_locks": self.admin_locks,
@@ -802,16 +808,41 @@ def parse_kunato_log_line(line, *, stats=None):
             actor=actor, lines=lines, summary_line=summary,
         )
 
+    if event_name == "decoy.oracle_degraded" or msg == "replaced WAF block with degraded decoy oracle response":
+        mode = str(fields.get("mode") or "camouflage")
+        blocks = fields.get("origin_blocks", "?")
+        req_line = f"{method} {path}".strip()
+        lines = [f"Oracle degraded ({mode}, origin_blocks={blocks}) -> HTTP {status or 200}"]
+        if req_line:
+            lines.append(req_line)
+        summary = f"ORACLE DEGRADED {mode} ({path or '-'})"
+        if stats is not None:
+            stats.add_highlight(ts, "ORACLE", summary)
+        return TimelineEvent(
+            ts=ts, side="kunato", category="mirage", badge="ORACLE DEGRADE",
+            actor=actor, lines=lines, summary_line=summary,
+        )
+
     if msg in ("behavior threshold reached",
                "behavior sequence threshold reached",
+               "behavior evasion probing threshold reached",
+               "route under-fire distributed fuzzing mitigation active",
                "behavioral global authentication abuse detected"):
         sig = str(fields.get("signal") or "behavior")
         ban_s = fields.get("ban_seconds", 0)
         parts = [f"signal={sig}"]
+        if fields.get("fast_track"):
+            parts.append("fast_track=true")
         if ban_s:
             parts.append(f"ban={ban_s}s")
         if fields.get("score") is not None:
             parts.append(f"score={fields['score']:.1f}/{fields.get('threshold', '?')}")
+        elif fields.get("blocks") is not None:
+            parts.append(
+                f"blocks={fields['blocks']} rules={fields.get('distinct_rules', '?')}")
+        elif fields.get("route_blocks") is not None:
+            parts.append(
+                f"route_blocks={fields['route_blocks']} sources={fields.get('distinct_sources', '?')}")
         elif fields.get("distinct_paths") is not None:
             parts.append(
                 f"paths={fields['distinct_paths']}/{fields.get('threshold', '?')}")

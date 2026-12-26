@@ -49,6 +49,14 @@ const EXPLICIT_DANGEROUS_EXTENSIONS: &[&str] = &[
     "cgi", "pl", "py", "rb", "war", "jar",
 ];
 
+/// Server-side handler extensions that Apache/IIS multi-extension configs can
+/// execute even when followed by a benign trailing extension (`shell.php.jpg`).
+/// Ambiguous two-letter locale codes such as `.pl.` are intentionally omitted.
+const EMBEDDED_SCRIPT_EXTENSIONS: &[&str] = &[
+    "php", "php3", "php4", "php5", "php7", "php8", "pht", "phtml", "phps", "pgif", "phar", "jsp",
+    "jspx", "jspf", "jspa", "asp", "aspx", "ashx", "asmx", "cgi",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DangerousKind {
     Executable,
@@ -1254,11 +1262,34 @@ fn blocks(mode: UploadInspection, claim: Claim, kind: DangerousKind) -> bool {
     }
 }
 
+fn has_embedded_script_extension(filename: &str) -> bool {
+    let basename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let cleaned: String = basename
+        .chars()
+        .filter(|character| *character != '\0')
+        .collect();
+    let basename = cleaned.trim_end_matches(|character: char| {
+        character == '.' || character == ';' || character.is_ascii_whitespace()
+    });
+    let segments: Vec<&str> = basename.split('.').collect();
+    if segments.len() < 3 {
+        return false;
+    }
+    segments[1..segments.len() - 1].iter().any(|segment| {
+        let lowered = segment.trim().to_ascii_lowercase();
+        EMBEDDED_SCRIPT_EXTENSIONS.contains(&lowered.as_str())
+    })
+}
+
 /// Whether the declared media type and the filename extension promise
 /// different things. A safe claim hides an active or executable name, and in
 /// `strict` mode an active or dangerous claim must not hide behind a safe
-/// extension either.
+/// extension (nor carry an embedded server-side script double extension such as
+/// `shell.php.jpg`).
 fn claim_mismatch(mode: UploadInspection, declared: Option<&str>, filename: &str) -> bool {
+    if mode == UploadInspection::Strict && has_embedded_script_extension(filename) {
+        return true;
+    }
     let Some(declared) = declared else {
         return false;
     };
@@ -3942,5 +3973,47 @@ mod tests {
             claim_for(Some("application/octet-stream"), "a.unknown"),
             Claim::Generic
         );
+    }
+
+    #[test]
+    fn strict_mode_rejects_embedded_script_double_extensions_and_allows_benign_multi_dot() {
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+        let make_body = |filename: &str, ctype: &str, payload: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(payload);
+            body.extend_from_slice(b"\r\n--X--\r\n");
+            body
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+
+        for evil in [
+            "shell.php.jpg",
+            "payload.phtml.png",
+            "shell.aspx.gif",
+            "x.jsp.jpeg",
+        ] {
+            let body = make_body(evil, "image/jpeg", jpeg);
+            let rejected = inspect(&headers, &body, UploadInspection::Strict)
+                .expect("double extension must be rejected in strict mode");
+            assert_eq!(rejected.kind, DangerousKind::ClaimMismatch, "{evil}");
+        }
+
+        for benign in ["photo.v2.jpg", "doc.pl.jpg", "report.2026.jpeg"] {
+            let body = make_body(benign, "image/jpeg", jpeg);
+            assert!(
+                inspect(&headers, &body, UploadInspection::Strict).is_none(),
+                "{benign} must pass"
+            );
+        }
     }
 }

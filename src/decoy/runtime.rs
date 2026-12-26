@@ -1,9 +1,79 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::time::Instant;
 
+use http::header::{HeaderMap, SERVER};
+
 use super::config::{Issuance, Verification};
 use super::token::{self, Invalid, Key};
+
+/// Passive server/runtime banner metadata observed from real upstream responses
+/// prior to `response_headers.remove`. Used under `camouflage.mode: origin` so
+/// diagnostic lures (`phpinfo()`, `server-status`) agree with the real stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OriginFingerprint {
+    pub php_version: Option<String>,
+    pub apache_version: Option<String>,
+    pub server_os: Option<String>,
+}
+
+const FP_PHP: u8 = 1 << 0;
+const FP_APACHE: u8 = 1 << 1;
+const FP_ALL: u8 = FP_PHP | FP_APACHE;
+
+fn parse_dotted_version(raw: &str) -> Option<String> {
+    let token = raw
+        .split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .next()
+        .unwrap_or_default()
+        .trim_matches('.');
+    let mut parts = token.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some()
+        || major.is_empty()
+        || major.len() > 2
+        || minor.is_empty()
+        || minor.len() > 2
+        || patch.is_empty()
+        || patch.len() > 3
+    {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn parse_php_version(header: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let idx = lower.find("php/")?;
+    parse_dotted_version(&header[idx + 4..])
+}
+
+fn parse_apache_banner(header: &str) -> (Option<String>, Option<String>) {
+    let lower = header.to_ascii_lowercase();
+    let Some(idx) = lower.find("apache/") else {
+        return (None, None);
+    };
+    let rest = &header[idx + 7..];
+    let version = parse_dotted_version(rest);
+    let os = rest.find('(').and_then(|open| {
+        let after = &rest[open + 1..];
+        let close = after.find(')')?;
+        let candidate = after[..close].trim();
+        if candidate.is_empty()
+            || candidate.len() > 24
+            || !candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.' | b'/'))
+        {
+            return None;
+        }
+        Some(candidate.to_owned())
+    });
+    (version, os)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct QuotaPolicy {
@@ -85,6 +155,8 @@ pub struct Runtime {
     key: OnceLock<Key>,
     initialize: Mutex<()>,
     global: Mutex<Global>,
+    origin_flags: AtomicU8,
+    origin_fingerprint: Mutex<OriginFingerprint>,
     #[cfg(test)]
     failures: [std::sync::atomic::AtomicBool; 2],
 }
@@ -107,6 +179,8 @@ impl Runtime {
             started: now,
             key: OnceLock::new(),
             initialize: Mutex::new(()),
+            origin_flags: AtomicU8::new(0),
+            origin_fingerprint: Mutex::new(OriginFingerprint::default()),
             global: Mutex::new(Global {
                 issuance,
                 verification,
@@ -274,6 +348,69 @@ impl Runtime {
         let bucket = &mut global.logs[kind];
         bucket.take(bucket.policy, Instant::now())
     }
+
+    /// Passively record `Server` and `X-Powered-By` banners from real upstream
+    /// responses before `response_headers.remove` strips them. Uses an atomic
+    /// bitmask fast path so steady-state proxying takes zero locks once observed.
+    pub(crate) fn observe_origin_headers(&self, headers: &HeaderMap) {
+        let flags = self.origin_flags.load(Ordering::Relaxed);
+        if flags == FP_ALL {
+            return;
+        }
+        let mut new_php = None;
+        if flags & FP_PHP == 0
+            && let Some(raw) = headers.get("x-powered-by").and_then(|v| v.to_str().ok())
+        {
+            new_php = parse_php_version(raw);
+        }
+        let mut new_apache = None;
+        let mut new_os = None;
+        if flags & FP_APACHE == 0
+            && let Some(raw) = headers.get(SERVER).and_then(|v| v.to_str().ok())
+        {
+            let (ver, os) = parse_apache_banner(raw);
+            new_apache = ver;
+            new_os = os;
+        }
+        if new_php.is_none() && new_apache.is_none() && new_os.is_none() {
+            return;
+        }
+        let mut fp = self
+            .origin_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut updated_flags = flags;
+        if let Some(php) = new_php
+            && fp.php_version.is_none()
+        {
+            fp.php_version = Some(php);
+            updated_flags |= FP_PHP;
+        }
+        if let Some(apache) = new_apache
+            && fp.apache_version.is_none()
+        {
+            fp.apache_version = Some(apache);
+            updated_flags |= FP_APACHE;
+        }
+        if let Some(os) = new_os
+            && fp.server_os.is_none()
+        {
+            fp.server_os = Some(os);
+        }
+        self.origin_flags.store(updated_flags, Ordering::Relaxed);
+    }
+
+    pub(crate) fn origin_fingerprint(&self) -> Option<OriginFingerprint> {
+        if self.origin_flags.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(
+            self.origin_fingerprint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -322,5 +459,32 @@ mod tests {
         assert!(runtime.issue_quota().is_none());
         runtime.ensure_key().unwrap();
         assert_eq!(runtime.key().unwrap() as *const Key, key);
+    }
+
+    #[test]
+    fn origin_fingerprint_parses_apache_and_php_banners_safely() {
+        let runtime = Runtime::new(Issuance::default(), Verification::default());
+        assert!(runtime.origin_fingerprint().is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(SERVER, "Apache/2.4.68 (Debian)".parse().unwrap());
+        headers.insert("x-powered-by", "PHP/8.4.14".parse().unwrap());
+        runtime.observe_origin_headers(&headers);
+
+        let fp = runtime.origin_fingerprint().expect("fingerprint");
+        assert_eq!(fp.apache_version.as_deref(), Some("2.4.68"));
+        assert_eq!(fp.server_os.as_deref(), Some("Debian"));
+        assert_eq!(fp.php_version.as_deref(), Some("8.4.14"));
+
+        // Invalid or injected values are ignored.
+        let runtime2 = Runtime::new(Issuance::default(), Verification::default());
+        let mut bad = HeaderMap::new();
+        bad.insert(SERVER, "Apache/2.4.68 (<script>)".parse().unwrap());
+        bad.insert("x-powered-by", "PHP/notaversion".parse().unwrap());
+        runtime2.observe_origin_headers(&bad);
+        let fp2 = runtime2.origin_fingerprint().expect("apache only");
+        assert_eq!(fp2.apache_version.as_deref(), Some("2.4.68"));
+        assert!(fp2.server_os.is_none());
+        assert!(fp2.php_version.is_none());
     }
 }

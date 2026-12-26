@@ -1501,6 +1501,9 @@ async fn handle_request_inner(
 
     let config = context.config();
     let (mut parts, body) = request.into_parts();
+    parts
+        .extensions
+        .insert(crate::decoy::RequestScheme::from_scheme(context.scheme));
     let image_request = error_page::is_image_request(&parts.method, parts.uri.path());
     let accepts_html = error_page::accepts_html(&parts.headers);
     let resolved = resolve_source(&context, peer, &config, &parts);
@@ -3150,7 +3153,7 @@ fn observe_probing_and_under_fire(
     inspected_body: &[u8],
     category: &str,
     rule: &str,
-) {
+) -> u32 {
     let payload_fp = crate::protection::probe_fingerprint(
         &parts.method,
         parts.uri.path(),
@@ -3224,6 +3227,82 @@ fn observe_probing_and_under_fire(
             taint_session_from_parts(context, source, parts, config);
         }
     }
+    context
+        .protection
+        .probing_origin_blocks(source.client_ip, &config.protection)
+}
+
+/// Couple response-phase rule blocks (or detections) into behavioral
+/// sequence/probing/under-fire tracking, Gravity penalties, and confirmed-attacker
+/// Oracle Degradation.
+fn apply_response_block_coupling(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &http::request::Parts,
+    inspected_body: &[u8],
+    mut response: Response<ProxyBody>,
+) -> Response<ProxyBody> {
+    let Some(info) = response
+        .extensions_mut()
+        .remove::<crate::proxy::response::ResponseBlockInfo>()
+    else {
+        return response;
+    };
+    let seq_outcome = record_sequence_with_coupling(
+        context,
+        source,
+        config,
+        Some(parts),
+        SequenceKind::RuleBlock,
+        parts.uri.path(),
+        Some(info.category.as_str()),
+    );
+    if info.enforced && crate::decoy::active(config) {
+        context.protection.penalize_decoy_gravity(
+            source.client_ip,
+            &config.protection,
+            &config.decoys.coupling,
+        );
+    }
+    let probing_blocks = observe_probing_and_under_fire(
+        context,
+        source,
+        config,
+        parts,
+        inspected_body,
+        &info.category,
+        &info.rule,
+    );
+    if info.enforced
+        && let Some(mut degraded) = crate::decoy::degraded_block_response(
+            parts,
+            config,
+            source,
+            seq_outcome.decoy_origin_blocks,
+            probing_blocks,
+        )
+    {
+        crate::decoy::metrics::bump(
+            &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ORACLE_DEGRADED],
+        );
+        info!(
+            event = "decoy.oracle_degraded",
+            phase = "response",
+            client = %source.client_ip, peer = %source.peer,
+            method = %parts.method,
+            path = %crate::decoy::log_path(parts.uri.path()),
+            origin_blocks = seq_outcome.decoy_origin_blocks.max(probing_blocks),
+            mode = config.decoys.coupling.oracle_degradation.mode.as_str(),
+            status = degraded.status().as_u16(),
+            "replaced WAF block with degraded decoy oracle response"
+        );
+        degraded
+            .extensions_mut()
+            .insert(crate::proxy::response::RuleGenerated);
+        return degraded;
+    }
+    response
 }
 
 fn taint_session_from_parts(
@@ -4321,7 +4400,7 @@ async fn process_inner(
             );
         }
         if !blocked.rate_limited {
-            observe_probing_and_under_fire(
+            let probing_blocks = observe_probing_and_under_fire(
                 context,
                 source,
                 config,
@@ -4335,6 +4414,7 @@ async fn process_inner(
                 config,
                 source,
                 seq_outcome.decoy_origin_blocks,
+                probing_blocks,
             ) {
                 crate::decoy::metrics::bump(
                     &context.metrics.decoys.coupling
@@ -4345,7 +4425,7 @@ async fn process_inner(
                     client = %source.client_ip, peer = %source.peer,
                     method = %parts.method,
                     path = %crate::decoy::log_path(parts.uri.path()),
-                    origin_blocks = seq_outcome.decoy_origin_blocks,
+                    origin_blocks = seq_outcome.decoy_origin_blocks.max(probing_blocks),
                     mode = config.decoys.coupling.oracle_degradation.mode.as_str(),
                     status = degraded.status().as_u16(),
                     "replaced WAF block with degraded decoy oracle response"
@@ -4488,7 +4568,7 @@ async fn process_inner(
                     context.record_overloaded();
                     return Err(inspection_capacity_error());
                 };
-                crate::proxy::response::inspect(
+                let inspected = crate::proxy::response::inspect(
                     config,
                     &context.metrics,
                     &parts,
@@ -4501,7 +4581,15 @@ async fn process_inner(
                     response_inspection,
                     stealth_error_page(context, config, source),
                 )
-                .await
+                .await?;
+                Ok(apply_response_block_coupling(
+                    context,
+                    config,
+                    source,
+                    &parts,
+                    inspected_body.as_ref(),
+                    inspected,
+                ))
             }
         };
     }
@@ -4547,6 +4635,12 @@ async fn process_inner(
         record_upstream_error(context, err);
     }
     let response = result?;
+    if config.decoys.enabled {
+        config
+            .decoys
+            .runtime
+            .observe_origin_headers(response.headers());
+    }
     let upstream_status_code = response.status();
 
     if !config.has_response_rules() && !php_profile {
@@ -4604,6 +4698,14 @@ async fn process_inner(
         stealth_error_page(context, config, source),
     )
     .await?;
+    let response = apply_response_block_coupling(
+        context,
+        config,
+        source,
+        &parts,
+        inspected_body.as_ref(),
+        response,
+    );
     let rule_generated = response
         .extensions()
         .get::<crate::proxy::response::RuleGenerated>()

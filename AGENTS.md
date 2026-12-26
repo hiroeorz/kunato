@@ -74,9 +74,10 @@ src/
   sandbox/         # Landlock filesystem allowlist and seccomp syscall filter
 blackbox/          # External black-box test driver (separate crate)
   requests/        # Request lists (blocked.txt / allowed.txt)
-lab/               # Isolated WAF lab with fixtures, pinned tools, and sandbox protocol/agentic/HTTP2/HTTP3/WebSocket/availability/backpressure/load/restart suites
+lab/               # Isolated WAF lab with fixtures, pinned tools, multi-IP HTTP/1.x relay, and sandbox protocol/agentic/HTTP2/HTTP3/WebSocket/availability/backpressure/load/restart suites
   cases/           # Replay, ffuf discovery, and deterministic mutation cases
   fixtures/        # DVWA bootstrap, the lab-only CVE fixture, and TLS material
+  multi_ip_relay.py # Bounded HTTP/1.x rotating-IP relay (`X-Real-IP`) for multi-IP ARTEX lab runs
   templates/       # Reviewed Nuclei adaptation and the authenticated ZAP plan template
   tool-runner-*.sh # Bounded wrappers for detached lab scanners
 data/
@@ -111,6 +112,7 @@ docs/
   decoy-phase5-telemetry.md # Detailed design and verification for Phase 5 AI Adaptivity Telemetry & Console/EDR Integration
   decoy-phase6-shadow-mcp.md # Detailed design for Phase 6 Shadow Reality & Mirage MCP server
   decoy-phase7-multi-agent-defense.md # Detailed design for Phase 7 multi-agent & role-splitting AI defense
+  artex-hardening-and-multi-ip-lab.md # Post-Phase 7 ARTEX hardening and multi-IP lab relay design
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status

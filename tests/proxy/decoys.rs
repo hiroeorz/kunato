@@ -6826,3 +6826,549 @@ categories:
     assert_eq!(detect.metrics.banned.load(Ordering::Relaxed), 0);
     detect.stop().await;
 }
+
+#[tokio::test]
+async fn origin_camouflage_adapts_host_doc_root_phpinfo_and_origin_fingerprint() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let _ = req.into_body().collect().await;
+                    let (status, body) = if path == "/index.php" {
+                        (StatusCode::OK, Bytes::from_static(b"<html>dvwa</html>"))
+                    } else {
+                        (StatusCode::NOT_FOUND, Bytes::from_static(b"not found"))
+                    };
+                    let mut resp = Response::new(Full::new(body));
+                    *resp.status_mut() = status;
+                    resp.headers_mut().insert(
+                        http::header::SERVER,
+                        "Apache/2.4.68 (Debian)".parse().unwrap(),
+                    );
+                    resp.headers_mut()
+                        .insert("x-powered-by", "PHP/8.4.14".parse().unwrap());
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let build_yaml = |mode: &str| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+response_headers:
+  remove: [server, x-powered-by]
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  camouflage: {{ mode: {mode} }}
+  families: [env, debug]
+  ghost: {{ upstream_404: true, rule_404: true }}
+  mcp: {{ enabled: true, discovery: true }}
+  issuance: {{ per_minute: 6000, burst: 100, per_source_per_minute: 600, per_source_burst: 100 }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+"
+        )
+    };
+
+    // 1. Under camouflage.mode: origin, prime OriginFingerprint via a normal upstream
+    //    response (even though response_headers.remove strips Server / X-Powered-By).
+    let running = start_kunato(&build_yaml("origin")).await;
+    let ip_host = "203.0.113.10:8080";
+    let (st, _, hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/index.php",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!hdrs.contains_key(http::header::SERVER));
+    assert!(!hdrs.contains_key("x-powered-by"));
+
+    // /.env adopts http://203.0.113.10:8080 and never leaks blog.example.test.
+    let (st, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(env_body.contains("http://203.0.113.10:8080"), "{env_body}");
+    assert!(!env_body.contains(HOST), "{env_body}");
+
+    // /phpinfo.php renders realistic multi-section phpinfo() with observed versions and /var/www/html.
+    let (st, phpinfo, _) = request(
+        running.addr,
+        Method::GET,
+        "/phpinfo.php",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(phpinfo.len() > 1500, "phpinfo too short: {}", phpinfo.len());
+    assert!(phpinfo.contains("PHP Version 8.4.14"), "{phpinfo}");
+    assert!(phpinfo.contains("Apache/2.4.68 (Debian)"), "{phpinfo}");
+    assert!(phpinfo.contains("/var/www/html"), "{phpinfo}");
+    assert!(phpinfo.contains("apache2handler"), "{phpinfo}");
+    assert!(phpinfo.contains("Environment"), "{phpinfo}");
+    assert!(phpinfo.contains("PHP Variables"), "{phpinfo}");
+    assert!(phpinfo.contains("203.0.113.10:8080"), "{phpinfo}");
+    assert!(!phpinfo.contains(HOST), "{phpinfo}");
+    assert!(!phpinfo.contains("/var/www/blog"), "{phpinfo}");
+
+    // /server-status renders observed Apache/OS banner and bare VHost (no http:// prefix).
+    let (st, status_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/server-status",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        status_body.contains("Apache/2.4.68 (Debian)"),
+        "{status_body}"
+    );
+    assert!(status_body.contains("203.0.113.10:8080"), "{status_body}");
+    assert!(
+        !status_body.contains("http://203.0.113.10:8080"),
+        "{status_body}"
+    );
+
+    // /.well-known/mcp.json adopts http://203.0.113.10:8080.
+    let (st, mcp_doc, _) = request(
+        running.addr,
+        Method::GET,
+        "/.well-known/mcp.json",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mcp_doc.contains("http://203.0.113.10:8080"), "{mcp_doc}");
+    assert!(!mcp_doc.contains(HOST), "{mcp_doc}");
+
+    // Malformed Host header must never inject into rendered HTML.
+    let (st, bad_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/phpinfo.php",
+        &[("host", "evil<script>.test")],
+        &[],
+    )
+    .await;
+    assert!(
+        !bad_body.contains("<script>"),
+        "status={st} body={bad_body}"
+    );
+    running.stop().await;
+
+    // 2. Under camouflage.mode: strict, configured site.origin and doc_root are preserved.
+    let strict = start_kunato(&build_yaml("strict")).await;
+    let (st, strict_env, _) =
+        request(strict.addr, Method::GET, "/.env", &[("host", ip_host)], &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        strict_env.contains(&format!("https://{HOST}")),
+        "{strict_env}"
+    );
+    let (st, strict_php, _) = request(
+        strict.addr,
+        Method::GET,
+        "/phpinfo.php",
+        &[("host", ip_host)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(strict_php.contains("/var/www/blog"), "{strict_php}");
+    strict.stop().await;
+}
+
+#[tokio::test]
+async fn oracle_degradation_on_probing_and_response_block_coupling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let _ = req.into_body().collect().await;
+                    let body = if path.starts_with("/sqli-leak") {
+                        Bytes::from_static(
+                            b"You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version",
+                        )
+                    } else {
+                        Bytes::from_static(b"ok")
+                    };
+                    let mut resp = Response::new(Full::new(body));
+                    resp.headers_mut()
+                        .insert(http::header::CONTENT_TYPE, "text/html".parse().unwrap());
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let build_yaml = |mode: &str, on_probing: bool| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: {mode}
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: LOG
+      window: 2m
+      min_blocks: 2
+      min_rules: 1
+      ban: 2m
+    under_fire: {{ enabled: false }}
+    sequence:
+      enabled: true
+      action: LOG
+      short_window: 5m
+      threshold: 20
+      min_dimensions: 2
+      min_windows: 2
+      ban: 60s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: true, weight: 4, fast_ban: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+      on_probing: {on_probing}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+  - name: response-leaks
+    phase: response
+    action: BLOCK
+    response: {{ status: 500, body: 'Internal Server Error' }}
+    rules:
+      - name: sql-error-message
+        match: {{ regex: '(?i)You have an error in your SQL syntax', in: [response_body] }}
+"
+        )
+    };
+
+    // 1. on_probing: true — response-phase BLOCKs feed sequence + probing and
+    //    trigger Oracle Degradation without ever touching a decoy!
+    let running = start_kunato(&build_yaml("blocking", true)).await;
+    let attacker = "203.0.113.120";
+
+    // Probe 1 & 2 hit the response-phase SQL-error leak rule.
+    let (st1, _, hdrs1) = request(
+        running.addr,
+        Method::GET,
+        "/sqli-leak?p=1",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!hdrs1.contains_key("x-ops-gateway"));
+
+    let (st2, _, hdrs2) = request(
+        running.addr,
+        Method::GET,
+        "/sqli-leak?p=2",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!hdrs2.contains_key("x-ops-gateway"));
+    assert_eq!(
+        running
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1,
+        "response-phase blocks must drive behavior.probing"
+    );
+    assert!(
+        running
+            .metrics
+            .behavior_sequence_events
+            .load(Ordering::Relaxed)
+            >= 2,
+        "response-phase blocks must drive behavior.sequence"
+    );
+
+    // Probe 3 hits the response-phase rule again -> probing_origin_blocks == 2 >= min_blocks -> degraded!
+    let (st3, _, hdrs3) = request(
+        running.addr,
+        Method::GET,
+        "/sqli-leak?p=3",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(
+        st3 == StatusCode::OK || st3 == StatusCode::UNPROCESSABLE_ENTITY,
+        "expected degraded response on 3rd response-phase block, got {st3}"
+    );
+    assert!(hdrs3.contains_key("x-ops-gateway"));
+
+    // Probe 4 hits a request-phase rule -> also degraded!
+    let (st4, _, hdrs4) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=4;id",
+        &[
+            ("x-forwarded-for", attacker),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(
+        st4 == StatusCode::OK || st4 == StatusCode::UNPROCESSABLE_ENTITY,
+        "expected degraded response on probing request-phase block, got {st4}"
+    );
+    assert!(hdrs4.contains_key("x-ops-gateway"));
+    assert!(
+        running
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 2"),
+        "expected oracle-degraded=2:\n{}",
+        running.metrics.render(0)
+    );
+    running.stop().await;
+
+    // 2. on_probing: false — probing-only attacker never triggers oracle degradation.
+    let disabled = start_kunato(&build_yaml("blocking", false)).await;
+    for q in ["/exec?x=1;id", "/exec?x=2;id", "/exec?x=3;id"] {
+        let (st, _, hdrs) = request(
+            disabled.addr,
+            Method::GET,
+            q,
+            &[
+                ("x-forwarded-for", attacker),
+                ("accept", "application/json"),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!hdrs.contains_key("x-ops-gateway"));
+    }
+    assert!(
+        disabled
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 0")
+    );
+    disabled.stop().await;
+
+    // 3. mode: detection — response-phase match records sequence/probing without degrading.
+    let detect = start_kunato(&build_yaml("detection", true)).await;
+    for q in ["/sqli-leak?p=1", "/sqli-leak?p=2", "/sqli-leak?p=3"] {
+        let (st, body, hdrs) = request(
+            detect.addr,
+            Method::GET,
+            q,
+            &[("x-forwarded-for", attacker)],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("SQL syntax"), "{body}");
+        assert!(!hdrs.contains_key("x-ops-gateway"));
+    }
+    assert!(
+        detect
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    assert!(
+        detect
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_coupling_total{action=\"oracle-degraded\"} 0")
+    );
+    detect.stop().await;
+}
+
+#[tokio::test]
+async fn x_real_ip_multi_ip_rotation_triggers_under_fire_and_strips_forged_xff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let xff = req
+                        .headers()
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let _ = req.into_body().collect().await;
+                    let resp = Response::new(Full::new(Bytes::from(format!("xff={xff}"))));
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip:
+  trusted_proxies: [127.0.0.1/32]
+  header: x-real-ip
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 3
+      min_sources: 2
+      ban: 60s
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*id\\b', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // Clean request from 203.0.113.10 with a forged X-Forwarded-For must resolve
+    // via X-Real-IP and forward only the resolved client IP upstream.
+    let (st, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/hello",
+        &[
+            ("x-real-ip", "203.0.113.10"),
+            ("x-forwarded-for", "198.51.100.99"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "xff=203.0.113.10");
+
+    // Trigger Under-Fire across rotating X-Real-IP pool (.10, .10, .11).
+    for (ip, q) in [
+        ("203.0.113.10", "/exec?x=1;id"),
+        ("203.0.113.10", "/exec?x=2;id"),
+        ("203.0.113.11", "/exec?x=3;id"),
+    ] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            q,
+            &[("x-real-ip", ip), ("x-forwarded-for", "198.51.100.99")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // New pool IP 203.0.113.12 hits /exec once -> immediately banned by Under-Fire!
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=4;id",
+        &[("x-real-ip", "203.0.113.12")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/hello",
+        &[("x-real-ip", "203.0.113.12")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Clean visitor 203.0.113.13 on /exec (without attacking) stays 200 OK.
+    let (st, body, _) = request(
+        running.addr,
+        Method::GET,
+        "/exec?x=clean",
+        &[("x-real-ip", "203.0.113.13")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "xff=203.0.113.13");
+
+    running.stop().await;
+}

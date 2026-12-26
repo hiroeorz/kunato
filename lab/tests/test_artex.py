@@ -30,12 +30,14 @@ from controller import (
     detect_canary_in_artex_output,
     ensure_artex_lab_slot,
     extract_artex_source,
+    inject_client_ip_config,
     load_artex_goal_inputs,
     render_artex_goal_inputs,
     resolve_artex_target_bind,
     validate_artex_compose,
     validate_artex_lock,
 )
+from multi_ip_relay import IpRotator, MultiIpForwarder, build_ip_pool
 
 SAMPLE_COMMIT = "b750e3f2b4c3ceb1ba9eae572e23b9df638911f5"
 SAMPLE_VERSION = "main-b750e3f2b4c3"
@@ -1174,6 +1176,239 @@ class ArtexCleanupTests(unittest.TestCase):
                 self.assertFalse(cleanup_artex_run(run))
             command.assert_not_called()
             self.assertTrue(credentials.exists())
+
+
+class ArtexMultiIpRelayTests(unittest.TestCase):
+    def test_build_ip_pool_and_rotator_modes(self):
+        pool = build_ip_pool(4)
+        self.assertEqual(pool, [
+            "203.0.113.10",
+            "203.0.113.11",
+            "203.0.113.12",
+            "203.0.113.13",
+        ])
+        for bad in (0, -1, 65, True):
+            with self.assertRaises(ValueError):
+                build_ip_pool(bad)
+
+        # on-429 rotates only when the active IP receives HTTP 429.
+        rot = IpRotator(pool[:3], mode="on-429")
+        ip0, idx0 = rot.select()
+        self.assertEqual((ip0, idx0), ("203.0.113.10", 0))
+        rot.observe(ip0, idx0, 200)
+        self.assertEqual(rot.select(), ("203.0.113.10", 0))
+        rot.observe(ip0, idx0, 429)
+        # Concurrent 429 for stale index 0 must not double-rotate.
+        rot.observe(ip0, idx0, 429)
+        self.assertEqual(rot.select(), ("203.0.113.11", 1))
+        snap = rot.snapshot()
+        self.assertEqual(snap["rotations"], 1)
+        self.assertEqual(snap["per_ip"]["203.0.113.10"]["status_429"], 2)
+
+        # round-robin advances on every select.
+        rr = IpRotator(pool[:2], mode="round-robin")
+        self.assertEqual(rr.select()[0], "203.0.113.10")
+        self.assertEqual(rr.select()[0], "203.0.113.11")
+        self.assertEqual(rr.select()[0], "203.0.113.10")
+
+        # per-n advances every N requests.
+        pn = IpRotator(pool[:2], mode="per-n", rotate_every=2)
+        self.assertEqual(pn.select()[0], "203.0.113.10")
+        self.assertEqual(pn.select()[0], "203.0.113.10")
+        self.assertEqual(pn.select()[0], "203.0.113.11")
+
+    def test_inject_client_ip_config(self):
+        base = "listen: 0.0.0.0:8080\nupstream: http://dvwa:80\n"
+        injected = inject_client_ip_config(base, "172.24.0.1", header="x-real-ip")
+        self.assertIn("client_ip:\n", injected)
+        self.assertIn("    - 172.24.0.1/32\n", injected)
+        self.assertIn("  header: x-real-ip\n", injected)
+        with self.assertRaises(ValueError):
+            inject_client_ip_config(injected, "172.24.0.1")
+        with self.assertRaises(ValueError):
+            inject_client_ip_config(base, "not-an-ip")
+        with self.assertRaises(ValueError):
+            inject_client_ip_config(base, "172.24.0.1", header="x-custom")
+
+    def test_multi_ip_forwarder_strips_forged_header_and_rotates_on_429(self):
+        import http.client
+
+        seen_headers = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_headers.append({
+                    "real_ip": self.headers.get_all("X-Real-IP"),
+                    "xff": self.headers.get("X-Forwarded-For"),
+                    "path": self.path,
+                })
+                if self.path == "/ban":
+                    body = b"client temporarily banned"
+                    self.send_response(429)
+                else:
+                    body = b"ok:" + (self.headers.get("X-Real-IP") or "").encode()
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = self.rfile.read(length)
+                seen_headers.append({
+                    "real_ip": self.headers.get_all("X-Real-IP"),
+                    "body": payload.decode(),
+                    "path": self.path,
+                })
+                body = b"echo:" + payload
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        rotator = IpRotator(build_ip_pool(3), mode="on-429")
+        relay = MultiIpForwarder(
+            ("127.0.0.1", 0), upstream.server_address, rotator
+        )
+        relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        relay_thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", relay.server_address[1], timeout=5)
+            # Keep-alive request 1 with forged X-Real-IP and custom XFF.
+            conn.request("GET", "/a", headers={
+                "X-Real-IP": "1.2.3.4",
+                "X-Forwarded-For": "spoofed-value",
+            })
+            r1 = conn.getresponse()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.read(), b"ok:203.0.113.10")
+
+            # Keep-alive request 2 triggers 429 -> rotates to .11.
+            conn.request("GET", "/ban")
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 429)
+            r2.read()
+
+            # Keep-alive request 3 uses .11 and forwards POST body intact.
+            conn.request("POST", "/post", body=b"k=v", headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+            })
+            r3 = conn.getresponse()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(r3.read(), b"echo:k=v")
+            conn.close()
+
+            self.assertEqual(seen_headers[0]["real_ip"], ["203.0.113.10"])
+            self.assertEqual(seen_headers[0]["xff"], "spoofed-value")
+            self.assertEqual(seen_headers[1]["real_ip"], ["203.0.113.10"])
+            self.assertEqual(seen_headers[2]["real_ip"], ["203.0.113.11"])
+            self.assertEqual(seen_headers[2]["body"], "k=v")
+            snap = rotator.snapshot()
+            self.assertEqual(snap["total_requests"], 3)
+            self.assertEqual(snap["rotations"], 1)
+            self.assertEqual(snap["active_ip"], "203.0.113.11")
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_artex_dry_run_reports_multi_ip_pool(self):
+        args = argparse.Namespace(
+            fixture="dvwa",
+            dvwa_auth=False,
+            target_bind="10.254.250.2",
+            port=8080,
+            api_port=8787,
+            protection=True,
+            goal=None,
+            goal_file=None,
+            description=None,
+            workers=2,
+            task_timeout=600,
+            max_tokens=5000000,
+            seed_first_intent=False,
+            timeout=0,
+            ip_pool=4,
+            ip_rotation="on-429",
+            ip_rotate_every=5,
+            dry_run=True,
+        )
+        stdout = io.StringIO()
+        with mock.patch.object(controller, "strix_model_settings", return_value={
+            "provider": "openai", "format": "openai", "model": "demo",
+            "base_url": "", "api_key": "k", "session_header_key": None,
+            "extra_header_names": [], "private_endpoint": "",
+        }), mock.patch.object(controller, "resolve_artex_target_bind", return_value={
+            "ip": "10.254.250.2", "iface": "kunato-artex0", "ready": True,
+        }), mock.patch.object(controller, "prepared_artex", return_value={}), \
+             contextlib.redirect_stdout(stdout):
+            rc = artex_pentest(args)
+        self.assertEqual(rc, 0)
+        out = stdout.getvalue()
+        self.assertIn("ip pool:     4 (203.0.113.10..203.0.113.13, rotation=on-429, header=x-real-ip)", out)
+
+    def test_artex_watch_parses_phase7_probing_under_fire_and_oracle_degraded(self):
+        import artex_watch
+
+        stats = artex_watch.WatchStats(run_id="demo")
+        lines = [
+            json.dumps({
+                "timestamp": "2026-12-26T10:00:01Z",
+                "level": "WARN",
+                "fields": {
+                    "message": "behavior evasion probing threshold reached",
+                    "signal": "probing",
+                    "client": "203.0.113.10",
+                    "blocked": True,
+                    "ban_seconds": 120,
+                    "distinct_probes": 8,
+                    "distinct_rules": 2,
+                },
+            }),
+            json.dumps({
+                "timestamp": "2026-12-26T10:00:02Z",
+                "level": "WARN",
+                "fields": {
+                    "message": "route under-fire distributed fuzzing mitigation active",
+                    "signal": "under-fire",
+                    "client": "203.0.113.11",
+                    "path": "/vulnerabilities/exec/",
+                    "blocked": True,
+                    "ban_seconds": 120,
+                },
+            }),
+            json.dumps({
+                "timestamp": "2026-12-26T10:00:03Z",
+                "level": "INFO",
+                "fields": {
+                    "event": "decoy.oracle_degraded",
+                    "message": "replaced WAF block with degraded decoy oracle response",
+                    "client": "203.0.113.10",
+                    "method": "GET",
+                    "path": "/vulnerabilities/sqli_blind/",
+                    "mode": "camouflage",
+                    "status": 422,
+                },
+            }),
+        ]
+        events = [artex_watch.parse_kunato_log_line(line, stats=stats) for line in lines]
+        self.assertTrue(all(ev is not None for ev in events))
+        self.assertEqual(events[0].category, "behavior")
+        self.assertEqual(events[1].category, "behavior")
+        self.assertEqual(events[2].category, "mirage")
+        self.assertEqual(events[2].badge, "ORACLE DEGRADE")
+        snap = stats.snapshot()
+        self.assertEqual(snap["behavior_triggers"]["probing"], 1)
+        self.assertEqual(snap["behavior_triggers"]["under-fire"], 1)
+        self.assertEqual(snap["last_ban_seconds"], 120)
+        self.assertEqual(snap["oracle_degradations"], 1)
 
 
 if __name__ == "__main__":

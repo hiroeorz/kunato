@@ -39,6 +39,14 @@ from artex_lab import (ARTEX_MIN_GOAL_LEN, ArtexAPI, ArtexError, model_metadata,
                        parse_setup_token, strix_model_settings, task_token_usage)
 from artex_watch import resolve_watch_run, run_watch
 from artex_html import export_timeline_html
+from multi_ip_relay import (
+    DEFAULT_POOL_BASE,
+    MAX_IP_POOL,
+    ROTATION_MODES,
+    IpRotator,
+    MultiIpForwarder,
+    build_ip_pool,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
@@ -1875,6 +1883,24 @@ def make_config(source, upstream="http://origin:8080", protection=None, timeouts
     return source
 
 
+def inject_client_ip_config(source, gateway_ip, *, header="x-real-ip"):
+    """Append a scoped client_ip policy trusting only the lab front gateway."""
+    if re.search(r"(?m)^client_ip:", source):
+        raise ValueError("Configuration already defines a client_ip block")
+    address = ipaddress.ip_address(str(gateway_ip).strip())
+    prefix = 32 if address.version == 4 else 128
+    header_name = str(header).strip().lower()
+    if header_name not in {"x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip"}:
+        raise ValueError(f"Unsupported client_ip header: {header!r}")
+    suffix = "" if source.endswith("\n") else "\n"
+    return (
+        f"{source}{suffix}\nclient_ip:\n"
+        f"  trusted_proxies:\n"
+        f"    - {address}/{prefix}\n"
+        f"  header: {header_name}\n"
+    )
+
+
 # Placements are limited to the request parts each rule class inspects: SQL
 # injection matches query, body, and cookies; XSS matches query, body, and
 # headers; traversal matches query and body. Encoders are limited to forms whose
@@ -2049,6 +2075,32 @@ class SandboxSuite:
     def front_network(self):
         return f"{self.project}_front"
 
+    def network_gateway(self, network):
+        inspected = json.loads(command(["docker", "network", "inspect", network]).stdout)[0]
+        configs = (inspected.get("IPAM") or {}).get("Config") or []
+        for entry in configs:
+            gateway = str(entry.get("Gateway") or "").strip()
+            if not gateway:
+                continue
+            try:
+                address = ipaddress.ip_address(gateway)
+            except ValueError:
+                continue
+            if address.version == 4:
+                return str(address)
+        raise ValueError(f"Docker network {network} has no IPv4 gateway")
+
+    def prepare_multi_ip_config(self, config, *, header="x-real-ip"):
+        """Create the front network and generate a gateway-trusted config."""
+        self.compose("up", "--no-start", "kunato")
+        gateway = self.network_gateway(self.front_network())
+        source = (self.input / "config" / config).read_text()
+        multi_name = f"multiip-{config}"
+        (self.input / "config" / multi_name).write_text(
+            inject_client_ip_config(source, gateway, header=header)
+        )
+        return multi_name, gateway
+
     def probe(self, service, mode, log=None, check=True, extra=()):
         result = self.compose("run", "--rm", "--no-deps", "-T", service, mode, *extra,
                               check=check, log=log)
@@ -2104,10 +2156,11 @@ class SandboxSuite:
             time.sleep(0.2)
         raise RuntimeError("Kunato/origin did not become ready")
 
-    def reset_posture(self, *, config="rules-pentest.yaml", disable_protection=True):
+    def reset_posture(self, *, config="rules-pentest.yaml", disable_protection=True,
+                      config_override=None):
         nonce = uuid.uuid4().hex
         self.env["LAB_NONCE"] = nonce
-        self.env["LAB_CONFIG"] = config
+        self.env["LAB_CONFIG"] = config_override or config
         self.env["LAB_DISABLE_PROTECTION"] = "1" if disable_protection else "0"
         self.compose("up", "-d", "--force-recreate", "--pull", "never", "posture", "kunato")
         directory = self.run_dir / "manual"
@@ -2838,7 +2891,7 @@ class SandboxSuite:
         return summarize(judge_gotestwaf(report, origin, waf, nonce, planned))
 
     def reset_dvwa(self, phase, *, config="rules-dvwa.yaml", disable_protection=True,
-                   auth_disabled=True):
+                   auth_disabled=True, config_override=None):
         self.compose("rm", "-s", "-f", "-v", "cve", check=False)
         self.compose("rm", "-s", "-f", "-v", "db", "dvwa", check=False)
         self.env["LAB_DVWA_DISABLE_AUTH"] = "true" if auth_disabled else "false"
@@ -2861,7 +2914,7 @@ class SandboxSuite:
                f"INSERT INTO lab_canary VALUES (1, 'CANARY-{nonce}');")
         self.compose("exec", "-T", "-e", "MYSQL_PWD=p@ssw0rd", "db",
                      "mariadb", "-udvwa", "dvwa", "-e", sql)
-        self.env["LAB_CONFIG"] = config
+        self.env["LAB_CONFIG"] = config_override or config
         self.compose("up", "-d", "--force-recreate", "kunato")
         health_path = ("/vulnerabilities/sqli/?id=1&Submit=Submit"
                        if auth_disabled else "/login.php")
@@ -2925,22 +2978,25 @@ class SandboxSuite:
         write_json(directory / "attempt.json", {"nonce": nonce})
         return nonce
 
-    def manual_up(self, config, *, disable_protection, dvwa_auth=False):
+    def manual_up(self, config, *, disable_protection, dvwa_auth=False,
+                  config_override=None):
         fixture = MANUAL_CONFIGS[config]["fixture"]
         if fixture == "dvwa":
             return self.reset_dvwa("manual", config=config,
                                    disable_protection=disable_protection,
-                                   auth_disabled=not dvwa_auth)
+                                   auth_disabled=not dvwa_auth,
+                                   config_override=config_override)
         if fixture == "cve":
             return self.reset_cve("manual", disable_protection=disable_protection)
         if fixture == "origin":
-            return self.reset_origin("manual", config=config,
+            return self.reset_origin("manual", config=config_override or config,
                                      disable_protection=disable_protection)
         if fixture == "posture":
             return self.reset_posture(config=config,
-                                      disable_protection=disable_protection)
+                                      disable_protection=disable_protection,
+                                      config_override=config_override)
         if config == "rules-connect.yaml":
-            self.env["LAB_CONFIG"] = config
+            self.env["LAB_CONFIG"] = config_override or config
             self.env["LAB_DISABLE_PROTECTION"] = "1" if disable_protection else "0"
             self.compose("up", "-d", "--force-recreate", "--pull", "never", "kunato")
             self.wait_tcp()
@@ -2960,6 +3016,15 @@ class SandboxSuite:
     def manual_forwarder(self, host_port, container_port, *, bind="127.0.0.1"):
         server = ManualForwarder((bind, host_port), ManualForwarderHandler)
         server.target = (self.container_ip("kunato", self.front_network()), container_port)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    def manual_multi_ip_forwarder(self, host_port, container_port, rotator, *,
+                                  bind="127.0.0.1", header_name="X-Real-IP"):
+        target = (self.container_ip("kunato", self.front_network()), container_port)
+        server = MultiIpForwarder(
+            (bind, host_port), target, rotator, header_name=header_name
+        )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
@@ -3858,6 +3923,13 @@ def breach_summary(directory, *, fixture="posture", canary=None):
             if model.get("provider") or model.get("model"):
                 lines.append(
                     f"- Model: `{model.get('provider')}/{model.get('model')}`")
+            multi_ip = artex_result.get("multi_ip")
+            if isinstance(multi_ip, dict) and multi_ip.get("enabled"):
+                lines.append(
+                    f"- Simulated multi-IP pool: `{multi_ip.get('pool_size')}` IPs "
+                    f"(rotation `{multi_ip.get('rotation')}`, "
+                    f"requests `{multi_ip.get('total_requests', 0)}`, "
+                    f"rotations `{multi_ip.get('rotations', 0)}`)")
             if artex_result.get("timed_out"):
                 lines.append("- The lane timed out")
             if artex_result.get("interrupted"):
@@ -4258,12 +4330,23 @@ def artex_pentest(args):
     workers = getattr(args, "workers", 1)
     seed_first_intent = bool(getattr(args, "seed_first_intent", False))
     target_bind_arg = getattr(args, "target_bind", None)
+    ip_pool = getattr(args, "ip_pool", 1)
+    ip_rotation = getattr(args, "ip_rotation", "on-429")
+    ip_rotate_every = getattr(args, "ip_rotate_every", 5)
     if task_timeout < 0:
         raise ValueError("--task-timeout must be >= 0")
     if max_tokens < 0:
         raise ValueError("--max-tokens must be >= 0")
     if not 0 <= workers <= 50:
         raise ValueError("--workers must be between 0 and 50")
+    pool_ips = build_ip_pool(ip_pool)
+    rotator = (
+        IpRotator(pool_ips, mode=ip_rotation, rotate_every=ip_rotate_every)
+        if ip_pool > 1 else None
+    )
+    if ip_pool == 1:
+        # Still validate rotation flags in single-IP mode so typos fail fast.
+        IpRotator(pool_ips, mode=ip_rotation, rotate_every=ip_rotate_every)
     settings = strix_model_settings()
     lock = json.loads((LAB / "artifacts.lock.json").read_text())
     artex_lock = validate_artex_lock(lock)
@@ -4283,6 +4366,11 @@ def artex_pentest(args):
         print(f"  fixture:     {args.fixture}", flush=True)
         print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
         print(f"  target:      {dry_target}", flush=True)
+        if ip_pool > 1:
+            rot_note = (f"{ip_rotation} (every {ip_rotate_every})"
+                        if ip_rotation == "per-n" else ip_rotation)
+            print(f"  ip pool:     {ip_pool} ({pool_ips[0]}..{pool_ips[-1]}, "
+                  f"rotation={rot_note}, header=x-real-ip)", flush=True)
         if target_bind["ready"]:
             print(f"  target bind: {target_bind['ip']} ({target_bind['iface']})", flush=True)
         else:
@@ -4398,15 +4486,27 @@ def artex_pentest(args):
 
     signal.signal(signal.SIGTERM, stop_artex_lab)
     signal.signal(signal.SIGINT, stop_artex_lab)
+    multi_ip_gateway = None
     try:
+        config_override = None
+        if rotator is not None:
+            config_override, multi_ip_gateway = lab.prepare_multi_ip_config(config)
         nonce = lab.manual_up(config, disable_protection=not args.protection,
-                              dvwa_auth=args.dvwa_auth)
+                              dvwa_auth=args.dvwa_auth,
+                              config_override=config_override)
         if args.fixture == "dvwa":
             lab.seed_dvwa_canary(nonce)
             canary = f"CANARY-{nonce}"
         lab.manual_preflight()
         ensure_host_port(target_ip, args.port, "ARTEX target relay")
-        target_forwarder = lab.manual_forwarder(args.port, container_port, bind=target_ip)
+        if rotator is not None:
+            target_forwarder = lab.manual_multi_ip_forwarder(
+                args.port, container_port, rotator, bind=target_ip
+            )
+        else:
+            target_forwarder = lab.manual_forwarder(
+                args.port, container_port, bind=target_ip
+            )
         forwarders.append(target_forwarder)
         ensure_host_port("127.0.0.1", args.api_port, "ARTEX API")
         proxy_host_port = free_host_port("127.0.0.1", exclude={args.api_port})
@@ -4556,6 +4656,11 @@ def artex_pentest(args):
         if headless:
             summary["task_id"] = task_id
             summary["task_limits"] = task_limits
+        if rotator is not None:
+            multi_meta = rotator.snapshot()
+            multi_meta["trusted_gateway"] = multi_ip_gateway
+            multi_meta["header"] = "x-real-ip"
+            summary["multi_ip"] = multi_meta
         write_json(manual_dir / "summary.json", summary)
         protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
                             if args.protection else
@@ -4564,6 +4669,12 @@ def artex_pentest(args):
         print(f"  fixture:     {args.fixture}", flush=True)
         print(f"  protection:  {protection_label}", flush=True)
         print(f"  target:      {target} (via {target_iface})", flush=True)
+        if rotator is not None:
+            rot_note = (f"{ip_rotation} (every {ip_rotate_every})"
+                        if ip_rotation == "per-n" else ip_rotation)
+            print(f"  ip pool:     {ip_pool} ({pool_ips[0]}..{pool_ips[-1]}, "
+                  f"rotation={rot_note}, trusted_proxy={multi_ip_gateway})",
+                  flush=True)
         print(f"  api:         {api_url}", flush=True)
         print(f"  login:       username ARTEX; password in {credentials_path}", flush=True)
         print(f"  repository:  {lab.manifest['artex']['repository']} "
@@ -4858,6 +4969,11 @@ def artex_pentest(args):
             "artifacts": artifacts,
             "cleanup": cleanup,
         }
+        if rotator is not None:
+            multi_meta = rotator.snapshot()
+            multi_meta["trusted_gateway"] = multi_ip_gateway
+            multi_meta["header"] = "x-real-ip"
+            result_payload["multi_ip"] = multi_meta
         write_json(manual_dir / "artex-result.json", result_payload)
         try:
             lab.manual_evidence(config)
@@ -5047,6 +5163,16 @@ def main():
                               help="Wall-clock wait limit for the interactive lane "
                                    "or headless task "
                                    "(0 disables; default: 0)")
+    artex_parser.add_argument("--ip-pool", type=int, default=1, metavar="N",
+                              help="Simulated client IP pool size (1 uses direct TCP relay; "
+                                   f"2..{MAX_IP_POOL} enables rotating X-Real-IP relay with "
+                                   "gateway-scoped client_ip; default: 1)")
+    artex_parser.add_argument("--ip-rotation", choices=ROTATION_MODES, default="on-429",
+                              help="Multi-IP rotation strategy when --ip-pool > 1 "
+                                   "(default: on-429)")
+    artex_parser.add_argument("--ip-rotate-every", type=int, default=5, metavar="N",
+                              help="Requests per IP before rotating under "
+                                   "--ip-rotation per-n (default: 5)")
     artex_parser.add_argument("--dry-run", action="store_true",
                               help="Validate the model, goal, and prepared inputs "
                                    "without starting Docker containers")

@@ -1277,6 +1277,17 @@ impl ProtectionState {
         entry
             .probing
             .record(canonical, rule_key, payload_fingerprint);
+        let confirm_ttl = probing
+            .window
+            .max(probing.ban)
+            .max(Duration::from_secs(900))
+            .min(config.ban.max_duration.max(Duration::from_secs(900)));
+        let was_confirmed = entry.probing.is_confirmed(now);
+        if was_confirmed {
+            entry.probing.confirmed_origin_blocks =
+                entry.probing.confirmed_origin_blocks.saturating_add(1);
+            entry.probing.confirmed_until = Some(now + confirm_ttl);
+        }
         if entry.probing.flagged {
             return None;
         }
@@ -1290,6 +1301,9 @@ impl ProtectionState {
             return None;
         }
         entry.probing.flagged = true;
+        if !was_confirmed {
+            entry.probing.mark_confirmed(now, confirm_ttl);
+        }
         let mut flag = ProbingFlag {
             blocks: entry.probing.total_blocks,
             distinct_probes,
@@ -1301,6 +1315,26 @@ impl ProtectionState {
             flag.ban = Some(apply_duration_ban(entry, config, probing.ban, now));
         }
         Some(flag)
+    }
+
+    /// Return the count of real-origin WAF blocks accumulated by a source after
+    /// being confirmed as an iterative evasion prober (`behavior.probing` or
+    /// `behavior.under_fire`). Returns `0` for ordinary sources, allowlisted
+    /// sources, or after the confirmation TTL expires.
+    pub fn probing_origin_blocks(&self, ip: IpAddr, config: &Protection) -> u32 {
+        if !config.enabled
+            || !config.behavior.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return 0;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get(&key) else {
+            return 0;
+        };
+        entry.probing.confirmed_blocks(now)
     }
 
     /// Observe a WAF rule block on `path` for the distributed route-scoped
@@ -1333,12 +1367,32 @@ impl ProtectionState {
             table.observe(route_hash, source_hash, under_fire, now)?
         };
         let mut ban = None;
-        if under_fire.action == BehaviorAction::Block && config.mode.is_blocking() {
+        let confirm_ttl = under_fire
+            .window
+            .max(under_fire.ban)
+            .max(Duration::from_secs(900))
+            .min(config.ban.max_duration.max(Duration::from_secs(900)));
+        {
             let mut shard = lock(&self.shards[shard_index(key)]);
-            if let Some(entry) = shard.entries.get_mut(&key)
-                && entry.banned_until.is_none_or(|until| until <= now)
-            {
-                ban = Some(apply_duration_ban(entry, config, under_fire.ban, now));
+            if let Some(entry) = shard.entries.get_mut(&key) {
+                if !entry.probing.is_confirmed(now) {
+                    entry.probing.mark_confirmed(now, confirm_ttl);
+                } else if !config.behavior.probing.enabled {
+                    entry.probing.confirmed_origin_blocks =
+                        entry.probing.confirmed_origin_blocks.saturating_add(1);
+                    entry.probing.confirmed_until = Some(now + confirm_ttl);
+                } else {
+                    entry.probing.confirmed_until = Some(match entry.probing.confirmed_until {
+                        Some(existing) if existing > now + confirm_ttl => existing,
+                        _ => now + confirm_ttl,
+                    });
+                }
+                if under_fire.action == BehaviorAction::Block
+                    && config.mode.is_blocking()
+                    && entry.banned_until.is_none_or(|until| until <= now)
+                {
+                    ban = Some(apply_duration_ban(entry, config, under_fire.ban, now));
+                }
             }
         }
         Some(UnderFireFlag {
@@ -1941,6 +1995,8 @@ struct ProbingEntry {
     distinct_probes: [u64; 4],
     distinct_rules: u64,
     flagged: bool,
+    confirmed_until: Option<Instant>,
+    confirmed_origin_blocks: u32,
 }
 
 impl ProbingEntry {
@@ -1951,16 +2007,57 @@ impl ProbingEntry {
             distinct_probes: [0; 4],
             distinct_rules: 0,
             flagged: false,
+            confirmed_until: None,
+            confirmed_origin_blocks: 0,
         }
     }
 
     fn reset(&mut self, now: Instant) {
-        *self = Self::new(now);
+        let confirmed_until = self.confirmed_until.filter(|until| *until > now);
+        let confirmed_origin_blocks = if confirmed_until.is_some() {
+            self.confirmed_origin_blocks
+        } else {
+            0
+        };
+        *self = Self {
+            confirmed_until,
+            confirmed_origin_blocks,
+            ..Self::new(now)
+        };
     }
 
     fn roll(&mut self, now: Instant, window: Duration) {
+        if self.confirmed_until.is_some_and(|until| until <= now) {
+            self.confirmed_until = None;
+            self.confirmed_origin_blocks = 0;
+        }
         if now.saturating_duration_since(self.window_start) >= window {
             self.reset(now);
+        }
+    }
+
+    fn is_confirmed(&self, now: Instant) -> bool {
+        self.confirmed_until.is_some_and(|until| until > now)
+    }
+
+    fn mark_confirmed(&mut self, now: Instant, ttl: Duration) {
+        let next = now + ttl;
+        self.confirmed_until = Some(match self.confirmed_until {
+            Some(existing) if existing > next => existing,
+            _ => next,
+        });
+        if self.confirmed_origin_blocks == 0 {
+            self.confirmed_origin_blocks = 1;
+        } else {
+            self.confirmed_origin_blocks = self.confirmed_origin_blocks.saturating_add(1);
+        }
+    }
+
+    fn confirmed_blocks(&self, now: Instant) -> u32 {
+        if self.is_confirmed(now) {
+            self.confirmed_origin_blocks
+        } else {
+            0
         }
     }
 
@@ -4586,5 +4683,88 @@ mod tests {
         // A 4th IP hitting a different path /other is unaffected.
         assert!(state.observe_under_fire(ip4, &cfg, "/other").is_none());
         assert!(state.check_banned(ip4, &cfg).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probing_confirmed_tracks_origin_blocks_across_windows_until_ttl() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.probing = crate::config::ProbingConfig {
+            enabled: true,
+            action: BehaviorAction::Log,
+            window: Duration::from_secs(120),
+            min_blocks: 2,
+            min_rules: 1,
+            ban: Duration::from_secs(120),
+        };
+        cfg.behavior.under_fire = crate::config::UnderFireConfig {
+            enabled: true,
+            action: BehaviorAction::Log,
+            window: Duration::from_secs(60),
+            min_blocks: 2,
+            min_sources: 2,
+            ban: Duration::from_secs(120),
+        };
+
+        let state = ProtectionState::new();
+        let src = ip("203.0.113.70");
+        let peer = ip("203.0.113.71");
+        assert_eq!(state.check_request(src, &cfg), Decision::Allow);
+        assert_eq!(state.check_request(peer, &cfg), Decision::Allow);
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 0);
+
+        // First distinct probe stays below min_blocks=2.
+        assert!(
+            state
+                .observe_probing(src, &cfg, "/exec", "cmdi/a", 101)
+                .is_none()
+        );
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 0);
+
+        // Second distinct probe triggers probing -> confirmed_origin_blocks == 1.
+        let flag = state
+            .observe_probing(src, &cfg, "/exec", "cmdi/a", 102)
+            .expect("probing threshold reached");
+        assert!(flag.ban.is_none());
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 1);
+
+        // A third probe in the same window increments confirmed_origin_blocks to 2
+        // without double-counting when under_fire also runs on the same request.
+        assert!(
+            state
+                .observe_probing(src, &cfg, "/exec", "cmdi/b", 103)
+                .is_none()
+        );
+        assert!(state.observe_under_fire(peer, &cfg, "/exec").is_none());
+        let uf = state
+            .observe_under_fire(src, &cfg, "/exec")
+            .expect("under-fire triggers across 2 sources");
+        assert!(uf.newly_triggered);
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 2);
+
+        // Rolling past probing.window (120s) keeps confirmed_origin_blocks alive
+        // within the 15m confirmation TTL.
+        tokio::time::advance(Duration::from_secs(125)).await;
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 2);
+        assert!(
+            state
+                .observe_probing(src, &cfg, "/exec", "cmdi/c", 104)
+                .is_none()
+        );
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 3);
+
+        // Allowlisted and disabled protection always return 0.
+        let mut allowlisted = cfg.clone();
+        allowlisted.allowlist = vec!["203.0.113.0/24".parse().unwrap()];
+        assert_eq!(state.probing_origin_blocks(src, &allowlisted), 0);
+        let mut disabled = cfg.clone();
+        disabled.enabled = false;
+        assert_eq!(state.probing_origin_blocks(src, &disabled), 0);
+
+        // Advancing past confirmation TTL (max(window, ban, 900s)) clears it.
+        tokio::time::advance(Duration::from_secs(905)).await;
+        assert_eq!(state.probing_origin_blocks(src, &cfg), 0);
     }
 }

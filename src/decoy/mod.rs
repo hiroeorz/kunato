@@ -18,6 +18,7 @@ mod tests;
 mod token;
 mod trail;
 
+pub(crate) use config::RequestScheme;
 pub(crate) use mcp::MAX_MCP_BODY_BYTES;
 pub(crate) use response::finalize;
 pub use runtime::Runtime;
@@ -480,32 +481,43 @@ fn fallback_response(
     )
 }
 
-/// Build a degraded WAF block response for a confirmed Tier-2 CORS-immune
-/// attacker who has reached `oracle_degradation.min_blocks` on real origin
-/// routes. Returns `None` when oracle degradation is inactive, under
-/// `mode: detection`, for allowlisted sources, or when no decoy site matches.
+/// Build a degraded WAF block response for a confirmed attacker (Tier-2
+/// CORS-immune decoy engagement, or — when `on_probing` is enabled — a source
+/// confirmed by `behavior.probing` / `behavior.under_fire`) who has reached
+/// `oracle_degradation.min_blocks` on real origin routes. Returns `None` when
+/// oracle degradation is inactive, under `mode: detection`, for allowlisted
+/// sources, or when no decoy site matches.
 pub(crate) fn degraded_block_response(
     parts: &Parts,
     config: &CompiledConfig,
     source: ClientSource,
-    origin_blocks: u32,
+    decoy_origin_blocks: u32,
+    probing_origin_blocks: u32,
 ) -> Option<Response<ProxyBody>> {
     let policy = &config.decoys;
     if !active(config)
         || !config.mode().is_blocking()
         || !policy.coupling.enabled
         || !policy.coupling.oracle_degradation.enabled
-        || origin_blocks < policy.coupling.oracle_degradation.min_blocks
         || exempt(source.client_ip, &config.protection)
     {
         return None;
     }
-    let site = policy.site(&parts.headers)?;
+    let effective_blocks = if policy.coupling.oracle_degradation.on_probing {
+        decoy_origin_blocks.max(probing_origin_blocks)
+    } else {
+        decoy_origin_blocks
+    };
+    if effective_blocks < policy.coupling.oracle_degradation.min_blocks {
+        return None;
+    }
+    let site_index = policy.site_index(&parts.headers)?;
+    let site = policy.effective_site_for_request(site_index, parts);
     Some(oracle::degraded_block_response(
         parts,
         policy,
-        site,
-        origin_blocks,
+        site.as_ref(),
+        effective_blocks,
         parts.method == Method::HEAD,
     ))
 }
@@ -524,7 +536,8 @@ pub(crate) fn dispatch(
     parts.extensions.insert(HeadChecked);
     let policy = &config.decoys;
     let site_index = policy.site_index(&parts.headers)?;
-    let site = &policy.sites[site_index];
+    let site_cow = policy.effective_site_for_request(site_index, parts);
+    let site = site_cow.as_ref();
     let head = parts.method == Method::HEAD;
     let mode = policy.camouflage.mode;
     let plain = |response| DispatchOutcome {
@@ -2566,7 +2579,8 @@ pub(crate) fn dispatch_local_body(
             require_body_token,
             cors_immune,
         } => {
-            let site = &policy.sites[site_index];
+            let site_cow = policy.effective_site_for_request(site_index, parts);
+            let site = site_cow.as_ref();
             if require_body_token && !shadow::has_valid_body_token(body, policy, site) {
                 return DispatchOutcome {
                     response: fallback_response(
@@ -2833,7 +2847,8 @@ fn dispatch_mcp_inner(
     protection: &ProtectionState,
 ) -> DispatchOutcome {
     let policy = &config.decoys;
-    let site = &policy.sites[site_index];
+    let site_cow = policy.effective_site_for_request(site_index, parts);
+    let site = site_cow.as_ref();
     let head = parts.method == Method::HEAD;
     let mut minter = LiveMcpMinter {
         policy,
@@ -2916,7 +2931,8 @@ pub(crate) fn ghost(
         return None;
     }
     let site_index = config.decoys.site_index(&parts.headers)?;
-    let site = &config.decoys.sites[site_index];
+    let site_cow = config.decoys.effective_site_for_request(site_index, parts);
+    let site = site_cow.as_ref();
     if exempt(source.client_ip, &config.protection) {
         return None;
     }

@@ -329,6 +329,7 @@ async fn handle_request(
     let config = context.config();
     let head_request = request.method() == Method::HEAD;
     let (mut parts, _) = request.into_parts();
+    parts.extensions.insert(crate::decoy::RequestScheme::Https);
     let image_request = crate::error_page::is_image_request(&parts.method, parts.uri.path());
     let accepts_html = crate::error_page::accepts_html(&parts.headers);
     let (mut send, mut recv) = stream.split();

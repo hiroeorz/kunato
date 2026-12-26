@@ -149,10 +149,18 @@ and `protection.enabled: false` parity.
   - `min_blocks: 2` (valid `1..=100`)
   - `mode: camouflage | shadow` (default `camouflage`)
   - `breadcrumb_headers: true`
+  - `on_probing: true` — also enables oracle degradation for sources confirmed
+    by `protection.behavior.probing` or `protection.behavior.under_fire` once
+    their post-confirmation origin block count reaches `min_blocks`, even
+    before they reuse a decoy credential.
 - Activates **strictly** when `mode: blocking`, the source is non-allowlisted,
-  Tier-2 `cors_immune` engaged, has reached `origin_blocks >= min_blocks`, and
-  a non-rate-limited request-phase WAF `BLOCK` rule matched. Never blocks clean
-  requests and never forwards blocked requests upstream.
+  either Tier-2 `cors_immune` engaged or (with `on_probing: true`)
+  probing-confirmed, has reached `origin_blocks >= min_blocks`, and a
+  non-rate-limited request-phase or response-phase WAF `BLOCK` rule matched.
+  Response-phase `BLOCK` (and `detection` matches) also feed
+  `SequenceKind::RuleBlock`, Gravity `block_penalty`, `behavior.probing`, and
+  `behavior.under_fire` across HTTP/1.1, HTTP/2, and HTTP/3. Never blocks clean
+  requests and never forwards request-phase blocked requests upstream.
 - Replaces the crisp 9-byte `403 Forbidden` with a stateless, zero-execution,
   `Set-Cookie`-free response whose status (`200` empty result or `422` schema
   validation error) and format (JSON or HTML) match the request context, while

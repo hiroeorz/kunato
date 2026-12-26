@@ -22,6 +22,16 @@ use crate::rules::eval;
 #[derive(Clone, Copy)]
 pub(crate) struct RuleGenerated;
 
+/// Metadata attached to a response blocked (or detected in `mode: detection`)
+/// by a response-phase rule so the proxy can couple response blocks into
+/// behavioral sequence/probing/under-fire tracking and oracle degradation.
+#[derive(Clone)]
+pub(crate) struct ResponseBlockInfo {
+    pub category: String,
+    pub rule: String,
+    pub enforced: bool,
+}
+
 pub struct Buffered {
     pub parts: http::response::Parts,
     pub prefix: Bytes,
@@ -354,6 +364,11 @@ pub(crate) async fn inspect(
             stealth_error,
         );
         response.extensions_mut().insert(RuleGenerated);
+        response.extensions_mut().insert(ResponseBlockInfo {
+            category: blocked.category.clone(),
+            rule: blocked.rule.clone(),
+            enforced: true,
+        });
         return Ok(response);
     }
 
@@ -369,8 +384,16 @@ pub(crate) async fn inspect(
     // Only the buffered bytes stay alive while the client drains the
     // response; release the rest of the worst-case reservation.
     inspection.shrink_to(buffered.body.held_bytes());
-    Ok(Response::from_parts(
+    let mut forwarded = Response::from_parts(
         buffered.parts,
         buffered.body.with_guard(Arc::new(inspection)).boxed(),
-    ))
+    );
+    if let Some(detected) = outcome.detections.first() {
+        forwarded.extensions_mut().insert(ResponseBlockInfo {
+            category: detected.category.clone(),
+            rule: detected.rule.clone(),
+            enforced: false,
+        });
+    }
+    Ok(forwarded)
 }

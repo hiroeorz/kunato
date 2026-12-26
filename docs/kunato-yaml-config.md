@@ -406,6 +406,7 @@ decoys:
       min_blocks: 2
       mode: camouflage
       breadcrumb_headers: true
+      on_probing: true
   steering:
     enabled: true
     world: auto
@@ -770,7 +771,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.token_ttl` | `2h` | Credential validity window, 1m..24h. |
 | `decoys.on_reuse` | `MIRAGE` | `LOG`, `BLOCK`, or `MIRAGE` for a valid token used outside the sink. |
 | `decoys.on_occurrence` | `LOG` | `LOG` or `BLOCK` for an ordinary token occurrence. |
-| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`) or `origin` (harmonized headers, validators). |
+| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`, configured `site.origin`/`doc_root`) or `origin` (harmonized headers, validators, request-consistent validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, and passive upstream `Server`/`X-Powered-By` version fingerprinting). |
 | `decoys.camouflage.not_found.style` | `html` with `origin`; `plain` with `strict` | `plain`, `html`, `json`, or `custom` fallback for trap/file routes. |
 | `decoys.camouflage.not_found.content_type` | none | Required with `style: custom`. |
 | `decoys.camouflage.not_found.body` | none | Required with `style: custom`; at most 4096 bytes. |
@@ -806,10 +807,11 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.coupling.lock_admin_access.enabled` | `false` | Opt-in automatic `admin_access` lockdown. |
 | `decoys.coupling.lock_admin_access.scope` | `source` | `source` or `global`. |
 | `decoys.coupling.lock_admin_access.ttl` | `30m` | Lockdown lifetime, 1m..4h. |
-| `decoys.coupling.oracle_degradation.enabled` | `true` | Replace repeated non-rate-limited real-origin `RuleBlock` `403`s for confirmed Tier-2 CORS-immune attackers with zero-execution application-like responses. |
+| `decoys.coupling.oracle_degradation.enabled` | `true` | Replace repeated non-rate-limited real-origin `RuleBlock` `403`s (and response-phase rule blocks) for confirmed Tier-2 CORS-immune attackers — or probing-confirmed sources when `on_probing` is enabled — with zero-execution application-like responses. |
 | `decoys.coupling.oracle_degradation.min_blocks` | `2` | Minimum real-origin `RuleBlock`/`StructuralReject` hits before oracle degradation activates, 1..100. |
 | `decoys.coupling.oracle_degradation.mode` | `camouflage` | `camouflage` (deterministic `200`/`422` JSON/HTML) or `shadow` (`200` `elevation_required` Shadow/MCP handoff). |
 | `decoys.coupling.oracle_degradation.breadcrumb_headers` | `true` | Attach backstory-consistent `X-Ops-Gateway`, `X-Diagnostic-Console`, `X-Api-Schema`, and `X-Request-Id` headers and hints. |
+| `decoys.coupling.oracle_degradation.on_probing` | `true` | Also activate oracle degradation once a source is confirmed by `behavior.probing` or `behavior.under_fire` and reaches `min_blocks`, even before decoy credential reuse. |
 | `decoys.steering.enabled` | `true` | Enable Semantic Steering and polymorphic trails. |
 | `decoys.steering.world` | `auto` | `auto`, `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook`. |
 | `decoys.steering.posture` | `retention` | `retention` (budget/dwell-time drain; defers SIEM warnings and recirculates Shadow privilege attempts) or `deterrence` (earlier SIEM/audit discrepancy notices). |

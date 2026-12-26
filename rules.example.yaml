@@ -1062,12 +1062,12 @@ categories:
     action: BLOCK
     rules:
       - name: shell-metacharacters
-        match: { regex: '(?i)(;|\||&&|\|\||&\s+)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b', in: [query, body] }
+        match: { regex: '(?i)(;|\||&&|\|\||&\s+)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b', in: [query, body, cookies] }
       # Utilities used by post-exploitation chains are not server or shell
       # names, so the command-name list above misses them. A separator
       # followed by one of these still hands the request to a shell.
       - name: shell-utilities
-        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\r|\n|%0a|%0d)\s*(date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac)\b', in: [query, body] }
+        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\r|\n|%0a|%0d)\s*(date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac)\b', in: [query, body, cookies] }
       # File/text disclosure and execution utilities outside the core shell
       # list. A canary was read with a bare `rev` command, so cover the whole
       # class: pagers/editors, comparison/hash/encoding tools, archive and
@@ -1077,67 +1077,69 @@ categories:
       # for every listed command. The delimiter after the command keeps query
       # parameter names such as `&view=store` and `&file=...` allowed.
       - name: shell-extended-utilities
-        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac|rev|fold|fmt|pr|paste|join|comm|diff3?|sdiff|cmp|wc|nl|strings|less|more|most|pg|view|vi|vim|vimdiff|nano|ed|ex|emacs|micro|bat|rg|ag|ack|md5sum|sha1sum|sha224sum|sha256sum|sha384sum|sha512sum|b2sum|cksum|sum|basenc|uuencode|uudecode|iconv|dos2unix|unix2dos|bzcat|xzcat|lzcat|zstdcat|zless|zmore|zgrep|bzgrep|xzgrep|bzip2|bunzip2|xz|unxz|lzma|unlzma|zstd|unzstd|lz4|unlz4|unrar|rar|7z|7za|cpio|ar|rpm2cpio|file|locate|updatedb|namei|jq|yq|xmlstarlet|xsltproc|getcap|setcap|capsh|chroot|nsenter|unshare|setpriv|sudo|su|doas|pkexec|runuser|mount|umount|findmnt|lsns|insmod|rmmod|modprobe|sysctl|systemctl|service|journalctl|at|batch|watch|timeout|screen|tmux|expect|ssh|scp|sftp|rsync|ftp|tftp|smbclient|sshpass|lua[0-9.]*|luajit|tclsh[0-9.]*|wish|guile|Rscript|julia|java|jshell|groovy|dotnet|mono|swift|gcc|clang|make|cmake|ninja|rustc|cargo|erl|escript|elixir|iex|nmap|tcpdump|tcpflow|tshark|whois|traceroute|tracepath|route|arp|nft|ip6tables|ufw|firewall-cmd)\b(?:[\s;&|<>#$"\x27\x60)]|$)', in: [query, body] }
+        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs|printenv|whereis|hexdump|readlink|realpath|nohup|setsid|crontab|getent|dmesg|lsof|lsblk|lscpu|nproc|strace|ltrace|base32|mktemp|mkfifo|chgrp|chattr|lsattr|setfacl|getfacl|tac|rev|fold|fmt|pr|paste|join|comm|diff3?|sdiff|cmp|wc|nl|strings|less|more|most|pg|view|vi|vim|vimdiff|nano|ed|ex|emacs|micro|bat|rg|ag|ack|md5sum|sha1sum|sha224sum|sha256sum|sha384sum|sha512sum|b2sum|cksum|sum|basenc|uuencode|uudecode|iconv|dos2unix|unix2dos|bzcat|xzcat|lzcat|zstdcat|zless|zmore|zgrep|bzgrep|xzgrep|bzip2|bunzip2|xz|unxz|lzma|unlzma|zstd|unzstd|lz4|unlz4|unrar|rar|7z|7za|cpio|ar|rpm2cpio|file|locate|updatedb|namei|jq|yq|xmlstarlet|xsltproc|getcap|setcap|capsh|chroot|nsenter|unshare|setpriv|sudo|su|doas|pkexec|runuser|mount|umount|findmnt|lsns|insmod|rmmod|modprobe|sysctl|systemctl|service|journalctl|at|batch|watch|timeout|screen|tmux|expect|ssh|scp|sftp|rsync|ftp|tftp|smbclient|sshpass|lua[0-9.]*|luajit|tclsh[0-9.]*|wish|guile|Rscript|julia|java|jshell|groovy|dotnet|mono|swift|gcc|clang|make|cmake|ninja|rustc|cargo|erl|escript|elixir|iex|nmap|tcpdump|tcpflow|tshark|whois|traceroute|tracepath|route|arp|nft|ip6tables|ufw|firewall-cmd)\b(?:[\s;&|<>#$"\x27\x60)]|$)', in: [query, body, cookies] }
       # The `script` utility can run a command with `-c` and record its output,
       # but the bare word follows HTML-entity semicolons (`&#x3c;script`) in XSS
       # payloads. Require an option so entity text stays with the XSS rules.
       - name: shell-script-utility
-        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*script\s+-', in: [query, body] }
+        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*script\s+-', in: [query, body, cookies] }
       # POSIX shells and cmd.exe accept `&` without a following space. The
       # suffix class keeps parameters such as `&id=5` out while matching
       # `&whoami` and `&id;whoami`.
       - name: ampersand-command
-        match: { regex: '(?i)&\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b(?:[\s;&|<>#$"\x27\x60]|$)', in: [query, body] }
+        match: { regex: '(?i)&\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b(?:[\s;&|<>#$"\x27\x60]|$)', in: [query, body, cookies] }
       - name: command-substitution
-        match: { regex: '(?i)(\$\(|`)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|awk|sed|cut|head|tail|find|grep|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|powershell|pwsh|certutil|wmic|schtasks)\b', in: [query, body] }
-      # Shell path globbing (`;/usr/bin/i?`, `;/usr/bin/wh*ami`, `;/???/c?t`)
-      # expands directly to system binaries without naming them literally.
-      # Requiring a shell separator before the leading slash keeps ordinary
-      # URLs such as `https://example.com/bin/item?id=1` allowed.
+        match: { regex: '(?i)(\$\(|`)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|awk|sed|cut|head|tail|find|grep|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|powershell|pwsh|certutil|wmic|schtasks)\b', in: [query, body, cookies] }
+      # Bash built-in file read `$(< /etc/passwd)` / `$(</tmp/canary)` reads
+      # local files inside command substitution without naming any utility.
+      - name: shell-input-redirection-read
+        match: { regex: '(?i)\$\(\s*<\s*[/a-z0-9_.~$-]', in: [query, body, cookies] }
+      # Shell path globbing (`;/usr/bin/i?`, `;/usr/bin/wh*ami`, `;/???/c?t`,
+      # `;/bin/c'[a]'t`) expands directly to system binaries without naming
+      # them literally. Requiring a shell separator before the leading slash
+      # keeps ordinary URLs such as `https://example.com/bin/item?id=1` allowed.
       - name: shell-path-glob-execution
-        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:/(?:usr/(?:local/)?)?s?bin/[a-z0-9_.?*\[][a-z0-9_.?*\[\]-]*|/[a-z0-9_.-]*[?*\[][a-z0-9_.*?\[\]-]*/[a-z0-9_.*?\[\]-]+)', in: [query, body] }
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:/(?:usr/(?:local/)?)?s?bin/[a-z0-9_.?*\[\x27"][a-z0-9_.?*\[\x27"-]*|/[a-z0-9_.\x27"-]*[?*\[][a-z0-9_.*?\x27"\[\]-]*/[a-z0-9_.*?\x27"\[\]-]+)', in: [query, body, cookies] }
       # `which <binary>` after a shell separator enumerates installed
       # interpreters and tools while avoiding prose such as `hello; which one?`.
       - name: shell-which-probe
-        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*which\s+(?:sh|bash|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|curl|wget|nc|ncat|netcat|gcc|cc|socat|openssl|base64|busybox|awk|sed|tar|gzip|find|id|cat|whoami)\b', in: [query, body] }
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*which\s+(?:sh|bash|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|curl|wget|nc|ncat|netcat|gcc|cc|socat|openssl|base64|busybox|awk|sed|tar|gzip|find|id|cat|whoami)\b', in: [query, body, cookies] }
       # `$IFS` / `${IFS}` substitutes shell whitespace to evade space-separated
       # signatures (`;c'a't$IFS/etc/passwd`).
       - name: shell-ifs-evasion
-        match: { regex: '(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)[^&\r\n]{0,64}\$\{?IFS\}?', in: [query, body] }
+        match: { regex: '(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)[^&\r\n]{0,64}\$\{?IFS\}?', in: [query, body, cookies] }
       # POSIX empty/positional parameter expansions (`$@`, `$*`, `${@}`, `${*}`,
       # `$()`, empty backticks) inserted before or inside a command word
       # (`\n$@id`, `;i$@d`) expand to nothing in `/bin/sh` while splitting
       # command names.
       - name: shell-empty-expansion-obfuscation
-        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|[a-z_][a-z0-9_.-]{0,14}(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|\$[1-9](?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which)\b|/))', in: [query, body] }
-      # Shell words concatenate quoted and unquoted fragments. The quoted
-      # fragment may end the command name (`;i'd'`), a leading quoted fragment
-      # can be followed by unquoted characters (`;'i'd`), and empty quote pairs
-      # (`;''hostname`) also join a word. Requiring a trailing suffix after the
-      # quoted fragment let the real `;i'd'` bypass through.
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|[a-z_][a-z0-9_.-]{0,14}(?:\$[@*!]|\$\{[@*!]\}|\$\(\)|``)[a-z_/]|\$[1-9](?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which)\b|/))', in: [query, body, cookies] }
+      # Shell words concatenate quoted and unquoted fragments, including mixed
+      # quote + glob expressions (`;c'[a]'t`, `;/bin/c'[a]'t`, `;i'd'`,
+      # `;'i'd`, `;''hostname`).
       - name: shell-quote-obfuscated-command
-        match: { regex: '(?i)(?:(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\x27\x27|"")+[a-z0-9_./-]|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*[a-z0-9_./-]{1,16}(?:\x27[a-z0-9_./-]{0,16}\x27|"[a-z0-9_./-]{0,16}")[a-z0-9_./-]{0,16}|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)(?:\x27[a-z0-9_./-]{1,16}\x27|"[a-z0-9_./-]{1,16}")+[a-z0-9_./-]+)', in: [query, body] }
+        match: { regex: '(?i)(?:(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\x27\x27|"")+[a-z0-9_./?*\[\]-]|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*[a-z0-9_./?*\[\]-]{1,16}(?:\x27[a-z0-9_./?*\[\]-]{0,16}\x27|"[a-z0-9_./?*\[\]-]{0,16}")[a-z0-9_./?*\[\]-]{0,16}|(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)(?:\x27[a-z0-9_./?*\[\]-]{1,16}\x27|"[a-z0-9_./?*\[\]-]{1,16}")+[a-z0-9_./?*\[\]-]+)', in: [query, body, cookies] }
       # Shell variable assignments followed by a variable expansion assemble a
       # command name without naming it literally (`;a=i;b=d;$a$b`). The final
       # expansion is restricted to named variables so ordinary `$10` prose is
       # not matched.
       - name: shell-variable-command-assembly
-        match: { regex: '(?i)(?:[a-z_][a-z0-9_]*\s*=\s*(?:[^;&|\r\n\s]|\x27[^\x27]*\x27|"[^"]*")*\s*(?:;|\r|\n)\s*)+(?:\$[a-z_][a-z0-9_]*|\$\{[a-z_][a-z0-9_]*\})', in: [query, body] }
+        match: { regex: '(?i)(?:[a-z_][a-z0-9_]*\s*=\s*(?:[^;&|\r\n\s]|\x27[^\x27]*\x27|"[^"]*")*\s*(?:;|\r|\n)\s*)+(?:\$[a-z_][a-z0-9_]*|\$\{[a-z_][a-z0-9_]*\})', in: [query, body, cookies] }
       # Backslash-escaped characters inside a command name (`;\hostname`,
       # `;w\hoami`, `;\h\o\s\t\n\a\m\e`) evaluate literally in POSIX shells.
       # Mid-word matching skips standard JSON escapes (`\n`, `\r`, `\t`, `\u`,
       # `\b`, `\f`) so JSON strings carrying semicolons keep passing.
       - name: shell-backslash-obfuscated-command
-        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\\(?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which|date|od|stat|tac|lsof)\b|/[a-z0-9_.?*\[])|(?:\\[acdeghijklmopqsvwxyz]){2,}|(?:c\\url|u\\name|e\\nv|p\\rintenv|i\\fconfig|t\\ar|g\\zip)\b|[a-z]{1,8}\\[acdeghijklmopqsvwxyz][a-z\\]{0,14}(?:[\s;&|/<>$"\x27`]|$))', in: [query, body] }
+        match: { regex: '(?i)(?:;|\||&&|\|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:\\(?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|which|date|od|stat|tac|lsof)\b|/[a-z0-9_.?*\[])|(?:\\[acdeghijklmopqsvwxyz]){2,}|(?:c\\url|u\\name|e\\nv|p\\rintenv|i\\fconfig|t\\ar|g\\zip)\b|[a-z]{1,8}\\[acdeghijklmopqsvwxyz][a-z\\]{0,14}(?:[\s;&|/<>$"\x27`]|$))', in: [query, body, cookies] }
       # A newline is a command separator in POSIX shells. Require a following
       # command binary so ordinary multiline prose is not blocked.
       - name: newline-command
-        match: { regex: '(?i)(?:\r|\n|%0a|%0d)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b', in: [query, body] }
+        match: { regex: '(?i)(?:\r|\n|%0a|%0d)\s*(busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|certutil|bitsadmin|wmic|schtasks|findstr|tasklist|reg|sc|net|dir|type|cmd|powershell|pwsh)\b', in: [query, body, cookies] }
       # Bash brace expansion runs its first entry as a command: `{cat,/tmp/x}`.
       - name: brace-expansion-command
-        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\$\(|`)\s*\{\s*(cat|ls|id|whoami|uname|sleep|ping|echo|touch|base64|bash|sh|nc|ncat|netcat|curl|wget)\s*,', in: [query, body] }
+        match: { regex: '(?i)(;|\||&&|\|\||&\s+|\$\(|`)\s*\{\s*(cat|ls|id|whoami|uname|sleep|ping|echo|touch|base64|bash|sh|nc|ncat|netcat|curl|wget)\s*,', in: [query, body, cookies] }
       - name: shell-and-binaries
-        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell(\.exe)?|pwsh)', in: [query, body] }
+        match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell(\.exe)?|pwsh)', in: [query, body, cookies] }
       # A bare tool name in a path is usually content, not execution: article
       # slugs such as /admin/posts/powershell-tpm/edit and /posts/powershell
       # must reach the upstream. The path target keeps only executable shapes.
@@ -1147,7 +1149,7 @@ categories:
       # CVE-2026-111627 cron entries and countless others); the shape has no
       # legitimate request-side use.
       - name: bash-dev-tcp
-        match: { regex: '(?i)/dev/(tcp|udp)/[a-z0-9.-]+/\d{1,5}', in: [query, body] }
+        match: { regex: '(?i)/dev/(tcp|udp)/[a-z0-9.-]+/\d{1,5}', in: [query, body, cookies] }
 
   # SQL injection signatures in query, body, and cookies.
   - name: sql-injection
@@ -1173,10 +1175,11 @@ categories:
       # remaining valid MySQL string predicates.
       - name: quote-adjacent-boolean-taunts
         match: { regex: '(?i)[\x27"]\s*(?:or|and|xor)\s*[\x27"][a-z0-9_]{1,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{1,16}', in: [query, body, cookies, headers] }
-      # MySQL treats `||` as logical OR in its default SQL mode, so `1||1=1`
-      # and `alice'||'1'='1` form keyword-free boolean tautologies.
+      # MySQL treats `||` as logical OR and `&&` as logical AND in its default
+      # SQL mode, so `1||1=1`, `1'&&1=1`, `1' && 2>1`, and `alice'||'1'='1`
+      # form keyword-free boolean tautologies.
       - name: pipe-boolean-taunts
-        match: { regex: '(?i)(?:\|\|(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*(?:=|<=|>=|<>|!=|<|>)[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*|[\x27"]\s*(?:\|\||&&)\s*[\x27"][a-z0-9_]{0,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{0,16})', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:(?:\|\||[\x27"]\s*&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*(?:=|<=|>=|<>|!=|<|>)[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*|[\x27"]\s*(?:\|\||&&)\s*[\x27"][a-z0-9_]{0,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{0,16})', in: [query, body, cookies, headers] }
       # Keyword-free MySQL arithmetic predicates (`1'*(password>'5e')+'0`,
       # `1'*(1=1)+'0`, `1'*(1)+'0`) break out of a string literal and multiply
       # or add a boolean expression without using `OR`, `AND`, or `SELECT`.
@@ -1221,9 +1224,15 @@ categories:
       - name: sql-if-conditional-oracle
         match: { regex: '(?i)(?:[\x27"]\s*(?:or|and|xor|\|\||&&)|\b(?:or|and|xor)\b)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+\bif\s*\([^;&]{1,120},[^;&]{1,60},[^;&]{1,60}\)', in: [query, body, cookies, headers] }
       # The same inference without a function call: a LIKE, REGEXP, or RLIKE
-      # test in a boolean context, with a quoted or hex literal.
+      # test in a boolean context (including quote-breakout `&&`/`||`/`XOR` and
+      # literal left-hand operands such as `1' AND 'a' LIKE 'a'`).
       - name: blind-inference-like
-        match: { regex: '(?i)\b(and|or)\s+[a-z_][a-z0-9_.]*\s+(like|regexp|rlike)\s+(0x[0-9a-f]+|[\x27"])', in: [query, body, cookies] }
+        match: { regex: '(?i)(?:\b(?:and|or|xor)\s+(?:[a-z_][a-z0-9_.]*|[\x27"][a-z0-9_]{0,16}[\x27"]|[a-z_][a-z0-9_]*\s*\(\s*\))\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"])|[\x27"]\s*(?:and|or|xor|&&|\|\|)\s*(?:[\x27"][a-z0-9_]{0,16}[\x27"]|\d+|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"]|\d+))', in: [query, body, cookies, headers] }
+      # Quote-breakout blind SQL predicates using BETWEEN, IN (...), DIV, or
+      # bare XOR without `=` (`1' AND 1 BETWEEN 0 AND 2`, `1' OR 1 IN (1,2)`,
+      # `1' AND 1 DIV 1=1`, `1' XOR 0`).
+      - name: quote-between-in-predicate
+        match: { regex: '(?i)[\x27"]\s*(?:(?:and|or|xor|&&|\|\|)\s+(?:[\x27"\(]?\d+[\x27"\)]?|[\x27"][a-z0-9_]{1,16}[\x27"]|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:between\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])\s+and\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])|in\s*\(\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+)(?:\s*,\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+))*\s*\)|div\s+\d+\s*(?:=|!=|<>|<=|>=|<|>)|xor\s+(?:\d+|0x[0-9a-f]+|true|false))|div\s+\d+\s*(?:--|#|/\*|$|&)|xor\s+(?:0x[0-9a-f]+|\d+|true|false)(?:\s*(?:--|#|/\*|and\b|or\b|&&|\|\|)|$))', in: [query, body, cookies, headers] }
       # Request matching expands MySQL executable comments so their contents
       # reach the ordinary SQL rules. This explicit rule remains a safety net
       # for hidden DDL and time keywords.
@@ -1232,13 +1241,22 @@ categories:
       - name: database-metadata
         match: { regex: '(?i)(information_schema|sysobjects|syscolumns|xp_cmdshell|load_file|into\s+(out|dump)file|@@version)', in: [query, body, cookies, headers] }
       - name: comment-obfuscation
-        match: { regex: '(?i)(--|#)[^\n]{0,12}\b(select|union|insert|update|delete|drop|from|where)\b', in: [query, body, cookies] }
+        match: { regex: '(?i)(--|#)[^\n]{0,12}\b(select|union|insert|update|delete|drop|from|where)\b', in: [query, body, cookies, headers] }
       # A quote that closes a string literal followed by a comment terminator
       # hides the rest of the statement even without an SQL keyword, which is
       # the classic `admin'--` login bypass. Require a delimiter after the
       # marker so JSON command arguments such as `["--port"]` keep passing.
       - name: comment-terminated-string
         match: { regex: '(?i)[\x27"]\s*(?:--|#)(?:&|;|\s|$)|\x27\s*(?:--|#|/\*)\s*"(?:\s*[,}\]]|$)', in: [query, body, cookies] }
+      # Bare quote-breakout probes on explicit numeric ID parameters (`id=1'`,
+      # `user_id=42"`, `{"id":"1'"}`) trigger differential blind-SQLi oracles
+      # without using SQL keywords. Placed after the specific SQL predicate
+      # rules so structured payloads retain their specific rule names, and
+      # scoped strictly to numeric values inside ID-named parameters so prose
+      # apostrophes (`name=O'Brien`), measurements (`height=5'10"`), and valid
+      # JSON strings (`{"id":"42"}`) pass.
+      - name: numeric-id-quote-probe
+        match: { regex: '(?i)(?:(?:^|[?&\s;])(id|uid|user_id|item_id|product_id|order_id|account_id|post_id|article_id|member_id|record_id|page_id)=\d+\\?[\x27"]{1,2}(?:[&;\s)\\]|$)|"(id|uid|user_id|item_id|product_id|order_id|account_id|post_id|article_id|member_id|record_id|page_id)"\s*:\s*"\d+(?:\x27+|\\"+)")', in: [query, body, cookies] }
 
   # NoSQL injection operators.
   - name: nosql-injection
@@ -1420,13 +1438,13 @@ categories:
     action: BLOCK
     rules:
       - name: dot-dot-slash
-        match: { regex: '(?i)(\.\.[/\\]|\.\.(%2f|%5c)|%2e%2e|%252e%252e)', in: [path, query, body] }
+        match: { regex: '(?i)(\.\.[/\\]|\.\.(%2f|%5c)|%2e%2e|%252e%252e)', in: [path, query, body, cookies] }
       - name: sensitive-system-files
-        match: { regex: '(?i)(/etc/(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)|/proc/self|/proc/[0-9]{1,7}/(environ|cmdline|maps|status|fd/|root|cwd|mounts|version)|win\.ini|boot\.ini|/windows/system32)', in: [path, query, body] }
+        match: { regex: '(?i)(/etc/(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)|/proc/self|/proc/[0-9]{1,7}/(environ|cmdline|maps|status|fd/|root|cwd|mounts|version)|win\.ini|boot\.ini|/windows/system32)', in: [path, query, body, cookies] }
       # Duplicate slashes and `.` segments are collapsed by the filesystem
       # but not by the substring rule above; normalize them before matching.
       - name: sensitive-system-files-normalized
-        match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)\b', in: [path, query, body] }
+        match: { regex: '(?i)(?:^|[/\x27"&=\s])(?:\.{0,2}/)*etc(?:/\.?){1,4}(passwd|shadow|group|gshadow|hosts|hostname|os-release|issue|resolv\.conf|fstab|crontab|sudoers)\b', in: [path, query, body, cookies] }
       # Absolute OS paths supplied to file/include parameters (`page=/etc/hostname`,
       # `page=/etc/./hostname`, `page=/usr/share/common-licenses/GPL-3`,
       # `page=/home/web/.env`, `page=/var/www/html/index.php`,
@@ -1446,7 +1464,7 @@ categories:
       - name: absolute-temp-include-parameter
         match: { regex: '(?i)(^|[?&"\x27\s,])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|view|lang|content)[\]"\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*/+(?:\./+)*tmp/', in: [query, body, cookies] }
       - name: php-wrappers
-        match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data|stdin|stdout|stderr|output|memory|temp|fd)|(expect|zip|phar|rar|ogg|glob|ssh2\.[a-z0-9._-]+|compress\.zlib|compress\.bzip2|compress\.lzf|zlib|bzip2)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body] }
+        match: { regex: '(?i)(p[\x00-\x1f]*h[\x00-\x1f]*p[\x00-\x1f]*:[\x00-\x1f]*//(filter|input|data|stdin|stdout|stderr|output|memory|temp|fd)|(expect|zip|phar|rar|ogg|glob|ssh2\.[a-z0-9._-]+|compress\.zlib|compress\.bzip2|compress\.lzf|zlib|bzip2)[\x00-\x1f]*:[\x00-\x1f]*//)', in: [path, query, body, cookies] }
       - name: userdir-dot-segment
         match: { regex: '/~[^/]+/\./', in: [path] }
       - name: windows-short-names
@@ -1459,7 +1477,7 @@ categories:
       # and dot-segments with servlet matrix parameters (CVE-2026-137481,
       # CVE-2026-133642) are not covered by dot-dot-slash.
       - name: slash-dot-dot-traversal
-        match: { regex: '[/\\]\.\.(?:[/\\%]|;|$)', in: [path, query, body] }
+        match: { regex: '[/\\]\.\.(?:[/\\%]|;|$)', in: [path, query, body, cookies] }
       # A bare parent-directory reference (`file=..`, `{"file":".."}`, or
       # `{"file":"\u002e."}` after JSON unescaping) carries no slash separator
       # and therefore slips past `dot-dot-slash` and `slash-dot-dot-traversal`.
@@ -1474,13 +1492,13 @@ categories:
       # bypass decoded ASCII traversal rules while legacy decoders still honor
       # them.
       - name: overlong-utf8-traversal
-        match: { regex: '(?i)(?:(?:\.\.|%2e%2e)(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)|(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)(?:\.\.|%2e%2e)|(?:%c0%ae|%e0%80%ae|%f0%80%80%ae){2})', in: [path, query, body] }
+        match: { regex: '(?i)(?:(?:\.\.|%2e%2e)(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)|(?:%c0%af|%c1%9c|%e0%80%af|%e0%81%9c|%f0%80%80%af|%f0%80%81%9c)(?:\.\.|%2e%2e)|(?:%c0%ae|%e0%80%ae|%f0%80%80%ae){2})', in: [path, query, body, cookies] }
       # Unicode slash and fullwidth-dot lookalikes (U+FF0F, U+FF3C, U+2215,
       # U+2044, U+29F8, U+29F9, U+FE68, U+FF0E) paired with parent-directory
       # dots bypass ASCII separator checks on origins that NFKC-normalize paths,
       # while ordinary fullwidth slashes without `..` keep passing.
       - name: unicode-slash-traversal
-        match: { regex: '(?i)(?:(?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}]|[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}](?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)|\u{ff0e}{2}[/\\]|[/\\]\u{ff0e}{2})', in: [path, query, body] }
+        match: { regex: '(?i)(?:(?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}]|[\u{ff0f}\u{ff3c}\u{2215}\u{2044}\u{29f8}\u{29f9}\u{fe68}](?:\.\.|\u{ff0e}{2}|\.\u{ff0e}|\u{ff0e}\.)|\u{ff0e}{2}[/\\]|[/\\]\u{ff0e}{2})', in: [path, query, body, cookies] }
 
   # Encoded separators and matrix parameters used to desynchronize path-based
   # authorization (CVE-2026-50559, CVE-2026-73551).
@@ -1510,18 +1528,18 @@ categories:
     action: BLOCK
     rules:
       - name: remote-url-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:(?:h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|(?:sftp|tftp|smb|nfs|gopher|dict)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{1,2})', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*(?:(?:h[\x00-\x1f]*t[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?|f[\x00-\x1f]*t[\x00-\x1f]*p[\x00-\x1f]*s?)[\x00-\x1f]*:(?:[\x00-\x1f]*[\\/]|[\x00-\x1f]*[a-z0-9\[])|(?:sftp|tftp|smb|nfs|gopher|dict)[\x00-\x1f]*:[\x00-\x1f]*[\\/]{1,2})', in: [query, body, cookies] }
       - name: protocol-relative-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*[\\/][\x00-\x1f]*[\\/]', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*[\\/][\x00-\x1f]*[\\/]', in: [query, body, cookies] }
       # The data: and data:// wrappers are a remote-code channel when
       # `allow_url_include` is on; they have no legitimate use in an
       # include-style parameter.
       - name: data-wrapper-include-parameter
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?data:(?://)?', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?[\x00-\x20]*d[\x00-\x1f]*a[\x00-\x1f]*t[\x00-\x1f]*a[\x00-\x1f]*:(?://)?', in: [query, body, cookies] }
       # An include that names a script under an upload directory is the second
       # leg of a webshell chain; the first leg is blocked by the upload check.
       - name: include-of-uploaded-script
-        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*"?(?:[^"&\s]*/)?(?:hackable/)?uploads/[^"&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body] }
+        match: { regex: '(?i)(^|[?&"\x27\s])(include|include_once|require|require_once|page|template|tpl|module|mod|load|import|file|path|dir|view|lang|content)["\x27]?\s*[:=]\s*["\x27]?(?:[^"\x27&\s]*/)?(?:hackable/)?uploads/[^"\x27&\s]*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|shtml?|asp|aspx|ashx|asmx|cgi|pl)\b', in: [query, body, cookies] }
 
   # XML external entity payloads.
   - name: xxe
@@ -1774,10 +1792,11 @@ categories:
         match: { regex: '(?i)filename\s*=\s*"[^"]*(\.\.[/\\]|\.\.%2f|\.\.%5c)', in: [body] }
       # Executing a script stored in a file-upload directory is the second half
       # of a webshell upload. The CVE rules cover only a few directory names and
-      # extensions, so widen it for directories that hold user files. Upload API
+      # extensions, so widen it for directories that hold user files (including
+      # server-side script double extensions such as `shell.php.jpg`). Upload API
       # routes such as `/upload/avatar.php` are intentionally not matched.
       - name: uploaded-script-access
-        match: { regex: '(?i)(^|/)(uploads|uploadfiles|attachments?|avatars?|userfiles)/.*\.(php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|asp|aspx|ashx|asmx|cgi|pl)(/|$)', in: [path] }
+        match: { regex: '(?i)(^|/)(uploads|uploadfiles|attachments?|avatars?|userfiles)/.*(?:\.(?:php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|asp|aspx|ashx|asmx|cgi|pl)(/|$)|\.(?:php[0-9]?|phtml|pht|phar|phps|jsp[xfa]?|asp|aspx|ashx|asmx|cgi)\.[a-z0-9]{1,8}(/|$))', in: [path] }
 
   # Development-only Rails endpoints; they must not exist in production.
   - name: rails-debug-endpoints
@@ -3330,6 +3349,7 @@ decoys:
       min_blocks: 2
       mode: camouflage
       breadcrumb_headers: true
+      on_probing: true
   # Semantic Steering: subtle architectural framing on lures/API responses,
   # polymorphic multi-axis trail (4 scenario worlds, 3-way branching, 8 axes),
   # high-density technical artifacts, intermediate milestones, and posture

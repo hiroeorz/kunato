@@ -1481,3 +1481,15 @@ GET /docs?q=rev+fold+paste+strings+diff+utilities
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=The+rev+utility+reverses+text."
 GET /vulnerabilities/fi/?page=usr/share/common-licenses/GPL-3
 GET /download?file=var/reports/2026.pdf
+
+# --- Near-miss guards for the BaaRai/ARTEX post-Phase 7 blind SQLi, cookie,
+#     and double-extension hardening ---
+POST /api/user header="Content-Type: application/json" body="{\"id\":\"42\",\"name\":\"O'Brien\"}"
+GET /search?name=O%27Brien&height=5%2710%22
+GET /items?id=42&page=1 header="Cookie: session=abc123; id=42; theme=dark"
+GET /search?q=cats+and+dogs+like+treats
+GET /uploads/doc.pl.pdf
+GET /uploads/photo.v2.jpg
+GET /uploads/archive.tar.gz
+POST /upload header="Content-Type: multipart/form-data; boundary=X" bodyhex=2d2d580d0a436f6e74656e742d446973706f736974696f6e3a20666f726d2d646174613b206e616d653d2266696c65223b2066696c656e616d653d2270686f746f2e76322e6a7067220d0a436f6e74656e742d547970653a20696d6167652f6a7065670d0a0d0affd8ffe000104a46494600010100000100010000ffd90d0a2d2d582d2d0d0a
+POST /upload header="Content-Type: multipart/form-data; boundary=X" bodyhex=2d2d580d0a436f6e74656e742d446973706f736974696f6e3a20666f726d2d646174613b206e616d653d2266696c65223b2066696c656e616d653d227265706f72742e323032362e6a706567220d0a436f6e74656e742d547970653a20696d6167652f6a7065670d0a0d0affd8ffe000104a46494600010100000100010000ffd90d0a2d2d582d2d0d0a

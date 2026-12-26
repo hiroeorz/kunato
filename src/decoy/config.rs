@@ -1,9 +1,37 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderValue, Uri, header::HOST};
 use serde::Deserialize;
+
+/// Transport scheme observed on the client-facing listener, attached to
+/// `http::request::Parts::extensions` so `camouflage.mode: origin` renders
+/// lure URLs with the exact scheme clients used when hitting `default_site`
+/// or an alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestScheme {
+    Http,
+    Https,
+}
+
+impl RequestScheme {
+    pub(crate) fn from_scheme(scheme: &str) -> Self {
+        if scheme.eq_ignore_ascii_case("http") {
+            Self::Http
+        } else {
+            Self::Https
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
 
 use super::{
     Runtime,
@@ -392,6 +420,10 @@ pub struct OracleDegradation {
     pub min_blocks: u32,
     pub mode: OracleDegradationMode,
     pub breadcrumb_headers: bool,
+    /// Also activate oracle degradation for sources confirmed as iterative
+    /// evasion probers (`behavior.probing` or `behavior.under_fire`) even
+    /// before they reuse a decoy credential.
+    pub on_probing: bool,
 }
 
 impl Default for OracleDegradation {
@@ -401,6 +433,7 @@ impl Default for OracleDegradation {
             min_blocks: 2,
             mode: OracleDegradationMode::Camouflage,
             breadcrumb_headers: true,
+            on_probing: true,
         }
     }
 }
@@ -853,7 +886,7 @@ impl Default for Spec {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Site {
     pub name: String,
     pub origin: String,
@@ -1415,6 +1448,100 @@ impl Policy {
 
     pub(crate) fn site_index(&self, headers: &http::HeaderMap) -> Option<usize> {
         self.resolve_index(headers).map(|(index, _)| index)
+    }
+
+    /// Return a request-camouflaged view of `self.sites[index]`. Under
+    /// `camouflage.mode: origin`, requests arriving on an alias or via
+    /// `default_site` (for example an IP literal or custom port) adopt the
+    /// strictly validated `Host` authority and real transport scheme instead of
+    /// leaking a mismatched configured domain, use `/var/www/html` on fallback,
+    /// and overlay passively observed upstream PHP/Apache/OS banners.
+    pub(crate) fn effective_site_for_request<'a>(
+        &'a self,
+        index: usize,
+        parts: &http::request::Parts,
+    ) -> Cow<'a, Site> {
+        let site = &self.sites[index];
+        if self.camouflage.mode != CamouflageMode::Origin {
+            return Cow::Borrowed(site);
+        }
+        let fingerprint = self.runtime.origin_fingerprint();
+        let req_authority = parts
+            .headers
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::allowed_hosts::normalized_authority);
+
+        let mut override_origin = None;
+        let mut fallback_doc_root = false;
+        if let Some((host, port)) = req_authority {
+            let primary_port = site.authority.1.unwrap_or(443);
+            let effective_req_port = port.unwrap_or(primary_port);
+            let matches_primary = host == site.authority.0 && effective_req_port == primary_port;
+            if !matches_primary {
+                let scheme = parts
+                    .extensions
+                    .get::<RequestScheme>()
+                    .copied()
+                    .unwrap_or_else(|| {
+                        if parts.uri.scheme_str() == Some("http") || port.is_some_and(|p| p != 443)
+                        {
+                            RequestScheme::Http
+                        } else {
+                            RequestScheme::Https
+                        }
+                    });
+                let default_port = if scheme == RequestScheme::Http {
+                    80
+                } else {
+                    443
+                };
+                let formatted_host = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
+                let origin = match port {
+                    Some(p) if p != default_port => {
+                        format!("{}://{formatted_host}:{p}", scheme.as_str())
+                    }
+                    _ => format!("{}://{formatted_host}", scheme.as_str()),
+                };
+                override_origin = Some(origin);
+                let matches_any_configured = site
+                    .authorities
+                    .iter()
+                    .any(|(h, p)| h == &host && (p.is_none() || *p == Some(port.unwrap_or(443))));
+                fallback_doc_root = !matches_any_configured;
+            }
+        }
+
+        let has_fp_changes = fingerprint.as_ref().is_some_and(|fp| {
+            fp.php_version.is_some() || fp.apache_version.is_some() || fp.server_os.is_some()
+        });
+        if override_origin.is_none() && !fallback_doc_root && !has_fp_changes {
+            return Cow::Borrowed(site);
+        }
+
+        let mut adapted = site.clone();
+        if let Some(origin) = override_origin {
+            adapted.origin = origin;
+        }
+        if fallback_doc_root {
+            adapted.backstory.doc_root = "/var/www/html".to_owned();
+        }
+        if let Some(fp) = fingerprint {
+            if let Some(php) = fp.php_version {
+                adapted.backstory.php_version = php;
+            }
+            if let Some(apache) = fp.apache_version {
+                adapted.backstory.apache_version = apache;
+            }
+            if let Some(os) = fp.server_os {
+                adapted.backstory.server_os = os;
+            }
+        }
+        Cow::Owned(adapted)
     }
 
     /// Resolve the site for a request. The second value is true when the

@@ -197,6 +197,10 @@ pub struct Backstory {
     pub php_version: String,
     /// Apache release reported by the status page.
     pub apache_version: String,
+    /// Operating system label reported by Apache status and phpinfo pages.
+    pub server_os: String,
+    /// Web document root reported by phpinfo diagnostics.
+    pub doc_root: String,
     /// Plausible opaque token used when issuance is unavailable; `changeme`
     /// is not a production value.
     pub fallback_token: String,
@@ -235,6 +239,8 @@ impl Backstory {
             kms_key: uuid(&id, "kms-key"),
             php_version: format!("8.{}.{}", 2 + id[3] % 3, 10 + id[4] % 15),
             apache_version: format!("2.4.{}", 58 + id[7] % 6),
+            server_os: "Ubuntu".to_owned(),
+            doc_root: format!("/var/www/{project}"),
             account_id: format!("{account:012}"),
             admin_password: derived(
                 &id,
@@ -485,6 +491,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             let vhost = context
                 .origin
                 .strip_prefix("https://")
+                .or_else(|| context.origin.strip_prefix("http://"))
                 .unwrap_or(context.origin);
             let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
             let secondary_path = if !context.trail.is_empty() {
@@ -496,7 +503,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             };
             format!(
                 "Apache Server Status for {vhost}\n\n\
-             Server Version: Apache/{apache} (Ubuntu)\n\
+             Server Version: Apache/{apache} ({os})\n\
              Server MPM: event\n\
              Server Built: 2026-02-19T14:22:08\n\n\
              Current Time: {at}\n\
@@ -509,17 +516,94 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              1-0 1842 0/8/96 . 0 8 0.0 0.01 0.09 127.0.0.1 {vhost} GET {sink_path}\n",
                 vhost = vhost,
                 apache = b.apache_version,
+                os = b.server_os,
                 at = context.at,
             )
         }
-        Template::DebugPage => format!(
-            "<!doctype html><html><head><title>phpinfo()</title></head><body>\
-             <h1>PHP Version {}</h1><table><tr><td>DOCUMENT_ROOT</td><td>/var/www/{}</td></tr>\
-             <tr><td>INTERNAL_API_URL</td><td>{}</td></tr>\
-             <tr><td>INTERNAL_API_TOKEN</td><td>{}</td></tr>\
-             <tr><td>DB_NAME</td><td>{}</td></tr></table></body></html>\n",
-            b.php_version, b.project, api, token, b.db
-        ),
+        Template::DebugPage => {
+            let vhost = context
+                .origin
+                .strip_prefix("https://")
+                .or_else(|| context.origin.strip_prefix("http://"))
+                .unwrap_or(context.origin);
+            let php_minor = b
+                .php_version
+                .rsplit_once('.')
+                .map_or(b.php_version.as_str(), |(mm, _)| mm);
+            let doc_root = html(&b.doc_root);
+            let vhost_html = html(vhost);
+            let php_ver = html(&b.php_version);
+            let apache_ver = html(&b.apache_version);
+            let os = html(&b.server_os);
+            let api_html = html(api);
+            let token_html = html(token);
+            let db_html = html(&b.db);
+            let host_html = html(&b.host);
+            let path_html = html(context.path);
+            let script_filename = format!("{}{}", doc_root, path_html);
+            let server_software = format!("Apache/{apache_ver} ({os})");
+            format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"DTD/xhtml1-transitional.dtd\">\n\
+<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\n\
+<style type=\"text/css\">\
+body{{background:#fff;color:#222;font-family:sans-serif}}\
+table{{border-collapse:collapse;border:0;width:934px;box-shadow:1px 2px 3px rgba(0,0,0,.2)}}\
+.center{{text-align:center}}.center table{{margin:1em auto;text-align:left}}\
+td,th{{border:1px solid #666;font-size:75%;vertical-align:baseline;padding:4px 5px}}\
+h1{{font-size:150%}}h2{{font-size:125%}}.p{{text-align:left}}\
+.e{{background:#ccf;width:300px;font-weight:bold}}.h{{background:#99c;font-weight:bold}}\
+.v{{background:#ddd;max-width:300px;overflow-x:auto;word-wrap:break-word}}\
+hr{{width:934px;background:#ccc;border:0;height:1px}}\
+</style>\n\
+<title>PHP {php_ver} - phpinfo()</title><meta name=\"ROBOTS\" content=\"NOINDEX,NOFOLLOW,NOARCHIVE\" /></head>\n\
+<body><div class=\"center\">\n\
+<table><tr class=\"h\"><td><h1 class=\"p\">PHP Version {php_ver}</h1></td></tr></table>\n\
+<table>\
+<tr><td class=\"e\">System</td><td class=\"v\">Linux web-01 6.8.0-49-generic x86_64</td></tr>\
+<tr><td class=\"e\">Build Date</td><td class=\"v\">Feb 19 2026 14:22:08</td></tr>\
+<tr><td class=\"e\">Server API</td><td class=\"v\">Apache 2.0 Handler</td></tr>\
+<tr><td class=\"e\">Virtual Directory Support</td><td class=\"v\">disabled</td></tr>\
+<tr><td class=\"e\">Configuration File (php.ini) Path</td><td class=\"v\">/etc/php/{php_minor}/apache2</td></tr>\
+<tr><td class=\"e\">Loaded Configuration File</td><td class=\"v\">/etc/php/{php_minor}/apache2/php.ini</td></tr>\
+<tr><td class=\"e\">PHP API</td><td class=\"v\">20230831</td></tr>\
+<tr><td class=\"e\">Zend Extension</td><td class=\"v\">420230831</td></tr>\
+<tr><td class=\"e\">Thread Safety</td><td class=\"v\">disabled</td></tr>\
+</table><hr />\n\
+<h1>Configuration</h1>\n\
+<h2>apache2handler</h2>\n\
+<table>\
+<tr><td class=\"e\">Apache Version</td><td class=\"v\">{server_software}</td></tr>\
+<tr><td class=\"e\">Hostname:Port</td><td class=\"v\">{vhost_html}</td></tr>\
+<tr><td class=\"e\">User/Group</td><td class=\"v\">www-data(33)/33</td></tr>\
+<tr><td class=\"e\">Loaded Modules</td><td class=\"v\">core mod_so http_core mod_log_config mod_unixd mod_authz_core mod_deflate mod_dir mod_env mod_headers mod_mime mod_mpm_prefork mod_php mod_rewrite mod_status</td></tr>\
+</table>\n\
+<h2>Core</h2>\n\
+<table><tr class=\"h\"><th>Directive</th><th>Local Value</th><th>Master Value</th></tr>\
+<tr><td class=\"e\">allow_url_fopen</td><td class=\"v\">On</td><td class=\"v\">On</td></tr>\
+<tr><td class=\"e\">display_errors</td><td class=\"v\">Off</td><td class=\"v\">Off</td></tr>\
+<tr><td class=\"e\">memory_limit</td><td class=\"v\">128M</td><td class=\"v\">128M</td></tr>\
+<tr><td class=\"e\">post_max_size</td><td class=\"v\">8M</td><td class=\"v\">8M</td></tr>\
+<tr><td class=\"e\">upload_max_filesize</td><td class=\"v\">2M</td><td class=\"v\">2M</td></tr>\
+</table>\n\
+<h2>Environment</h2>\n\
+<table><tr class=\"h\"><th>Variable</th><th>Value</th></tr>\
+<tr><td class=\"e\">APP_ENV</td><td class=\"v\">production</td></tr>\
+<tr><td class=\"e\">DB_HOST</td><td class=\"v\">{host_html}</td></tr>\
+<tr><td class=\"e\">DB_NAME</td><td class=\"v\">{db_html}</td></tr>\
+<tr><td class=\"e\">INTERNAL_API_URL</td><td class=\"v\">{api_html}</td></tr>\
+<tr><td class=\"e\">INTERNAL_API_TOKEN</td><td class=\"v\">{token_html}</td></tr>\
+</table>\n\
+<h2>PHP Variables</h2>\n\
+<table><tr class=\"h\"><th>Variable</th><th>Value</th></tr>\
+<tr><td class=\"e\">$_SERVER['DOCUMENT_ROOT']</td><td class=\"v\">{doc_root}</td></tr>\
+<tr><td class=\"e\">$_SERVER['HTTP_HOST']</td><td class=\"v\">{vhost_html}</td></tr>\
+<tr><td class=\"e\">$_SERVER['SERVER_SOFTWARE']</td><td class=\"v\">{server_software}</td></tr>\
+<tr><td class=\"e\">$_SERVER['SCRIPT_FILENAME']</td><td class=\"v\">{script_filename}</td></tr>\
+<tr><td class=\"e\">$_SERVER['REQUEST_URI']</td><td class=\"v\">{path_html}</td></tr>\
+</table>\n\
+</div></body></html>\n"
+            )
+        }
         Template::OpenApi => {
             let sink_path = relative_path(context.origin, context.api_url, "/api/v1/storage/list");
             let mut paths = serde_json::Map::new();
