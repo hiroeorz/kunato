@@ -9,19 +9,112 @@ use http::header::{HeaderMap, SERVER};
 use super::config::{Issuance, Verification};
 use super::token::{self, Invalid, Key};
 
-/// Passive server/runtime banner metadata observed from real upstream responses
-/// prior to `response_headers.remove`. Used under `camouflage.mode: origin` so
-/// diagnostic lures (`phpinfo()`, `server-status`) agree with the real stack.
+/// Passive server/runtime and structural response-header metadata observed from
+/// real upstream responses prior to `response_headers.remove`. Used under
+/// `camouflage.mode: origin` so diagnostic lures (`phpinfo()`, `server-status`)
+/// and degraded oracle responses agree with the real stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OriginFingerprint {
     pub php_version: Option<String>,
     pub apache_version: Option<String>,
     pub server_os: Option<String>,
+    pub server: Option<String>,
+    pub powered_by: Option<String>,
+    pub cache_control: Option<String>,
+    pub pragma: Option<String>,
+    pub expires: Option<String>,
+    pub vary: Option<String>,
+    pub has_csp: bool,
+    pub has_request_id: bool,
 }
 
-const FP_PHP: u8 = 1 << 0;
-const FP_APACHE: u8 = 1 << 1;
-const FP_ALL: u8 = FP_PHP | FP_APACHE;
+const FP_SERVER: u8 = 1 << 0;
+const FP_POWERED_BY: u8 = 1 << 1;
+const FP_HTML_META: u8 = 1 << 2;
+const FP_CSP: u8 = 1 << 3;
+const FP_REQUEST_ID: u8 = 1 << 4;
+const FP_ALL: u8 = FP_SERVER | FP_POWERED_BY | FP_HTML_META | FP_CSP | FP_REQUEST_ID;
+
+fn sanitize_banner(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b' ' | b'/' | b'.' | b'-' | b'_' | b'(' | b')' | b'+' | b':' | b','
+                )
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_cache_control(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'-' | b'=' | b'_'))
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("public") {
+        return None;
+    }
+    if !(lower.contains("no-store")
+        || lower.contains("no-cache")
+        || lower.contains("private")
+        || lower.contains("must-revalidate")
+        || lower.contains("max-age=0"))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_pragma(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_expires(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_vary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -376,30 +469,79 @@ impl Runtime {
         bucket.take(bucket.policy, Instant::now())
     }
 
-    /// Passively record `Server` and `X-Powered-By` banners from real upstream
-    /// responses before `response_headers.remove` strips them. Uses an atomic
-    /// bitmask fast path so steady-state proxying takes zero locks once observed.
+    /// Passively record non-sensitive structural headers from real upstream
+    /// responses before `response_headers.remove` strips banners. Uses an
+    /// atomic bitmask fast path so steady-state proxying takes zero locks once
+    /// observed.
     pub(crate) fn observe_origin_headers(&self, headers: &HeaderMap) {
         let flags = self.origin_flags.load(Ordering::Relaxed);
         if flags == FP_ALL {
             return;
         }
         let mut new_php = None;
-        if flags & FP_PHP == 0
+        let mut new_powered_by = None;
+        if flags & FP_POWERED_BY == 0
             && let Some(raw) = headers.get("x-powered-by").and_then(|v| v.to_str().ok())
         {
             new_php = parse_php_version(raw);
+            new_powered_by = sanitize_banner(raw, 96);
         }
         let mut new_apache = None;
         let mut new_os = None;
-        if flags & FP_APACHE == 0
+        let mut new_server = None;
+        if flags & FP_SERVER == 0
             && let Some(raw) = headers.get(SERVER).and_then(|v| v.to_str().ok())
         {
             let (ver, os) = parse_apache_banner(raw);
             new_apache = ver;
             new_os = os;
+            new_server = sanitize_banner(raw, 96);
         }
-        if new_php.is_none() && new_apache.is_none() && new_os.is_none() {
+        let mut new_cache_control = None;
+        let mut new_pragma = None;
+        let mut new_expires = None;
+        let mut new_vary = None;
+        if flags & FP_HTML_META == 0 {
+            let is_html = headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+            if is_html {
+                new_cache_control = headers
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_cache_control);
+                new_pragma = headers
+                    .get(http::header::PRAGMA)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_pragma);
+                new_expires = headers
+                    .get(http::header::EXPIRES)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_expires);
+                new_vary = headers
+                    .get(http::header::VARY)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_vary);
+            }
+        }
+        let saw_csp =
+            flags & FP_CSP == 0 && headers.contains_key(http::header::CONTENT_SECURITY_POLICY);
+        let saw_request_id = flags & FP_REQUEST_ID == 0 && headers.contains_key("x-request-id");
+
+        let has_html_meta = new_cache_control.is_some()
+            || new_pragma.is_some()
+            || new_expires.is_some()
+            || new_vary.is_some();
+        if new_php.is_none()
+            && new_powered_by.is_none()
+            && new_apache.is_none()
+            && new_os.is_none()
+            && new_server.is_none()
+            && !has_html_meta
+            && !saw_csp
+            && !saw_request_id
+        {
             return;
         }
         let mut fp = self
@@ -407,22 +549,67 @@ impl Runtime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut updated_flags = flags;
-        if let Some(php) = new_php
-            && fp.php_version.is_none()
-        {
-            fp.php_version = Some(php);
-            updated_flags |= FP_PHP;
+        if new_php.is_some() || new_powered_by.is_some() {
+            if let Some(php) = new_php
+                && fp.php_version.is_none()
+            {
+                fp.php_version = Some(php);
+            }
+            if let Some(powered_by) = new_powered_by
+                && fp.powered_by.is_none()
+            {
+                fp.powered_by = Some(powered_by);
+            }
+            updated_flags |= FP_POWERED_BY;
         }
-        if let Some(apache) = new_apache
-            && fp.apache_version.is_none()
-        {
-            fp.apache_version = Some(apache);
-            updated_flags |= FP_APACHE;
+        if new_apache.is_some() || new_server.is_some() {
+            if let Some(apache) = new_apache
+                && fp.apache_version.is_none()
+            {
+                fp.apache_version = Some(apache);
+            }
+            if let Some(os) = new_os
+                && fp.server_os.is_none()
+            {
+                fp.server_os = Some(os);
+            }
+            if let Some(server) = new_server
+                && fp.server.is_none()
+            {
+                fp.server = Some(server);
+            }
+            updated_flags |= FP_SERVER;
         }
-        if let Some(os) = new_os
-            && fp.server_os.is_none()
-        {
-            fp.server_os = Some(os);
+        if has_html_meta {
+            if let Some(cc) = new_cache_control
+                && fp.cache_control.is_none()
+            {
+                fp.cache_control = Some(cc);
+            }
+            if let Some(pragma) = new_pragma
+                && fp.pragma.is_none()
+            {
+                fp.pragma = Some(pragma);
+            }
+            if let Some(expires) = new_expires
+                && fp.expires.is_none()
+            {
+                fp.expires = Some(expires);
+            }
+            if let Some(vary) = new_vary
+                && fp.vary.is_none()
+            {
+                fp.vary = Some(vary);
+            }
+            updated_flags |= FP_HTML_META;
+        }
+        if saw_csp {
+            fp.has_csp = true;
+            updated_flags |= FP_CSP;
+        }
+        if saw_request_id {
+            fp.has_request_id = true;
+            updated_flags |= FP_REQUEST_ID;
         }
         self.origin_flags.store(updated_flags, Ordering::Relaxed);
     }
@@ -512,6 +699,80 @@ mod tests {
         let fp2 = runtime2.origin_fingerprint().expect("apache only");
         assert_eq!(fp2.apache_version.as_deref(), Some("2.4.68"));
         assert!(fp2.server_os.is_none());
+        assert!(fp2.server.is_none());
         assert!(fp2.php_version.is_none());
+    }
+
+    #[test]
+    fn origin_fingerprint_captures_html_headers_and_rejects_unsafe_values() {
+        let runtime = Runtime::new(Issuance::default(), Verification::default());
+
+        // Non-HTML static asset caching headers must not pollute HTML cache metadata.
+        let mut asset = HeaderMap::new();
+        asset.insert(http::header::CONTENT_TYPE, "image/png".parse().unwrap());
+        asset.insert(
+            http::header::CACHE_CONTROL,
+            "private, max-age=3600".parse().unwrap(),
+        );
+        runtime.observe_origin_headers(&asset);
+        assert!(runtime.origin_fingerprint().is_none());
+
+        // Public caching directives are rejected so degraded responses never become publicly cacheable.
+        let mut public_html = HeaderMap::new();
+        public_html.insert(
+            http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap(),
+        );
+        public_html.insert(
+            http::header::CACHE_CONTROL,
+            "public, max-age=300".parse().unwrap(),
+        );
+        runtime.observe_origin_headers(&public_html);
+        assert!(runtime.origin_fingerprint().is_none());
+
+        // Realistic HTML response without CSP or X-Request-Id.
+        let mut html = HeaderMap::new();
+        html.insert(SERVER, "Apache/2.4.68 (Debian)".parse().unwrap());
+        html.insert("x-powered-by", "PHP/8.5.11".parse().unwrap());
+        html.insert(
+            http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap(),
+        );
+        html.insert(
+            http::header::CACHE_CONTROL,
+            "no-cache, must-revalidate".parse().unwrap(),
+        );
+        html.insert(http::header::PRAGMA, "no-cache".parse().unwrap());
+        html.insert(
+            http::header::EXPIRES,
+            "Tue, 23 Jun 2009 12:00:00 GMT".parse().unwrap(),
+        );
+        html.insert(http::header::VARY, "Accept-Encoding".parse().unwrap());
+        runtime.observe_origin_headers(&html);
+
+        let fp = runtime.origin_fingerprint().expect("html fingerprint");
+        assert_eq!(fp.server.as_deref(), Some("Apache/2.4.68 (Debian)"));
+        assert_eq!(fp.powered_by.as_deref(), Some("PHP/8.5.11"));
+        assert_eq!(
+            fp.cache_control.as_deref(),
+            Some("no-cache, must-revalidate")
+        );
+        assert_eq!(fp.pragma.as_deref(), Some("no-cache"));
+        assert_eq!(fp.expires.as_deref(), Some("Tue, 23 Jun 2009 12:00:00 GMT"));
+        assert_eq!(fp.vary.as_deref(), Some("Accept-Encoding"));
+        assert!(!fp.has_csp);
+        assert!(!fp.has_request_id);
+
+        // Later origin response emitting CSP + X-Request-Id updates those flags cleanly.
+        let mut with_csp = HeaderMap::new();
+        with_csp.insert(
+            http::header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'".parse().unwrap(),
+        );
+        with_csp.insert("x-request-id", "orig-123".parse().unwrap());
+        runtime.observe_origin_headers(&with_csp);
+        let fp_after = runtime.origin_fingerprint().expect("updated fingerprint");
+        assert!(fp_after.has_csp);
+        assert!(fp_after.has_request_id);
     }
 }

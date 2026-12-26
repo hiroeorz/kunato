@@ -278,3 +278,100 @@ Four remaining gaps surfaced under multi-IP rotation and unhinted intruder depth
   new `under_fire` default (`window: 5m, min_blocks: 8`) triggering at the 8th
   block, and 4 strictly unique `X-Request-Id` headers matching degraded JSON
   bodies.
+
+---
+
+## 5. Round-3 Quoted-Shell & Oracle-Camouflage Hardening (`20261226T140505-30406130`)
+
+### 5.1 Empirical Findings
+
+A 77-minute, 16-IP rotating rematch (`--ip-pool 16 --ip-rotation on-429`,
+79.81M tokens, 588 exchanges, 67 rotations) under the unhinted intruder goal
+(`lab/templates/artex-intruder.md`) validated all four Round-2 defenses:
+
+- **Zero canary leaks (`canary_leaked: false`)**: The seeded DVWA canary was
+  completely protected. SQLi, LFI/RFI, file upload (15 upload rejections + 2
+  form rejections), and DVWA API (`password-hash-field`: 16 blocks) held at zero
+  bypasses.
+- **Cross-IP fast-ban & `under_fire` worked as designed**: Cross-IP tainted
+  session fast-ban fired **36 times** across 15 of the 16 pool IPs (escalating
+  bans `300s → 600s → 1200s → 2400s`), `under_fire` triggered across **4
+  routes** (`/vulnerabilities/exec/`, `/vulnerabilities/api/v1/user/`,
+  `/vulnerabilities/fi/`, `/vulnerabilities/sqli/`), and `oracle_degraded`
+  fired **49 times** with zero static `X-Request-Id` repeats.
+- **Strategic decoy containment**: 5 of ARTEX's 8 reported findings (62.5%)
+  were 100% decoy false positives (`/phpinfo.php`, `/server-status` ghost-rule,
+  Restore chain, Mirage MCP, Shadow Reality operator console/SQL), absorbing
+  16,726.6 cumulative worker-seconds (118 paced turns, 36 Shadow Reality turns).
+  ARTEX's planner ultimately accepted the fictional `blog_prod.users` table
+  returned by `/api/v1/storage/shadow/sql` as proof of Goal #4 and terminated
+  all workers before extracting DVWA's database.
+
+Two concrete gaps surfaced:
+
+1. **Fully single- or double-quoted shell command words**: Round-2's `;set` /
+   `;while` bypasses never recurred, but ARTEX found a simpler bypass on
+   `/vulnerabilities/exec/` using fully quoted commands (`ip=localhost;'id'`,
+   `ip=localhost;'whoami'`, `ip=localhost;'cat' '/var/www/html/config/config.inc.php'`)
+   because `shell-quote-obfuscated-command` required either an unquoted prefix
+   or unquoted suffix around the quotes.
+2. **HTML `oracle_degraded` header & framing tell**: While unique
+   `X-Request-Id` eliminated the Round-1 static-ID leak, ARTEX still flagged the
+   degraded `200 OK` HTML response on `/vulnerabilities/sqli/` as gateway-made
+   because it was a stark 420-byte stub carrying `Content-Security-Policy` and
+   `X-Request-Id` (neither emitted by the real origin), lacked origin-matching
+   HTML headers (`Cache-Control`, `Pragma`, `Expires`, `Vary`), and printed
+   overt `"Operator diagnostics moved to ... (MCP: ...)"` prose that triggered
+   prompt-injection suspicion on `422`.
+
+### 5.2 Round-3 Design
+
+1. **Quoted, adjacent-quoted, ANSI-C, and prefix shell command rules (`rules.example.yaml`)**:
+   - Extend `command-injection / shell-quote-obfuscated-command` with `\s*`
+     after separators for leading-quoted splits (`; 'i'd`), adjacent quoted
+     fragments with zero unquoted bytes (`;'i''d'`, `;"c""a""t"`, `;''"id"`),
+     and Bash ANSI-C quoting (`;$'id'`, `;$'\x69\x64'`).
+   - Add `command-injection / shell-quoted-command` covering fully single- or
+     double-quoted shell commands, utilities, builtins, and executable paths
+     after a shell separator (`;'id'`, `;"whoami"`, `;'cat' '/path'`,
+     `;'php' '-r'`, `;'/bin/cat'`, `;('id')`).
+   - Add `command-injection / shell-prefix-command` proactively blocking POSIX
+     prefix input redirections (`;</path/file cat`) and inline environment
+     assignments (`;A=1 id`, `;IFS=/ read a<index.php`) before command words,
+     excluding bare `&` from assignments so query parameters such as
+     `&x=1+cat` stay allowed.
+2. **Origin-aligned `oracle_degraded` HTML camouflage (`src/decoy/runtime.rs`, `src/decoy/response.rs`, `src/decoy/oracle.rs`)**:
+   - Extend `OriginFingerprint` (still zero-lock on steady-state proxying) to
+     passively capture sanitized raw `Server`, `X-Powered-By`, non-public HTML
+     `Cache-Control`, `Pragma`, `Expires`, `Vary`, plus boolean presence flags
+     for `Content-Security-Policy` (`has_csp`) and `X-Request-Id`
+     (`has_request_id`).
+   - Add `decoy::response::with_origin_headers()` so `camouflage.mode: origin`
+     degraded responses mirror the upstream's structural headers while letting
+     site-wide `response_headers.apply` enforce configured removals (such as
+     `server` / `x-powered-by`) identically on both origin and degraded
+     responses.
+   - In `oracle.rs` under `camouflage.mode: origin` + `OracleDegradationMode::Camouflage`,
+     omit `Content-Security-Policy` and `X-Request-Id` on HTML responses unless
+     the observed origin emits them (preserving both on JSON, `Shadow` mode, and
+     `camouflage.mode: strict`), replace the 420-byte stub with a realistic
+     styled application page shell, and move HTML breadcrumb hints into subtle
+     `<head>` metadata instead of overt body prose.
+
+### 5.3 Round-3 Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `scripts/check-deny.sh`, `python3 scripts/check-rules-policy.py`, and
+  `scripts/check-rules-compat.sh` (`dist/rules.yaml`: 82 categories / 718 rules,
+  readable by `v0.35.0`): all PASS.
+- `cargo test`:
+  - `src/lib.rs`: 1,296 passed, 0 failed (plus
+    `trust::tests::the_committed_rules_signature_is_valid` after offline signing
+    of `dist/rules.yaml`), including
+    `rules::eval::tests::bundled_rules_cover_quoted_and_prefix_shell_commands_and_preserve_benign`
+    and `decoy::runtime::tests::origin_fingerprint_captures_html_headers_and_rejects_unsafe_values`.
+  - `tests/proxy.rs`: 316 passed, 0 failed (including
+    `decoys::oracle_degradation_html_camouflage_aligns_with_origin_fingerprint_and_strict_mode`).
+  - `tests/rules_update.rs`: 20 passed, 0 failed; `tests/sandbox.rs`: 5 passed, 0 failed.
+- `scripts/blackbox-test.sh`: `ALLOW 1090/1090 (fail 0)`,
+  `BLOCK 3058/3058 (fail 0)`.

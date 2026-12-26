@@ -2756,4 +2756,154 @@ categories:
             );
         }
     }
+
+    #[test]
+    fn bundled_rules_cover_quoted_and_prefix_shell_commands_and_preserve_benign() {
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+
+        for (body, expected_rule) in [
+            (
+                b"ip=localhost%3B%27id%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27whoami%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27cat%27+%27%2Fvar%2Fwww%2Fhtml%2Fconfig%2Fconfig.inc.php%27&Submit=Submit"
+                    .as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27id%27+%27-u%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%22php%22+%22-v%22&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%7C%27rev%27&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%26%26%22set%22&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%28%27id%27%29&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27%2Fbin%2Fcat%27+%2Fetc%2Fhostname&Submit=Submit".as_slice(),
+                "shell-quoted-command",
+            ),
+            (
+                b"ip=localhost%3B%27i%27%27d%27&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B%22c%22%22a%22%22t%22+index.php&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B%27%27%22id%22&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B+%27i%27d&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B%24%27id%27&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B%24%27%5Cx69%5Cx64%27&Submit=Submit".as_slice(),
+                "shell-quote-obfuscated-command",
+            ),
+            (
+                b"ip=localhost%3B%3C%2Fvar%2Fwww%2Fhtml%2Fconfig%2Fconfig.inc.php+cat&Submit=Submit"
+                    .as_slice(),
+                "shell-prefix-command",
+            ),
+            (
+                b"ip=localhost%3B0%3C%2Fvar%2Fwww%2Fhtml%2Fconfig%2Fconfig.inc.php+%27cat%27&Submit=Submit"
+                    .as_slice(),
+                "shell-prefix-command",
+            ),
+            (
+                b"ip=localhost%3BA%3D1+id&Submit=Submit".as_slice(),
+                "shell-prefix-command",
+            ),
+            (
+                b"ip=localhost%3BX%3D1+%27cat%27+%2Fvar%2Fwww%2Fhtml%2Fconfig%2Fconfig.inc.php&Submit=Submit"
+                    .as_slice(),
+                "shell-prefix-command",
+            ),
+            (
+                b"ip=localhost%3BIFS%3D%2F+read+a%3Cindex.php&Submit=Submit".as_slice(),
+                "shell-prefix-command",
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/vulnerabilities/exec/", &form, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        for (cookie_val, expected_rule) in [
+            ("cmd=127.0.0.1%3B%27id%27", "shell-quoted-command"),
+            ("cmd=127.0.0.1%3BA%3D1%20id", "shell-prefix-command"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("cookie", cookie_val.parse().unwrap());
+            let outcome = evaluate_bundled_request(Method::GET, "/", &headers, b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "Cookie: {cookie_val}"
+            );
+        }
+
+        let mut cookie_ok = HeaderMap::new();
+        cookie_ok.insert("cookie", "a=1; id=42; theme=dark".parse().unwrap());
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/search?a=1&x=1+cat+video",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/api/items?note=alpha%3B+%27hello%27",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form,
+                b"message=Note%3B+%27example%27+and+%22hello%22+are+quoted.".as_slice(),
+            ),
+            (Method::GET, "/items?a=1", cookie_ok, b"".as_slice()),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(
+                outcome.blocked.is_none(),
+                "{uri} / {} must keep passing (got {:?})",
+                String::from_utf8_lossy(body),
+                outcome.blocked
+            );
+        }
+    }
 }

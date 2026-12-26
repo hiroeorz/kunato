@@ -1501,3 +1501,9 @@ POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="me
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=All+done+%3C3+and+done+%3C+5+minutes."
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Check+the+source+code+and+command+line+guide."
 POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Music%3B+cd+player+manual+included."
+
+# --- Near-miss guards for quoted and prefix shell command rules ---
+GET /search?a=1&x=1+cat+video
+GET /api/items?note=alpha%3B+%27hello%27
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Note%3B+%27example%27+and+%22hello%22+are+quoted."
+GET /items?a=1 header="Cookie: a=1; id=42; theme=dark"

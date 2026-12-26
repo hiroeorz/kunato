@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use http::{
     Response, StatusCode,
     header::{
@@ -7,6 +9,7 @@ use http::{
 };
 
 use super::config::CamouflageMode;
+use super::runtime::OriginFingerprint;
 use crate::proxy::{ProxyBody, full_body};
 
 #[derive(Clone)]
@@ -14,7 +17,7 @@ struct Local {
     content_type: String,
     length: usize,
     www_authenticate: Option<&'static str>,
-    cache_control: Option<&'static str>,
+    cache_control: Option<Cow<'static, str>>,
     csp: Option<&'static str>,
     validators: Option<(String, String)>,
     camouflage: CamouflageMode,
@@ -85,7 +88,7 @@ fn build(
         content_type,
         length,
         www_authenticate,
-        cache_control,
+        cache_control: cache_control.map(Cow::Borrowed),
         csp: None,
         validators,
         camouflage,
@@ -107,6 +110,40 @@ pub(super) fn with_csp(
     response
         .headers_mut()
         .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
+    response
+}
+
+/// Overlay passively observed origin structural headers onto a local decoy
+/// response so `camouflage.mode: origin` responses match the upstream's header
+/// profile. Site-wide `response_headers.apply` still runs afterward, so
+/// configured removals (such as `server` / `x-powered-by`) apply identically to
+/// both real upstream and degraded responses.
+pub(super) fn with_origin_headers(
+    mut response: Response<ProxyBody>,
+    fp: &OriginFingerprint,
+) -> Response<ProxyBody> {
+    if let Some(cc) = &fp.cache_control
+        && let Ok(val) = HeaderValue::from_str(cc)
+    {
+        if let Some(local) = response.extensions_mut().get_mut::<Local>() {
+            local.cache_control = Some(Cow::Owned(cc.clone()));
+        }
+        response.headers_mut().insert(CACHE_CONTROL, val);
+    }
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("server", fp.server.as_deref()),
+        ("x-powered-by", fp.powered_by.as_deref()),
+        ("pragma", fp.pragma.as_deref()),
+        ("expires", fp.expires.as_deref()),
+        ("vary", fp.vary.as_deref()),
+    ] {
+        if let Some(raw) = value
+            && let Ok(val) = HeaderValue::from_str(raw)
+        {
+            headers.insert(HeaderName::from_static(name), val);
+        }
+    }
     response
 }
 
@@ -163,8 +200,10 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
     if let Ok(content_type) = HeaderValue::from_str(&local.content_type) {
         headers.insert(CONTENT_TYPE, content_type);
     }
-    if let Some(cache_control) = local.cache_control {
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Some(cache_control) = &local.cache_control
+        && let Ok(val) = HeaderValue::from_str(cache_control)
+    {
+        headers.insert(CACHE_CONTROL, val);
     }
     if let Some(csp) = local.csp {
         headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));

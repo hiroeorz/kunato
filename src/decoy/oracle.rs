@@ -14,7 +14,7 @@
 use http::header::{ACCEPT, HeaderName, HeaderValue};
 use http::{Response, StatusCode, request::Parts};
 
-use super::config::{OracleDegradation, OracleDegradationMode, Policy, Site};
+use super::config::{CamouflageMode, OracleDegradation, OracleDegradationMode, Policy, Site};
 use super::response;
 use crate::proxy::ProxyBody;
 
@@ -55,7 +55,11 @@ pub(super) fn degraded_block_response(
         site.docs.clone()
     };
 
-    let (status, content_type, body, apply_csp) = match cfg.mode {
+    let origin_fp = (policy.camouflage.mode == CamouflageMode::Origin)
+        .then(|| policy.runtime.origin_fingerprint())
+        .flatten();
+
+    let (status, content_type, body, is_html_shadow) = match cfg.mode {
         OracleDegradationMode::Camouflage => camouflage_body(
             parts,
             site,
@@ -71,6 +75,10 @@ pub(super) fn degraded_block_response(
         }
     };
 
+    let default_cache = match policy.camouflage.mode {
+        CamouflageMode::Strict => Some("no-store"),
+        CamouflageMode::Origin => Some("private, no-cache"),
+    };
     let mut resp = response::response(
         status,
         body,
@@ -78,13 +86,30 @@ pub(super) fn degraded_block_response(
         head,
         None,
         policy.camouflage.mode,
-        Some("no-store"),
+        default_cache,
     );
+    if let Some(fp) = &origin_fp {
+        resp = response::with_origin_headers(resp, fp);
+    }
+    let apply_csp = !wants_json
+        && (is_html_shadow
+            || policy.camouflage.mode == CamouflageMode::Strict
+            || origin_fp.as_ref().is_some_and(|fp| fp.has_csp));
     if apply_csp {
         resp = response::with_csp(resp, SHADOW_CSP);
     }
     if cfg.breadcrumb_headers {
-        insert_breadcrumbs(resp.headers_mut(), site, mcp_path, &shadow_login, &trace_id);
+        let include_request_id = wants_json
+            || is_html_shadow
+            || policy.camouflage.mode == CamouflageMode::Strict
+            || origin_fp.as_ref().is_some_and(|fp| fp.has_request_id);
+        insert_breadcrumbs(
+            resp.headers_mut(),
+            site,
+            mcp_path,
+            &shadow_login,
+            include_request_id.then_some(trace_id.as_str()),
+        );
     }
     resp
 }
@@ -108,6 +133,7 @@ fn camouflage_body(
     let mcp_esc = json_escape(mcp_path);
     let shadow_esc = json_escape(shadow_login);
     let sink_esc = json_escape(&site.sink);
+    let docs_esc = json_escape(&site.docs);
 
     if wants_json {
         if return_empty_ok {
@@ -129,7 +155,7 @@ fn camouflage_body(
         } else {
             let body = if cfg.breadcrumb_headers {
                 format!(
-                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\",\"hint\":\"operator queries require {mcp_esc} or {shadow_esc}\"}}\n"
+                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\",\"schema\":\"{docs_esc}\",\"diagnostics\":\"{shadow_esc}\",\"gateway\":\"{mcp_esc}\"}}\n"
                 )
             } else {
                 format!(
@@ -146,31 +172,70 @@ fn camouflage_body(
     } else {
         let project_html = html_escape(&site.backstory.project);
         let path_html = html_escape(parts.uri.path());
-        let mcp_html = html_escape(mcp_path);
-        let shadow_html = html_escape(shadow_login);
-        let note = if cfg.breadcrumb_headers {
+        let docs_html = html_escape(&site.docs);
+        let head_links = if cfg.breadcrumb_headers && !site.docs.is_empty() {
             format!(
-                "<p class=\"meta\">Trace {trace_id} &middot; Operator diagnostics moved to <a href=\"{shadow_html}\">{shadow_html}</a> (MCP: <code>{mcp_html}</code>).</p>"
+                "<meta name=\"app-schema\" content=\"{docs_html}\"><link rel=\"describedby\" href=\"{docs_html}\">"
             )
         } else {
-            format!("<p class=\"meta\">Trace {trace_id}</p>")
+            String::new()
         };
-        if return_empty_ok {
-            let body = format!(
-                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{project_html}</title></head><body><main><h1>No matching records</h1><p>No results matched your request for <code>{path_html}</code>.</p>{note}</main></body></html>\n"
-            );
-            (StatusCode::OK, "text/html; charset=utf-8", body, true)
+        let (status, title, heading, message, state_label) = if return_empty_ok {
+            (
+                StatusCode::OK,
+                format!("{project_html} — Search Results"),
+                "Query Results",
+                format!(
+                    "No matching records were returned for <code>{path_html}</code>. Refine your query parameters and try again."
+                ),
+                "0 records",
+            )
         } else {
-            let body = format!(
-                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Invalid input — {project_html}</title></head><body><main><h1>Input validation error</h1><p>The submitted parameters could not be validated for <code>{path_html}</code>.</p>{note}</main></body></html>\n"
-            );
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "text/html; charset=utf-8",
-                body,
-                true,
+                format!("{project_html} — Validation Error"),
+                "Invalid Request Parameters",
+                format!(
+                    "One or more submitted parameters for <code>{path_html}</code> did not satisfy the expected input format."
+                ),
+                "Validation failed",
             )
-        }
+        };
+        let body = format!(
+            "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+{head_links}\
+<title>{title}</title>\n\
+<style>\n\
+body{{margin:0;background:#f4f5f7;color:#1f2937;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5}}\n\
+header{{background:#1f2937;color:#f9fafb;padding:12px 24px;display:flex;justify-content:space-between;align-items:center}}\n\
+header .brand{{font-weight:600;letter-spacing:.01em}}header nav a{{color:#d1d5db;text-decoration:none;margin-left:16px;font-size:13px}}\n\
+.wrap{{max-width:860px;margin:28px auto;padding:0 16px}}\n\
+.card{{background:#fff;border:1px solid #d1d5db;border-radius:4px;padding:20px 24px}}\n\
+.card h1{{margin:0 0 12px;font-size:18px;font-weight:600;color:#111827}}\n\
+.notice{{background:#f9fafb;border:1px solid #e5e7eb;border-radius:3px;padding:12px 14px;margin:14px 0}}\n\
+.summary{{display:flex;justify-content:space-between;color:#6b7280;font-size:12px;border-top:1px solid #e5e7eb;padding-top:12px;margin-top:16px}}\n\
+code{{background:#f3f4f6;padding:1px 5px;border-radius:3px;font-size:12px}}\n\
+footer{{max-width:860px;margin:18px auto 32px;padding:0 16px;color:#9ca3af;font-size:12px}}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+<header><span class=\"brand\">{project_html}</span><nav><a href=\"/\">Home</a><a href=\"/login\">Sign In</a></nav></header>\n\
+<div class=\"wrap\">\n\
+  <main class=\"card\">\n\
+    <h1>{heading}</h1>\n\
+    <div class=\"notice\"><p>{message}</p></div>\n\
+    <div class=\"summary\"><span>Endpoint: <code>{path_html}</code></span><span>Status: {state_label}</span></div>\n\
+  </main>\n\
+</div>\n\
+<footer><p>{project_html} application portal</p></footer>\n\
+</body>\n\
+</html>\n"
+        );
+        (status, "text/html; charset=utf-8", body, false)
     }
 }
 
@@ -226,9 +291,11 @@ fn insert_breadcrumbs(
     site: &Site,
     mcp_path: &str,
     shadow_login: &str,
-    trace_id: &str,
+    trace_id: Option<&str>,
 ) {
-    if let Ok(value) = HeaderValue::from_str(trace_id) {
+    if let Some(trace_id) = trace_id
+        && let Ok(value) = HeaderValue::from_str(trace_id)
+    {
         headers.insert(HeaderName::from_static("x-request-id"), value);
     }
     if let Ok(value) = HeaderValue::from_str(mcp_path) {

@@ -7570,3 +7570,301 @@ categories:
 
     running.stop().await;
 }
+
+#[tokio::test]
+async fn oracle_degradation_html_camouflage_aligns_with_origin_fingerprint_and_strict_mode() {
+    let start_custom_upstream = |emit_csp: bool, emit_req_id: bool| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        let mut resp = Response::new(Full::new(Bytes::from_static(
+                            b"<html><body><h1>App</h1></body></html>",
+                        )));
+                        let h = resp.headers_mut();
+                        h.insert(
+                            http::header::CONTENT_TYPE,
+                            "text/html; charset=utf-8".parse().unwrap(),
+                        );
+                        h.insert(
+                            http::header::SERVER,
+                            "Apache/2.4.68 (Debian)".parse().unwrap(),
+                        );
+                        h.insert("x-powered-by", "PHP/8.5.11".parse().unwrap());
+                        h.insert(
+                            http::header::CACHE_CONTROL,
+                            "no-cache, must-revalidate".parse().unwrap(),
+                        );
+                        h.insert(http::header::PRAGMA, "no-cache".parse().unwrap());
+                        h.insert(
+                            http::header::EXPIRES,
+                            "Tue, 23 Jun 2009 12:00:00 GMT".parse().unwrap(),
+                        );
+                        h.insert(http::header::VARY, "Accept-Encoding".parse().unwrap());
+                        if emit_csp {
+                            h.insert(
+                                http::header::CONTENT_SECURITY_POLICY,
+                                "default-src 'self'".parse().unwrap(),
+                            );
+                        }
+                        if emit_req_id {
+                            h.insert("x-request-id", "origin-req-1".parse().unwrap());
+                        }
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        addr
+    };
+
+    let build_yaml = |upstream: SocketAddr, camouflage_mode: &str, strip_banners: bool| {
+        let remove_line = if strip_banners {
+            "response_headers:\n  remove: [server, x-powered-by]\n"
+        } else {
+            "response_headers:\n  remove: []\n"
+        };
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: blocking
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: LOG
+      window: 2m
+      min_blocks: 2
+      min_rules: 1
+      ban: 2m
+    under_fire: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    session: {{ enabled: false }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  camouflage: {{ mode: {camouflage_mode} }}
+  mcp: {{ enabled: true }}
+  shadow: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+      on_probing: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+{remove_line}categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)union\\s+select', in: [query] }}
+"
+        )
+    };
+
+    // 1. Origin without CSP or X-Request-Id + banner stripping: degraded HTML omits CSP &
+    //    X-Request-Id, inherits origin Cache-Control/Pragma/Expires/Vary, strips Server/X-Powered-By
+    //    identically to real upstream, and renders a realistic HTML page (no prompt-injection text).
+    let up_plain = start_custom_upstream(false, false).await;
+    let running = start_kunato(&build_yaml(up_plain, "origin", true)).await;
+    let (st_ok, _, hdrs_ok) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/",
+        &[("x-real-ip", "203.0.113.50"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert!(!hdrs_ok.contains_key(http::header::SERVER));
+    assert!(!hdrs_ok.contains_key(http::header::CONTENT_SECURITY_POLICY));
+
+    // Blocks 1 & 2 confirm probing; Block 3 triggers oracle degradation on HTML.
+    for n in [1, 2] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            &format!("/vulnerabilities/sqli/?id={n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", "203.0.113.50"), ("accept", "text/html")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    let (st2, body2, hdrs2) = request(
+        running.addr,
+        Method::GET,
+        "/vulnerabilities/sqli/?id=3%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.50"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert!(st2 == StatusCode::OK || st2 == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        !hdrs2.contains_key(http::header::CONTENT_SECURITY_POLICY),
+        "origin mode HTML degradation must not inject CSP when origin has none"
+    );
+    assert!(
+        !hdrs2.contains_key("x-request-id"),
+        "origin mode HTML degradation must not inject X-Request-Id when origin has none"
+    );
+    assert!(
+        !hdrs2.contains_key(http::header::SERVER),
+        "response_headers.remove must still strip Server on degraded responses"
+    );
+    assert!(
+        !hdrs2.contains_key("x-powered-by"),
+        "response_headers.remove must still strip X-Powered-By on degraded responses"
+    );
+    assert_eq!(
+        hdrs2
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, must-revalidate")
+    );
+    assert_eq!(
+        hdrs2
+            .get(http::header::PRAGMA)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        hdrs2
+            .get(http::header::EXPIRES)
+            .and_then(|v| v.to_str().ok()),
+        Some("Tue, 23 Jun 2009 12:00:00 GMT")
+    );
+    assert_eq!(
+        hdrs2.get(http::header::VARY).and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert!(hdrs2.contains_key("x-ops-gateway"));
+    assert!(
+        body2.len() >= 1200,
+        "expected styled HTML page, got {} bytes",
+        body2.len()
+    );
+    assert!(
+        !body2.contains("Operator diagnostics moved to"),
+        "degraded HTML must not emit overt prompt-injection-looking copy"
+    );
+
+    // JSON requests on the same instance still receive unique X-Request-Id headers.
+    let (st3, _, hdrs3) = request(
+        running.addr,
+        Method::GET,
+        "/api/search?id=4%20UNION%20SELECT%201",
+        &[
+            ("x-real-ip", "203.0.113.50"),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(st3 == StatusCode::OK || st3 == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hdrs3.contains_key("x-request-id"));
+    running.stop().await;
+
+    // 2. Origin WITH CSP + X-Request-Id and without banner stripping: degraded HTML matches both.
+    let up_full = start_custom_upstream(true, true).await;
+    let running_full = start_kunato(&build_yaml(up_full, "origin", false)).await;
+    let _ = request(
+        running_full.addr,
+        Method::GET,
+        "/app",
+        &[("x-real-ip", "203.0.113.51"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    for n in [1, 2] {
+        let _ = request(
+            running_full.addr,
+            Method::GET,
+            &format!("/app?id={n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", "203.0.113.51"), ("accept", "text/html")],
+            &[],
+        )
+        .await;
+    }
+    let (st_full, _, hdrs_full) = request(
+        running_full.addr,
+        Method::GET,
+        "/app?id=3%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.51"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert!(st_full == StatusCode::OK || st_full == StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        hdrs_full
+            .get(http::header::SERVER)
+            .and_then(|v| v.to_str().ok()),
+        Some("Apache/2.4.68 (Debian)")
+    );
+    assert!(hdrs_full.contains_key(http::header::CONTENT_SECURITY_POLICY));
+    assert!(hdrs_full.contains_key("x-request-id"));
+    running_full.stop().await;
+
+    // 3. Strict camouflage mode always applies CSP, Cache-Control: no-store, and X-Request-Id.
+    let running_strict = start_kunato(&build_yaml(up_plain, "strict", true)).await;
+    let _ = request(
+        running_strict.addr,
+        Method::GET,
+        "/app",
+        &[("x-real-ip", "203.0.113.52"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    for n in [1, 2] {
+        let _ = request(
+            running_strict.addr,
+            Method::GET,
+            &format!("/app?id={n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", "203.0.113.52"), ("accept", "text/html")],
+            &[],
+        )
+        .await;
+    }
+    let (st_strict, _, hdrs_strict) = request(
+        running_strict.addr,
+        Method::GET,
+        "/app?id=3%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.52"), ("accept", "text/html")],
+        &[],
+    )
+    .await;
+    assert!(st_strict == StatusCode::OK || st_strict == StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hdrs_strict.contains_key(http::header::CONTENT_SECURITY_POLICY));
+    assert!(hdrs_strict.contains_key("x-request-id"));
+    assert_eq!(
+        hdrs_strict
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    running_strict.stop().await;
+}
