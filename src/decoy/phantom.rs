@@ -1604,13 +1604,21 @@ fn idor_hash(site: [u8; 16], id: &str) -> [u8; 32] {
 }
 
 fn request_id(site: [u8; 16], kind: PhantomKind, route: ApiRoute) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(REQUEST_ID_DOMAIN);
     ctx.update(&site);
     ctx.update(&[kind as u8]);
     ctx.update(route.as_str().as_bytes());
+    ctx.update(&seq.to_le_bytes());
+    ctx.update(&nanos.to_le_bytes());
     let out = ctx.finish();
-    format!("req_{}", token::hex(&out.as_ref()[..4]))
+    format!("req_{}", token::hex(&out.as_ref()[..6]))
 }
 
 fn base_buckets(site: &Site) -> Vec<serde_json::Value> {

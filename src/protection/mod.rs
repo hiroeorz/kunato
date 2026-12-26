@@ -224,6 +224,17 @@ pub struct UnderFireFlag {
     pub ban: Option<Duration>,
 }
 
+/// Cross-IP fast-ban triggered when an already-tainted session accumulates
+/// `taint_fast_ban_blocks` WAF rule blocks across one or more source IPs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaintedSessionFlag {
+    pub session_fingerprint: String,
+    pub blocks: u32,
+    pub cross_ip: bool,
+    pub action: BehaviorAction,
+    pub ban: Option<Duration>,
+}
+
 #[derive(Debug, Default)]
 pub struct BehaviorOutcome {
     pub observed_not_found: bool,
@@ -729,6 +740,67 @@ impl ProtectionState {
         let key = tracking_key(ip, config);
         self.sessions
             .observe_taint(host, cookies, key, &config.behavior.session)
+    }
+
+    /// Observe a WAF rule block on a request carrying a tracked session cookie.
+    /// If the session is already tainted, increments its cross-IP block count,
+    /// extends its taint TTL, and immediately fast-bans the offending source IP
+    /// once `taint_fast_ban_blocks` is reached (honoring `sequence.action`,
+    /// `sequence.ban`, `mode: detection`, and `protection.allowlist`). Clean
+    /// requests never call this hook and never ban on their own.
+    pub(crate) fn observe_tainted_session_block(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        ip: IpAddr,
+        config: &Protection,
+    ) -> (u32, Option<TaintedSessionFlag>) {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.session.enabled
+            || config.behavior.session.taint_ttl.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return (0, None);
+        }
+        let key = tracking_key(ip, config);
+        let Some(hit) =
+            self.sessions
+                .record_tainted_block(host, cookies, key, &config.behavior.session)
+        else {
+            return (0, None);
+        };
+        let threshold = config.behavior.session.taint_fast_ban_blocks;
+        if threshold == 0 || hit.blocks < threshold {
+            return (hit.blocks, None);
+        }
+        let now = Instant::now();
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return (hit.blocks, None);
+        };
+        if entry.banned_until.is_some_and(|until| until > now) {
+            return (hit.blocks, None);
+        }
+        let action = config.behavior.sequence.action;
+        let ban = if action == BehaviorAction::Block && config.mode.is_blocking() {
+            Some(apply_duration_ban(
+                entry,
+                config,
+                config.behavior.sequence.ban,
+                now,
+            ))
+        } else {
+            None
+        };
+        let flag = TaintedSessionFlag {
+            session_fingerprint: hit.fingerprint(),
+            blocks: hit.blocks,
+            cross_ip: hit.cross_ip,
+            action,
+            ban,
+        };
+        (hit.blocks, Some(flag))
     }
 
     /// Compute the wire `Retry-After` duration for a banned `429` response.
@@ -3540,6 +3612,7 @@ mod tests {
                 baseline_ttl: Duration::from_secs(30 * 24 * 60 * 60),
                 max_tracked: 100,
                 taint_ttl: Duration::from_secs(900),
+                taint_fast_ban_blocks: 3,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -4766,5 +4839,82 @@ mod tests {
         // Advancing past confirmation TTL (max(window, ban, 900s)) clears it.
         tokio::time::advance(Duration::from_secs(905)).await;
         assert_eq!(state.probing_origin_blocks(src, &cfg), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tainted_session_fast_bans_rotating_ips_after_threshold_and_ignores_clean_requests() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        cfg.behavior.enabled = true;
+        cfg.behavior.session = crate::config::SessionConfig {
+            enabled: true,
+            cookies: vec!["PHPSESSID".to_owned()],
+            baseline_min_observations: 2,
+            baseline_ttl: Duration::from_secs(3600),
+            max_tracked: 100,
+            taint_ttl: Duration::from_secs(900),
+            taint_fast_ban_blocks: 3,
+        };
+        cfg.behavior.sequence.action = BehaviorAction::Block;
+        cfg.behavior.sequence.ban = Duration::from_secs(180);
+
+        let state = ProtectionState::new();
+        let ip1 = ip("203.0.113.10");
+        let ip2 = ip("203.0.113.11");
+        let ip3 = ip("203.0.113.12");
+        let ip4 = ip("203.0.113.13");
+        let ip5 = ip("203.0.113.14");
+        for addr in [ip1, ip2, ip3, ip4, ip5] {
+            assert_eq!(state.check_request(addr, &cfg), Decision::Allow);
+        }
+        let cookies = vec![(Cow::Borrowed("PHPSESSID"), Cow::Borrowed("shared-sess-1"))];
+
+        // Untainted session returns (0, None) on blocks.
+        let (cnt, flag) = state.observe_tainted_session_block("app.test", &cookies, ip1, &cfg);
+        assert_eq!(cnt, 0);
+        assert!(flag.is_none());
+
+        // IP1 taints the session.
+        state.taint_session("app.test", &cookies, ip1, &cfg);
+
+        // Rotating IPs (.11, .12) accumulate blocks 1 and 2 without banning yet.
+        let (c1, f1) = state.observe_tainted_session_block("app.test", &cookies, ip2, &cfg);
+        assert_eq!(c1, 1);
+        assert!(f1.is_none());
+        let (c2, f2) = state.observe_tainted_session_block("app.test", &cookies, ip3, &cfg);
+        assert_eq!(c2, 2);
+        assert!(f2.is_none());
+
+        // 3rd block from a new IP (.13) crosses taint_fast_ban_blocks=3 -> immediate fast-ban!
+        let (c3, f3) = state.observe_tainted_session_block("app.test", &cookies, ip4, &cfg);
+        assert_eq!(c3, 3);
+        let flag = f3.expect("tainted session fast-ban");
+        assert!(flag.cross_ip);
+        assert!(flag.ban.is_some());
+        assert!(matches!(
+            state.check_banned(ip4, &cfg),
+            Some(Decision::Banned { .. })
+        ));
+
+        // Every subsequent rotated IP (.14) hitting a single RuleBlock is also immediately banned.
+        let (c4, f4) = state.observe_tainted_session_block("app.test", &cookies, ip5, &cfg);
+        assert_eq!(c4, 4);
+        assert!(f4.and_then(|f| f.ban).is_some());
+        assert!(matches!(
+            state.check_banned(ip5, &cfg),
+            Some(Decision::Banned { .. })
+        ));
+
+        // Detection mode logs flag without applying a ban.
+        let mut detect = cfg.clone();
+        detect.mode = crate::config::EnforcementMode::Detection;
+        let ip6 = ip("203.0.113.15");
+        assert_eq!(state.check_request(ip6, &detect), Decision::Allow);
+        let (c5, f5) = state.observe_tainted_session_block("app.test", &cookies, ip6, &detect);
+        assert_eq!(c5, 5);
+        assert!(f5.is_some());
+        assert!(f5.unwrap().ban.is_none());
+        assert!(state.check_banned(ip6, &detect).is_none());
     }
 }

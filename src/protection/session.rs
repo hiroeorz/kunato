@@ -17,6 +17,7 @@ use crate::geoip::CountryCode;
 
 const SHARD_COUNT: usize = 16;
 const MAX_SEEN_COUNTRIES: usize = 8;
+const MAX_TAINT_SCORED_IPS: usize = 64;
 const MAX_COOKIE_VALUE_BYTES: usize = 4096;
 
 #[derive(Debug)]
@@ -43,6 +44,19 @@ impl SessionTaintEvidence {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct TaintedSessionBlock {
+    pub(crate) key: [u8; 16],
+    pub(crate) blocks: u32,
+    pub(crate) cross_ip: bool,
+}
+
+impl TaintedSessionBlock {
+    pub(crate) fn fingerprint(&self) -> String {
+        format_fingerprint(&self.key)
+    }
+}
+
 fn format_fingerprint(key: &[u8; 16]) -> String {
     key[..4].iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -58,6 +72,7 @@ struct Entry {
     tainted_until: Option<Instant>,
     tainted_by: Option<IpAddr>,
     taint_scored: Vec<IpAddr>,
+    tainted_blocks: u16,
     updated: Instant,
 }
 
@@ -127,6 +142,20 @@ impl SessionTracker {
         self.observe_taint_at(host, cookies, source_key, config, Instant::now())
     }
 
+    /// Record a WAF rule block on a request carrying an already-tainted
+    /// session cookie. Returns `None` when the session is clean or expired.
+    /// Extends the active taint TTL and increments the cross-IP block counter
+    /// on the session entry so multi-IP rotation cannot reset block counts.
+    pub(crate) fn record_tainted_block(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+    ) -> Option<TaintedSessionBlock> {
+        self.record_tainted_block_at(host, cookies, source_key, config, Instant::now())
+    }
+
     fn taint_session_at(
         &self,
         host: &str,
@@ -152,6 +181,7 @@ impl SessionTracker {
             entry.updated = now;
             if entry.tainted_until.is_none_or(|until| until <= now) {
                 entry.taint_scored.clear();
+                entry.tainted_blocks = 0;
             }
             entry.tainted_until = Some(expires);
             entry.tainted_by = Some(source_key);
@@ -168,6 +198,7 @@ impl SessionTracker {
             tainted_until: Some(expires),
             tainted_by: Some(source_key),
             taint_scored: Vec::new(),
+            tainted_blocks: 0,
             updated: now,
         };
         self.insert(&mut shard, key, entry, config.max_tracked);
@@ -198,16 +229,54 @@ impl SessionTracker {
             entry.tainted_until = None;
             entry.tainted_by = None;
             entry.taint_scored.clear();
+            entry.tainted_blocks = 0;
             return None;
         }
         if entry.tainted_by == Some(source_key)
             || entry.taint_scored.contains(&source_key)
-            || entry.taint_scored.len() >= MAX_SEEN_COUNTRIES
+            || entry.taint_scored.len() >= MAX_TAINT_SCORED_IPS
         {
             return None;
         }
         entry.taint_scored.push(source_key);
         Some(SessionTaintEvidence { key })
+    }
+
+    fn record_tainted_block_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        source_key: IpAddr,
+        config: &SessionConfig,
+        now: Instant,
+    ) -> Option<TaintedSessionBlock> {
+        if !config.enabled || config.taint_ttl.is_zero() {
+            return None;
+        }
+        let (name, value) = selected_cookie(cookies, &config.cookies)?;
+        if value.len() > MAX_COOKIE_VALUE_BYTES {
+            return None;
+        }
+        let key = session_key(host, name, value);
+        let mut shard = lock(&self.shards[shard_index(&key)]);
+        self.prune(&mut shard, &key, config, now);
+        let entry = shard.entries.get_mut(&key)?;
+        let until = entry.tainted_until?;
+        if until <= now {
+            entry.tainted_until = None;
+            entry.tainted_by = None;
+            entry.taint_scored.clear();
+            entry.tainted_blocks = 0;
+            return None;
+        }
+        entry.updated = now;
+        entry.tainted_until = Some(now + config.taint_ttl);
+        entry.tainted_blocks = entry.tainted_blocks.saturating_add(1);
+        Some(TaintedSessionBlock {
+            key,
+            blocks: u32::from(entry.tainted_blocks),
+            cross_ip: entry.tainted_by != Some(source_key),
+        })
     }
 
     fn observe_request_at(
@@ -276,6 +345,7 @@ impl SessionTracker {
             tainted_until: None,
             tainted_by: None,
             taint_scored: Vec::new(),
+            tainted_blocks: 0,
             updated: now,
         };
         self.insert(&mut shard, key, entry, config.max_tracked);
@@ -337,6 +407,7 @@ impl SessionTracker {
                 tainted_until: None,
                 tainted_by: None,
                 taint_scored: Vec::new(),
+                tainted_blocks: 0,
                 updated: now,
             };
             self.insert(&mut shard, key, entry, config.max_tracked);
@@ -501,6 +572,7 @@ mod tests {
             baseline_ttl: Duration::from_secs(30 * 24 * 60 * 60),
             max_tracked: 100,
             taint_ttl: Duration::from_secs(900),
+            taint_fast_ban_blocks: 3,
         }
     }
 
@@ -784,6 +856,62 @@ mod tests {
         assert!(
             tracker
                 .observe_taint_at("example.test", &cookies("sess2"), ip_b, &cfg, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tainted_session_tracks_cross_ip_blocks_and_scales_to_16_plus_ips() {
+        let tracker = SessionTracker::new();
+        let mut cfg = config();
+        cfg.taint_ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        let origin_ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        // Untainted session does not record tainted blocks.
+        assert!(
+            tracker
+                .record_tainted_block_at("example.test", &cookies("s1"), origin_ip, &cfg, now)
+                .is_none()
+        );
+
+        tracker.taint_session_at("example.test", &cookies("s1"), origin_ip, &cfg, now);
+
+        // At least 16 distinct rotated IPs must each receive SessionTaint and accumulate blocks.
+        for idx in 11u8..=26u8 {
+            let rotated: IpAddr = format!("203.0.113.{idx}").parse().unwrap();
+            let ev = tracker.observe_taint_at(
+                "example.test",
+                &cookies("s1"),
+                rotated,
+                &cfg,
+                now + Duration::from_secs(u64::from(idx)),
+            );
+            assert!(ev.is_some(), "rotated IP .{idx} must receive SessionTaint");
+            let hit = tracker
+                .record_tainted_block_at(
+                    "example.test",
+                    &cookies("s1"),
+                    rotated,
+                    &cfg,
+                    now + Duration::from_secs(u64::from(idx)),
+                )
+                .expect("tainted block recorded");
+            assert!(hit.cross_ip);
+            assert_eq!(hit.blocks, u32::from(idx - 10));
+        }
+
+        // Advancing past taint_ttl from the last active block resets tainted_blocks cleanly.
+        let late: IpAddr = "203.0.113.30".parse().unwrap();
+        assert!(
+            tracker
+                .record_tainted_block_at(
+                    "example.test",
+                    &cookies("s1"),
+                    late,
+                    &cfg,
+                    now + Duration::from_secs(26 + 61),
+                )
                 .is_none()
         );
     }

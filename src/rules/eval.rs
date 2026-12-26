@@ -2618,4 +2618,142 @@ categories:
             );
         }
     }
+
+    #[test]
+    fn bundled_rules_cover_shell_builtins_control_flow_and_preserve_benign() {
+        let mut form = HeaderMap::new();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+
+        // Exact ARTEX round-2 bypass payloads and sibling shell builtin/control-flow shapes.
+        for (body, expected_rule) in [
+            (b"ip=10.254.250.2%3Bset&Submit=Submit".as_slice(), "shell-builtins"),
+            (b"ip=10.254.250.2%3Bexport&Submit=Submit".as_slice(), "shell-builtins"),
+            (b"ip=10.254.250.2%3Bdeclare+-x&Submit=Submit".as_slice(), "shell-builtins"),
+            (
+                b"ip=10.254.250.2%3Bread+a%3Cindex.php%3Bset&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3Bcd+%2F%3Bcd+etc%3Bwhile+read+-r+l%3Bdo+echo+%22%24l%22%3Bdone%3Cpasswd&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3Bwhile+%3A%3Bdo+php+-v%3Bbreak%3Bdone&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+            (
+                b"ip=10.254.250.2%3Bwhile+%3A%3Bdo+php+-r+%27echo+1%3B%27%3Bbreak%3Bdone&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+            (
+                b"ip=10.254.250.2%3Bfor+x+in+1%3Bdo+echo+%24x%3Bdone&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+            (
+                b"ip=10.254.250.2%3Bif+true%3Bthen+id%3Bfi&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+            (
+                b"ip=10.254.250.2%3Beval+%27id%27&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3Bexec+sh&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3Bsource+%2Fetc%2Fprofile&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3B.+%2Fetc%2Fprofile&Submit=Submit".as_slice(),
+                "shell-builtins",
+            ),
+            (
+                b"ip=10.254.250.2%3B%28php+-v%29&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+            (
+                b"ip=10.254.250.2%3B%7B+echo+ok%3B+%7D&Submit=Submit".as_slice(),
+                "shell-control-flow",
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(Method::POST, "/vulnerabilities/exec/", &form, body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // Cookie variants.
+        for (cookie_val, expected_rule) in [
+            ("cmd=127.0.0.1%3Bset", "shell-builtins"),
+            (
+                "cmd=127.0.0.1%3Bwhile%20%3A%3Bdo%20php%20-v%3Bbreak%3Bdone",
+                "shell-control-flow",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("cookie", cookie_val.parse().unwrap());
+            let outcome = evaluate_bundled_request(Method::GET, "/", &headers, b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "Cookie: {cookie_val}"
+            );
+        }
+
+        // Benign query parameters and English prose must keep passing.
+        for (method, uri, headers, body) in [
+            (
+                Method::GET,
+                "/api/items?set=1&export=csv&source=google&read=true&cd=2&local=ja",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Note%3B+set+of+rules+and+read+the+book+before+export+to+PDF.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=First+step%3B+do+not+forget+to+check+the+status.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=All+done+%3C3+and+done+%3C+5+minutes.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form.clone(),
+                b"message=Check+the+source+code+and+command+line+guide.".as_slice(),
+            ),
+            (
+                Method::POST,
+                "/feedback",
+                form,
+                b"message=Music%3B+cd+player+manual+included.".as_slice(),
+            ),
+        ] {
+            let outcome = evaluate_bundled_request(method, uri, &headers, body);
+            assert!(
+                outcome.blocked.is_none(),
+                "{uri} / {} must keep passing (got {:?})",
+                String::from_utf8_lossy(body),
+                outcome.blocked
+            );
+        }
+    }
 }

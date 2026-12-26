@@ -3154,6 +3154,63 @@ fn observe_probing_and_under_fire(
     category: &str,
     rule: &str,
 ) -> u32 {
+    let mut session_tainted_blocks = 0u32;
+    if config.protection.behavior.session.enabled
+        && !config.protection.behavior.session.taint_ttl.is_zero()
+    {
+        let cookies = crate::request_view::cookie_pairs(&parts.headers);
+        if !cookies.is_empty() {
+            let host = session_host(parts);
+            let (blocks, flag) = context.protection.observe_tainted_session_block(
+                &host,
+                &cookies,
+                source.client_ip,
+                &config.protection,
+            );
+            session_tainted_blocks = blocks;
+            if let Some(flag) = flag {
+                context
+                    .metrics
+                    .behavior_sequence_flags
+                    .fetch_add(1, Ordering::Relaxed);
+                let enforced = flag.ban.is_some();
+                let ban_seconds = flag.ban.map(|duration| duration.as_secs()).unwrap_or(0);
+                warn!(
+                    client = %source.client_ip, peer = %source.peer,
+                    signal = "session-taint",
+                    fast_track = true,
+                    session = %flag.session_fingerprint,
+                    session_blocks = flag.blocks,
+                    cross_ip = flag.cross_ip,
+                    path = %crate::decoy::log_path(parts.uri.path()),
+                    action = flag.action.as_str(),
+                    blocked = enforced,
+                    ban_seconds,
+                    "tainted session cross-IP fast-ban triggered"
+                );
+                if enforced {
+                    context
+                        .metrics
+                        .behavior_blocked
+                        .fetch_add(1, Ordering::Relaxed);
+                    if crate::decoy::active(config) {
+                        crate::decoy::metrics::bump(
+                            &context.metrics.decoys.coupling
+                                [crate::decoy::metrics::COUPLING_FAST_BANNED],
+                        );
+                    }
+                } else if flag.action == crate::config::BehaviorAction::Block
+                    && !config.mode().is_blocking()
+                    && crate::decoy::active(config)
+                {
+                    crate::decoy::metrics::bump(
+                        &context.metrics.decoys.coupling
+                            [crate::decoy::metrics::COUPLING_FAST_BAN_DETECTED],
+                    );
+                }
+            }
+        }
+    }
     let payload_fp = crate::protection::probe_fingerprint(
         &parts.method,
         parts.uri.path(),
@@ -3230,6 +3287,7 @@ fn observe_probing_and_under_fire(
     context
         .protection
         .probing_origin_blocks(source.client_ip, &config.protection)
+        .max(session_tainted_blocks)
 }
 
 /// Couple response-phase rule blocks (or detections) into behavioral

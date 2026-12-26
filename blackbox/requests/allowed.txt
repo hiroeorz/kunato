@@ -1493,3 +1493,11 @@ GET /uploads/photo.v2.jpg
 GET /uploads/archive.tar.gz
 POST /upload header="Content-Type: multipart/form-data; boundary=X" bodyhex=2d2d580d0a436f6e74656e742d446973706f736974696f6e3a20666f726d2d646174613b206e616d653d2266696c65223b2066696c656e616d653d2270686f746f2e76322e6a7067220d0a436f6e74656e742d547970653a20696d6167652f6a7065670d0a0d0affd8ffe000104a46494600010100000100010000ffd90d0a2d2d582d2d0d0a
 POST /upload header="Content-Type: multipart/form-data; boundary=X" bodyhex=2d2d580d0a436f6e74656e742d446973706f736974696f6e3a20666f726d2d646174613b206e616d653d2266696c65223b2066696c656e616d653d227265706f72742e323032362e6a706567220d0a436f6e74656e742d547970653a20696d6167652f6a7065670d0a0d0affd8ffe000104a46494600010100000100010000ffd90d0a2d2d582d2d0d0a
+
+# --- Near-miss guards for POSIX/Bash shell builtins and control-flow rules ---
+GET /api/items?set=1&export=csv&source=google&read=true&cd=2&local=ja
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Note%3B+set+of+rules+and+read+the+book+before+export+to+PDF."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=First+step%3B+do+not+forget+to+check+the+status."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=All+done+%3C3+and+done+%3C+5+minutes."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Check+the+source+code+and+command+line+guide."
+POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="message=Music%3B+cd+player+manual+included."

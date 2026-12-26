@@ -7372,3 +7372,201 @@ categories:
 
     running.stop().await;
 }
+
+#[tokio::test]
+async fn tainted_session_fast_ban_catches_rotating_ips_and_emits_unique_oracle_ids() {
+    let (upstream, _) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip:
+  trusted_proxies: [127.0.0.1/32]
+  header: x-real-ip
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire: {{ enabled: false }}
+    session:
+      enabled: true
+      cookies: [PHPSESSID]
+      taint_ttl: 15m
+      taint_fast_ban_blocks: 3
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 10m
+      threshold: 25
+      min_dimensions: 2
+      min_windows: 2
+      ban: 120s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: true, weight: 4, fast_ban: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+      on_probing: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: cmdi
+    action: BLOCK
+    rules:
+      - name: shell-semi
+        match: {{ regex: '(?i);\\s*set\\b', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let shared_cookie = "PHPSESSID=multi_ip_attacker_session";
+
+    // 1. IP .10 triggers Tier-2 decoy credential reuse while carrying shared_cookie -> taints session!
+    let (st, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-real-ip", "203.0.113.10")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-real-ip", "203.0.113.10"),
+            ("authorization", &format!("Bearer {token}")),
+            ("cookie", shared_cookie),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Clean request from a fresh rotated IP carrying the tainted session stays 200 OK (never bans alone).
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/dashboard",
+        &[("x-real-ip", "203.0.113.11"), ("cookie", shared_cookie)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Block #1 on IP .11 (below taint_fast_ban_blocks=3, below oracle min_blocks=2) -> 403.
+    let (st1, _, hdrs1) = request(
+        running.addr,
+        Method::GET,
+        "/exec?ip=1;set",
+        &[
+            ("x-real-ip", "203.0.113.11"),
+            ("cookie", shared_cookie),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::FORBIDDEN);
+    assert!(!hdrs1.contains_key("x-ops-gateway"));
+
+    // 4. Block #2 on a DIFFERENT rotated IP .12 -> session tainted_blocks == 2 >= oracle min_blocks:
+    //    Oracle Degradation activates even on a brand-new IP!
+    let (st2, body2, hdrs2) = request(
+        running.addr,
+        Method::GET,
+        "/exec?ip=1;set",
+        &[
+            ("x-real-ip", "203.0.113.12"),
+            ("cookie", shared_cookie),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(st2 == StatusCode::OK || st2 == StatusCode::UNPROCESSABLE_ENTITY);
+    let req_id_2 = hdrs2
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id on degraded response 1")
+        .to_owned();
+    assert!(req_id_2.starts_with("req_"), "{req_id_2}");
+    assert!(
+        body2.contains(&req_id_2),
+        "body must match header {req_id_2}: {body2}"
+    );
+
+    // 5. Block #3 on a THIRD rotated IP .13 -> session tainted_blocks == 3 >= taint_fast_ban_blocks=3:
+    //    Oracle Degradation emits a STRICTLY DIFFERENT X-Request-Id AND fast-bans .13 inside window 1!
+    let (st3, body3, hdrs3) = request(
+        running.addr,
+        Method::GET,
+        "/exec?ip=1;set",
+        &[
+            ("x-real-ip", "203.0.113.13"),
+            ("cookie", shared_cookie),
+            ("accept", "application/json"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(st3 == StatusCode::OK || st3 == StatusCode::UNPROCESSABLE_ENTITY);
+    let req_id_3 = hdrs3
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id on degraded response 2")
+        .to_owned();
+    assert!(req_id_3.starts_with("req_"), "{req_id_3}");
+    assert!(
+        body3.contains(&req_id_3),
+        "body must match header {req_id_3}: {body3}"
+    );
+    assert_ne!(
+        req_id_2, req_id_3,
+        "consecutive degraded responses on identical path must never share X-Request-Id"
+    );
+
+    // Follow-up from IP .13 is banned (429)!
+    let (st_ban, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/dashboard",
+        &[("x-real-ip", "203.0.113.13"), ("cookie", shared_cookie)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_ban, StatusCode::TOO_MANY_REQUESTS);
+
+    // 6. Clean visitor on fresh IP .14 with a different session cookie stays 200 OK.
+    let (st_clean, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/dashboard",
+        &[
+            ("x-real-ip", "203.0.113.14"),
+            ("cookie", "PHPSESSID=benign_visitor"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_clean, StatusCode::OK);
+
+    running.stop().await;
+}

@@ -32,11 +32,14 @@ pub(super) fn degraded_block_response(
     head: bool,
 ) -> Response<ProxyBody> {
     let cfg = &policy.coupling.oracle_degradation;
+    let nonce = policy.runtime.next_oracle_nonce();
     let seed = request_seed(
         &site.id,
         parts.method.as_str(),
         parts.uri.path(),
+        parts.uri.query(),
         origin_blocks,
+        nonce,
     );
     let trace_id = format!("req_{:012x}", seed & 0xffff_ffff_ffff);
     let wants_json = prefers_json(parts);
@@ -266,15 +269,25 @@ fn prefers_json(parts: &Parts) -> bool {
         || path.contains("/json")
 }
 
-fn request_seed(site_id: &[u8; 16], method: &str, path: &str, origin_blocks: u32) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+fn request_seed(
+    site_id: &[u8; 16],
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    origin_blocks: u32,
+    nonce: u64,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ nonce;
     for b in site_id
         .iter()
         .copied()
         .chain(method.bytes())
         .chain(std::iter::once(0))
         .chain(path.bytes())
+        .chain(std::iter::once(0))
+        .chain(query.unwrap_or("").bytes())
         .chain(origin_blocks.to_le_bytes())
+        .chain(nonce.to_le_bytes())
     {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);

@@ -1,6 +1,7 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use http::header::{HeaderMap, SERVER};
@@ -21,6 +22,13 @@ pub(crate) struct OriginFingerprint {
 const FP_PHP: u8 = 1 << 0;
 const FP_APACHE: u8 = 1 << 1;
 const FP_ALL: u8 = FP_PHP | FP_APACHE;
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 fn parse_dotted_version(raw: &str) -> Option<String> {
     let token = raw
@@ -157,6 +165,8 @@ pub struct Runtime {
     global: Mutex<Global>,
     origin_flags: AtomicU8,
     origin_fingerprint: Mutex<OriginFingerprint>,
+    oracle_salt: u64,
+    oracle_seq: AtomicU64,
     #[cfg(test)]
     failures: [std::sync::atomic::AtomicBool; 2],
 }
@@ -173,6 +183,10 @@ impl Runtime {
     pub fn new(issuance: Issuance, verification: Verification) -> Self {
         let now = Instant::now();
         let policy = |rate, capacity| QuotaPolicy::new(rate, capacity, now);
+        let salt_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ (d.as_nanos() >> 64) as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
         Self {
             #[cfg(test)]
             failures: Default::default(),
@@ -181,6 +195,8 @@ impl Runtime {
             initialize: Mutex::new(()),
             origin_flags: AtomicU8::new(0),
             origin_fingerprint: Mutex::new(OriginFingerprint::default()),
+            oracle_salt: splitmix64(salt_seed),
+            oracle_seq: AtomicU64::new(1),
             global: Mutex::new(Global {
                 issuance,
                 verification,
@@ -226,6 +242,17 @@ impl Runtime {
     }
     pub fn elapsed(&self) -> u64 {
         self.started.elapsed().as_secs()
+    }
+
+    /// Return a strictly unique, non-repeating 64-bit nonce for each degraded
+    /// oracle response so consecutive blocks on the same route never emit
+    /// identical `X-Request-Id` headers.
+    pub(super) fn next_oracle_nonce(&self) -> u64 {
+        let seq = self.oracle_seq.fetch_add(1, Ordering::Relaxed);
+        splitmix64(
+            self.oracle_salt
+                .wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        )
     }
 
     #[cfg(test)]

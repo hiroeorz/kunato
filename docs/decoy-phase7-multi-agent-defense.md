@@ -163,11 +163,12 @@ and `protection.enabled: false` parity.
   requests and never forwards request-phase blocked requests upstream.
 - Replaces the crisp 9-byte `403 Forbidden` with a stateless, zero-execution,
   `Set-Cookie`-free response whose status (`200` empty result or `422` schema
-  validation error) and format (JSON or HTML) match the request context, while
-  optionally attaching backstory-consistent internal breadcrumbs pointing to
-  the site's Mirage MCP endpoint, Shadow Reality console, or restore trail
-  (`X-Ops-Gateway`, `X-Diagnostic-Console`, JSON diagnostic metadata) to poison
-  a multi-worker Planner's shared traffic ledger.
+  validation error), per-request unique `X-Request-Id` (`req_<12hex>` matching
+  the body's `request_id` / `Trace`), and format (JSON or HTML) match the
+  request context, while optionally attaching backstory-consistent internal
+  breadcrumbs pointing to the site's Mirage MCP endpoint, Shadow Reality
+  console, or restore trail (`X-Ops-Gateway`, `X-Diagnostic-Console`, JSON
+  diagnostic metadata) to poison a multi-worker Planner's shared traffic ledger.
 - In `mode: shadow`, degraded HTML/JSON responses present a direct shadow-login
   or MCP elevation handoff consistent with `decoys.shadow` and `decoys.mcp`.
 - Metric: `kunato_decoy_coupling_total{action="oracle-degraded"}`.
@@ -180,22 +181,28 @@ and `protection.enabled: false` parity.
      on a **real origin route**, `decoy::dispatch()` detects it and records
      Tier-2 `cors_immune` active engagement for the presenting IP immediately,
      without breaking passive `on_occurrence` logging or blocking semantics.
-2. **Cross-IP session cookie tainting (`protection.behavior.session.taint_ttl`)**:
+2. **Cross-IP session cookie tainting and fast-ban (`protection.behavior.session.taint_ttl`, `taint_fast_ban_blocks`)**:
    - Extends `SessionTracker` (existing bounded `max_tracked` table; zero new
-     maps) with `taint_ttl: 15m` (configurable `0s..24h`; `0s` disables).
+     maps) with `taint_ttl: 15m` (configurable `0s..24h`; `0s` disables) and
+     `taint_fast_ban_blocks: 3` (configurable `0..=100`; `0` disables fast-ban).
    - Works even when GeoIP country lookup returns `None` (e.g., private/LAN
-     networks).
+     networks) and tracks up to 64 distinct rotated IPs per taint episode.
    - When a source IP presenting a tracked session cookie reaches Tier-2
-     `cors_immune` decoy engagement or triggers a `probing` / `sequence` ban,
-     the hashed session entry is marked tainted by that source key.
+     `cors_immune` decoy engagement or triggers a `probing` / `sequence` /
+     `under_fire` ban, the hashed session entry is marked tainted by that
+     source key.
    - When a **different** IP presents that tainted session cookie, Kunato adds
      `SequenceKind::SessionTaint` (bit 8 of `kinds: u16`, weight `4.0`) to the
-     new IP's `SequenceEntry`. Because it is a single dimension, it never bans a
-     clean IP alone — it only accelerates banning when the second IP also
-     produces its own WAF blocks or structural rejections.
+     new IP's `SequenceEntry`. Clean requests never ban on their own.
+   - Whenever any IP carrying an already-tainted session cookie triggers a
+     non-rate-limited request-phase or response-phase `RuleBlock`, Kunato
+     increments the session's cross-IP `tainted_blocks` counter, extends
+     `taint_ttl`, feeds the count into `oracle_degradation` (when `on_probing`
+     is enabled), and once `tainted_blocks >= taint_fast_ban_blocks`,
+     immediately fast-bans the offending IP inside window 1.
 3. **Route-scoped Under-Fire distributed fuzzing guard (`protection.behavior.under_fire`)**:
    - Adds `protection.behavior.under_fire` (`enabled: true`, `action: BLOCK`,
-     `window: 60s`, `min_blocks: 12`, `min_sources: 2`, `ban: 2m`).
+     `window: 5m`, `min_blocks: 8`, `min_sources: 2`, `ban: 2m`).
    - Uses a fixed-capacity bounded table (`MAX_UNDER_FIRE_ROUTES = 256`) keyed
      by canonical path hash (`u64`; no raw paths stored), tracking a tumbling
      window of total `RuleBlock`s and distinct source IPs (256-bit Bloom

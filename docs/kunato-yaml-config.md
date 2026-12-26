@@ -255,6 +255,7 @@ protection:
       baseline_ttl: 720h
       max_tracked: 10000
       taint_ttl: 15m
+      taint_fast_ban_blocks: 3
     sequence:
       enabled: true
       action: BLOCK
@@ -275,8 +276,8 @@ protection:
     under_fire:
       enabled: true
       action: BLOCK
-      window: 60s
-      min_blocks: 12
+      window: 5m
+      min_blocks: 8
       min_sources: 2
       ban: 2m
 
@@ -633,6 +634,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
 | `protection.behavior.session.max_tracked` | `10000` | Bounded session table. |
 | `protection.behavior.session.taint_ttl` | `15m` | Cross-IP session taint lifetime after a source using the session triggers Tier-2 decoy engagement or a probing/sequence/under-fire ban (`0s` disables). Contributes `SessionTaint` (`weight: 4`) sequence evidence to other IPs presenting that cookie without GeoIP. |
+| `protection.behavior.session.taint_fast_ban_blocks` | `3` | Total non-rate-limited WAF rule blocks across all IPs carrying an already-tainted session cookie before the offending IP is immediately fast-banned inside window 1 (`0` disables fast-ban while keeping `SessionTaint` scoring), 0..100. |
 | `protection.behavior.sequence.enabled` | `true` | Cross-window continuity scoring. |
 | `protection.behavior.sequence.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.sequence.short_window` | `10m` | Short evidence window. |
@@ -650,8 +652,8 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.probing.ban` | `2m` | Initial ban duration when probing triggers. |
 | `protection.behavior.under_fire.enabled` | `true` | Route-scoped distributed fuzzing guard across distinct attacking sources. |
 | `protection.behavior.under_fire.action` | `BLOCK` | `LOG` or `BLOCK`. |
-| `protection.behavior.under_fire.window` | `60s` | Per-route block counting window. |
-| `protection.behavior.under_fire.min_blocks` | `12` | Total non-rate-limited `RuleBlock`s on the same canonical path required to mark the route under fire. |
+| `protection.behavior.under_fire.window` | `5m` | Per-route block counting window. |
+| `protection.behavior.under_fire.min_blocks` | `8` | Total non-rate-limited `RuleBlock`s on the same canonical path required to mark the route under fire. |
 | `protection.behavior.under_fire.min_sources` | `2` | Minimum distinct attacking IPs required on the same canonical path. |
 | `protection.behavior.under_fire.ban` | `2m` | Ban applied to offending IPs triggering a `RuleBlock` on an under-fire route (clean visitors remain unaffected). |
 

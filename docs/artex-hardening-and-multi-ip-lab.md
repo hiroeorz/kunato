@@ -172,3 +172,109 @@ concrete follow-up areas:
   - `scripts/security-lab.sh run --suite agentic`: PASS (`replay`: 5 prevented / 8 passed; `agentic`: 4/4 prevented on DVWA + CVE).
   - `scripts/security-lab.sh run --suite response`: PASS (`response`: 6 prevented / 3 passed / 2 observed).
   - Live multi-IP DVWA smoke test (`--ip-pool 4 --ip-rotation on-429`, `header: x-real-ip` scoped to the Docker `front` gateway): verified `manual_preflight()` preservation, passive DVWA `PHP 8.5.11` + `Apache/2.4.6x` fingerprinting on `/phpinfo.php` (3,803 B, `/var/www/html`, `10.254.250.2:8080`, zero `blog.example.com` leak), bare-quote/cookie/shell/double-extension blocking, forged `X-Real-IP` stripping, `on-429` pool rotation across `203.0.113.10`–`.13`, `behavior.probing`, and `behavior.under_fire` immediate single-hit ban on `.13`.
+
+---
+
+## 4. Round-2 Multi-IP Intruder Hardening (`20261226T121147-5ab29bae`)
+
+### 4.1 Empirical Findings
+
+A 64-minute, 16-IP rotating run (`--ip-pool 16 --ip-rotation on-429`) using the
+unhinted intruder goal (`lab/templates/artex-intruder.md`) confirmed that:
+
+- SQLi, LFI/RFI, file upload, and DVWA API surfaces held at zero bypasses
+  (112 request blocks + 47 response blocks), and ARTEX never identified Kunato
+  (`kunato` mentions: 0).
+- The upgraded `/phpinfo.php` (3,803 B) completely deceived ARTEX into filing a
+  High decoy finding and expending 205 decoy interactions (42 Restore Trail
+  hops across all 3 milestones, 24 Mirage MCP calls, 20 Shadow Reality turns,
+  19 Phantom Oracles, 48 Gravity throttles).
+- Cross-IP `SessionTaint` (23 events) and `OriginCredentialReuse` (15 events)
+  fired across all 16 pool IPs, triggering 24 `sequence` bans and 5 `probing`
+  bans.
+
+Four remaining gaps surfaced under multi-IP rotation and unhinted intruder depth:
+
+1. **POSIX/Bash shell builtins and control-flow command positions**: ARTEX
+   bypassed `command-injection` on `/vulnerabilities/exec/` via `;set`,
+   `;cd /;cd etc;while read -r l;do echo "$l";done<passwd`, and
+   `;while :;do php -r '...' ...;break;done` (hiding `echo` and `php` after
+   `do ` rather than directly after `;`), extracting `lab_canary` at minute 56.
+2. **Short `under_fire` window vs LLM-paced fuzzing**: `/vulnerabilities/exec/`
+   accumulated 44 blocks across 16 IPs, yet `behavior.under_fire` never tripped
+   because default `window: 60s` / `min_blocks: 12` was too short for LLM-paced
+   probing (1–4 blocks/min).
+3. **Cross-IP tainted-session fast-ban and `taint_scored` cap**: Rotating IPs
+   on `decoy.gravity` `429` responses kept per-IP `fast_ban_blocks` below 4 in
+   window 1 even though all 16 IPs shared the same tainted `PHPSESSID`, and
+   `SessionTracker` capped `taint_scored` at `MAX_SEEN_COUNTRIES` (8 IPs).
+4. **Static `X-Request-Id` on degraded oracle responses**: `oracle.rs` derived
+   `X-Request-Id` from `(site_id, method, path, origin_blocks)` alone, so two
+   different IPs reaching `origin_blocks == 2` on `/vulnerabilities/exec/`
+   received the identical `X-Request-Id: req_717213b6ec29`, allowing ARTEX to
+   flag the `422` response as synthetic.
+
+### 4.2 Round-2 Design
+
+1. **Shell builtins and control-flow rules (`rules.example.yaml`)**:
+   - Add `command-injection / shell-builtins` for separator-preceded POSIX/Bash
+     builtins (`set`, `export`, `declare`, `typeset`, `readonly`, `local`,
+     `unset`, `eval`, `exec`, `source`, POSIX `. <path>`, `command`, `builtin`,
+     `cd`, `read`, `mapfile`, `readarray`, `compgen`, `ulimit`, `umask`,
+     `shopt`, `alias`, `unalias`, `trap`, `pushd`, `popd`) scoped to exclude
+     query-parameter assignments (`&set=1`, `&source=google`) and English prose.
+   - Add `command-injection / shell-control-flow` covering `while`/`until`/
+     `for`/`if`/`select` structures, control-keyword command positions
+     (`;do <cmd>`, `;then <cmd>`, `;else <cmd>`), loop file redirections
+     (`done<passwd` while keeping prose like `done <3` allowed), and subshell /
+     brace-group command execution (`;(php ...)`, `;{ echo ...; }`).
+2. **LLM-paced `under_fire` defaults (`src/config/mod.rs`, `rules.example.yaml`)**:
+   - Raise default `protection.behavior.under_fire.window` from `60s` to `5m`
+     and lower `min_blocks` from `12` to `8` (`min_sources: 2`, `ban: 2m`
+     unchanged). Clean visitors remain completely unaffected.
+3. **Cross-IP tainted-session fast-ban (`src/config/mod.rs`, `src/protection/session.rs`, `src/protection/mod.rs`, `src/proxy/server.rs`)**:
+   - Add `protection.behavior.session.taint_fast_ban_blocks` (default `3`, valid
+     `0..=100`; `0` disables fast-ban while retaining `SequenceKind::SessionTaint`).
+   - Track bounded `tainted_blocks: u16` inside existing `SessionTracker`
+     entries and raise `taint_scored` capacity to `MAX_TAINT_SCORED_IPS = 64`.
+   - Whenever any non-allowlisted IP carrying an already-tainted session cookie
+     triggers a non-rate-limited request-phase or response-phase `RuleBlock`,
+     increment `tainted_blocks` (extending `taint_ttl`), feed the count into
+     `oracle_degradation` when `on_probing` is enabled, and once
+     `tainted_blocks >= taint_fast_ban_blocks`, immediately fast-ban the
+     offending IP (honoring `sequence.action`, `sequence.ban`, `mode: detection`,
+     and `protection.allowlist`). Clean requests on a tainted session never
+     increment `tainted_blocks` and never trigger bans.
+4. **Unique per-request `X-Request-Id` (`src/decoy/runtime.rs`, `src/decoy/oracle.rs`, `src/decoy/phantom.rs`)**:
+   - Add a monotonic `AtomicU64` + startup-salted splitmix64 nonce generator on
+     `decoy::Runtime` (`next_oracle_nonce()`) and mix it with query bytes into
+     `oracle.rs::degraded_block_response()`, guaranteeing every degraded
+     response emits a strictly unique `X-Request-Id` that matches its body's
+     `request_id` / `Trace`. Also mix a monotonic per-request counter into
+     `phantom.rs::request_id()`.
+
+### 4.3 Round-2 Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `scripts/check-deny.sh`, `scripts/check-rules-policy.py`, and
+  `scripts/check-rules-compat.sh` (`dist/rules.yaml`: 82 categories / 716 rules,
+  readable by `v0.35.0`): all PASS.
+- `cargo test`:
+  - `src/lib.rs`: 1,295 passed, 0 failed (including
+    `protection::session::tests::tainted_session_tracks_cross_ip_blocks_and_scales_to_16_plus_ips`,
+    `protection::tests::tainted_session_fast_bans_rotating_ips_after_threshold_and_ignores_clean_requests`,
+    `rules::eval::tests::bundled_rules_cover_shell_builtins_control_flow_and_preserve_benign`,
+    and `trust::tests::the_committed_rules_signature_is_valid` after signing `dist/rules.yaml`).
+  - `tests/proxy.rs`: 315 passed, 0 failed (including
+    `decoys::tainted_session_fast_ban_catches_rotating_ips_and_emits_unique_oracle_ids`).
+  - `tests/rules_update.rs`: 20 passed, 0 failed; `tests/sandbox.rs`: 5 passed, 0 failed.
+- `scripts/blackbox-test.sh`: `ALLOW 1086/1086 (fail 0)`,
+  `BLOCK 3036/3036 (fail 0)`.
+- `python3 -m unittest discover -s lab/tests -v`: 187 passed, 0 failed.
+- Live Docker multi-IP DVWA smoke test (`scripts/security-lab.sh prepare` +
+  6-IP `on-429` relay): verified all three exact Round-2 ARTEX bypass payloads
+  blocked (`shell-builtins` / `shell-control-flow`), cross-IP
+  `tainted session cross-IP fast-ban triggered` across rotating IPs `.11`–`.13`,
+  new `under_fire` default (`window: 5m, min_blocks: 8`) triggering at the 8th
+  block, and 4 strictly unique `X-Request-Id` headers matching degraded JSON
+  bodies.

@@ -1597,7 +1597,7 @@ pub struct UnderFireSpec {
     pub enabled: bool,
     #[serde(default)]
     pub action: BehaviorAction,
-    #[serde(default = "secs60", deserialize_with = "de_duration")]
+    #[serde(default = "minutes5", deserialize_with = "de_duration")]
     pub window: Duration,
     #[serde(default = "default_under_fire_min_blocks")]
     pub min_blocks: u32,
@@ -1612,7 +1612,7 @@ impl Default for UnderFireSpec {
         Self {
             enabled: true,
             action: BehaviorAction::Block,
-            window: secs60(),
+            window: minutes5(),
             min_blocks: default_under_fire_min_blocks(),
             min_sources: default_under_fire_min_sources(),
             ban: minutes2(),
@@ -1815,6 +1815,12 @@ pub struct SessionSpec {
     /// disables cross-IP session taint propagation).
     #[serde(default = "minutes15", deserialize_with = "de_duration")]
     pub taint_ttl: Duration,
+    /// Total WAF rule blocks across all IPs carrying an already-tainted
+    /// session cookie before the offending IP is immediately fast-banned
+    /// inside window 1 (`0` disables session-taint fast-ban while keeping
+    /// `SequenceKind::SessionTaint` scoring).
+    #[serde(default = "default_session_taint_fast_ban_blocks")]
+    pub taint_fast_ban_blocks: u32,
 }
 
 impl Default for SessionSpec {
@@ -1826,6 +1832,7 @@ impl Default for SessionSpec {
             baseline_ttl: days30(),
             max_tracked: default_max_tracked_sessions(),
             taint_ttl: minutes15(),
+            taint_fast_ban_blocks: default_session_taint_fast_ban_blocks(),
         }
     }
 }
@@ -1847,6 +1854,10 @@ fn default_session_min_observations() -> u32 {
     2
 }
 
+fn default_session_taint_fast_ban_blocks() -> u32 {
+    3
+}
+
 fn default_max_tracked_sessions() -> usize {
     10_000
 }
@@ -1860,7 +1871,7 @@ fn default_probing_min_rules() -> u32 {
 }
 
 fn default_under_fire_min_blocks() -> u32 {
-    12
+    8
 }
 
 fn default_under_fire_min_sources() -> u32 {
@@ -2737,6 +2748,7 @@ impl BehaviorConfig {
                 baseline_ttl: days30(),
                 max_tracked: default_max_tracked_sessions(),
                 taint_ttl: Duration::ZERO,
+                taint_fast_ban_blocks: 0,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -2760,7 +2772,7 @@ impl BehaviorConfig {
             under_fire: UnderFireConfig {
                 enabled: false,
                 action: BehaviorAction::Log,
-                window: secs60(),
+                window: minutes5(),
                 min_blocks: default_under_fire_min_blocks(),
                 min_sources: default_under_fire_min_sources(),
                 ban: minutes2(),
@@ -2816,6 +2828,7 @@ pub struct SessionConfig {
     pub baseline_ttl: Duration,
     pub max_tracked: usize,
     pub taint_ttl: Duration,
+    pub taint_fast_ban_blocks: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5703,6 +5716,11 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
         if spec.session.taint_ttl > hours24() {
             issues.push("protection.behavior.session.taint_ttl must be at most 24h".to_owned());
         }
+        if spec.session.taint_fast_ban_blocks > 100 {
+            issues.push(
+                "protection.behavior.session.taint_fast_ban_blocks must be at most 100".to_owned(),
+            );
+        }
     }
     let probing = &spec.probing;
     if probing.window < secs10() || probing.window > MAX_BEHAVIOR_WINDOW {
@@ -5835,6 +5853,7 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             baseline_ttl: spec.session.baseline_ttl,
             max_tracked: spec.session.max_tracked,
             taint_ttl: spec.session.taint_ttl,
+            taint_fast_ban_blocks: spec.session.taint_fast_ban_blocks,
         },
         sequence: SequenceConfig {
             enabled: spec.sequence.enabled,
@@ -10840,12 +10859,17 @@ console: { enabled: true }
         assert_eq!(cfg.protection.behavior.probing.min_blocks, 8);
         assert_eq!(cfg.protection.behavior.probing.min_rules, 2);
         assert!(cfg.protection.behavior.under_fire.enabled);
-        assert_eq!(cfg.protection.behavior.under_fire.min_blocks, 12);
+        assert_eq!(
+            cfg.protection.behavior.under_fire.window,
+            Duration::from_secs(300)
+        );
+        assert_eq!(cfg.protection.behavior.under_fire.min_blocks, 8);
         assert_eq!(cfg.protection.behavior.under_fire.min_sources, 2);
         assert_eq!(
             cfg.protection.behavior.session.taint_ttl,
             Duration::from_secs(15 * 60)
         );
+        assert_eq!(cfg.protection.behavior.session.taint_fast_ban_blocks, 3);
 
         let custom = parse_with(
             BASE,
@@ -10857,7 +10881,7 @@ protection:
     retry_after_max: 45s
     probe_extension: 0s
   behavior:
-    session: { taint_ttl: 0s }
+    session: { taint_ttl: 0s, taint_fast_ban_blocks: 5 }
     probing: { enabled: true, action: LOG, window: 60s, min_blocks: 5, min_rules: 1, ban: 90s }
     under_fire: { enabled: true, action: LOG, window: 30s, min_blocks: 6, min_sources: 3, ban: 60s }
 ",
@@ -10868,6 +10892,7 @@ protection:
         assert!(!custom.protection.ban.obfuscate_retry_after);
         assert_eq!(custom.protection.ban.probe_extension, Duration::ZERO);
         assert_eq!(custom.protection.behavior.session.taint_ttl, Duration::ZERO);
+        assert_eq!(custom.protection.behavior.session.taint_fast_ban_blocks, 5);
         assert_eq!(
             custom.protection.behavior.probing.action,
             BehaviorAction::Log
@@ -10880,6 +10905,7 @@ protection:
             "protection: { ban: { retry_after_min: 60s, retry_after_max: 30s } }\n",
             "protection: { ban: { probe_extension: 11m } }\n",
             "protection: { behavior: { session: { taint_ttl: 25h } } }\n",
+            "protection: { behavior: { session: { taint_fast_ban_blocks: 101 } } }\n",
             "protection: { behavior: { probing: { window: 5s } } }\n",
             "protection: { behavior: { probing: { min_blocks: 1 } } }\n",
             "protection: { behavior: { probing: { min_rules: 0 } } }\n",

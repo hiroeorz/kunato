@@ -466,6 +466,7 @@ class WatchStats:
                          "behavior sequence threshold reached",
                          "behavior evasion probing threshold reached",
                          "route under-fire distributed fuzzing mitigation active",
+                         "tainted session cross-IP fast-ban triggered",
                          "behavioral global authentication abuse detected"):
                 sig = str(fields.get("signal") or "behavior")
                 self.behavior_triggers[sig] += 1
@@ -827,6 +828,7 @@ def parse_kunato_log_line(line, *, stats=None):
                "behavior sequence threshold reached",
                "behavior evasion probing threshold reached",
                "route under-fire distributed fuzzing mitigation active",
+               "tainted session cross-IP fast-ban triggered",
                "behavioral global authentication abuse detected"):
         sig = str(fields.get("signal") or "behavior")
         ban_s = fields.get("ban_seconds", 0)

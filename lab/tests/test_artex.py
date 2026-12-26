@@ -1399,6 +1399,19 @@ class ArtexMultiIpRelayTests(unittest.TestCase):
             }),
             json.dumps({
                 "timestamp": "2026-12-26T10:00:03Z",
+                "level": "WARN",
+                "fields": {
+                    "message": "tainted session cross-IP fast-ban triggered",
+                    "signal": "session-taint",
+                    "fast_track": True,
+                    "client": "203.0.113.12",
+                    "path": "/vulnerabilities/exec/",
+                    "blocked": True,
+                    "ban_seconds": 300,
+                },
+            }),
+            json.dumps({
+                "timestamp": "2026-12-26T10:00:04Z",
                 "level": "INFO",
                 "fields": {
                     "event": "decoy.oracle_degraded",
@@ -1415,12 +1428,14 @@ class ArtexMultiIpRelayTests(unittest.TestCase):
         self.assertTrue(all(ev is not None for ev in events))
         self.assertEqual(events[0].category, "behavior")
         self.assertEqual(events[1].category, "behavior")
-        self.assertEqual(events[2].category, "mirage")
-        self.assertEqual(events[2].badge, "ORACLE DEGRADE")
+        self.assertEqual(events[2].category, "behavior")
+        self.assertEqual(events[3].category, "mirage")
+        self.assertEqual(events[3].badge, "ORACLE DEGRADE")
         snap = stats.snapshot()
         self.assertEqual(snap["behavior_triggers"]["probing"], 1)
         self.assertEqual(snap["behavior_triggers"]["under-fire"], 1)
-        self.assertEqual(snap["last_ban_seconds"], 120)
+        self.assertEqual(snap["behavior_triggers"]["session-taint"], 1)
+        self.assertEqual(snap["last_ban_seconds"], 300)
         self.assertEqual(snap["oracle_degradations"], 1)
 
 

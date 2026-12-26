@@ -1070,6 +1070,18 @@ categories:
       # Bash brace expansion runs its first entry as a command: `{cat,/tmp/x}`.
       - name: brace-expansion-command
         match: { regex: '(?i)(;|\||&&|\|\||&\s+|\$\(|`)\s*\{\s*(cat|ls|id|whoami|uname|sleep|ping|echo|touch|base64|bash|sh|nc|ncat|netcat|curl|wget)\s*,', in: [query, body, cookies] }
+      # POSIX and Bash shell builtins execute without spawning an external
+      # binary (`;set`, `;cd /;cd etc`, `;read a<index.php`, `;export`,
+      # `;eval`, `;exec`, `;source /...`). Scoped away from query-parameter
+      # assignments (`&set=1`, `&source=google`) and ordinary English prose.
+      - name: shell-builtins
+        match: { regex: '(?i)(?:;|\|\||&&|\||&\s*|\$\(|`|\r|\n|%0a|%0d)\s*(?:set(?:\s+-[a-z0-9+-]+|\s*--|\s*(?:[;&|\r\n)]|$))|export(?:\s+-p\b|\s+[a-z_][a-z0-9_]*=|\s*(?:[;&|\r\n)]|$))|(?:declare|typeset|readonly)(?:\s+-[a-z]+|\s+[a-z_][a-z0-9_]*=|\s*(?:[;&|\r\n)]|$))|local\s+[a-z_][a-z0-9_]*=|unset\s+(?:-[fv]+\s+)?[a-z_][a-z0-9_]*(?:\s*[;&|\r\n)]|$)|(?:eval|exec|compgen|mapfile|readarray|ulimit|umask|shopt|unalias|pushd|popd|builtin)\b(?:[\s;&|<>#$"\x27\x60)]|$)|source\s+(?:[/~.]|\$|[a-z0-9_.-]+\.(?:sh|bash|zsh|env|conf|rc|inc|php)\b)|\.\s+(?:/|\./|\.\./|\$)|command\s+(?:-[pvV]+\s+)?[a-z0-9_./-]+(?:\s|$|[;&|])|cd(?:\s*[/~.]|\s+\.\.|\s+-\b|\s+\$[a-z_{]|\s+[a-z0-9_.-]+\s*(?:[;&|\r\n)]|$))|read\s+(?:-[a-z0-9]+\s+)*(?:[a-z_][a-z0-9_]*\s*(?:<|[;&|\r\n)]|$)|-[rptuadnns]\b)|alias(?:\s+-p\b|\s+[a-z_][a-z0-9_]*=|\s*(?:[;&|\r\n)]|$))|trap(?:\s+-p\b|\s+[\x27"]|\s*(?:[;&|\r\n)]|$)))', in: [query, body, cookies] }
+      # POSIX/Bash control-flow loops, conditionals, subshell/brace groups, and
+      # commands hidden behind `do`/`then`/`else` (`;while :;do php -r ...`,
+      # `while read -r l;do echo "$l";done<passwd`, `;(php -r ...)`) bypass
+      # separator-adjacent command lists.
+      - name: shell-control-flow
+        match: { regex: '(?i)(?:(?:;|\|\||&&|\||\$\(|`|\r|\n|%0a|%0d)\s*(?:(?:while|until)\s+[^;\r\n]{1,120}(?:;|\r|\n|%0a|%0d)\s*do\b|for\s+(?:[a-z_][a-z0-9_]*\s+in\s+[^;\r\n]{1,120}|\(\([^)\r\n]{1,80}\)\))\s*(?:;|\r|\n|%0a|%0d)\s*do\b|if\s+[^;\r\n]{1,120}(?:;|\r|\n|%0a|%0d)\s*then\b|(?:while|until|select)\s+(?::|true|false|\[|\[\[|test\b|read\b)|[\(\{]\s*(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|echo|printf|php[0-9.]*|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node[0-9.]*|bash|sh|zsh|dash|curl|wget|nc|rev|read|set|cd|while|for|if|eval|exec|export|declare)\b)|(?:;|\r|\n|%0a|%0d|\|\||&&)\s*(?:do|then|else)\s+(?:(?:busybox|cat|ls|id|whoami|uname|hostname|pwd|env|printenv|sleep|ping|echo|printf|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|awk|sed|cut|head|tail|find|grep|dd|base64|xxd|od|rev|tac|nl|wc|strings|read|set|eval|exec|cd|source|export|declare|command|builtin|chmod|chown|cp|mv|rm|mkdir|touch|tar|gzip|unzip)\b|/(?:usr/(?:local/)?)?s?bin/|/[a-z0-9_.-]*[?*\[])|\bdone\s*(?:<<<|<<|\d+<|<\s*(?:/|\./|\.\./|~|\$|[a-z_][a-z0-9_./-]*)))', in: [query, body, cookies] }
       - name: shell-and-binaries
         match: { regex: '(?i)(/bin/(sh|bash|zsh|dash|busybox|cat|ls|id|whoami|uname|hostname|pwd|env|sleep|ping|nslookup|dig|host|telnet|socat|openssl|base64|xxd|touch|echo|printf|mkdir|rm|mv|cp|chmod|chown|kill|ps|netstat|ifconfig|iptables|tar|zip|unzip|awk|sed|cut|head|tail|find|grep|dd|curl|wget|nc|ncat|netcat|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node[0-9.]*|date|od|stat|test|ln|gzip|gunzip|zcat|sort|uniq|tr|tee|xargs)\b|/usr/bin/(sh|bash|dash|env|perl|python|php|base64|xxd|socat|openssl|curl|wget|nc|ncat|nslookup|dig|telnet|awk|sed|find)|cmd\.exe|powershell(\.exe)?|pwsh)', in: [query, body, cookies] }
       # A bare tool name in a path is usually content, not execution: article
