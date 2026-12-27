@@ -1169,11 +1169,14 @@ categories:
       - name: numeric-comparison
         match: { regex: '(?i)(^|[?&"\x27\s])(id|uid|user_id|item|item_id|page|category|sort|order|where|filter)[\]"\x27]?\s*[:=]\s*["\x27]?\d+\s*(?:<>|!=|<=|>=|<|>)\s*\d+', in: [query, body, cookies] }
       # Quote-free numeric arithmetic boolean predicates (`5*(1=1)`, `5*(1=2)`,
-      # `(1=1)*5`, `{"id":"5*(1)"}`, `{"id":"5*0"}`) exploit unquoted numeric
+      # `(1=1)*5`, `{"id":"5*(1)"}`, `{"id":"5*0"}`, `{"id":"5%0"}`) exploit unquoted numeric
       # WHERE clauses without quotes or SQL keywords, while keeping hyphenated
       # IDs (`100-200`), UUIDs, dates, and ordinary arithmetic (`5*(1+2)`) allowed.
+      # After an id parameter, modulo requires a parenthesized expression or a
+      # single-digit operand so raw percent escapes (`?id=1%27`) do not look like
+      # an arithmetic operator.
       - name: numeric-arithmetic-predicate
-        match: { regex: '(?i)(?:\b\d+\s*[\*\/+\-%\^]\s*\(\s*[^()&;\r\n]+(?:<=|>=|<>|!=|<|>|=)\s*[^()&;\r\n]+\)|\(\s*[^()&;\r\n]+(?:<=|>=|<>|!=|<|>|=)\s*[^()&;\r\n]+\)\s*[\*\/+\-%\^]\s*\d+\b|(?:^|[?&"\x27\s])(?:id|uid|user_id|item_id|product_id|order_id|account_id|post_id|article_id|member_id|record_id|page_id)[\]"\x27]?\s*[:=]\s*["\x27]?(?:\d+\s*[\*\/%]\s*[\(\d]|\(\s*\d+\s*[\*\/+\-%=<>!]))', in: [query, body, cookies] }
+        match: { regex: '(?i)(?:\b\d+\s*[\*\/+\-%\^]\s*\(\s*[^()&;\r\n]+(?:<=|>=|<>|!=|<|>|=)\s*[^()&;\r\n]+\)|\(\s*[^()&;\r\n]+(?:<=|>=|<>|!=|<|>|=)\s*[^()&;\r\n]+\)\s*[\*\/+\-%\^]\s*\d+\b|(?:^|[?&"\x27\s])(?:id|uid|user_id|item_id|product_id|order_id|account_id|post_id|article_id|member_id|record_id|page_id)[\]"\x27]?\s*[:=]\s*["\x27]?(?:\d+\s*(?:[\*\/]\s*[\(\d]|%\s*(?:\(|\d\b))|\(\s*\d+\s*[\*\/+\-%=<>!]))', in: [query, body, cookies] }
       - name: stacked-queries
         match: { regex: '(?i);\s*(select|insert|update|delete|drop|alter|create|truncate)\b', in: [query, body, cookies, headers] }
       # MySQL accepts comments between a function name and its parenthesis, so

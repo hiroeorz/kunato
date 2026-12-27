@@ -3102,6 +3102,14 @@ categories:
             query_outcome.blocked.as_ref().map(|b| b.rule.as_str()),
             Some("numeric-arithmetic-predicate")
         );
+        for uri in ["/api/user?id=5%0", "/api/user?id=5%250"] {
+            let outcome = evaluate_bundled_request(Method::GET, uri, &HeaderMap::new(), b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("numeric-arithmetic-predicate"),
+                "{uri}"
+            );
+        }
 
         // Benign IDs (numeric, hyphenated, UUID, date) and arithmetic without comparisons pass.
         for (method, uri, headers, body) in [
@@ -3126,6 +3134,18 @@ categories:
             (
                 Method::GET,
                 "/search?q=5*(1%2B2)&date=2026-12-26",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/api/user?id=42%20Smith",
+                HeaderMap::new(),
+                b"".as_slice(),
+            ),
+            (
+                Method::GET,
+                "/api/item?item_id=123%2C456",
                 HeaderMap::new(),
                 b"".as_slice(),
             ),
