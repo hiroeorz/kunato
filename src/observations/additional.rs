@@ -21,6 +21,8 @@ struct Partition {
     first_missed: AtomicU64,
     last_missed: AtomicU64,
     newest: AtomicU64,
+    slot_revisions: [AtomicU64; super::MINUTE_SLOTS],
+    op_revision: AtomicU64,
 }
 
 pub(super) struct Request<'a> {
@@ -63,12 +65,19 @@ impl Partition {
             first_missed: AtomicU64::new(u64::MAX),
             last_missed: AtomicU64::new(0),
             newest: AtomicU64::new(0),
+            slot_revisions: std::array::from_fn(|_| AtomicU64::new(0)),
+            op_revision: AtomicU64::new(0),
         }
+    }
+    fn bump_slot(&self, at: u64) {
+        self.slot_revisions[(at / MINUTE_MS) as usize % super::MINUTE_SLOTS]
+            .fetch_add(1, Ordering::Release);
     }
     fn lost(&self, at: u64) {
         self.missed.fetch_add(1, Ordering::Relaxed);
         self.first_missed.fetch_min(at, Ordering::Relaxed);
         self.last_missed.fetch_max(at, Ordering::Relaxed);
+        self.op_revision.fetch_add(1, Ordering::Release);
     }
     fn update(
         &self,
@@ -98,6 +107,7 @@ impl Partition {
             slot.values.incomplete = true;
             self.lost(at);
         }
+        self.bump_slot(at);
     }
     pub fn request(&self, at: u64, request: Request<'_>) {
         self.update(at, |values| {
@@ -272,10 +282,18 @@ impl Partition {
             );
             state.state.protection_enabled = Some(config.protection.enabled);
             state.state.decoys_enabled = Some(crate::decoy::active(config));
+            state.state.auth_success_enabled = Some(
+                config.protection.enabled
+                    && config.protection.behavior.enabled
+                    && (config.protection.behavior.auth.enabled
+                        || config.protection.behavior.global_auth.enabled)
+                    && !config.protection.behavior.auth.success.is_empty(),
+            );
             state.state.rules_update_enabled = Some(config.rules_update.enabled);
             state.state.tls_enabled = Some(config.tls.is_some());
             state.state.acme_enabled =
                 Some(config.tls.as_ref().is_some_and(|tls| tls.acme.is_some()));
+            self.op_revision.fetch_add(1, Ordering::Release);
         }
     }
     pub fn certificate(&self, at: u64, expires: u64) {
@@ -283,6 +301,7 @@ impl Partition {
             state.state.observed_at_ms = at;
             state.state.certificate_expires_at_ms = Some(expires.saturating_mul(1000));
             state.state.certificate_last_success_ms = Some(at);
+            self.op_revision.fetch_add(1, Ordering::Release);
         }
     }
     pub fn rules_success(&self, observed_at_ms: u64, last_success_secs: u64) {
@@ -293,6 +312,7 @@ impl Partition {
             // operational snapshot (`at > observed_at_ms`).
             state.state.rules_last_success_ms =
                 Some(last_success_secs.saturating_mul(1000).min(observed_at_ms));
+            self.op_revision.fetch_add(1, Ordering::Release);
         }
     }
     pub fn capture(&self, at: u64) -> Option<Box<AdditionalMeasurements>> {
@@ -333,6 +353,17 @@ impl Partition {
         self.newest.store(at, Ordering::Release);
         self.first_missed.store(u64::MAX, Ordering::Release);
         self.last_missed.store(0, Ordering::Release);
+        for rev in &self.slot_revisions {
+            rev.fetch_add(1, Ordering::Release);
+        }
+        self.op_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn slot_revision(&self, at: u64) -> u64 {
+        let idx = (at / MINUTE_MS) as usize % super::MINUTE_SLOTS;
+        self.slot_revisions[idx]
+            .load(Ordering::Acquire)
+            .wrapping_add(self.op_revision.load(Ordering::Acquire))
     }
 
     pub fn missed(&self) -> u64 {
@@ -410,6 +441,11 @@ impl Recorder {
             .iter()
             .map(Partition::missed)
             .fold(0, u64::saturating_add)
+    }
+    pub fn slot_revision(&self, at: u64) -> u64 {
+        self.partitions.iter().fold(0u64, |acc, partition| {
+            acc.wrapping_add(partition.slot_revision(at))
+        })
     }
     pub fn capture(&self, at: u64) -> Option<Box<AdditionalMeasurements>> {
         let mut result = AdditionalMeasurements::measured();

@@ -40,6 +40,8 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 2;
 const MAX_TEXT_CHARS: usize = 160;
 const MAX_REMARK_CHARS: usize = 300;
+const MAX_ARRAY_JOIN_ITEMS: usize = 16;
+const MAX_RECORD_URL_CHARS: usize = 512;
 const MAX_REMARKS: usize = 2;
 const MAX_CONTACTS: usize = 3;
 const MAX_STATUS: usize = 8;
@@ -554,10 +556,14 @@ fn parse_base(raw: &str) -> Option<(String, String, String)> {
 }
 
 fn host_is_plausible(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".local") {
         return false;
     }
-    match host.parse::<IpAddr>() {
+    match bare.parse::<IpAddr>() {
         Ok(address) => is_global(address),
         Err(_) => true,
     }
@@ -812,7 +818,10 @@ fn follow(current: &str, location: &str) -> Option<String> {
     } else {
         return None;
     };
-    if uri.scheme_str() != Some("https") || !uri.host().is_some_and(host_is_plausible) {
+    if uri.scheme_str() != Some("https")
+        || !uri.host().is_some_and(host_is_plausible)
+        || uri.port_u16().is_some_and(|port| port != 443)
+    {
         return None;
     }
     Some(uri.to_string())
@@ -1088,13 +1097,15 @@ fn vcard_text(value: &Value) -> Option<String> {
         return Some(clean(text, MAX_TEXT_CHARS)).filter(|text| !text.is_empty());
     }
     let values = value.as_array()?;
-    let text = values
+    let joined = values
         .iter()
+        .take(MAX_ARRAY_JOIN_ITEMS)
         .filter_map(Value::as_str)
         .map(|text| clean(text, MAX_TEXT_CHARS))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let text = clean(&joined, MAX_TEXT_CHARS);
     (!text.is_empty()).then_some(text)
 }
 
@@ -1107,13 +1118,15 @@ fn remarks(value: &Value) -> Vec<String> {
         let Some(description) = item.get("description").and_then(Value::as_array) else {
             continue;
         };
-        let text = description
+        let joined = description
             .iter()
+            .take(MAX_ARRAY_JOIN_ITEMS)
             .filter_map(Value::as_str)
             .map(|text| clean(text, MAX_REMARK_CHARS))
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        let text = clean(&joined, MAX_REMARK_CHARS);
         if !text.is_empty() {
             remarks.push(text);
         }
@@ -1132,9 +1145,17 @@ fn record_url(value: &Value) -> Option<String> {
             continue;
         }
         let href = link.get("href").and_then(Value::as_str)?;
+        if href.len() > MAX_RECORD_URL_CHARS || href.chars().any(char::is_control) {
+            continue;
+        }
         let uri: Uri = href.parse().ok()?;
-        if uri.scheme_str() == Some("https") && uri.host().is_some_and(host_is_plausible) {
-            return Some(uri.to_string());
+        let rendered = uri.to_string();
+        if rendered.len() <= MAX_RECORD_URL_CHARS
+            && uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(host_is_plausible)
+            && uri.port_u16().is_none_or(|port| port == 443)
+        {
+            return Some(rendered);
         }
     }
     None
@@ -1396,5 +1417,58 @@ mod tests {
         assert_eq!(lookup.state, RdapState::Disabled);
         assert!(!lookup.enabled);
         assert!(lookup.record.is_none());
+    }
+
+    #[test]
+    fn vcard_arrays_remarks_and_record_url_are_bounded_and_bracketed_loopback_rejected() {
+        let huge_array: Vec<Value> = (0..100).map(|_| json!("a".repeat(150))).collect();
+        let long_url = format!("https://rdap.arin.net/ip/{}", "x".repeat(2000));
+        let value = json!({
+            "objectClassName": "ip network",
+            "handle": "NET-1",
+            "entities": [{
+                "roles": ["registrant"],
+                "vcardArray": ["vcard", [
+                    ["fn", {}, "text", huge_array],
+                ]]
+            }],
+            "remarks": [{"description": huge_array}],
+            "links": [{"rel": "self", "href": long_url}]
+        });
+        let record = normalize(&value).expect("normalizes");
+        assert!(
+            record.registrant[0]
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .len()
+                <= MAX_TEXT_CHARS,
+            "joined vcard text must be bounded to {MAX_TEXT_CHARS}"
+        );
+        assert!(
+            record.remarks[0].len() <= MAX_REMARK_CHARS,
+            "joined remark must be bounded to {MAX_REMARK_CHARS}"
+        );
+        assert!(
+            record.record_url.is_none(),
+            "oversized self link must be rejected: {:?}",
+            record.record_url
+        );
+        assert!(
+            follow(
+                "https://rdap.apnic.net/ip/8.8.8.8",
+                "https://[::1]/ip/8.8.8.8"
+            )
+            .is_none(),
+            "bracketed IPv6 loopback redirect must be rejected"
+        );
+        assert!(
+            follow(
+                "https://rdap.apnic.net/ip/8.8.8.8",
+                "https://rdap.arin.net:8443/ip/8.8.8.8"
+            )
+            .is_none(),
+            "non-443 RDAP redirect port must be rejected"
+        );
     }
 }

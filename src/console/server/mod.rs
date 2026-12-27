@@ -4,14 +4,17 @@ mod assets;
 mod auth;
 mod dto;
 
+pub use auth::{SESSION_COOKIE_PLAIN, SESSION_COOKIE_TLS};
 pub use dto::ASN_STALE_MS;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +25,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -43,12 +46,14 @@ use crate::proxy::{BodyExt, BoxError, ProxyBody, full_body};
 
 use super::history_store::system_time_ms;
 use super::runtime::LiveState;
-use auth::{Auth, Login, session_cookie_name};
+use auth::{Auth, BearerAuth, Login, session_cookie_name};
 
 const MAX_CONNECTIONS: usize = 128;
+const MAX_CONNECTIONS_PER_IP: usize = 16;
 const MAX_DENIED_CONNECTIONS: usize = 16;
 const MAX_LIVE_STREAMS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECTION_GRACE: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
@@ -220,8 +225,10 @@ impl ConsoleServer {
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let peer_limit = Arc::new(PeerConnectionLimiter::new(MAX_CONNECTIONS_PER_IP));
         let denied = Arc::new(Semaphore::new(MAX_DENIED_CONNECTIONS));
         let mut connections = JoinSet::new();
+        let mut accept_backoff = crate::proxy::AcceptBackoff::new();
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -232,6 +239,7 @@ impl ConsoleServer {
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            accept_backoff.on_success();
                             if !peer_allowed(&self.context.console, peer.ip()) {
                                 let Ok(permit) = Arc::clone(&denied).try_acquire_owned() else {
                                     drop(stream);
@@ -250,15 +258,24 @@ impl ConsoleServer {
                                         stream.read(&mut buffer),
                                     )
                                     .await;
-                                    let _ = stream
-                                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                        .await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                                    )
+                                    .await;
                                     let _ = stream.shutdown().await;
                                 });
                                 continue;
                             }
+                            let Some(peer_permit) = peer_limit.try_acquire(peer.ip()) else {
+                                warn!(client = %peer, "console per-client connection limit exceeded");
+                                drop(stream);
+                                continue;
+                            };
                             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
                                 warn!(client = %peer, "console connection limit exceeded");
+                                drop(peer_permit);
+                                drop(stream);
                                 continue;
                             };
                             let connection = Connection {
@@ -266,9 +283,28 @@ impl ConsoleServer {
                                 peer,
                                 tls: self.context.tls.is_some(),
                             };
-                            connections.spawn(serve_connection(stream, permit, connection));
+                            connections.spawn(serve_connection(stream, permit, peer_permit, connection));
                         }
-                        Err(error) => warn!(error = %error, "failed to accept console connection"),
+                        Err(error) => {
+                            let (sleep, should_log, suppressed) = accept_backoff.on_error(&error);
+                            if should_log {
+                                warn!(
+                                    error = %error,
+                                    suppressed,
+                                    "failed to accept console connection"
+                                );
+                            }
+                            if let Some(delay) = sleep {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow_and_update() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -284,9 +320,148 @@ impl ConsoleServer {
     }
 }
 
+struct PeerConnectionLimiter {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PeerPermit {
+    limiter: Arc<PeerConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl PeerConnectionLimiter {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PeerPermit> {
+        let ip = crate::protection::normalize_ip(ip);
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(PeerPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            if *count <= 1 {
+                counts.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Transport wrapper that aborts a console socket when a write, flush, or
+/// shutdown stalls without making progress for `write_timeout`. Prevents
+/// write-stalled public-asset or SSE clients from pinning connection permits.
+struct WriteTimeoutIo<S> {
+    inner: S,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteTimeoutIo<S> {
+    fn new(inner: S, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_deadline: None,
+        }
+    }
+
+    fn poll_write_deadline(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let timeout = self.write_timeout;
+        let sleep = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        match sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "console response write timed out",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.poll_write_deadline(cx) {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.poll_write_deadline(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.poll_write_deadline(cx),
+        }
+    }
+}
+
 async fn serve_connection(
     stream: TcpStream,
     _permit: OwnedSemaphorePermit,
+    _peer_permit: PeerPermit,
     connection: Connection,
 ) {
     if let Some(tls) = &connection.context.tls {
@@ -304,7 +479,11 @@ async fn serve_connection(
                     kx_group = kx_group.as_deref().unwrap_or("none"),
                     "console TLS handshake completed"
                 );
-                serve_http1(TokioIo::new(stream), connection).await
+                serve_http1(
+                    TokioIo::new(WriteTimeoutIo::new(stream, WRITE_IDLE_TIMEOUT)),
+                    connection,
+                )
+                .await
             }
             Ok(Err(error)) => {
                 debug!(client = %connection.peer, error = %error, "console TLS handshake failed");
@@ -312,7 +491,11 @@ async fn serve_connection(
             Err(_) => debug!(client = %connection.peer, "console TLS handshake timed out"),
         }
     } else {
-        serve_http1(TokioIo::new(stream), connection).await;
+        serve_http1(
+            TokioIo::new(WriteTimeoutIo::new(stream, WRITE_IDLE_TIMEOUT)),
+            connection,
+        )
+        .await;
     }
 }
 
@@ -744,7 +927,6 @@ async fn session_route(
     request: Request<Incoming>,
     connection: &Connection,
 ) -> Response<ProxyBody> {
-    let authenticated = authenticated(connection, request.headers());
     let Some(auth) = &connection.context.auth else {
         if method == Method::GET {
             return json_response(
@@ -759,6 +941,13 @@ async fn session_route(
         return error_json(StatusCode::CONFLICT, "authentication is not enabled");
     };
     if method == Method::GET {
+        let authenticated = match authorization(connection, request.headers()) {
+            Authorization::Allowed => true,
+            Authorization::Denied => false,
+            Authorization::Limited { retry_after_secs } => {
+                return too_many(retry_after_secs);
+            }
+        };
         return json_response(
             serde_json::to_vec(&serde_json::json!({
                 "enabled": true,
@@ -855,9 +1044,21 @@ fn live(request: Request<Incoming>, connection: &Connection) -> Response<ProxyBo
         .map(str::to_owned);
     let (session_guard, revocations) = match &connection.context.auth {
         Some(auth) => {
-            let bearer_ok =
-                bearer(request.headers()).is_some_and(|token| auth.token_matches(token.as_bytes()));
-            if bearer_ok {
+            let name = session_cookie_name(connection.tls);
+            if let Some(session) = session_cookie(request.headers(), name)
+                && let Some(expiry) = auth.session_expiry(session, Instant::now())
+            {
+                (
+                    SessionGuard {
+                        auth: Some(Arc::clone(auth)),
+                        session: Some(session.to_owned()),
+                        expiry: Some(expiry),
+                    },
+                    Some(auth.subscribe_revocations()),
+                )
+            } else if bearer(request.headers())
+                .is_some_and(|token| auth.token_matches(token.as_bytes()))
+            {
                 // The operator token authenticates without a session. It has
                 // no server-side expiry to enforce.
                 (
@@ -869,21 +1070,7 @@ fn live(request: Request<Incoming>, connection: &Connection) -> Response<ProxyBo
                     None,
                 )
             } else {
-                let name = session_cookie_name(connection.tls);
-                let Some(session) = session_cookie(request.headers(), name) else {
-                    return error_json(StatusCode::UNAUTHORIZED, "authentication required");
-                };
-                let Some(expiry) = auth.session_expiry(session, Instant::now()) else {
-                    return error_json(StatusCode::UNAUTHORIZED, "authentication required");
-                };
-                (
-                    SessionGuard {
-                        auth: Some(Arc::clone(auth)),
-                        session: Some(session.to_owned()),
-                        expiry: Some(expiry),
-                    },
-                    Some(auth.subscribe_revocations()),
-                )
+                return error_json(StatusCode::UNAUTHORIZED, "authentication required");
             }
         }
         None => (
@@ -1149,13 +1336,10 @@ impl Body for ChannelBody {
     }
 }
 
-fn authenticated(connection: &Connection, headers: &HeaderMap) -> bool {
-    matches!(authorization(connection, headers), Authorization::Allowed)
-}
-
-/// The result of the route-level credential check. A wrong bearer
-/// presentation is an operator-token guess, so it is charged to the same
-/// per-address limiter as failed logins and eventually answers `429`.
+/// The result of the route-level credential check. A bearer presentation is
+/// rate-limited before token verification against the same per-address limiter
+/// as failed logins so a limited source cannot use bearer routes as a token
+/// oracle. An already-established valid session cookie continues to work.
 enum Authorization {
     Allowed,
     Denied,
@@ -1166,21 +1350,18 @@ fn authorization(connection: &Connection, headers: &HeaderMap) -> Authorization 
     let Some(auth) = &connection.context.auth else {
         return Authorization::Allowed;
     };
-    if let Some(token) = bearer(headers)
-        && auth.token_matches(token.as_bytes())
-    {
-        return Authorization::Allowed;
-    }
+    let now = Instant::now();
     if session_cookie(headers, session_cookie_name(connection.tls))
-        .is_some_and(|session| auth.validate_session(session, Instant::now()))
+        .is_some_and(|session| auth.validate_session(session, now))
     {
         return Authorization::Allowed;
     }
-    if let Some(token) = bearer(headers)
-        && let Some(retry_after_secs) =
-            auth.bearer_rejected(connection.peer.ip(), token, Instant::now())
-    {
-        return Authorization::Limited { retry_after_secs };
+    if let Some(token) = bearer(headers) {
+        return match auth.authenticate_bearer(connection.peer.ip(), token, now) {
+            BearerAuth::Accepted => Authorization::Allowed,
+            BearerAuth::Rejected => Authorization::Denied,
+            BearerAuth::TooMany { retry_after_secs } => Authorization::Limited { retry_after_secs },
+        };
     }
     Authorization::Denied
 }
@@ -1649,5 +1830,17 @@ upstream: http://127.0.0.1:3000
             HeaderValue::from_static("chunked"),
         );
         assert!(has_request_body(&headers));
+    }
+
+    #[tokio::test]
+    async fn write_timeout_io_aborts_stalled_response_writes() {
+        let (writer, _stalled_reader) = tokio::io::duplex(32);
+        let mut io = WriteTimeoutIo::new(writer, Duration::from_millis(50));
+        let payload = vec![b'x'; 256];
+        let err = io
+            .write_all(&payload)
+            .await
+            .expect_err("stalled writer must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

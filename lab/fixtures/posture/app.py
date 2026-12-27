@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -69,6 +70,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "posture/1.0"
     events = 0
+    _emit_lock = threading.Lock()
 
     def setup(self):
         super().setup()
@@ -78,12 +80,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def emit(self, event, **fields):
-        if Handler.events > MAX_EVENTS:
-            return
-        Handler.events += 1
-        record = {"event": event, "nonce": NONCE, "time": round(time.time(), 3)}
-        record.update(fields)
-        print(json.dumps(record), flush=True)
+        with Handler._emit_lock:
+            if Handler.events > MAX_EVENTS:
+                return
+            event_id = Handler.events
+            Handler.events += 1
+            record = {"event": event, "nonce": NONCE, "time": round(time.time(), 3)}
+            if event == "received" and "id" not in fields:
+                record["id"] = event_id
+            record.update(fields)
+            sys.stdout.write(json.dumps(record) + "\n")
+            sys.stdout.flush()
 
     def headers_record(self):
         record = {}
@@ -184,7 +191,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def record(self, params, body, outcome):
         self.emit("received",
-                  id=Handler.events,
                   method=self.command,
                   target=self.path[:8192],
                   version=self.request_version,

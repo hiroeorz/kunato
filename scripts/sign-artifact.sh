@@ -7,12 +7,13 @@
 # scripts/generate-signing-keys.sh lives under ~/.config/kunato/keys).
 set -eu
 
-[ $# -eq 2 ] || {
-    echo "usage: $0 <secret-key> <artifact>" >&2
+[ $# -eq 2 ] || [ $# -eq 3 ] || {
+    echo "usage: $0 <secret-key> <artifact> [trusted-comment]" >&2
     exit 2
 }
 key=$1
 artifact=$2
+comment=${3:-"$(basename "$artifact") $(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 
 command -v minisign >/dev/null 2>&1 || {
     cat >&2 <<'MSG'
@@ -33,6 +34,5 @@ MSG
 
 # minisign's default prehashed signature (ED) and the plain form (Ed) are both
 # verified by Kunato.
-minisign -S -s "$key" -m "$artifact" -x "$artifact.minisig" \
-    -t "$(basename "$artifact") $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+minisign -S -s "$key" -m "$artifact" -x "$artifact.minisig" -t "$comment"
 echo "signed $artifact -> $artifact.minisig"

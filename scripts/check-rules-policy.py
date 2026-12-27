@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ALLOWED_ACTIONS = {"BLOCK", "ALLOW", "LOG"}
+TOP_LEVEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*:")
 
 # Characters that Python's ``str.splitlines()`` or ``str.strip()`` treat as a
 # line break or whitespace while the runtime parser (src/yaml, LF/CRLF and
@@ -73,6 +74,18 @@ MATCH_KEY_RE = re.compile(
 HEADER_ENTRY_RE = re.compile(r"^            [A-Za-z0-9_][A-Za-z0-9_.-]*: (\S.*?)\s*$")
 
 
+RESPONSE_STATUS_RE = re.compile(r"\bstatus\s*:\s*(\d+)\b")
+
+
+def check_response_status(path: Path, number: int, value: str) -> None:
+    """Require managed BLOCK response status codes to stay in 400..=599."""
+    match = RESPONSE_STATUS_RE.search(value)
+    if match:
+        status = int(match.group(1))
+        if not (400 <= status <= 599):
+            raise ValueError(
+                f"{path}:{number}: managed rule response status {status} must be in 400..=599"
+            )
 @dataclass
 class Rule:
     name: str
@@ -135,9 +148,20 @@ def canonical_text(path: Path) -> str:
             )
     text = data.decode("utf-8")
     for character in text:
+        code = ord(character)
         if character in NONCANONICAL_WHITESPACE:
             raise ValueError(
-                f"{path}: U+{ord(character):04X} is a Unicode line break or "
+                f"{path}: U+{code:04X} is a Unicode line break or "
+                "whitespace; the gate accepts only LF/CRLF and ASCII indentation"
+            )
+        if (code < 0x20 and character not in ("\t", "\r", "\n")) or code == 0x7F:
+            raise ValueError(
+                f"{path}: U+{code:04X} is an ASCII control character; "
+                "the gate rejects control bytes in rule files"
+            )
+        if character.isspace() and character not in (" ", "\t", "\r", "\n"):
+            raise ValueError(
+                f"{path}: U+{code:04X} is a Unicode line break or "
                 "whitespace; the gate accepts only LF/CRLF and ASCII indentation"
             )
     return text.replace("\r\n", "\n")
@@ -177,7 +201,11 @@ def parse(path: Path) -> list[Category]:
                     f"{path}:{number}: indentless sequence entries are not supported; "
                     "indent category entries by two spaces"
                 )
-            # A top-level key after the categories block ends it.
+            if not TOP_LEVEL_KEY_RE.match(raw):
+                raise ValueError(
+                    f"{path}:{number}: unexpected column-0 line inside categories {stripped!r}"
+                )
+            # A canonical top-level key after the categories block ends it.
             break
 
         if indent == 2:
@@ -210,6 +238,8 @@ def parse(path: Path) -> list[Category]:
                 if action not in ALLOWED_ACTIONS:
                     raise ValueError(f"{path}:{number}: unknown action {action}")
                 current_category.action = action
+            elif key == "response":
+                check_response_status(path, number, match.group(2))
             continue
 
         if indent == 6:
@@ -231,6 +261,8 @@ def parse(path: Path) -> list[Category]:
                 if action not in ALLOWED_ACTIONS:
                     raise ValueError(f"{path}:{number}: unknown action {action}")
                 current_rule.action = action
+            elif key == "response" and value is not None:
+                check_response_status(path, number, value)
             in_match_map = False
             continue
 
@@ -255,49 +287,214 @@ def parse(path: Path) -> list[Category]:
     return categories
 
 
+def _scan_quoted_on_line(
+    path: Path, number: int, text: str, start: int, quote: str
+) -> int:
+    """Return index right after the closing quote on the same line, or raise."""
+    index = start + 1
+    while index < len(text):
+        ch = text[index]
+        if quote == '"':
+            if ch == "\\":
+                if index + 1 >= len(text):
+                    raise ValueError(
+                        f"{path}:{number}: a multi-line or unterminated double-quoted scalar is not closed"
+                    )
+                index += 2
+                continue
+            if ch == '"':
+                return index + 1
+        else:
+            if ch == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                return index + 1
+        index += 1
+    raise ValueError(
+        f"{path}:{number}: a multi-line quoted scalar spans lines and continues "
+        "at column 0 or is not closed on the same line"
+    )
+
+
+def _validate_single_line_value(path: Path, number: int, value: str) -> None:
+    """Require quoted scalars and flow collections inside categories to close on one line."""
+    stripped = value.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        return
+    first = stripped[0]
+    if first in ("|", ">"):
+        raise ValueError(
+            f"{path}:{number}: a multi-line block scalar is not permitted inside categories"
+        )
+    if first in ("'", '"'):
+        end = _scan_quoted_on_line(path, number, stripped, 0, first)
+        rest = stripped[end:].lstrip(" ")
+        if rest and not rest.startswith("#"):
+            raise ValueError(
+                f"{path}:{number}: unexpected trailing content after quoted scalar {rest!r}"
+            )
+        return
+    if first in ("{", "["):
+        depth = 0
+        index = 0
+        expect_token = True
+        while index < len(stripped):
+            ch = stripped[index]
+            if ch in (" ", "\t"):
+                index += 1
+                continue
+            if ch == "#" and (index == 0 or stripped[index - 1] in (" ", "\t")):
+                break
+            if expect_token and ch in ("'", '"'):
+                index = _scan_quoted_on_line(path, number, stripped, index, ch)
+                expect_token = False
+                continue
+            if ch in ("{", "["):
+                depth += 1
+                expect_token = True
+                index += 1
+                continue
+            if ch in ("}", "]"):
+                if depth == 0:
+                    raise ValueError(f"{path}:{number}: unmatched closing {ch!r}")
+                depth -= 1
+                expect_token = False
+                index += 1
+                if depth == 0:
+                    rest = stripped[index:].lstrip(" ")
+                    if rest and not rest.startswith("#"):
+                        raise ValueError(
+                            f"{path}:{number}: unexpected trailing content after flow collection"
+                        )
+                    return
+                continue
+            if ch in (",", ":"):
+                expect_token = True
+                index += 1
+                continue
+            expect_token = False
+            index += 1
+        if depth > 0:
+            raise ValueError(
+                f"{path}:{number}: a multi-line flow collection spans lines and continues at column 0 or is not closed"
+            )
+
+
+def _extract_value_for_line(raw: str) -> str | None:
+    """Return the scalar/flow value part of a block mapping or sequence line."""
+    stripped = raw.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith("- "):
+        stripped = stripped[2:].lstrip(" ")
+        if not stripped:
+            return None
+        if stripped[0] in ("{", "[", "'", '"', "|", ">"):
+            return stripped
+    # Find `: ` or trailing `:` in a plain mapping key.
+    colon = stripped.find(":")
+    if colon == -1:
+        return None
+    if colon + 1 == len(stripped):
+        return ""
+    if stripped[colon + 1] in (" ", "\t"):
+        return stripped[colon + 1 :]
+    return None
+
+
 def reject_continuations(path: Path, text: str) -> None:
     """Reject values whose block role continues onto a later line.
 
-    The runtime parser folds a quoted scalar or flow collection that does not
-    close on its line into the following lines, at any indentation, and then
-    resumes the surrounding mapping. A line at column 0 inside such a value
-    therefore looks like a top-level key to this scanner but is scalar content
-    to the runtime. The scan below runs before the line is folded into the
-    state, so a column-0 line that only closes the value is rejected too.
+    Plain scalars containing apostrophes (for example `operator's note`) are
+    literal text in YAML, not quote openers. Inspecting only real value-start
+    quotes and flow collections avoids quote-state desynchronization while
+    rejecting every multi-line quoted scalar, block scalar, or flow collection
+    inside the categories block as well as any column-0 continuation before it.
     """
     quote: str | None = None
     flow_depth = 0
-    for number, raw in enumerate(text.splitlines(), 1):
+    in_categories = False
+    lines = text.splitlines()
+    for number, raw in enumerate(lines, 1):
+        if in_categories:
+            if raw and not raw[0].isspace():
+                if raw.startswith("#"):
+                    continue
+                if raw.startswith("-"):
+                    raise ValueError(
+                        f"{path}:{number}: indentless sequence entries are not supported; "
+                        "indent category entries by two spaces"
+                    )
+                if TOP_LEVEL_KEY_RE.match(raw):
+                    in_categories = False
+                else:
+                    raise ValueError(
+                        f"{path}:{number}: a quoted scalar or flow collection spans "
+                        "lines and continues at column 0; unexpected column-0 line inside categories"
+                    )
+            if in_categories:
+                value = _extract_value_for_line(raw)
+                if value is not None:
+                    _validate_single_line_value(path, number, value)
+                continue
+
+        # Outside categories: track real value-start multi-line quotes/flows so
+        # no preceding scalar can swallow the `categories:` header or hide a
+        # column-0 continuation.
         if (quote is not None or flow_depth > 0) and raw and not raw[0].isspace():
             raise ValueError(
                 f"{path}:{number}: a quoted scalar or flow collection spans "
                 "lines and continues at column 0; the gate cannot verify "
                 "which lines belong to the categories block"
             )
+        if quote is None and flow_depth == 0:
+            if raw.rstrip() == "categories:":
+                in_categories = True
+                continue
+            value = _extract_value_for_line(raw)
+            if value is None:
+                continue
+            scan = value.lstrip(" ")
+            if not scan or scan.startswith("#") or scan[0] not in ("'", '"', "{", "["):
+                continue
+            expect_token = True
+        else:
+            scan = raw
+            expect_token = flow_depth > 0
+
         index = 0
-        while index < len(raw):
-            character = raw[index]
+        while index < len(scan):
+            character = scan[index]
             if quote == '"':
                 if character == "\\":
                     index += 2
                     continue
                 if character == '"':
                     quote = None
+                    expect_token = False
             elif quote == "'":
                 if character == "'":
-                    if index + 1 < len(raw) and raw[index + 1] == "'":
+                    if index + 1 < len(scan) and scan[index + 1] == "'":
                         index += 2
                         continue
                     quote = None
+                    expect_token = False
             else:
-                if character == "#" and (index == 0 or raw[index - 1].isspace()):
+                if character == "#" and (index == 0 or scan[index - 1].isspace()):
                     break
-                if character in ("'", '"'):
+                if expect_token and character in ("'", '"'):
                     quote = character
                 elif character in ("{", "["):
                     flow_depth += 1
+                    expect_token = True
                 elif character in ("}", "]") and flow_depth > 0:
                     flow_depth -= 1
+                    expect_token = False
+                elif character in (",", ":"):
+                    expect_token = True
+                elif not character.isspace():
+                    expect_token = False
             index += 1
     if quote is not None or flow_depth > 0:
         raise ValueError(

@@ -20,8 +20,12 @@ mkdir -p "$root/dist"
         '# Downloaded daily by installs with rules_update enabled and verified by sha256.' \
         ''
     awk '
-        /^categories:/ { printing = 1 }
-        printing && /^[a-z_]+:/ && !/^categories:/ { exit }
+        /^categories:/ { printing = 1; print; next }
+        printing && /^[a-z][a-z0-9_]*:/ { exit }
+        printing && /^[^[:space:]#]/ {
+            print "error: unexpected column-0 line inside categories: " $0 > "/dev/stderr"
+            exit 1
+        }
         printing { print }
     ' "$example"
 } > "$dist"

@@ -71,22 +71,35 @@ fi
 # `rules_file`, so the test configuration mirrors that layout instead of
 # testing a locally filtered copy of rules.example.yaml.
 python3 - "$repo_root/rules.example.yaml" "$rules_under_test" "$config" <<'PY'
+import re
 import sys
+
+TOP_LEVEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*:")
 
 source, rules_under_test, destination = sys.argv[1], sys.argv[2], sys.argv[3]
 lines = open(source, encoding="utf-8").read().splitlines(keepends=True)
 result = []
 in_categories = False
-for line in lines:
-    if line.startswith("categories:"):
+saw_categories = False
+for number, line in enumerate(lines, 1):
+    if not in_categories and line.rstrip("\r\n") == "categories:":
+        if saw_categories:
+            raise SystemExit(f"{source}:{number}: duplicate categories block")
+        saw_categories = True
         in_categories = True
         continue
     if in_categories:
-        if line and not line[0].isspace():
+        if TOP_LEVEL_KEY_RE.match(line):
             in_categories = False
+        elif line and not line[0].isspace() and not line.startswith("#"):
+            raise SystemExit(
+                f"{source}:{number}: unexpected column-0 line inside categories: {line.rstrip()!r}"
+            )
         else:
             continue
     result.append(line)
+if not saw_categories:
+    raise SystemExit(f"{source}: no top-level categories block")
 result.append("\ncategories: []\n")
 result.append(f"rules_file: {rules_under_test}\n")
 open(destination, "w", encoding="utf-8").writelines(result)
@@ -183,9 +196,11 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 
+# Run the blocked phase first and count upstream accesses before the allowed
+# phase begins, so a blocked request that reached the origin cannot be masked
+# by a local 200 response during the allowed phase.
 ./blackbox/target/release/kunato-blackbox \
     --blocked blackbox/requests/blocked.txt \
-    --allowed blackbox/requests/allowed.txt \
     --addr 127.0.0.1:8080 \
     --parallelism "$parallelism" >"$blackbox_log" 2>&1 &
 blackbox_pid=$!
@@ -195,7 +210,38 @@ driver_status=$?
 set -e
 blackbox_pid=
 if [ "$driver_status" -ne 0 ]; then
-    echo "the black-box driver failed (exit $driver_status); see $blackbox_log" >&2
+    echo "the black-box driver failed in blocked phase (exit $driver_status); see $blackbox_log" >&2
+    tail -n 20 "$blackbox_log" >&2 || true
+    exit 1
+fi
+
+blocked_upstream_count=$(python3 - "$upstream_log" <<'PY'
+import re
+import sys
+
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+access = re.compile(r"\baccess\b")
+count = 0
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    for raw in handle:
+        if access.search(ansi.sub("", raw)):
+            count += 1
+print(count)
+PY
+)
+
+./blackbox/target/release/kunato-blackbox \
+    --allowed blackbox/requests/allowed.txt \
+    --addr 127.0.0.1:8080 \
+    --parallelism "$parallelism" >>"$blackbox_log" 2>&1 &
+blackbox_pid=$!
+set +e
+wait "$blackbox_pid"
+driver_status=$?
+set -e
+blackbox_pid=
+if [ "$driver_status" -ne 0 ]; then
+    echo "the black-box driver failed in allowed phase (exit $driver_status); see $blackbox_log" >&2
     tail -n 20 "$blackbox_log" >&2 || true
     exit 1
 fi
@@ -205,6 +251,7 @@ python3 "$script_dir/blackbox-report.py" "$blackbox_log" \
     --blocked blackbox/requests/blocked.txt \
     --allowed blackbox/requests/allowed.txt \
     --upstream "$upstream_log" \
+    --blocked-upstream-count "$blocked_upstream_count" \
     --color "$color"
 status=$?
 set -e

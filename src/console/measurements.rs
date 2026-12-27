@@ -401,6 +401,8 @@ pub struct OperationalState {
     pub rules: Option<u64>,
     pub protection_enabled: Option<bool>,
     pub decoys_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_success_enabled: Option<bool>,
     pub rules_update_enabled: Option<bool>,
     pub tls_enabled: Option<bool>,
     pub acme_enabled: Option<bool>,
@@ -705,6 +707,18 @@ impl AdditionalMeasurements {
         }
         Ok(())
     }
+    /// Drop up to `count` bounded optional detail entries in one batch.
+    pub fn shrink_by(&mut self, count: usize) -> usize {
+        let mut dropped = 0;
+        for _ in 0..count {
+            if !self.shrink() {
+                break;
+            }
+            dropped += 1;
+        }
+        dropped
+    }
+
     /// Drop bounded optional detail to meet the enclosing record budget; counts remain explicit.
     pub fn shrink(&mut self) -> bool {
         if !self.dimensions.is_empty() {

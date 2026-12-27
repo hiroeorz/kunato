@@ -32,10 +32,15 @@ Both variants minisign produces are accepted: plain Ed25519 over the file
 (`Ed`) and the prehashed form (`ED`). `minisign -S` uses the prehashed form by
 default, hashing the artifact with BLAKE2b-512 first; the digest is implemented
 in-tree because `aws-lc-rs` does not expose it. When a signature carries a trusted
-comment, its global signature is verified too and the signed timestamp is used
-to reject a replay of an older rule set. A release installer must consume the
-`KUNATO_VERIFIED_SHA256SUMS` handoff; `kunato upgrade` refuses a historical
-installer that would re-download checksums from the same origin instead.
+comment, its global signature is verified too: rule updates use the signed
+timestamp to reject a replay of an older rule set, and `kunato upgrade` verifies
+the signed `release:<tag> file:<asset>` binding and timestamp against the target
+tag resolved from `SHA256SUMS` (enforcing anti-downgrade even on default
+`latest` upgrades unless `--allow-downgrade` is given), then fetches
+`install.sh` from that pinned tag URL and passes `--version <tag>`. A release
+installer must consume the `KUNATO_VERIFIED_SHA256SUMS` handoff;
+`kunato upgrade` refuses a historical installer that would re-download checksums
+from the same origin instead.
 
 ## Generate the keys
 
@@ -195,22 +200,34 @@ failure when keys are configured):
    scripts/sign-release.sh vX.Y.Z
    ```
    The Release workflow attests `SHA256SUMS` with GitHub build provenance
-   (`actions/attest-build-provenance`). The signer runs
-   `gh attestation verify SHA256SUMS --repo <owner>/<repo>` and refuses to sign
-   when the checksum file was not produced by this repository's release
-   workflow; it also validates the file's shape (64-digit digests and
-   `kunato-vX.Y.Z-<target>-unknown-linux-musl.tar.gz` names) before minisign
-   sees it. `--allow-unattested` exists only for a historical release that
-   predates the attestation, and still applies the shape checks.
+   (`actions/attest-build-provenance`). The signer resolves the tag commit via
+   `git rev-parse --verify "${tag}^{commit}"`, runs
+   `gh attestation verify SHA256SUMS --repo <owner>/<repo>` pinned with
+   `--signer-workflow <owner>/<repo>/.github/workflows/release.yml`,
+   `--source-ref refs/tags/<tag>`, `--source-digest <commit>`, and
+   `--deny-self-hosted-runners`, and refuses to sign when the checksum file was
+   not produced by that exact tag's release workflow; it also validates the
+   file's shape (64-digit digests and
+   `kunato-vX.Y.Z-<target>-unknown-linux-musl.tar.gz` names) before signing each
+   asset with a release-bound trusted comment
+   (`release:vX.Y.Z file:<asset> timestamp:...`). `--allow-unattested` exists
+   only for a historical release that predates the attestation, and still
+   applies the shape checks.
    The manual equivalent, in a scratch directory, must run the same
    verification:
    ```sh
    dir=$(mktemp -d)
+   commit=$(git rev-parse --verify "vX.Y.Z^{commit}")
    git show vX.Y.Z:scripts/install.sh >"$dir/install.sh"
    gh release download vX.Y.Z --pattern SHA256SUMS --dir "$dir"
-   gh attestation verify "$dir/SHA256SUMS" --repo hiroeorz/kunato
-   scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/install.sh"
-   scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/SHA256SUMS"
+   gh attestation verify "$dir/SHA256SUMS" --repo hiroeorz/kunato \
+     --signer-workflow hiroeorz/kunato/.github/workflows/release.yml \
+     --source-ref refs/tags/vX.Y.Z --source-digest "$commit" \
+     --deny-self-hosted-runners
+   scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/install.sh" \
+     "release:vX.Y.Z file:install.sh"
+   scripts/sign-artifact.sh ~/.config/kunato/keys/release.key "$dir/SHA256SUMS" \
+     "release:vX.Y.Z file:SHA256SUMS"
    gh release upload vX.Y.Z "$dir/install.sh.minisig" "$dir/SHA256SUMS.minisig"
    ```
 3. Sanity-check with the new binary: `kunato update-rules --config ...` against
@@ -227,8 +244,6 @@ failure when keys are configured):
 - Minisign has no token or agent support, so the key is in memory for the
   moment a signature is produced. Keep the signing machine minimal and sign
   only what is about to be published.
-- The displayed trusted comment is not authenticated by this verifier; only the
-  file signature is checked.
 - A rules URL that uses plain HTTP (only accepted for loopback, the documented
   development path) requires `rules_update.allow_unsigned: true`, skips the
   signature check, and logs every unsigned install; without the opt-in the

@@ -1554,6 +1554,102 @@ async fn send_raw_h3_headers(
 }
 
 #[tokio::test]
+async fn http3_content_length_mismatch_is_rejected_before_forwarding() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream = upstream_listener.local_addr().expect("upstream address");
+    let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream_bodies = Arc::clone(&bodies);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let bodies = Arc::clone(&upstream_bodies);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let bodies = Arc::clone(&bodies);
+                    async move {
+                        let bytes = request
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("read upstream body")
+                            .to_bytes();
+                        bodies
+                            .lock()
+                            .expect("lock")
+                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"origin"))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cert_path, key_path, cert) = write_test_certificate(&dir);
+    let extra = r#"
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: { regex: '(?i)\bunion\b.*\bselect\b', in: [body] }
+"#;
+    let running = start_http3_kunato(upstream, &cert_path, &key_path, extra).await;
+
+    // Longer body than Content-Length: without H3 agreement, hyper truncates
+    // `union selectx` to `union select` while the WAF inspected `union selectx`.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("https://localhost/search")
+        .header(http::header::CONTENT_LENGTH, "12")
+        .body(())
+        .expect("build request");
+    let (status, _, _) =
+        send_h3_request(running.addr, cert.clone(), request, "union selectx").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        bodies.lock().expect("lock").is_empty(),
+        "overlong H3 body must not reach upstream: {:?}",
+        bodies.lock().expect("lock")
+    );
+
+    // Shorter body than Content-Length must also be rejected.
+    let short_request = Request::builder()
+        .method(Method::POST)
+        .uri("https://localhost/search")
+        .header(http::header::CONTENT_LENGTH, "20")
+        .body(())
+        .expect("build request");
+    let (status, _, _) = send_h3_request(running.addr, cert.clone(), short_request, "hello").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        bodies.lock().expect("lock").is_empty(),
+        "short H3 body must not reach upstream"
+    );
+
+    // Matching Content-Length succeeds and forwards intact.
+    let ok_request = Request::builder()
+        .method(Method::POST)
+        .uri("https://localhost/search")
+        .header(http::header::CONTENT_LENGTH, "5")
+        .body(())
+        .expect("build request");
+    let (status, _, _) = send_h3_request(running.addr, cert, ok_request, "hello").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*bodies.lock().expect("lock"), vec!["hello".to_owned()]);
+
+    running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn http3_header_block_without_path_is_rejected_before_forwarding() {
     let upstream_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -6673,6 +6769,36 @@ categories:
     stream.read_exact(&mut echoed).await.expect("read echo");
     assert_eq!(echoed, expected);
 
+    // Post-upgrade WebSocket rule blocks must be visible in Prometheus metrics
+    // and console observation snapshots (counters, rule dimensions, and events).
+    assert_eq!(
+        running.metrics.blocked.load(Ordering::Relaxed),
+        1,
+        "WebSocket payload block must increment metrics.blocked"
+    );
+    let snap = running
+        .metrics
+        .observations
+        .snapshot(0)
+        .expect("observation snapshot");
+    assert_eq!(
+        snap.counters.rejected_requests,
+        Some(1),
+        "WebSocket payload block must increment rejected_requests"
+    );
+    assert!(
+        snap.counters.rule_matches.unwrap_or(0) >= 1,
+        "WebSocket payload block must increment rule_matches"
+    );
+    assert!(
+        snap.events
+            .iter()
+            .any(|event| event.category.as_deref() == Some("ws-payload")
+                && event.rule.as_deref() == Some("block-script")),
+        "WebSocket payload block must emit an observation event: {:?}",
+        snap.events
+    );
+
     running.stop().await;
 }
 
@@ -10820,4 +10946,442 @@ categories:
     assert_eq!(h3_blk_status, StatusCode::FORBIDDEN);
     assert!(!h3_blk_body.contains("Kunato"));
     h3_running.stop().await;
+}
+
+#[tokio::test]
+async fn range_partial_responses_and_truncated_gzip_prefixes_are_enforced() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream = upstream_listener.local_addr().expect("upstream address");
+
+    // Stored-level gzip payload slightly larger than max_response_body_bytes (1024),
+    // with the leak marker near the beginning of the decoded payload.
+    let mut long_plain = b"SECRET_LEAK_TOKEN_999\n".to_vec();
+    for i in 0..1000u32 {
+        long_plain.push(((i.wrapping_mul(73) ^ (i >> 3)) & 0x7f) as u8 | 0x20);
+    }
+    let mut gz_long = Vec::new();
+    {
+        let mut enc = GzEncoder::new(&mut gz_long, Compression::none());
+        enc.write_all(&long_plain).expect("write");
+        enc.finish().expect("finish");
+    }
+    assert!(gz_long.len() > 1024, "encoded len={}", gz_long.len());
+    let gz_long = Arc::new(gz_long);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let gz_long = Arc::clone(&gz_long);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let gz_long = Arc::clone(&gz_long);
+                    async move {
+                        let path = request.uri().path();
+                        let has_range = request.headers().contains_key(http::header::RANGE);
+                        let resp = match path {
+                            "/text-leak" => {
+                                if has_range {
+                                    Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .header(http::header::CONTENT_TYPE, "text/plain")
+                                        .header(http::header::CONTENT_RANGE, "bytes 0-5/20")
+                                        .body(Full::new(Bytes::from_static(b"SECRET")))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(http::header::CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from_static(
+                                            b"SECRET_LEAK_TOKEN_999",
+                                        )))
+                                        .unwrap()
+                                }
+                            }
+                            "/header-200" => {
+                                let status = if has_range {
+                                    StatusCode::PARTIAL_CONTENT
+                                } else {
+                                    StatusCode::OK
+                                };
+                                let mut builder = Response::builder()
+                                    .status(status)
+                                    .header(http::header::CONTENT_TYPE, "video/mp4")
+                                    .header("x-sensitive", "1");
+                                if has_range {
+                                    builder =
+                                        builder.header(http::header::CONTENT_RANGE, "bytes 0-3/4");
+                                }
+                                builder
+                                    .body(Full::new(Bytes::from_static(b"mp4!")))
+                                    .unwrap()
+                            }
+                            "/video-ok" => Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_TYPE, "video/mp4")
+                                .header(http::header::CONTENT_RANGE, "bytes 0-3/4")
+                                .body(Full::new(Bytes::from_static(b"mp4!")))
+                                .unwrap(),
+                            "/video-gzip" => Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_TYPE, "video/mp4")
+                                .header(http::header::CONTENT_ENCODING, "gzip")
+                                .header(http::header::CONTENT_RANGE, "bytes 10-20/100")
+                                .body(Full::new(Bytes::from_static(b"not-a-gzip-head")))
+                                .unwrap(),
+                            "/gzip-truncated" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "text/plain")
+                                .header(http::header::CONTENT_ENCODING, "gzip")
+                                .body(Full::new(Bytes::from((*gz_long).clone())))
+                                .unwrap(),
+                            _ => Response::new(Full::new(Bytes::from_static(b"ok"))),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+limits:
+  max_response_body_bytes: 1024
+categories:
+  - name: response-guards
+    phase: response
+    action: BLOCK
+    rules:
+      - name: leak-token
+        match: {{ regex: 'SECRET_LEAK_TOKEN_999', in: [response_body] }}
+      - name: sensitive-200-header
+        match:
+          status: 200
+          response_headers:
+            x-sensitive: '^1$'
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // C32: non-media 206 partial response must fail closed (502) when response_body rules exist.
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/text-leak",
+        "app.test",
+        &[("range", "bytes=0-5")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+
+    // C32 Option B: uncompressed video/mp4 206 stays allowed when no rule blocks it.
+    let (st, body) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/video-ok",
+        "app.test",
+        &[("range", "bytes=0-3")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, "mp4!");
+
+    // C32: compressed 206 partial response (even with media Content-Type) must fail closed (502).
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/video-gzip",
+        "app.test",
+        &[("range", "bytes=10-20")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+
+    // C33: status: 200 response rule must still match 206 partial response (even on media).
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/header-200",
+        "app.test",
+        &[("range", "bytes=0-3")],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // C44: valid gzip response cut at max_response_body_bytes must still inspect its decoded prefix.
+    let (st, _) = send_h1_with_host(
+        running.addr,
+        Method::GET,
+        "/gzip-truncated",
+        "app.test",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn http3_repeated_headless_streams_close_connection() {
+    let upstream = spawn_upstream(StatusCode::OK, "origin").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let running = start_http3_kunato(upstream, &cert_path, &key_path, "categories: []").await;
+
+    let (endpoint, connection) = connect_raw_quic(
+        running.addr,
+        certificate,
+        "127.0.0.7:0".parse().expect("client source"),
+        None,
+    )
+    .await
+    .expect("client connection");
+
+    // Open client-initiated HTTP/3 request streams and immediately finish
+    // them with zero bytes (no HEADERS frame). After the per-connection cap,
+    // the server must tear down the QUIC connection instead of leaking streams.
+    for _ in 0..12 {
+        match connection.open_bi().await {
+            Ok((mut send, _recv)) => {
+                let _ = send.finish();
+            }
+            Err(_) => break,
+        }
+    }
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "QUIC connection with repeated headless streams must be closed promptly"
+    );
+
+    drop(endpoint);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn http3_local_decoy_stalled_post_times_out_cleanly_without_panic() {
+    let upstream = spawn_upstream(StatusCode::OK, "origin").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (cert_path, key_path, certificate) = write_test_certificate(&dir);
+    let extra = r#"
+host: localhost
+timeouts:
+  body_read: 300ms
+decoys:
+  enabled: true
+  sites:
+    - name: main
+      origin: https://localhost
+      sink: /ab/list
+      presets: [dotenv]
+categories: []
+"#;
+    let running = start_http3_kunato(upstream, &cert_path, &key_path, extra).await;
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("https://localhost/ab/mcp")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(())
+        .expect("build request");
+    let (status, _, _) = send_h3_request_inner(
+        running.addr,
+        certificate,
+        request,
+        "",
+        false, // withhold body bytes until body_read expires
+    )
+    .await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn http1_streaming_response_enforces_response_body_timeout() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream = upstream_listener.local_addr().expect("upstream address");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if tokio::io::AsyncWriteExt::write_all(&mut stream, head)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                for _ in 0..20 {
+                    if tokio::io::AsyncWriteExt::write_all(&mut stream, b"1\r\nx\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+timeouts:
+  response_body: 400ms
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    let started = std::time::Instant::now();
+    let stream = TcpStream::connect(running.addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/drip")
+        .header(http::header::HOST, "app.test")
+        .body(Full::new(Bytes::new()))
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("response head");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_result = resp.into_body().collect().await;
+    let elapsed = started.elapsed();
+    assert!(
+        body_result.is_err(),
+        "dripping HTTP/1.1 response must abort at timeouts.response_body (took {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "dripping response outlived response_body deadline: {elapsed:?}"
+    );
+
+    running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn http2_stalled_stream_closes_even_while_control_stream_ticks() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream = upstream_listener.local_addr().expect("upstream address");
+    let big_body = Bytes::from(vec![b'B'; 256 * 1024]);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let big_body = big_body.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let big_body = big_body.clone();
+                    async move {
+                        if request.uri().path() == "/big" {
+                            Ok::<_, Infallible>(Response::new(Full::new(big_body)))
+                        } else {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                        }
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+timeouts:
+  connection_idle: 500ms
+  response_body: 10s
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    let stream = TcpStream::connect(running.addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(1024)
+        .initial_connection_window_size(65_535)
+        .handshake(TokioIo::new(stream))
+        .await
+        .expect("h2 handshake");
+    let conn_handle = tokio::spawn(conn);
+
+    // Start one large stream and never drain its body (flow-control stalled).
+    let big_req = Request::builder()
+        .method(Method::GET)
+        .uri("http://app.test/big")
+        .body(Full::new(Bytes::new()))
+        .expect("big req");
+    let _stalled_resp = sender.send_request(big_req).await.expect("big head");
+
+    // Keep sending tiny /ping requests every 150ms so aggregate connection
+    // activity stays alive while `/big` stalls past `connection_idle` (500ms).
+    let started = std::time::Instant::now();
+    let mut closed = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if conn_handle.is_finished() {
+            closed = true;
+            break;
+        }
+        let ping_req = Request::builder()
+            .method(Method::GET)
+            .uri("http://app.test/ping")
+            .body(Full::new(Bytes::new()))
+            .expect("ping req");
+        match sender.send_request(ping_req).await {
+            Ok(resp) => {
+                let _ = resp.into_body().collect().await;
+            }
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        closed,
+        "HTTP/2 connection with a flow-control-stalled stream must close even when another stream ticks"
+    );
+
+    running.stop().await;
+    upstream_task.abort();
 }

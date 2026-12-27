@@ -464,6 +464,57 @@ fn version_two_records_report_missing_success_telemetry() {
 }
 
 #[test]
+fn missing_minutes_mark_offline_edr_analysis_incomplete_and_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    // Write only 30 of the 60 minutes in the selected one-hour window.
+    let mut minutes = vec![Minute::default(); 30];
+    for minute in &mut minutes {
+        minute.requests = 1;
+    }
+    let report = scenario_report(write_scenario(&temp, &minutes));
+    assert_eq!(report.summary.minutes_covered, 30);
+    assert!(
+        report.summary.incomplete,
+        "30-of-60 window must be marked incomplete"
+    );
+    assert_eq!(
+        report.telemetry,
+        edr::TelemetryState::Partial,
+        "30-of-60 window must not report Present failure telemetry"
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("30") && note.contains("60")),
+        "expected coverage shortfall note: {:?}",
+        report.notes
+    );
+    let table = edr::render_table(&report);
+    assert!(
+        table.contains("30") && table.contains("60") && table.contains("(incomplete)"),
+        "table must expose incomplete coverage: {table}"
+    );
+}
+
+#[test]
+fn unconfigured_auth_success_with_zero_successes_reports_missing_telemetry() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut minutes = vec![Minute::default(); 60];
+    for minute in &mut minutes {
+        minute.requests = 1;
+    }
+    // No success events and no `auth_success_enabled: Some(true)` marker:
+    // EDR must report Missing (so console lamps render Unknown, never Quiet).
+    let report = scenario_report(write_scenario(&temp, &minutes));
+    assert_eq!(
+        report.success_telemetry,
+        edr::TelemetryState::Missing,
+        "unset/unconfirmed auth.success with 0 successes must not report Present"
+    );
+}
+
+#[test]
 fn six_hour_window_catches_a_source_that_evades_the_one_hour_threshold() {
     let temp = tempfile::tempdir().unwrap();
     let database = write_database(&temp);

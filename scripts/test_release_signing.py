@@ -34,6 +34,16 @@ def main() -> int:
         in workflow
         and "attestations: write" in workflow,
         "the signer verifies the provenance": "gh attestation verify" in signer,
+        "the signer pins the release workflow": "--signer-workflow" in signer
+        and ".github/workflows/release.yml" in signer,
+        "the signer pins the source tag ref": '--source-ref "refs/tags/$tag"' in signer,
+        "the signer pins the tag commit digest": "--source-digest" in signer
+        and 'git rev-parse --verify "${tag}^{commit}"' in signer,
+        "the signer denies self-hosted runners": "--deny-self-hosted-runners" in signer,
+        "the signer binds install.sh signature comment to tag and role": "release:$tag file:install.sh"
+        in signer,
+        "the signer binds SHA256SUMS signature comment to tag and role": "release:$tag file:SHA256SUMS"
+        in signer,
         "unattested historical releases need an explicit opt-in": "--allow-unattested"
         in signer,
         "the signer validates the digest shape": "length($1) != 64" in signer,

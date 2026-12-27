@@ -37,6 +37,13 @@ pub enum Login {
     TooMany { retry_after_secs: u64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerAuth {
+    Accepted,
+    Rejected,
+    TooMany { retry_after_secs: u64 },
+}
+
 impl Auth {
     /// Read the token file, creating a random credential when it is missing.
     pub fn load(path: &Path) -> Result<Self, Error> {
@@ -56,20 +63,23 @@ impl Auth {
         constant_time_eq(&self.token, candidate)
     }
 
-    /// Charge a rejected bearer presentation to the same per-address limiter
-    /// as failed logins, so the operator token cannot be guessed through the
-    /// API routes at line rate. Returns the `Retry-After` seconds when the
-    /// address is already over the limit.
-    pub fn bearer_rejected(&self, client: IpAddr, presented: &str, now: Instant) -> Option<u64> {
-        if self.token_matches(presented.as_bytes()) {
-            return None;
-        }
+    /// Authenticate a bearer token against the same per-address limiter as
+    /// failed logins. The rate limit is checked before comparing the token so
+    /// an already-limited peer cannot use bearer presentations as a guessing
+    /// oracle.
+    pub fn authenticate_bearer(&self, client: IpAddr, presented: &str, now: Instant) -> BearerAuth {
         let mut attempts = self.lock_attempts();
         if !attempts.allow(client, now) {
-            return Some(attempts.retry_after_secs(client, now));
+            return BearerAuth::TooMany {
+                retry_after_secs: attempts.retry_after_secs(client, now),
+            };
+        }
+        if self.token_matches(presented.as_bytes()) {
+            attempts.success(client);
+            return BearerAuth::Accepted;
         }
         attempts.failure(client, now);
-        None
+        BearerAuth::Rejected
     }
 
     pub fn login(&self, client: IpAddr, presented: &str, now: Instant) -> Login {
@@ -130,12 +140,15 @@ impl Auth {
     }
 }
 
+pub const SESSION_COOKIE_TLS: &str = "__Host-kunato_console";
+pub const SESSION_COOKIE_PLAIN: &str = "kunato_console";
+
 /// The cookie name; the `__Host-` prefix is only valid with `Secure`.
 pub fn session_cookie_name(tls: bool) -> &'static str {
     if tls {
-        "__Host-kunato_console"
+        SESSION_COOKIE_TLS
     } else {
-        "kunato_console"
+        SESSION_COOKIE_PLAIN
     }
 }
 
@@ -496,17 +509,31 @@ mod tests {
         let token = String::from_utf8(auth.token.clone()).expect("utf8");
         let client = "192.0.2.10".parse().unwrap();
         let now = Instant::now();
-        assert!(auth.bearer_rejected(client, &token, now).is_none());
+        assert_eq!(
+            auth.authenticate_bearer(client, &token, now),
+            BearerAuth::Accepted
+        );
         for _ in 0..MAX_FAILURES {
-            assert!(auth.bearer_rejected(client, "wrong", now).is_none());
+            assert_eq!(
+                auth.authenticate_bearer(client, "wrong", now),
+                BearerAuth::Rejected
+            );
         }
         assert!(matches!(
             auth.login(client, "wrong", now),
             Login::TooMany { .. }
         ));
         assert_eq!(
-            auth.bearer_rejected(client, "wrong", now),
-            Some(ATTEMPT_WINDOW.as_secs().max(1))
+            auth.authenticate_bearer(client, "wrong", now),
+            BearerAuth::TooMany {
+                retry_after_secs: ATTEMPT_WINDOW.as_secs().max(1)
+            }
+        );
+        assert_eq!(
+            auth.authenticate_bearer(client, &token, now),
+            BearerAuth::TooMany {
+                retry_after_secs: ATTEMPT_WINDOW.as_secs().max(1)
+            }
         );
     }
 

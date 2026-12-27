@@ -334,6 +334,15 @@ pub(crate) fn grow_request_inspection_raw(
     grow_inspection_to(inspection, target)
 }
 
+/// Per-stream streaming state tracked inside `ConnectionActivity` so a single
+/// flow-control-stalled HTTP/2 stream cannot outlive `connection_idle` or
+/// `timeouts.response_body` just because another stream on the same connection
+/// stays active.
+struct StreamActivity {
+    last_progress: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+}
+
 /// Request activity for one multiplexed connection. The idle watchdog observes
 /// it so a client that completes the handshake (or answers keep-alive pings)
 /// without ever sending a request, or that stalls a response stream by
@@ -342,6 +351,8 @@ pub(crate) fn grow_request_inspection_raw(
 pub(crate) struct ConnectionActivity {
     active: AtomicUsize,
     requests: AtomicU64,
+    next_stream_id: AtomicU64,
+    streams: std::sync::Mutex<std::collections::HashMap<u64, StreamActivity>>,
     changed: watch::Sender<u64>,
 }
 
@@ -351,6 +362,8 @@ impl ConnectionActivity {
         Self {
             active: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
+            next_stream_id: AtomicU64::new(1),
+            streams: std::sync::Mutex::new(std::collections::HashMap::new()),
             changed,
         }
     }
@@ -361,6 +374,7 @@ impl ConnectionActivity {
         ActiveRequest {
             activity: Arc::clone(self),
             counted: true,
+            stream_id: None,
         }
     }
 
@@ -368,19 +382,57 @@ impl ConnectionActivity {
         let requests = self.requests.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.changed.send(requests);
     }
+
+    fn earliest_stream_expiry(&self, idle: Duration) -> Option<tokio::time::Instant> {
+        let streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams
+            .values()
+            .map(|entry| (entry.last_progress + idle).min(entry.deadline))
+            .min()
+    }
+
+    fn has_streaming(&self) -> bool {
+        !self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
 }
 
 pub(crate) struct ActiveRequest {
     activity: Arc<ConnectionActivity>,
     counted: bool,
+    stream_id: Option<u64>,
 }
 
 impl ActiveRequest {
     /// Transition from an in-flight service call (bounded by `body_read` and
     /// `upstream_response`) to response-body streaming, where forward progress
-    /// depends on the client draining frames within the idle timeout.
-    pub(crate) fn into_streaming(mut self) -> Self {
+    /// depends on the client draining frames within the idle timeout and total
+    /// `response_body` deadline.
+    pub(crate) fn into_streaming(mut self, response_body_timeout: Duration) -> Self {
         if self.counted {
+            let now = tokio::time::Instant::now();
+            let id = self.activity.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut streams = self
+                    .activity
+                    .streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                streams.insert(
+                    id,
+                    StreamActivity {
+                        last_progress: now,
+                        deadline: now + response_body_timeout,
+                    },
+                );
+            }
+            self.stream_id = Some(id);
             self.counted = false;
             self.activity.active.fetch_sub(1, Ordering::AcqRel);
             self.activity.notify();
@@ -389,12 +441,30 @@ impl ActiveRequest {
     }
 
     pub(crate) fn record_progress(&self) {
+        if let Some(id) = self.stream_id {
+            let mut streams = self
+                .activity
+                .streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = streams.get_mut(&id) {
+                entry.last_progress = tokio::time::Instant::now();
+            }
+        }
         self.activity.notify();
     }
 }
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
+        if let Some(id) = self.stream_id.take() {
+            let mut streams = self
+                .activity
+                .streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            streams.remove(&id);
+        }
         if self.counted {
             self.activity.active.fetch_sub(1, Ordering::AcqRel);
         }
@@ -403,18 +473,19 @@ impl Drop for ActiveRequest {
 }
 
 /// Tracks response-body progress on an HTTP/2 stream: each frame pulled by the
-/// transport resets the idle watchdog, while a stream whose client stops
-/// granting flow-control window credits times out after `connection_idle`.
+/// transport resets that stream's idle watchdog, while a stream whose client
+/// stops granting flow-control window credits times out after `connection_idle`
+/// (or `timeouts.response_body`) even if other streams remain active.
 struct ActivityBody {
     inner: ProxyBody,
     active: ActiveRequest,
 }
 
 impl ActivityBody {
-    fn new(inner: ProxyBody, active: ActiveRequest) -> Self {
+    fn new(inner: ProxyBody, active: ActiveRequest, response_body_timeout: Duration) -> Self {
         Self {
             inner,
-            active: active.into_streaming(),
+            active: active.into_streaming(response_body_timeout),
         }
     }
 }
@@ -444,10 +515,10 @@ impl Body for ActivityBody {
     }
 }
 
-/// Resolves when a multiplexed connection has no request in flight and has
-/// made no stream progress for the configured duration. The first request gets
-/// the stricter header timeout, so a client that never sends a request is
-/// closed quickly.
+/// Resolves when a multiplexed connection either:
+/// - has no request in flight and no active streams for `first_request` / `idle`, or
+/// - has any streaming response whose per-stream progress stalls past `idle` or
+///   whose total duration exceeds `timeouts.response_body`.
 pub(crate) async fn connection_is_idle(
     activity: Arc<ConnectionActivity>,
     first_request: Duration,
@@ -455,28 +526,61 @@ pub(crate) async fn connection_is_idle(
 ) {
     let mut changed = activity.changed.subscribe();
     loop {
-        if activity.active.load(Ordering::Acquire) == 0 {
-            let seen = *changed.borrow_and_update();
-            let timeout = if activity.requests.load(Ordering::Acquire) == 0 {
-                first_request
+        let seen = *changed.borrow_and_update();
+        let now = tokio::time::Instant::now();
+        let stream_expiry = activity.earliest_stream_expiry(idle);
+        if let Some(expiry) = stream_expiry
+            && expiry <= now
+        {
+            return;
+        }
+        let idle_deadline =
+            if activity.active.load(Ordering::Acquire) == 0 && !activity.has_streaming() {
+                let timeout = if activity.requests.load(Ordering::Acquire) == 0 {
+                    first_request
+                } else {
+                    idle
+                };
+                Some(now + timeout)
             } else {
-                idle
+                None
             };
-            tokio::select! {
-                _ = tokio::time::sleep(timeout) => {
-                    if activity.active.load(Ordering::Acquire) == 0
-                        && *changed.borrow() == seen {
-                        return;
+        let next_wakeup = match (stream_expiry, idle_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match next_wakeup {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let now = tokio::time::Instant::now();
+                        if activity
+                            .earliest_stream_expiry(idle)
+                            .is_some_and(|expiry| expiry <= now)
+                        {
+                            return;
+                        }
+                        if activity.active.load(Ordering::Acquire) == 0
+                            && !activity.has_streaming()
+                            && *changed.borrow() == seen
+                        {
+                            return;
+                        }
                     }
-                }
-                result = changed.changed() => {
-                    if result.is_err() {
-                        return;
+                    result = changed.changed() => {
+                        if result.is_err() {
+                            return;
+                        }
                     }
                 }
             }
-        } else if changed.changed().await.is_err() {
-            return;
+            None => {
+                if changed.changed().await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1019,6 +1123,7 @@ impl Server {
             tokio::spawn(http3::serve(endpoint, context, shutdown))
         });
         let mut connections = JoinSet::new();
+        let mut accept_backoff = crate::proxy::AcceptBackoff::new();
 
         loop {
             tokio::select! {
@@ -1030,6 +1135,7 @@ impl Server {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            accept_backoff.on_success();
                             let peer = normalize_peer(peer);
                             let context = context.clone();
                             let connection_shutdown = shutdown.clone();
@@ -1055,7 +1161,26 @@ impl Server {
                                 }
                             }
                         }
-                        Err(err) => warn!(error = %err, "failed to accept connection"),
+                        Err(err) => {
+                            let (sleep, should_log, suppressed) = accept_backoff.on_error(&err);
+                            if should_log {
+                                warn!(
+                                    error = %err,
+                                    suppressed,
+                                    "failed to accept connection"
+                                );
+                            }
+                            if let Some(delay) = sleep {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow_and_update() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -1581,7 +1706,7 @@ async fn handle_request_inner(
     }
     let (parts, body) = response.into_parts();
     let body = match active {
-        Some(active) => ActivityBody::new(body, active).boxed(),
+        Some(active) => ActivityBody::new(body, active, config.timeouts.response_body).boxed(),
         None => body,
     };
     Ok(Response::from_parts(parts, body))
@@ -1654,10 +1779,10 @@ async fn handle_local_decoy_http(
 ) -> Result<Response<ProxyBody>, HttpError> {
     let limit = target.max_body_bytes();
     let (bytes, close_h1) = if target.reads_body(&parts.method) {
-        let Some(_guard) = context.inspection.reserve_for_key(
-            tracking_key(source.client_ip, &config.protection),
-            limit.saturating_add(1),
-        ) else {
+        let Some(mut guard) = context
+            .inspection
+            .reserve_for_key(tracking_key(source.client_ip, &config.protection), 0)
+        else {
             context.record_overloaded();
             return Err(inspection_capacity_error());
         };
@@ -1681,8 +1806,15 @@ async fn handle_local_decoy_http(
                 }
                 Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
+                        if let Some(err) = charge_body_bytes(context, source, config, data.len()) {
+                            return Err(err);
+                        }
                         let remaining = limit.saturating_add(1).saturating_sub(buf.len());
                         let take = data.len().min(remaining);
+                        if !grow_inspection_to(&mut guard, buf.len().saturating_add(take)) {
+                            context.record_overloaded();
+                            return Err(inspection_capacity_error());
+                        }
                         buf.extend_from_slice(&data[..take]);
                         if buf.len() > limit {
                             truncated = true;
@@ -1731,6 +1863,12 @@ pub(crate) fn decoy_head(
         Arc::clone(&context.protection),
         inspection,
     ) else {
+        // Release the synchronous 32 KiB head-scan scratch reservation before
+        // `read_body` starts so stalled bodies on non-owned decoy-site paths
+        // do not pin process-wide inspection budget prior to receiving bytes.
+        if let Some(obs) = parts.extensions.get::<crate::decoy::Observation>() {
+            obs.release_pre_body_reservation();
+        }
         // Proposal 6a: when a verified decoy token/JWT is replayed inside a
         // CORS-immune authentication header on a real origin route (e.g., by
         // a sibling worker on a rotated IP), escalate that source into Tier-2
@@ -2302,6 +2440,20 @@ fn connection_header_error(headers: &HeaderMap) -> Option<HttpError> {
     None
 }
 
+pub(crate) fn parse_content_length_value(value: &http::HeaderValue) -> Option<u64> {
+    let text = value.to_str().ok()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+pub(crate) fn parsed_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(parse_content_length_value)
+}
+
 /// Reject invalid request heads before allocating or reading a body.
 pub(crate) fn request_head_error(
     config: &CompiledConfig,
@@ -2450,6 +2602,14 @@ pub(crate) fn request_head_error(
         return Some(HttpError::new(
             StatusCode::BAD_REQUEST,
             "duplicate Content-Length header",
+        ));
+    }
+    if let Some(value) = parts.headers.get(CONTENT_LENGTH)
+        && parse_content_length_value(value).is_none()
+    {
+        return Some(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "malformed Content-Length header",
         ));
     }
     // RFC 9110 defines Content-Type as a single field. Downstream parsers pick
@@ -2887,7 +3047,7 @@ pub(crate) async fn process_payload(
     parts: http::request::Parts,
     payload: RequestPayload,
     source: ClientSource,
-    config: &CompiledConfig,
+    config: &Arc<CompiledConfig>,
     context: &Context,
     inspection: InspectionGuard,
 ) -> Response<ProxyBody> {
@@ -3564,7 +3724,7 @@ async fn process(
     parts: http::request::Parts,
     payload: RequestPayload,
     source: ClientSource,
-    config: &CompiledConfig,
+    config: &Arc<CompiledConfig>,
     context: &Context,
     upgrade: Option<Upgrade>,
     inspection: InspectionGuard,
@@ -3601,7 +3761,7 @@ async fn process_inner(
     mut parts: http::request::Parts,
     payload: RequestPayload,
     source: ClientSource,
-    config: &CompiledConfig,
+    config: &Arc<CompiledConfig>,
     context: &Context,
     upgrade: Option<Upgrade>,
     mut inspection: InspectionGuard,
@@ -3698,7 +3858,7 @@ async fn process_inner(
             || config.limits.hardening.redirects.enabled);
     let php_profile = config.php.matches(&parts);
     let saml_body = config.limits.saml.mode != SamlInspection::Off
-        && crate::saml::is_saml_content_type(&parts.headers);
+        && crate::saml::is_saml_request(parts.uri.query(), &parts.headers);
     let form_body = crate::form::is_form(&parts.headers);
     let inspect_form = form_body && (config.limits.form.enabled || php_profile);
     if php_profile && config.php.block_multipart && crate::upload::is_multipart(&parts.headers) {
@@ -3776,7 +3936,36 @@ async fn process_inner(
     let body_truncated;
     let mut body_was_decoded = false;
     let mut body_decoded_available = !encoded;
-    let mut inspected_body: Bytes = match if decode_body {
+    let decode_outcome = if decode_body && encoded {
+        let permit = match Arc::clone(&context.upload_slots).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!("body decode semaphore is closed");
+                return Err(HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "request inspection unavailable",
+                ));
+            }
+        };
+        let raw = payload.prefix.clone();
+        let headers = parts.headers.clone();
+        let limit = config.limits.max_body_bytes;
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::decoding::decode_body_for_inspection(&raw, &headers, limit)
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(error = %error, "body decode task failed");
+                return Err(HttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "request body decode failed",
+                ));
+            }
+        }
+    } else if decode_body {
         crate::decoding::decode_body_for_inspection(
             body,
             &parts.headers,
@@ -3784,7 +3973,8 @@ async fn process_inner(
         )
     } else {
         crate::decoding::DecodeOutcome::NotEncoded
-    } {
+    };
+    let mut inspected_body: Bytes = match decode_outcome {
         crate::decoding::DecodeOutcome::NotEncoded => {
             if decode_body {
                 body_decoded_available = true;
@@ -3869,43 +4059,92 @@ async fn process_inner(
             "unsupported request body charset",
         ));
     }
-    if (inspect_body || inspect_uploads || inspect_form)
-        && let Some(kind) =
-            crate::decoding::structured_body_depth_error(&parts.headers, inspected_body.as_ref())
-    {
-        warn!(
-            client = %source.client_ip, peer = %source.peer,
-            kind,
-            path = %crate::decoy::log_path(parts.uri.path()),
-            "structured request body is nested too deeply; rejecting"
-        );
-        return Err(HttpError::new(
-            StatusCode::BAD_REQUEST,
-            "structured request body nesting too deep",
-        ));
-    }
-    if (inspect_body || inspect_uploads || inspect_form)
-        && let Some(kind) = crate::decoding::structured_body_key_limit_error(
-            &parts.headers,
-            inspected_body.as_ref(),
-            config.limits.json.max_keys,
-        )
-    {
-        warn!(
-            client = %source.client_ip, peer = %source.peer,
-            kind,
-            limit = config.limits.json.max_keys,
-            path = %crate::decoy::log_path(parts.uri.path()),
-            "structured request body has too many keys; rejecting"
-        );
-        return Err(HttpError::new(
-            StatusCode::BAD_REQUEST,
-            "structured request body has too many keys",
-        ));
+    if inspect_body || inspect_uploads || inspect_form {
+        let (depth_err, key_err) = if inspected_body.len() >= 64 * 1024 {
+            let permit = match Arc::clone(&context.upload_slots).acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("structured body inspection semaphore is closed");
+                    return Err(HttpError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "request inspection unavailable",
+                    ));
+                }
+            };
+            let headers = parts.headers.clone();
+            let raw = inspected_body.clone();
+            let max_keys = config.limits.json.max_keys;
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let depth = crate::decoding::structured_body_depth_error(&headers, raw.as_ref());
+                let keys = if depth.is_none() {
+                    crate::decoding::structured_body_key_limit_error(
+                        &headers,
+                        raw.as_ref(),
+                        max_keys,
+                    )
+                } else {
+                    None
+                };
+                (depth, keys)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!(error = %error, "structured body inspection task failed");
+                    return Err(HttpError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "request inspection failed",
+                    ));
+                }
+            }
+        } else {
+            let depth = crate::decoding::structured_body_depth_error(
+                &parts.headers,
+                inspected_body.as_ref(),
+            );
+            let keys = if depth.is_none() {
+                crate::decoding::structured_body_key_limit_error(
+                    &parts.headers,
+                    inspected_body.as_ref(),
+                    config.limits.json.max_keys,
+                )
+            } else {
+                None
+            };
+            (depth, keys)
+        };
+        if let Some(kind) = depth_err {
+            warn!(
+                client = %source.client_ip, peer = %source.peer,
+                kind,
+                path = %crate::decoy::log_path(parts.uri.path()),
+                "structured request body is nested too deeply; rejecting"
+            );
+            return Err(HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "structured request body nesting too deep",
+            ));
+        }
+        if let Some(kind) = key_err {
+            warn!(
+                client = %source.client_ip, peer = %source.peer,
+                kind,
+                limit = config.limits.json.max_keys,
+                path = %crate::decoy::log_path(parts.uri.path()),
+                "structured request body has too many keys; rejecting"
+            );
+            return Err(HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "structured request body has too many keys",
+            ));
+        }
     }
     let saml_inspection = if saml_body {
         if body_truncated {
-            crate::saml::inspect_truncated(
+            crate::saml::inspect_truncated_request(
+                parts.uri.query(),
                 &parts.headers,
                 inspected_body.as_ref(),
                 &config.limits.saml,
@@ -3927,12 +4166,13 @@ async fn process_inner(
                     ));
                 }
             };
+            let query = parts.uri.query().map(str::to_owned);
             let headers = parts.headers.clone();
             let body = inspected_body.clone();
             let limits = config.limits.saml;
             match tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                crate::saml::inspect(&headers, body.as_ref(), &limits)
+                crate::saml::inspect_request(query.as_deref(), &headers, body.as_ref(), &limits)
             })
             .await
             {
@@ -3946,7 +4186,12 @@ async fn process_inner(
                 }
             }
         } else {
-            crate::saml::inspect(&parts.headers, inspected_body.as_ref(), &config.limits.saml)
+            crate::saml::inspect_request(
+                parts.uri.query(),
+                &parts.headers,
+                inspected_body.as_ref(),
+                &config.limits.saml,
+            )
         }
     } else {
         None
@@ -3976,21 +4221,9 @@ async fn process_inner(
         }
     }
     if body_was_decoded {
-        // The decoded size is known now. Reserve the form-decoding worst case
-        // on top of the raw prefix instead of reserving the full maximum for
-        // every small compressed request.
-        let target = body.len().saturating_add(
-            inspected_body
-                .len()
-                .saturating_mul(REQUEST_INSPECTION_FACTOR),
-        );
-        if !grow_inspection_to(&mut inspection, target) {
-            context.record_overloaded();
-            return Err(inspection_capacity_error());
-        }
-        // The read loop charged the compressed bytes. Charge the additional
-        // bytes produced by decompression so a compression bomb costs more
-        // than its wire size.
+        // Charge the additional bytes produced by decompression before checking
+        // memory-shedding capacity so compression bombs always consume per-source
+        // inspection budget even under overload.
         let expansion = inspected_body.len().saturating_sub(body.len());
         if expansion > 0 {
             let decision = context.protection.charge_inspection(
@@ -4008,20 +4241,75 @@ async fn process_inner(
                 return Err(err);
             }
         }
+        // The decoded size is known now. Reserve the form-decoding worst case
+        // on top of the raw prefix instead of reserving the full maximum for
+        // every small compressed request.
+        let target = body.len().saturating_add(
+            inspected_body
+                .len()
+                .saturating_mul(REQUEST_INSPECTION_FACTOR),
+        );
+        if !grow_inspection_to(&mut inspection, target) {
+            context.record_overloaded();
+            return Err(inspection_capacity_error());
+        }
     }
     if inspect_form {
-        let disabled_fields = if php_profile && config.php.block_upload_progress {
-            config.php.upload_progress_names.as_slice()
+        let form_result = if inspected_body.len() >= 64 * 1024 {
+            let permit = match Arc::clone(&context.upload_slots).acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("form inspection semaphore is closed");
+                    return Err(HttpError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "form inspection unavailable",
+                    ));
+                }
+            };
+            let headers = parts.headers.clone();
+            let raw = inspected_body.clone();
+            let form_limits = config.limits.form.clone();
+            let disabled_owned: Vec<String> = if php_profile && config.php.block_upload_progress {
+                config.php.upload_progress_names.clone()
+            } else {
+                Vec::new()
+            };
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                crate::form::inspect(
+                    &headers,
+                    raw.as_ref(),
+                    body_truncated,
+                    &form_limits,
+                    &disabled_owned,
+                )
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(error) => {
+                    warn!(error = %error, "form inspection task failed");
+                    return Err(HttpError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "form inspection failed",
+                    ));
+                }
+            }
         } else {
-            &[]
+            let disabled_fields = if php_profile && config.php.block_upload_progress {
+                config.php.upload_progress_names.as_slice()
+            } else {
+                &[]
+            };
+            crate::form::inspect(
+                &parts.headers,
+                inspected_body.as_ref(),
+                body_truncated,
+                &config.limits.form,
+                disabled_fields,
+            )
         };
-        if let Err(violation) = crate::form::inspect(
-            &parts.headers,
-            inspected_body.as_ref(),
-            body_truncated,
-            &config.limits.form,
-            disabled_fields,
-        ) {
+        if let Err(violation) = form_result {
             use crate::form::Violation;
             crate::observations::reject(if violation == Violation::DisabledField {
                 crate::console::model::RejectionReason::PhpRequest
@@ -4600,6 +4888,7 @@ async fn process_inner(
             context.config_snapshot(),
             context.inspection_budget(),
             context.protection_state(),
+            Arc::clone(&context.metrics),
             &parts,
             full_body(with_bytes_guard(
                 payload.prefix.clone(),
@@ -4622,7 +4911,11 @@ async fn process_inner(
                     let (parts, body) = response.into_parts();
                     return Ok(Response::from_parts(
                         parts,
-                        PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
+                        crate::proxy::DeadlineBody::new(
+                            PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
+                            config.timeouts.response_body,
+                        )
+                        .boxed(),
                     ));
                 }
                 let Some(response_inspection) =
@@ -4634,6 +4927,7 @@ async fn process_inner(
                 let inspected = crate::proxy::response::inspect(
                     config,
                     &context.metrics,
+                    &context.upload_slots,
                     &parts,
                     crate::proxy::response::InspectedRequest {
                         body: inspected_body.as_ref(),
@@ -4645,13 +4939,19 @@ async fn process_inner(
                     stealth_error_page(context, config, source),
                 )
                 .await?;
-                Ok(apply_response_block_coupling(
+                let (resp_parts, resp_body) = apply_response_block_coupling(
                     context,
                     config,
                     source,
                     &parts,
                     inspected_body.as_ref(),
                     inspected,
+                )
+                .into_parts();
+                Ok(Response::from_parts(
+                    resp_parts,
+                    crate::proxy::DeadlineBody::new(resp_body, config.timeouts.response_body)
+                        .boxed(),
                 ))
             }
         };
@@ -4738,7 +5038,11 @@ async fn process_inner(
         let (parts, body) = response.into_parts();
         return Ok(Response::from_parts(
             parts,
-            PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
+            crate::proxy::DeadlineBody::new(
+                PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
+                config.timeouts.response_body,
+            )
+            .boxed(),
         ));
     }
 
@@ -4750,6 +5054,7 @@ async fn process_inner(
     let response = crate::proxy::response::inspect(
         config,
         &context.metrics,
+        &context.upload_slots,
         &parts,
         crate::proxy::response::InspectedRequest {
             body: inspected_body.as_ref(),
@@ -4768,6 +5073,11 @@ async fn process_inner(
         &parts,
         inspected_body.as_ref(),
         response,
+    );
+    let (resp_parts, resp_body) = response.into_parts();
+    let response = Response::from_parts(
+        resp_parts,
+        crate::proxy::DeadlineBody::new(resp_body, config.timeouts.response_body).boxed(),
     );
     let rule_generated = response
         .extensions()
@@ -5146,6 +5456,46 @@ categories: []
         let error = request_head_error(&config, &parts).expect("duplicate content-type");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.message, "duplicate Content-Type header");
+    }
+
+    #[test]
+    fn malformed_content_length_header_is_rejected() {
+        let config =
+            crate::config::parse("listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n")
+                .expect("valid config");
+        for bad in [
+            "",
+            "5, 5",
+            "+5",
+            "-1",
+            "5a",
+            " 5",
+            "5 ",
+            "99999999999999999999999",
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/submit")
+                .header(HOST, "example.test")
+                .header(CONTENT_LENGTH, bad)
+                .body(())
+                .expect("request");
+            let (parts, ()) = request.into_parts();
+            let error = request_head_error(&config, &parts)
+                .unwrap_or_else(|| panic!("Content-Length {bad:?} must be rejected"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.message, "malformed Content-Length header");
+        }
+
+        let valid = Request::builder()
+            .method("POST")
+            .uri("/submit")
+            .header(HOST, "example.test")
+            .header(CONTENT_LENGTH, "123")
+            .body(())
+            .expect("request");
+        let (parts, ()) = valid.into_parts();
+        assert!(request_head_error(&config, &parts).is_none());
     }
 
     #[test]
@@ -5595,18 +5945,19 @@ decoys:
                 .extensions
                 .get::<crate::decoy::Observation>()
                 .is_some(),
-            "the observation must own the scratch reservation"
+            "the observation must still be attached for body inspection"
         );
         assert_eq!(
             server.context.inspection.reserved.load(Ordering::Relaxed),
-            crate::decoy::SCAN_BYTES
+            0,
+            "stalled non-owned decoy requests must not hold pre-body scratch budget"
         );
 
         let guard = request_inspection(&server.context, source, &parts)
             .expect("the body inspection baseline must fit");
         assert_eq!(
             server.context.inspection.reserved.load(Ordering::Relaxed),
-            crate::decoy::SCAN_BYTES
+            0
         );
 
         drop(guard);
@@ -5754,6 +6105,7 @@ categories:
         let response = crate::proxy::response::inspect(
             &config,
             &server.context.metrics,
+            &server.context.upload_slots,
             &parts,
             crate::proxy::response::InspectedRequest {
                 body: b"",

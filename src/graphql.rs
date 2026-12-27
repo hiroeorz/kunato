@@ -807,7 +807,7 @@ fn candidates(
         collect_form_queries(text, &mut candidates);
     }
     if media.as_deref() == Some("multipart/form-data") {
-        collect_multipart_queries(body, headers, &mut candidates);
+        collect_multipart_queries(body, headers, &mut candidates)?;
     }
     if candidates.is_empty()
         && let Ok(text) = std::str::from_utf8(body)
@@ -853,30 +853,52 @@ fn json_request_expected(headers: &HeaderMap, body: &[u8]) -> bool {
 /// parsed on its own, so a binary file part next to `operations` cannot hide
 /// the query by failing a whole-body UTF-8 conversion, and decoy lines in
 /// another part cannot consume a per-body attempt budget.
-fn collect_multipart_queries(body: &[u8], headers: &HeaderMap, candidates: &mut Vec<String>) {
+fn collect_multipart_queries(
+    body: &[u8],
+    headers: &HeaderMap,
+    candidates: &mut Vec<String>,
+) -> Result<(), Violation> {
     let Some(content_type) = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
     else {
-        return;
+        return Ok(());
     };
     let Ok(boundaries) = crate::decoding::multipart_boundaries(content_type) else {
-        return;
+        return Err(Violation::Uninspectable);
     };
     if boundaries.is_empty() {
-        return;
+        return Err(Violation::Uninspectable);
     }
     for boundary in boundaries {
         let Some(parts) = crate::decoding::multipart_parts(body, &boundary) else {
-            continue;
+            return Err(Violation::Uninspectable);
         };
         for part in parts {
-            let Ok(text) = std::str::from_utf8(part.value) else {
+            // Uploaded file parts are content, not GraphQL operations; allowing
+            // a decoy query inside a file part to satisfy `analysed` would hide
+            // an unreadable `operations` part.
+            if part.has_filename() {
                 continue;
-            };
-            collect_json_text_queries(text, candidates);
+            }
+            let value = part.value.trim_ascii();
+            let is_operations = part
+                .name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("operations"));
+            let json_part = is_operations
+                || part
+                    .declared_content_type()
+                    .is_some_and(|media| media.contains("json"))
+                || value.starts_with(b"{")
+                || value.starts_with(b"[");
+            if json_part {
+                collect_json_body_queries(value, candidates)?;
+            } else if let Ok(text) = std::str::from_utf8(value) {
+                collect_json_text_queries(text, candidates);
+            }
         }
     }
+    Ok(())
 }
 
 /// Extracts `query` values from a JSON GraphQL request without materializing
@@ -2006,6 +2028,37 @@ mod tests {
         ] {
             assert_eq!(inspect(None, &headers, body, false, limits), None);
         }
+    }
+
+    #[test]
+    fn multipart_unreadable_operations_part_fails_closed_even_when_file_part_has_query() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+        // `operations` contains a JSON number overflow that serde_json rejects
+        // while lenient origin parsers (Node/Python) accept and execute the
+        // second duplicate `query`; a file part carries a decoy benign query.
+        let body = concat!(
+            "--X\r\n",
+            "Content-Disposition: form-data; name=\"operations\"\r\n\r\n",
+            "{\"query\":1e400,\"query\":\"{ __schema { types { name } } }\"}\r\n",
+            "--X\r\n",
+            "Content-Disposition: form-data; name=\"0\"; filename=\"decoy.txt\"\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "{\"query\":\"{ a }\"}\r\n",
+            "--X--\r\n"
+        );
+        let limits = Limits {
+            max_depth: 20,
+            max_fields: 1000,
+            block_introspection: true,
+        };
+        assert_eq!(
+            inspect(None, &headers, body.as_bytes(), false, limits),
+            Some(Violation::Uninspectable)
+        );
     }
 
     fn url_encode(value: &str) -> String {

@@ -451,20 +451,28 @@ struct Expansion {
 }
 
 /// Scan a decompressed stream in bounded chunks. A marker can straddle a
-/// decoder chunk boundary, so each chunk is checked alone and together with a
-/// short tail from the previous chunk. The tail is bounded by the longest
-/// marker this inspector cares about (`<script` and `<?php`).
+/// decoder chunk boundary, so each chunk is checked alone, across a bounded
+/// overlap tail, and with streaming state for long `<% ... %>` scriptlets and
+/// `<script ... runat="server">` tags.
 #[derive(Debug, Default)]
 struct ContentScanner {
     tail: Vec<u8>,
+    asp_pending_close: bool,
+    asp_in_block_comment: bool,
+    asp_post_comment_buf: Vec<u8>,
+    asp_collecting_head: bool,
+    script_tag_open: bool,
+    script_saw_runat: bool,
+    script_saw_server: bool,
     dangerous: Option<DangerousKind>,
 }
 
 impl ContentScanner {
-    const TAIL_BYTES: usize = 16;
+    const TAIL_BYTES: usize = 1024;
+    const ASP_HEAD_CAP: usize = 256;
 
     fn push(&mut self, chunk: &[u8]) {
-        if self.dangerous.is_some() {
+        if self.dangerous.is_some() || chunk.is_empty() {
             return;
         }
         if archive_content_kind(chunk).is_some() {
@@ -472,18 +480,164 @@ impl ContentScanner {
             return;
         }
         if !self.tail.is_empty() {
-            let mut joined = Vec::with_capacity(self.tail.len() + chunk.len());
+            let prefix_len = chunk.len().min(Self::TAIL_BYTES);
+            let mut joined = Vec::with_capacity(self.tail.len() + prefix_len);
             joined.extend_from_slice(&self.tail);
-            joined.extend_from_slice(chunk);
+            joined.extend_from_slice(&chunk[..prefix_len]);
             if archive_content_kind(&joined).is_some() {
                 self.dangerous = Some(DangerousKind::ArchiveContent);
+                return;
             }
-            let keep = joined.len().min(Self::TAIL_BYTES);
-            self.tail.clear();
-            self.tail.extend_from_slice(&joined[joined.len() - keep..]);
+            self.advance_stream_state(&joined, self.tail.len());
+            if self.dangerous.is_some() {
+                return;
+            }
+            if chunk.len() > prefix_len {
+                self.advance_stream_state(chunk, prefix_len);
+                if self.dangerous.is_some() {
+                    return;
+                }
+            }
+            // Keep the last TAIL_BYTES of the logical stream.
+            if chunk.len() >= Self::TAIL_BYTES {
+                self.tail.clear();
+                self.tail
+                    .extend_from_slice(&chunk[chunk.len() - Self::TAIL_BYTES..]);
+            } else {
+                let keep_from_old = Self::TAIL_BYTES.saturating_sub(chunk.len());
+                if self.tail.len() > keep_from_old {
+                    let drop = self.tail.len() - keep_from_old;
+                    self.tail.drain(..drop);
+                }
+                self.tail.extend_from_slice(chunk);
+            }
         } else {
+            self.advance_stream_state(chunk, 0);
+            if self.dangerous.is_some() {
+                return;
+            }
             let keep = chunk.len().min(Self::TAIL_BYTES);
             self.tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+        }
+    }
+
+    fn advance_stream_state(&mut self, buf: &[u8], start: usize) {
+        let mut index = start;
+        while index < buf.len() {
+            if self.asp_pending_close {
+                if buf[index..].windows(2).any(|w| w == b"%>") {
+                    self.dangerous = Some(DangerousKind::ArchiveContent);
+                    return;
+                }
+                // Still open across this chunk.
+                break;
+            }
+            if self.asp_in_block_comment {
+                if let Some(pos) = buf[index..].windows(2).position(|w| w == b"*/") {
+                    self.asp_in_block_comment = false;
+                    self.asp_collecting_head = true;
+                    self.asp_post_comment_buf.clear();
+                    index += pos + 2;
+                    continue;
+                }
+                break;
+            }
+            if self.asp_collecting_head {
+                let slice = &buf[index..];
+                let close = slice.windows(2).position(|w| w == b"%>");
+                let take_end = close.unwrap_or(slice.len());
+                let room = Self::ASP_HEAD_CAP.saturating_sub(self.asp_post_comment_buf.len());
+                let take = take_end.min(room);
+                self.asp_post_comment_buf.extend_from_slice(&slice[..take]);
+                let trimmed = skip_asp_prefixes(&self.asp_post_comment_buf);
+                if trimmed.starts_with(b"/*") && !trimmed.windows(2).any(|w| w == b"*/") {
+                    self.asp_collecting_head = false;
+                    self.asp_in_block_comment = true;
+                    break;
+                }
+                if asp_scriptlet_head_matches(trimmed) {
+                    self.asp_collecting_head = false;
+                    self.asp_post_comment_buf.clear();
+                    if close.is_some() {
+                        self.dangerous = Some(DangerousKind::ArchiveContent);
+                        return;
+                    }
+                    self.asp_pending_close = true;
+                    break;
+                }
+                if close.is_some() || self.asp_post_comment_buf.len() >= Self::ASP_HEAD_CAP {
+                    self.asp_collecting_head = false;
+                    self.asp_post_comment_buf.clear();
+                    index += close.map_or(take, |c| c + 2);
+                    continue;
+                }
+                break;
+            }
+            if self.script_tag_open {
+                let slice = &buf[index..];
+                let end = slice.iter().position(|&b| b == b'>');
+                let attrs = slice[..end.unwrap_or(slice.len())].to_ascii_lowercase();
+                if attrs.windows(5).any(|w| w == b"runat") {
+                    self.script_saw_runat = true;
+                }
+                if attrs.windows(6).any(|w| w == b"server") {
+                    self.script_saw_server = true;
+                }
+                if self.script_saw_runat && self.script_saw_server {
+                    self.dangerous = Some(DangerousKind::ArchiveContent);
+                    return;
+                }
+                if let Some(pos) = end {
+                    self.script_tag_open = false;
+                    self.script_saw_runat = false;
+                    self.script_saw_server = false;
+                    index += pos + 1;
+                    continue;
+                }
+                break;
+            }
+            if buf[index..].starts_with(b"<%") {
+                let rest = &buf[index + 2..];
+                if let Some(close) = rest.windows(2).position(|w| w == b"%>") {
+                    if asp_scriptlet_head_matches(&rest[..close]) {
+                        self.dangerous = Some(DangerousKind::ArchiveContent);
+                        return;
+                    }
+                    index += 2 + close + 2;
+                    continue;
+                }
+                let trimmed = skip_asp_prefixes(rest);
+                if trimmed.starts_with(b"/*") {
+                    self.asp_in_block_comment = true;
+                    break;
+                }
+                if asp_scriptlet_head_matches(rest) {
+                    self.asp_pending_close = true;
+                    break;
+                }
+                if rest.len() < Self::ASP_HEAD_CAP {
+                    self.asp_collecting_head = true;
+                    self.asp_post_comment_buf.clear();
+                    self.asp_post_comment_buf.extend_from_slice(rest);
+                    break;
+                }
+            } else if buf.len().saturating_sub(index) >= 7
+                && buf[index..index + 7].eq_ignore_ascii_case(b"<script")
+            {
+                let rest = &buf[index + 7..];
+                if rest.iter().position(|&b| b == b'>').is_none() {
+                    let lower = rest.to_ascii_lowercase();
+                    self.script_tag_open = true;
+                    self.script_saw_runat = lower.windows(5).any(|w| w == b"runat");
+                    self.script_saw_server = lower.windows(6).any(|w| w == b"server");
+                    if self.script_saw_runat && self.script_saw_server {
+                        self.dangerous = Some(DangerousKind::ArchiveContent);
+                        return;
+                    }
+                    break;
+                }
+            }
+            index += 1;
         }
     }
 }
@@ -743,15 +897,21 @@ fn validate_local_entries(
         }
         let flags = read_u16(value, position + 6)?;
         let method = read_u16(value, position + 8)?;
-        let local_compressed = read_u32(value, position + 18)? as u64;
-        let local_uncompressed = read_u32(value, position + 22)? as u64;
+        let local_crc = read_u32(value, position + 14)?;
+        let mut local_compressed = read_u32(value, position + 18)? as u64;
+        let mut local_uncompressed = read_u32(value, position + 22)? as u64;
         let name = read_u16(value, position + 26)? as usize;
         let extra = read_u16(value, position + 28)? as usize;
-        let header_end = position
+        let extra_start = position
             .checked_add(30)
             .and_then(|end| end.checked_add(name))
-            .and_then(|end| end.checked_add(extra))
             .ok_or(ExpansionError::Malformed)?;
+        let header_end = extra_start
+            .checked_add(extra)
+            .ok_or(ExpansionError::Malformed)?;
+        if header_end > directory_offset {
+            return Err(ExpansionError::Malformed);
+        }
         let Some(&index) = by_offset.get(&(position as u64)) else {
             return Err(ExpansionError::Malformed);
         };
@@ -759,18 +919,60 @@ fn validate_local_entries(
         if flags != entry.flags || method != entry.method {
             return Err(ExpansionError::Malformed);
         }
-        let compressed = if flags & 0x08 != 0 && local_compressed == 0 {
-            entry.compressed
-        } else {
-            local_compressed
-        };
-        if flags & 0x08 == 0
-            && local_uncompressed != 0
-            && entry.uncompressed != 0
-            && local_uncompressed != entry.uncompressed
-        {
-            return Err(ExpansionError::Malformed);
+        if local_compressed == u32::MAX as u64 || local_uncompressed == u32::MAX as u64 {
+            let mut cursor = extra_start;
+            let mut found = false;
+            while cursor + 4 <= header_end {
+                let id = read_u16(value, cursor)?;
+                let size = read_u16(value, cursor + 2)? as usize;
+                let data = cursor + 4;
+                let data_end = data.checked_add(size).ok_or(ExpansionError::Malformed)?;
+                if data_end > header_end {
+                    return Err(ExpansionError::Malformed);
+                }
+                if id == 0x0001 {
+                    let mut field = data;
+                    if local_uncompressed == u32::MAX as u64 {
+                        check_field(value, field, data_end)?;
+                        local_uncompressed = read_u64(value, field)?;
+                        field += 8;
+                    }
+                    if local_compressed == u32::MAX as u64 {
+                        check_field(value, field, data_end)?;
+                        local_compressed = read_u64(value, field)?;
+                    }
+                    found = true;
+                    break;
+                }
+                cursor = data_end;
+            }
+            if !found
+                || local_compressed == u32::MAX as u64
+                || local_uncompressed == u32::MAX as u64
+            {
+                return Err(ExpansionError::Malformed);
+            }
         }
+        if flags & 0x08 == 0 {
+            // Streaming extractors (such as Java ZipInputStream) read local
+            // headers rather than the central directory. Any mismatch in size
+            // or CRC lets hidden payload bytes reach the extractor unscanned.
+            if local_compressed != entry.compressed
+                || local_uncompressed != entry.uncompressed
+                || local_crc != entry.crc
+            {
+                return Err(ExpansionError::Malformed);
+            }
+        } else {
+            let zeroed = local_crc == 0 && local_compressed == 0 && local_uncompressed == 0;
+            let matches_central = local_crc == entry.crc
+                && local_compressed == entry.compressed
+                && local_uncompressed == entry.uncompressed;
+            if !zeroed && !matches_central {
+                return Err(ExpansionError::Malformed);
+            }
+        }
+        let compressed = entry.compressed;
         let data_end = header_end
             .checked_add(usize::try_from(compressed).map_err(|_| ExpansionError::Malformed)?)
             .ok_or(ExpansionError::Malformed)?;
@@ -781,11 +983,38 @@ fn validate_local_entries(
         if flags & 0x08 != 0 && next < directory_offset {
             let listed = value.get(next..next + 4) == Some(&ZIP_LOCAL_HEADER[..]);
             if !listed {
-                next = if value.get(next..next + 4) == Some(b"PK\x07\x08") {
-                    next.checked_add(16).ok_or(ExpansionError::Malformed)?
+                let dd_start = if value.get(next..next + 4) == Some(b"PK\x07\x08") {
+                    next.checked_add(4).ok_or(ExpansionError::Malformed)?
                 } else {
-                    next.checked_add(12).ok_or(ExpansionError::Malformed)?
+                    next
                 };
+                let matches_32 = dd_start.checked_add(12).is_some_and(|end| {
+                    end <= directory_offset
+                        && read_u32(value, dd_start).ok() == Some(entry.crc)
+                        && read_u32(value, dd_start + 4).ok().map(u64::from)
+                            == Some(entry.compressed)
+                        && read_u32(value, dd_start + 8).ok().map(u64::from)
+                            == Some(entry.uncompressed)
+                });
+                let matches_64 = dd_start.checked_add(20).is_some_and(|end| {
+                    end <= directory_offset
+                        && read_u32(value, dd_start).ok() == Some(entry.crc)
+                        && read_u64(value, dd_start + 4).ok() == Some(entry.compressed)
+                        && read_u64(value, dd_start + 12).ok() == Some(entry.uncompressed)
+                });
+                if matches_32
+                    && (dd_start + 12 == directory_offset
+                        || value.get(dd_start + 12..dd_start + 16) == Some(&ZIP_LOCAL_HEADER[..]))
+                {
+                    next = dd_start + 12;
+                } else if matches_64
+                    && (dd_start + 20 == directory_offset
+                        || value.get(dd_start + 20..dd_start + 24) == Some(&ZIP_LOCAL_HEADER[..]))
+                {
+                    next = dd_start + 20;
+                } else {
+                    return Err(ExpansionError::Malformed);
+                }
             }
         }
         if next > directory_offset {
@@ -1439,8 +1668,16 @@ fn read_u32_at(value: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 }
 
 fn read_u64_be_at(value: &[u8], offset: usize) -> Option<u64> {
+    read_u64_at(value, offset, true)
+}
+
+fn read_u64_at(value: &[u8], offset: usize, big_endian: bool) -> Option<u64> {
     let bytes: [u8; 8] = value.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_be_bytes(bytes))
+    Some(if big_endian {
+        u64::from_be_bytes(bytes)
+    } else {
+        u64::from_le_bytes(bytes)
+    })
 }
 
 fn read_u24_le_at(value: &[u8], offset: usize) -> Option<u32> {
@@ -1644,31 +1881,74 @@ fn icon_dimensions(value: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn tiff_dimensions(value: &[u8]) -> Option<(u32, u32)> {
-    let little = value.starts_with(b"II*\x00");
-    let big = value.starts_with(b"MM\x00*");
-    if !little && !big {
+    let classic_le = value.starts_with(b"II*\x00");
+    let classic_be = value.starts_with(b"MM\x00*");
+    if classic_le || classic_be {
+        let big_endian = classic_be;
+        let ifd = read_u32_at(value, 4, big_endian)? as usize;
+        let count = read_u16_at(value, ifd, big_endian)?;
+        if count > 4096 {
+            return None;
+        }
+        let mut width = None;
+        let mut height = None;
+        for index in 0..usize::from(count) {
+            let entry = ifd.checked_add(2)?.checked_add(index.checked_mul(12)?)?;
+            let tag = read_u16_at(value, entry, big_endian)?;
+            let kind = read_u16_at(value, entry.checked_add(2)?, big_endian)?;
+            let count = read_u32_at(value, entry.checked_add(4)?, big_endian)?;
+            if count != 1 {
+                continue;
+            }
+            let field = entry.checked_add(8)?;
+            let dimension = match kind {
+                3 => read_u16_at(value, field, big_endian).map(u32::from),
+                4 => read_u32_at(value, field, big_endian),
+                _ => None,
+            };
+            match tag {
+                256 => width = dimension,
+                257 => height = dimension,
+                _ => {}
+            }
+            if width.is_some() && height.is_some() {
+                break;
+            }
+        }
+        return Some((width?, height?));
+    }
+
+    let bigtiff_le = value.starts_with(b"II+\x00");
+    let bigtiff_be = value.starts_with(b"MM\x00+");
+    if !bigtiff_le && !bigtiff_be {
         return None;
     }
-    let big_endian = big;
-    let ifd = read_u32_at(value, 4, big_endian)? as usize;
-    let count = read_u16_at(value, ifd, big_endian)?;
+    let big_endian = bigtiff_be;
+    if read_u16_at(value, 4, big_endian)? != 8 || read_u16_at(value, 6, big_endian)? != 0 {
+        return None;
+    }
+    let ifd = usize::try_from(read_u64_at(value, 8, big_endian)?).ok()?;
+    let count = read_u64_at(value, ifd, big_endian)?;
     if count > 4096 {
         return None;
     }
     let mut width = None;
     let mut height = None;
-    for index in 0..usize::from(count) {
-        let entry = ifd.checked_add(2)?.checked_add(index.checked_mul(12)?)?;
+    for index in 0..(count as usize) {
+        let entry = ifd.checked_add(8)?.checked_add(index.checked_mul(20)?)?;
         let tag = read_u16_at(value, entry, big_endian)?;
         let kind = read_u16_at(value, entry.checked_add(2)?, big_endian)?;
-        let count = read_u32_at(value, entry.checked_add(4)?, big_endian)?;
-        if count != 1 {
+        let val_count = read_u64_at(value, entry.checked_add(4)?, big_endian)?;
+        if val_count != 1 {
             continue;
         }
-        let field = entry.checked_add(8)?;
+        let field = entry.checked_add(12)?;
         let dimension = match kind {
             3 => read_u16_at(value, field, big_endian).map(u32::from),
             4 => read_u32_at(value, field, big_endian),
+            16 => {
+                read_u64_at(value, field, big_endian).map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+            }
             _ => None,
         };
         match tag {
@@ -2015,11 +2295,27 @@ fn contains_open_echo(bytes: &[u8]) -> bool {
             .any(|window| window[..3].eq_ignore_ascii_case(b"<?=") && is_code_start(window[3]))
 }
 
-/// `<%` starts an ASP or JSP scriptlet. Two- and three-byte coincidences are
-/// common in compressed media, so the tag must be followed by a real scriptlet
-/// opening: an echo or directive marker, a language keyword, or a longer
-/// identifier used as a call or member access.
-fn contains_asp_scriptlet(bytes: &[u8]) -> bool {
+fn skip_asp_prefixes(mut rest: &[u8]) -> &[u8] {
+    loop {
+        let before = rest.len();
+        rest = skip_ascii_spaces(rest);
+        if let Some(tail) = strip_block_comment(rest) {
+            // Stop skipping if the block comment was unterminated (consumed to end).
+            if rest.windows(2).any(|w| w == b"*/") {
+                rest = tail;
+            }
+        } else if rest.starts_with(b"//")
+            && let Some(tail) = strip_line_comment(rest)
+        {
+            rest = tail;
+        }
+        if rest.len() == before {
+            return rest;
+        }
+    }
+}
+
+fn asp_scriptlet_head_matches(rest: &[u8]) -> bool {
     const KEYWORDS: &[&[u8]] = &[
         b"out",
         b"if",
@@ -2079,53 +2375,53 @@ fn contains_asp_scriptlet(bytes: &[u8]) -> bool {
         b"this",
         b"super",
     ];
-    // An ASP or JSP block is a short statement; a legitimate one closes well
-    // inside this window.
-    const MAX_SCRIPTLET_BYTES: usize = 64;
+    let Some(&first) = rest.first() else {
+        return false;
+    };
+    match first {
+        b'=' | b'@' | b'!' | b'#' => rest.get(1).is_some_and(|byte| is_code_start(*byte)),
+        _ => {
+            let rest = skip_asp_prefixes(rest);
+            let name_len = rest
+                .iter()
+                .take(64)
+                .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                .count();
+            if name_len == 0 {
+                false
+            } else {
+                let name = &rest[..name_len];
+                let after = skip_ascii_spaces(&rest[name_len..]);
+                let call = name_len >= 3 && matches!(after.first(), Some(b'(' | b'.' | b'['));
+                call || KEYWORDS
+                    .iter()
+                    .any(|keyword| name.eq_ignore_ascii_case(keyword))
+            }
+        }
+    }
+}
 
+/// `<%` starts an ASP or JSP scriptlet. Two- and three-byte coincidences are
+/// common in compressed media, so the tag must be closed with `%>` somewhere in
+/// the inspected buffer and begin with a real scriptlet opening (after optional
+/// whitespace or comments): an echo/directive marker, a language keyword, or a
+/// longer identifier used as a call or member access.
+fn contains_asp_scriptlet(bytes: &[u8]) -> bool {
     let mut index = 0;
     while index + 2 < bytes.len() {
         if bytes[index] == b'<' && bytes[index + 1] == b'%' {
             let rest = &bytes[index + 2..];
-            // ASP and JSP require the block to close with `%>`; an unclosed
-            // block is a parse error, while random compressed bytes produce
-            // `<%#` and `<%=` openers often enough to reject photographs.
-            let closed = rest
-                .windows(2)
-                .take(MAX_SCRIPTLET_BYTES)
-                .any(|window| window == b"%>");
-            if !closed {
-                index += 1;
-                continue;
-            }
-            let Some(&first) = rest.first() else {
-                break;
+            // ASP and JSP require the block to close with `%>`. Searching the
+            // remaining slice once guarantees linear time: if no `%>` exists
+            // anywhere in the suffix, no later opener can close either.
+            let Some(close) = rest.windows(2).position(|window| window == b"%>") else {
+                return false;
             };
-            let hit = match first {
-                b'=' | b'@' | b'!' | b'#' => rest.get(1).is_some_and(|byte| is_code_start(*byte)),
-                _ => {
-                    let rest = skip_ascii_spaces(rest);
-                    let name_len = rest
-                        .iter()
-                        .take(64)
-                        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-                        .count();
-                    if name_len == 0 {
-                        false
-                    } else {
-                        let name = &rest[..name_len];
-                        let after = skip_ascii_spaces(&rest[name_len..]);
-                        let call =
-                            name_len >= 3 && matches!(after.first(), Some(b'(' | b'.' | b'['));
-                        call || KEYWORDS
-                            .iter()
-                            .any(|keyword| name.eq_ignore_ascii_case(keyword))
-                    }
-                }
-            };
-            if hit {
+            if asp_scriptlet_head_matches(&rest[..close]) {
                 return true;
             }
+            index += 2;
+            continue;
         }
         index += 1;
     }
@@ -4015,5 +4311,170 @@ mod tests {
                 "{benign} must pass"
             );
         }
+    }
+
+    #[test]
+    fn long_and_comment_prefixed_asp_jsp_scriptlets_are_rejected_behind_jpeg() {
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+        let payloads = [
+            format!("hello\n<% out.print(1); /* {} */ %>\n", "A".repeat(120)),
+            format!(
+                "hello\n<% /* {} */ Runtime.getRuntime().exec(request.getParameter(\"cmd\")); %>\n",
+                "X".repeat(120)
+            ),
+            format!(
+                "hello\n<% // {}\nClass.forName(\"java.lang.Runtime\"); %>\n",
+                "Y".repeat(90)
+            ),
+        ];
+        for scriptlet in payloads {
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n",
+            );
+            body.extend_from_slice(jpeg);
+            body.extend_from_slice(scriptlet.as_bytes());
+            body.extend_from_slice(b"\r\n--X--\r\n");
+            let rejected = inspect(&headers, &body, UploadInspection::Strict)
+                .unwrap_or_else(|| panic!("long scriptlet must be rejected: {scriptlet}"));
+            assert_eq!(rejected.kind, DangerousKind::Script);
+        }
+    }
+
+    #[test]
+    fn archive_scanner_catches_markers_split_across_64k_chunks() {
+        let mut raw = vec![b'A'; 65_536 - 4];
+        raw.extend_from_slice(b"<% Runtime.getRuntime().exec(\"id\"); %>");
+        let mut gz = Vec::new();
+        {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let mut encoder = GzEncoder::new(&mut gz, Compression::default());
+            encoder.write_all(&raw).expect("write gzip");
+            encoder.finish().expect("finish gzip");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"archive.gz\"\r\nContent-Type: application/gzip\r\n\r\n",
+        );
+        body.extend_from_slice(&gz);
+        body.extend_from_slice(b"\r\n--X--\r\n");
+        let rejected = super::inspect(
+            &headers,
+            &body,
+            UploadInspection::Strict,
+            UploadExpansion::default(),
+        )
+        .expect("split ASP/JSP marker across 64 KiB gzip chunk must be rejected");
+        assert_eq!(rejected.kind, DangerousKind::ArchiveContent);
+    }
+
+    #[test]
+    fn zip_with_local_nonzero_and_central_zero_sizes_is_rejected() {
+        // Build a stored ZIP whose local header declares 16 bytes of ELF data
+        // while the central directory claims 0 compressed / 0 uncompressed bytes.
+        let elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let name = b"bin";
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        zip.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+        zip.extend_from_slice(&crc32(elf).to_le_bytes());
+        zip.extend_from_slice(&(elf.len() as u32).to_le_bytes()); // local compressed
+        zip.extend_from_slice(&(elf.len() as u32).to_le_bytes()); // local uncompressed
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(elf);
+        let cd_offset = zip.len() as u32;
+        // Central directory header claiming 0/0 sizes
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc = 0
+        zip.extend_from_slice(&0u32.to_le_bytes()); // central compressed = 0
+        zip.extend_from_slice(&0u32.to_le_bytes()); // central uncompressed = 0
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local offset
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        // EOCD
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.zip\"\r\nContent-Type: application/zip\r\n\r\n",
+        );
+        body.extend_from_slice(&zip);
+        body.extend_from_slice(b"\r\n--X--\r\n");
+        let rejected = super::inspect(
+            &headers,
+            &body,
+            UploadInspection::Strict,
+            UploadExpansion::default(),
+        )
+        .expect("local/central ZIP size mismatch must be rejected");
+        assert_eq!(rejected.kind, DangerousKind::ArchiveMalformed);
+    }
+
+    #[test]
+    fn bigtiff_oversized_dimensions_are_parsed_and_rejected() {
+        // Minimal little-endian BigTIFF with width=50000, height=50000.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II+\x00");
+        tiff.extend_from_slice(&8u16.to_le_bytes()); // offset byte size
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        tiff.extend_from_slice(&16u64.to_le_bytes()); // IFD offset
+        // IFD at offset 16: 2 entries
+        tiff.extend_from_slice(&2u64.to_le_bytes());
+        // Tag 256 (width), type 4 (LONG), count 1, value 50000
+        tiff.extend_from_slice(&256u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u64.to_le_bytes());
+        tiff.extend_from_slice(&50_000u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // Tag 257 (height), type 4 (LONG), count 1, value 50000
+        tiff.extend_from_slice(&257u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u64.to_le_bytes());
+        tiff.extend_from_slice(&50_000u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&0u64.to_le_bytes()); // next IFD
+
+        assert_eq!(tiff_dimensions(&tiff), Some((50_000, 50_000)));
     }
 }

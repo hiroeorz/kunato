@@ -3,7 +3,7 @@
 use http::header::{HOST, HeaderMap, SET_COOKIE};
 
 use crate::config::Php;
-use crate::decoding::{normalize_path, percent_decode_forms};
+use crate::request_view::routed_path_forms;
 
 impl Php {
     pub(crate) fn matches(&self, request: &http::request::Parts) -> bool {
@@ -26,19 +26,19 @@ impl Php {
             }
         }
         self.paths.is_empty()
-            || percent_decode_forms(request.uri.path()).iter().any(|path| {
-                self.matches_path(path)
-                    || normalize_path(path).is_some_and(|path| self.matches_path(&path))
-            })
+            || routed_path_forms(request.uri.path())
+                .iter()
+                .any(|path| self.matches_path(path.as_ref()))
     }
 
     fn matches_path(&self, path: &str) -> bool {
         self.paths.iter().any(|prefix| {
             prefix == "/"
-                || path == prefix
+                || path.eq_ignore_ascii_case(prefix)
                 || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with(['/', ';']))
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                    && path[prefix.len()..].starts_with(['/', ';'])
         })
     }
 
@@ -194,5 +194,27 @@ mod tests {
             &format!("PHPSESSID={}", "a".repeat(512))
         ));
         assert!(rejects(&profile, &format!("PHPSESSID={}", "a".repeat(513))));
+    }
+
+    #[test]
+    fn php_scope_matches_matrix_segment_noise_and_case_variants() {
+        let profile = profile("");
+        for path in [
+            "/php/upload",
+            "/x/..;/php/upload",
+            "/x/..%3b/php/upload",
+            "/php./upload",
+            "/php%09/upload",
+            "/PHP/upload",
+            "/Php/index.php",
+        ] {
+            let (parts, ()) = http::Request::builder()
+                .uri(path)
+                .header(HOST, "app.test")
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(profile.matches(&parts), "PHP scope must match {path}");
+        }
     }
 }

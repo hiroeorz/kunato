@@ -562,12 +562,13 @@ categories:
 ```
 
 The external files are categories-only: `categories`, plus `disabled_rules` in
-the overrides file (listing it in `rules_file` is rejected, so a downloaded file
-can never weaken local overrides). Relative paths are resolved against the
-directory of the configuration file. Missing files fail validation, except the
-default managed rule file (`/var/lib/kunato/rules.yaml`), which starts empty
-until the updater creates it; a running instance keeps its last known good rules
-if a reload fails.
+the overrides file (listing `disabled_rules` or any enabled `ALLOW`
+category/rule in `rules_file` is rejected at load/reload time, so a downloaded
+file can never weaken local overrides or bypass WAF enforcement). Relative paths
+are resolved against the directory of the configuration file. Missing files fail
+validation, except the default managed rule file (`/var/lib/kunato/rules.yaml`),
+which starts empty until the updater creates it; a running instance keeps its
+last known good rules if a reload fails.
 
 `rules_update` keeps `rules_file` fresh without manual downloads. When `host`
 is set, the updater and the default rule file are already enabled; these are the
@@ -809,10 +810,10 @@ patterns of an `ALLOW` rule may only use `headers`, `cookies`, `response_headers
 and `regex` values that are anchored at both ends (`^...$`); the configuration is
 rejected otherwise. Anchor validation parses the regex rather than looking at its
 surrounding bytes, so a top-level alternation (`^a|b$`) and an escaped dollar
-(`^cost=\$`) are rejected while a grouped expression (`(?:^a$)`) is accepted. A
-forged extra copy of a header and a marker appended to the
-query or the body therefore cannot shadow a later `BLOCK`. `path` is exempt so a
-start-anchored prefix can exempt a whole area from the rules that follow. An
+(`^cost=\$`) are rejected while a grouped expression (`(?:^a$)`) is accepted. A forged extra copy of a header and a marker appended to the
+query or the body therefore cannot shadow a later `BLOCK`. `path` must be
+start-anchored (`^`) so an `ALLOW` prefix can exempt a whole area without
+matching an arbitrary substring elsewhere in the path. An
 `ALLOW` rule that targets `body` or `response_body` matches only when the whole
 body was available for inspection; a truncated body never satisfies it. Header
 values
@@ -925,8 +926,14 @@ decoded output is bounded by the same limit). Unknown or deeper encodings are
 inspected as received and counted in `kunato_response_decode_skipped_total`; a
 response body whose charset cannot be inspected is rejected with `502` and
 counted in the same counter. A truncated response body is still inspected
-best-effort but never satisfies a body-targeting `ALLOW` rule. Decoding is inspection-only: the bytes forwarded to
-the upstream and to the client are never modified.
+best-effort but never satisfies a body-targeting `ALLOW` rule. When
+`response_body` rules are active, uncompressed `206 Partial Content` responses
+are allowed only for `audio/*`, `video/*`, and non-SVG `image/*` media types;
+other partial responses (or compressed `206` / `Content-Range` responses) fail
+closed with `502` so byte-range slicing cannot split leaked secrets across
+requests, and `206` responses also match non-`ALLOW` `status: 200` rules.
+Decoding is inspection-only: the bytes forwarded to the upstream and to the
+client are never modified.
 
 After a `101` WebSocket handshake, reassembled server-to-client messages are the
 response body stream: response-phase rules that inspect `response_body` are
@@ -1055,7 +1062,7 @@ php:
 | --- | --- |
 | `enabled` | `false`; opt in explicitly |
 | `hosts` | omitted; optional nonempty host allowlist |
-| `paths` | `[]`; up to 16 normalized prefixes, each at most 1024 bytes; `/` matches every path |
+| `paths` | `[]`; up to 16 normalized prefixes (matched ASCII case-insensitively at segment boundaries), each at most 1024 bytes; `/` matches every path |
 | `block_multipart` | `false`; reject multipart with `403` when the application does not use it |
 | `block_upload_progress` | `true`; reject configured multipart progress field names with `403` |
 | `upload_progress_names` | `[PHP_SESSION_UPLOAD_PROGRESS]`; 1..16 exact, case-sensitive field names |
@@ -1196,9 +1203,9 @@ Every served connection also has a write-progress deadline: a client that makes
 no write progress for `connection_idle` is disconnected, so a stalled reader
 cannot hold an inspection reservation or a connection slot forever. Streaming
 responses must therefore make progress (or send heartbeats) within that window.
-HTTP/3 response bodies also carry a total `response_body` deadline (default
-`5m`), so an origin that emits a frame just inside the idle interval cannot keep
-the request task and its connection slot alive indefinitely.
+HTTP/1.1, HTTP/2, and HTTP/3 response bodies also carry a total `response_body`
+deadline (default `5m`), so an origin that emits a frame just inside the idle
+interval cannot keep the request task and its connection slot alive indefinitely.
 
 `max_path_bytes` bounds the whole request target (path plus query string), not
 just the path. A request target that is not origin-form or absolute-form is

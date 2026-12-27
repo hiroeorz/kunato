@@ -216,6 +216,11 @@ fn error_name(code: u32) -> String {
     name.to_owned()
 }
 
+#[cfg(test)]
+pub(crate) fn encode_headers_for_test(request: &H2Request<'_>) -> Vec<u8> {
+    encode_headers(request)
+}
+
 fn encode_headers(request: &H2Request<'_>) -> Vec<u8> {
     let mut block = Vec::new();
 
@@ -232,7 +237,13 @@ fn encode_headers(request: &H2Request<'_>) -> Vec<u8> {
     }
     encode_literal_value(&mut block, 1, request.authority.as_bytes());
 
+    let mut skipped_primary_host = false;
     for (name, value) in request.headers {
+        if name.eq_ignore_ascii_case("host") && !skipped_primary_host && value == request.authority
+        {
+            skipped_primary_host = true;
+            continue;
+        }
         let name = name.to_ascii_lowercase();
         encode_literal_name(&mut block, &name, value.as_bytes());
     }

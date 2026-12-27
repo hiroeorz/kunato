@@ -113,6 +113,7 @@ impl AdminServer {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let limit = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
         let mut connections = JoinSet::new();
+        let mut accept_backoff = crate::proxy::AcceptBackoff::new();
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -123,6 +124,7 @@ impl AdminServer {
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            accept_backoff.on_success();
                             let context = self.context.clone();
                             match Arc::clone(&limit).try_acquire_owned() {
                                 Ok(permit) => {
@@ -134,7 +136,26 @@ impl AdminServer {
                                 }
                             }
                         }
-                        Err(err) => warn!(error = %err, "failed to accept admin connection"),
+                        Err(err) => {
+                            let (sleep, should_log, suppressed) = accept_backoff.on_error(&err);
+                            if should_log {
+                                warn!(
+                                    error = %err,
+                                    suppressed,
+                                    "failed to accept admin connection"
+                                );
+                            }
+                            if let Some(delay) = sleep {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow_and_update() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(result) = connections.join_next(), if !connections.is_empty() => {

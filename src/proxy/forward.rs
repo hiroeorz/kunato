@@ -309,30 +309,88 @@ pub(crate) fn convert_response(response: Response<Incoming>) -> Response<ProxyBo
     response
 }
 
+fn is_console_session_cookie_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case(crate::console::server::SESSION_COOKIE_TLS)
+        || trimmed.eq_ignore_ascii_case(crate::console::server::SESSION_COOKIE_PLAIN)
+}
+
+fn is_console_set_cookie(value: &HeaderValue) -> bool {
+    let text = String::from_utf8_lossy(value.as_bytes());
+    let name = text.split_once('=').map_or(text.as_ref(), |(n, _)| n);
+    is_console_session_cookie_name(name)
+}
+
 pub(crate) fn copy_forward_headers(source: &HeaderMap, target: &mut HeaderMap) {
     let connection_tokens = connection_tokens(source);
     for (name, value) in source {
         if is_hop_by_hop(name) || connection_tokens.contains(name) {
             continue;
         }
+        if name == http::header::SET_COOKIE && is_console_set_cookie(value) {
+            continue;
+        }
         target.append(name, value.clone());
     }
 }
 
-/// Join split Cookie fields before HTTP/1.1 forwarding (RFC 9113, section 8.2.3).
+/// Join split Cookie fields before HTTP/1.1 forwarding (RFC 9113, section 8.2.3)
+/// and strip Kunato's own console session cookies so same-host cross-port
+/// deployments never leak operator console sessions to the proxied origin.
 pub(crate) fn coalesce_cookie_headers(headers: &mut HeaderMap) -> Result<(), HttpError> {
-    if headers.get_all(COOKIE).iter().nth(1).is_none() {
+    if !headers.contains_key(COOKIE) {
+        return Ok(());
+    }
+    let has_console_cookie = headers.get_all(COOKIE).iter().any(|value| {
+        String::from_utf8_lossy(value.as_bytes())
+            .to_ascii_lowercase()
+            .contains("kunato_console")
+    });
+    if !has_console_cookie {
+        if headers.get_all(COOKIE).iter().nth(1).is_none() {
+            return Ok(());
+        }
+        let mut joined = Vec::new();
+        let mut sensitive = false;
+        for (index, value) in headers.get_all(COOKIE).iter().enumerate() {
+            if index != 0 {
+                joined.extend_from_slice(b"; ");
+            }
+            joined.extend_from_slice(value.as_bytes());
+            sensitive |= value.is_sensitive();
+        }
+        let mut value = HeaderValue::from_bytes(&joined)
+            .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid cookie header"))?;
+        value.set_sensitive(sensitive);
+        headers.insert(COOKIE, value);
         return Ok(());
     }
 
     let mut joined = Vec::new();
     let mut sensitive = false;
-    for (index, value) in headers.get_all(COOKIE).iter().enumerate() {
-        if index != 0 {
-            joined.extend_from_slice(b"; ");
-        }
-        joined.extend_from_slice(value.as_bytes());
+    for value in headers.get_all(COOKIE) {
         sensitive |= value.is_sensitive();
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let trimmed = pair.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let name_bytes = trimmed
+                .iter()
+                .position(|&b| b == b'=')
+                .map_or(trimmed, |pos| &trimmed[..pos]);
+            if is_console_session_cookie_name(&String::from_utf8_lossy(name_bytes)) {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.extend_from_slice(b"; ");
+            }
+            joined.extend_from_slice(trimmed);
+        }
+    }
+    headers.remove(COOKIE);
+    if joined.is_empty() {
+        return Ok(());
     }
     let mut value = HeaderValue::from_bytes(&joined)
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid cookie header"))?;
@@ -581,5 +639,62 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("origin.example")
         );
+    }
+
+    #[test]
+    fn console_session_cookies_are_stripped_before_forwarding_and_from_upstream_set_cookie() {
+        let mut req_headers = HeaderMap::new();
+        req_headers.append(
+            COOKIE,
+            HeaderValue::from_static("app_sid=123; __Host-kunato_console=secret; theme=dark"),
+        );
+        req_headers.append(
+            COOKIE,
+            HeaderValue::from_static("kunato_console=plainsecret"),
+        );
+        coalesce_cookie_headers(&mut req_headers).expect("valid cookies");
+        let cookie = req_headers
+            .get(COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("app cookies preserved");
+        assert!(
+            !cookie.contains("kunato_console"),
+            "leaked cookie: {cookie}"
+        );
+        assert!(cookie.contains("app_sid=123"));
+        assert!(cookie.contains("theme=dark"));
+
+        let mut only_console = HeaderMap::new();
+        only_console.insert(
+            COOKIE,
+            HeaderValue::from_static("__Host-kunato_console=secret"),
+        );
+        coalesce_cookie_headers(&mut only_console).expect("valid cookies");
+        assert!(
+            !only_console.contains_key(COOKIE),
+            "sole console cookie must remove Cookie header"
+        );
+
+        let mut upstream = HeaderMap::new();
+        upstream.append(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("__Host-kunato_console=evil; Path=/; Secure"),
+        );
+        upstream.append(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("kunato_console=evil; Path=/"),
+        );
+        upstream.append(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("app_session=ok; Path=/"),
+        );
+        let mut out = HeaderMap::new();
+        copy_forward_headers(&upstream, &mut out);
+        let kept: Vec<&str> = out
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(kept, vec!["app_session=ok; Path=/"]);
     }
 }

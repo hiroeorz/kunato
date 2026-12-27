@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::{Response, StatusCode};
 use hyper::body::{Body, Frame};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::client_ip::ClientSource;
@@ -100,8 +101,9 @@ pub async fn buffer_prefix(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect(
-    config: &CompiledConfig,
+    config: &Arc<CompiledConfig>,
     metrics: &Metrics,
+    upload_slots: &Arc<Semaphore>,
     request: &http::request::Parts,
     inspected_request: InspectedRequest<'_>,
     source: ClientSource,
@@ -159,12 +161,64 @@ pub(crate) async fn inspect(
         }
     };
 
-    let decoded_prefix = if config.has_response_body_rules() {
-        crate::decoding::decode_body_for_inspection(
-            &buffered.prefix,
-            &buffered.parts.headers,
-            config.limits.max_response_body_bytes,
-        )
+    if config.has_response_body_rules()
+        && (buffered.parts.status == StatusCode::PARTIAL_CONTENT
+            || buffered
+                .parts
+                .headers
+                .contains_key(http::header::CONTENT_RANGE))
+        && !is_allowed_partial_media_response(&buffered.parts.headers)
+    {
+        warn!(
+            status = buffered.parts.status.as_u16(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            "partial response cannot be completely inspected; rejecting"
+        );
+        crate::observations::reject(crate::console::model::RejectionReason::ResponseInspection);
+        return Err(HttpError::new(
+            StatusCode::BAD_GATEWAY,
+            "partial response cannot be completely inspected",
+        ));
+    }
+
+    let decoded_prefix = if config.has_response_body_rules()
+        && buffered
+            .parts
+            .headers
+            .contains_key(http::header::CONTENT_ENCODING)
+    {
+        let permit = match Arc::clone(upload_slots).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!("response decode semaphore is closed");
+                return Err(HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "response inspection unavailable",
+                ));
+            }
+        };
+        let prefix = buffered.prefix.clone();
+        let headers = buffered.parts.headers.clone();
+        let limit = config.limits.max_response_body_bytes;
+        let truncated = buffered.truncated;
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::decoding::decode_response_body_for_inspection(
+                &prefix, &headers, limit, truncated,
+            )
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(error = %error, "response decode task failed");
+                return Err(HttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response decode failed",
+                ));
+            }
+        }
     } else {
         crate::decoding::DecodeOutcome::NotEncoded
     };
@@ -240,31 +294,98 @@ pub(crate) async fn inspect(
             ));
         }
     }
-    let view = RequestView::with_body_decoding(
-        &request.method,
-        &request.uri,
-        &request.headers,
-        inspected_request.body,
-        source.client_ip,
-        request_body_targets,
-    )
-    .with_body_truncated(inspected_request.truncated)
-    .with_body_rules_exempt(body_rules_exempt)
-    .with_country(config.geoip.lookup(source.client_ip));
-    if !view.body_forms_complete {
+    let offload_eval = inspected_prefix.len() >= 64 * 1024
+        || (request_body_targets && inspected_request.body.len() >= 64 * 1024);
+    let (body_forms_complete, outcome) = if offload_eval {
+        let permit = match Arc::clone(upload_slots).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!("response rule evaluation semaphore is closed");
+                return Err(HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "response inspection unavailable",
+                ));
+            }
+        };
+        let cfg = Arc::clone(config);
+        let req_method = request.method.clone();
+        let req_uri = request.uri.clone();
+        let req_headers = request.headers.clone();
+        let req_body = inspected_request.body.to_vec();
+        let req_truncated = inspected_request.truncated;
+        let client_ip = source.client_ip;
+        let resp_status = buffered.parts.status;
+        let resp_headers = buffered.parts.headers.clone();
+        let resp_prefix = inspected_prefix.as_ref().to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let view = RequestView::with_body_decoding(
+                &req_method,
+                &req_uri,
+                &req_headers,
+                &req_body,
+                client_ip,
+                request_body_targets,
+            )
+            .with_body_truncated(req_truncated)
+            .with_body_rules_exempt(body_rules_exempt)
+            .with_country(cfg.geoip.lookup(client_ip));
+            if !view.body_forms_complete {
+                return (false, None);
+            }
+            let response_view =
+                ResponseView::new(resp_status, &resp_headers, &resp_prefix, body_truncated);
+            (
+                true,
+                Some(eval::evaluate_response(&cfg, &view, &response_view)),
+            )
+        })
+        .await
+        {
+            Ok((complete, outcome)) => (complete, outcome),
+            Err(error) => {
+                warn!(error = %error, "response rule evaluation task failed");
+                return Err(HttpError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response inspection failed",
+                ));
+            }
+        }
+    } else {
+        let view = RequestView::with_body_decoding(
+            &request.method,
+            &request.uri,
+            &request.headers,
+            inspected_request.body,
+            source.client_ip,
+            request_body_targets,
+        )
+        .with_body_truncated(inspected_request.truncated)
+        .with_body_rules_exempt(body_rules_exempt)
+        .with_country(config.geoip.lookup(source.client_ip));
+        if !view.body_forms_complete {
+            (false, None)
+        } else {
+            let response_view = ResponseView::new(
+                buffered.parts.status,
+                &buffered.parts.headers,
+                inspected_prefix.as_ref(),
+                body_truncated,
+            );
+            (
+                true,
+                Some(eval::evaluate_response(config, &view, &response_view)),
+            )
+        }
+    };
+    if !body_forms_complete {
         crate::observations::reject(crate::console::model::RejectionReason::ResponseInspection);
         return Err(HttpError::new(
             StatusCode::BAD_GATEWAY,
             "request body forms exceed the response inspection limit",
         ));
     }
-    let response_view = ResponseView::new(
-        buffered.parts.status,
-        &buffered.parts.headers,
-        inspected_prefix.as_ref(),
-        body_truncated,
-    );
-    let outcome = eval::evaluate_response(config, &view, &response_view);
+    let outcome = outcome.expect("complete view produces evaluation outcome");
 
     if let Some(allowed) = &outcome.allowed {
         crate::observations::rule_match(crate::console::model::Phase::Response, false);
@@ -396,4 +517,31 @@ pub(crate) async fn inspect(
         });
     }
     Ok(forwarded)
+}
+
+/// Allow HTTP `206 Partial Content` responses under active `response_body`
+/// rules only when the partial representation is uncompressed and carries an
+/// explicit non-markup media type (`audio/*`, `video/*`, or raster `image/*`).
+/// Textual, JSON, SVG, generic octet-stream, untyped, and compressed partial
+/// responses cannot be completely inspected across byte ranges and fail closed.
+fn is_allowed_partial_media_response(headers: &http::HeaderMap) -> bool {
+    if headers.contains_key(http::header::CONTENT_ENCODING) {
+        return false;
+    }
+    let Some(content_type) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media.starts_with("audio/") || media.starts_with("video/") {
+        return true;
+    }
+    media.starts_with("image/") && media != "image/svg+xml" && !media.ends_with("+xml")
 }

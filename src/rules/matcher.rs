@@ -157,10 +157,13 @@ impl Matcher {
         }
 
         if !self.statuses.is_empty()
-            && !self
-                .statuses
-                .iter()
-                .any(|range| range.contains(response.status.as_u16()))
+            && !self.statuses.iter().any(|range| {
+                let code = response.status.as_u16();
+                range.contains(code)
+                    || (!self.allow_mode
+                        && response.status == http::StatusCode::PARTIAL_CONTENT
+                        && range.contains(200))
+            })
         {
             return false;
         }

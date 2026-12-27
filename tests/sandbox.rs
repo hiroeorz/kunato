@@ -53,6 +53,10 @@ fn main() {
             "edr_subcommand_runs_inside_offline_sandbox",
             edr_subcommand_runs_inside_offline_sandbox,
         ),
+        (
+            "edr_subcommand_fails_closed_on_invalid_or_contradictory_config",
+            edr_subcommand_fails_closed_on_invalid_or_contradictory_config,
+        ),
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -294,6 +298,51 @@ fn edr_subcommand_runs_inside_offline_sandbox() {
         "stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn edr_subcommand_fails_closed_on_invalid_or_contradictory_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage_dir = dir.path().join("console");
+    let store = kunato::console::Store::open(kunato::console::StorageConfig::new(&storage_dir))
+        .expect("open console store");
+    drop(store);
+    let db = storage_dir.join("history.sqlite3");
+
+    // 1. Contradictory sandbox policy (`mode: off` + `network: require`) must fail closed.
+    let contradictory = dir.path().join("contradictory.yaml");
+    std::fs::write(
+        &contradictory,
+        "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:8080\nsandbox:\n  mode: off\n  network: require\n",
+    )
+    .expect("write contradictory");
+    let output = Command::new(env!("CARGO_BIN_EXE_kunato"))
+        .arg("edr")
+        .arg("--database")
+        .arg(&db)
+        .arg("--config")
+        .arg(&contradictory)
+        .output()
+        .expect("run kunato edr");
+    assert!(
+        !output.status.success(),
+        "contradictory sandbox policy must fail closed in kunato edr"
+    );
+
+    // 2. Malformed YAML config must fail closed instead of silently falling back to `auto`.
+    let malformed = dir.path().join("malformed.yaml");
+    std::fs::write(&malformed, "sandbox: [\n").expect("write malformed");
+    let output = Command::new(env!("CARGO_BIN_EXE_kunato"))
+        .arg("edr")
+        .arg("--database")
+        .arg(&db)
+        .arg("--config")
+        .arg(&malformed)
+        .output()
+        .expect("run kunato edr");
+    assert!(
+        !output.status.success(),
+        "malformed config must fail closed in kunato edr"
     );
 }
 

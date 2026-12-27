@@ -133,6 +133,11 @@ impl Signature {
     pub fn timestamp(&self) -> Option<u64> {
         self.trusted_comment.as_deref().and_then(trusted_timestamp)
     }
+
+    /// The signed trusted comment, when present and covered by the global signature.
+    pub fn trusted_comment(&self) -> Option<&str> {
+        self.trusted_comment.as_deref()
+    }
 }
 
 /// Parse a signed timestamp from a minisign trusted comment. Both the standard

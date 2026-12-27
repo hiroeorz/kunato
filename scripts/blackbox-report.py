@@ -103,6 +103,12 @@ def main():
     parser.add_argument("--allowed", help="allowed request list, for source lines")
     parser.add_argument("--upstream", help="upstream log for the access-count check")
     parser.add_argument(
+        "--blocked-upstream-count",
+        type=int,
+        default=None,
+        help="upstream access count recorded right after the blocked phase",
+    )
+    parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
@@ -178,18 +184,28 @@ def main():
     expected_upstream = allowed_pass + blocked_fail
     upstream_ok = True
     upstream_count = None
+    blocked_leaked = False
     if args.upstream:
         upstream_count = 0
         with open(args.upstream, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
                 if UPSTREAM_ACCESS.search(ANSI.sub("", raw)):
                     upstream_count += 1
-        upstream_ok = upstream_count == expected_upstream
+        if args.blocked_upstream_count is not None:
+            blocked_leaked = args.blocked_upstream_count != 0
+            allowed_upstream = upstream_count - args.blocked_upstream_count
+            upstream_ok = (
+                args.blocked_upstream_count == 0
+                and allowed_upstream == len(allowed_requests)
+            )
+        else:
+            upstream_ok = upstream_count == expected_upstream
 
     failed = (
         allowed_fail > 0
         or blocked_fail > 0
         or allowed_errors > 0
+        or blocked_leaked
         or not upstream_ok
         or incomplete
     )

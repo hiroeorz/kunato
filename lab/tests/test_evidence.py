@@ -1041,6 +1041,102 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_protocol(cases)
 
+    def test_read_jsonl_rejects_corrupted_json_event_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            path.write_text(
+                '{"event": "ready", "nonce": "attempt"}\n'
+                '{"event": "received"}{"event": "received"}\n'
+            )
+            with self.assertRaises(ValueError):
+                read_jsonl(path)
+
+    def test_multi_ip_relay_rejects_bare_lf_and_malformed_headers(self):
+        import multi_ip_relay
+
+        # Bare LF inside a header value could smuggle a spoofed X-Real-IP + blank line.
+        smuggled = (
+            b"GET / HTTP/1.1\r\n"
+            b"Host: example.test\r\n"
+            b"X-Smuggle: ok\nX-Real-IP: 1.2.3.4\n\r\n\r\n"
+        )
+        with self.assertRaises(ValueError):
+            multi_ip_relay._parse_headers(smuggled)
+
+        # Bare CR inside header value must be rejected.
+        bare_cr = b"GET / HTTP/1.1\r\nHost: example.test\r\nX-Bad: a\rb\r\n\r\n"
+        with self.assertRaises(ValueError):
+            multi_ip_relay._parse_headers(bare_cr)
+
+        # Obsolete header folding and invalid token names must be rejected.
+        folded = b"GET / HTTP/1.1\r\nHost: example.test\r\n folded: v\r\n\r\n"
+        with self.assertRaises(ValueError):
+            multi_ip_relay._parse_headers(folded)
+
+        bad_name = b"GET / HTTP/1.1\r\nX-Real-IP : 1.2.3.4\r\n\r\n"
+        with self.assertRaises(ValueError):
+            multi_ip_relay._parse_headers(bad_name)
+
+        # Valid headers still parse cleanly.
+        start, hdrs = multi_ip_relay._parse_headers(
+            b"GET / HTTP/1.1\r\nHost: example.test\r\nX-Test: a\tb\r\n\r\n"
+        )
+        self.assertEqual(start, b"GET / HTTP/1.1")
+        self.assertEqual(hdrs, [(b"Host", b"example.test"), (b"X-Test", b"a\tb")])
+
+    def test_concurrent_origin_and_posture_emit_stay_valid_jsonl(self):
+        import contextlib
+        import importlib.util
+        import io
+        import os
+        import threading
+        import origin as lab_origin
+
+        posture_path = Path(__file__).resolve().parents[1] / "fixtures/posture/app.py"
+        spec = importlib.util.spec_from_file_location("lab_posture_app", posture_path)
+        posture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(posture)
+
+        old_nonce = os.environ.get("LAB_NONCE")
+        os.environ["LAB_NONCE"] = "concurrency-nonce"
+        try:
+            for label, cls, extra in (
+                ("origin", lab_origin.Recorder, {}),
+                ("posture", posture.Handler, {}),
+            ):
+                cls.events = 0
+                buf = io.StringIO()
+                payload = "x" * 4096
+                instance = cls.__new__(cls)
+                barrier = threading.Barrier(8)
+
+                def worker(idx):
+                    barrier.wait()
+                    for seq in range(25):
+                        instance.emit("received", worker=idx, seq=seq, payload=payload, **extra)
+
+                with contextlib.redirect_stdout(buf):
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+
+                with tempfile.TemporaryDirectory() as directory:
+                    out = Path(directory) / f"{label}.jsonl"
+                    out.write_text(buf.getvalue())
+                    events = read_jsonl(out)
+                self.assertEqual(len(events), 200, label)
+                self.assertEqual(cls.events, 200, label)
+                if label == "posture":
+                    ids = [event["id"] for event in events]
+                    self.assertEqual(sorted(ids), list(range(200)))
+        finally:
+            if old_nonce is None:
+                os.environ.pop("LAB_NONCE", None)
+            else:
+                os.environ["LAB_NONCE"] = old_nonce
+
 
 if __name__ == "__main__":
     unittest.main()

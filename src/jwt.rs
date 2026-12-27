@@ -39,19 +39,46 @@ pub fn violation_in_request(
     if !policy.enabled || policy.allowed_algorithms.is_empty() {
         return None;
     }
-    for value in headers.values() {
+    for (name, value) in headers {
         let text = String::from_utf8_lossy(value.as_bytes());
+        if name == http::header::AUTHORIZATION {
+            let trimmed = text.trim();
+            let credential = trimmed
+                .split_once(|ch: char| ch.is_ascii_whitespace())
+                .map_or(trimmed, |(_, rest)| rest.trim());
+            if let Some(reason) = check_structured_field(credential, policy) {
+                return Some(reason);
+            }
+        } else if name == http::header::COOKIE {
+            for pair in text.split(';') {
+                let val = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
+                if let Some(reason) = check_structured_field(val, policy) {
+                    return Some(reason);
+                }
+            }
+        } else if let Some(reason) = check_structured_field(&text, policy) {
+            return Some(reason);
+        }
         if let Some(reason) = check_text(&text, policy) {
             return Some(reason);
         }
     }
-    if let Some(query) = query
-        && let Some(reason) = check_text(query, policy)
-    {
-        return Some(reason);
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            let val = pair.split_once('=').map_or(pair, |(_, v)| v);
+            if let Some(reason) = check_structured_field(val, policy) {
+                return Some(reason);
+            }
+        }
+        if let Some(reason) = check_text(query, policy) {
+            return Some(reason);
+        }
     }
     if !body.is_empty() {
         let text = String::from_utf8_lossy(body);
+        if let Some(reason) = check_structured_body(headers, body, &text, policy) {
+            return Some(reason);
+        }
         if let Some(reason) = check_text(&text, policy) {
             return Some(reason);
         }
@@ -71,6 +98,109 @@ pub fn violation_in_request(
         }
     }
     None
+}
+
+/// Inspect a single extracted structured field value (a header credential,
+/// cookie value, form/query parameter value, or JSON leaf string) without
+/// splitting on punctuation that lenient origin base64 decoders skip.
+fn check_structured_field(value: &str, policy: &Jwt) -> Option<String> {
+    if !value.contains("eyJ") && !value.contains('%') {
+        return None;
+    }
+    for form in crate::decoding::percent_decode_forms(value) {
+        if !form.contains("eyJ") {
+            continue;
+        }
+        for run in form.split_whitespace() {
+            if !run.contains("eyJ") {
+                continue;
+            }
+            let bytes = run.as_bytes();
+            let total_dots = bytes.iter().filter(|byte| **byte == b'.').count();
+            let mut dots_before = 0usize;
+            let mut scanned = 0usize;
+            for (index, _) in run.match_indices("eyJ") {
+                while scanned < index {
+                    if bytes[scanned] == b'.' {
+                        dots_before += 1;
+                    }
+                    scanned += 1;
+                }
+                let remaining_dots = total_dots.saturating_sub(dots_before);
+                if !matches!(remaining_dots, 2 | 4) {
+                    continue;
+                }
+                let candidate = &run[index..];
+                if candidate.len() > MAX_TOKEN_BYTES {
+                    return Some("jwt is too large to inspect".to_owned());
+                }
+                if let Some(reason) = check_token(candidate, policy) {
+                    return Some(reason);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_structured_body(
+    headers: &HeaderMap,
+    body: &[u8],
+    text: &str,
+    policy: &Jwt,
+) -> Option<String> {
+    let media = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media == "application/x-www-form-urlencoded" {
+        for pair in text.split('&') {
+            let val = pair.split_once('=').map_or(pair, |(_, v)| v);
+            if let Some(reason) = check_structured_field(val, policy) {
+                return Some(reason);
+            }
+        }
+    }
+    let trimmed = body
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(body)
+        .trim_ascii_start();
+    if (media.contains("json") || trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed)
+    {
+        let mut budget = 1024usize;
+        return check_json_strings(&value, policy, 0, &mut budget);
+    }
+    None
+}
+
+fn check_json_strings(
+    value: &serde_json::Value,
+    policy: &Jwt,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<String> {
+    if depth > 32 || *budget == 0 {
+        return None;
+    }
+    match value {
+        serde_json::Value::String(text) => {
+            *budget = budget.saturating_sub(1);
+            check_structured_field(text, policy)
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| check_json_strings(item, policy, depth + 1, budget)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .find_map(|item| check_json_strings(item, policy, depth + 1, budget)),
+        _ => None,
+    }
 }
 
 fn check_text(text: &str, policy: &Jwt) -> Option<String> {
@@ -777,6 +907,61 @@ mod tests {
                 &json_headers,
                 None,
                 format!("{{\"access_token\":\"{}\"}}", rs.replace('.', "\\u002E")).as_bytes(),
+                &policy()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn punctuation_interrupted_jwt_in_structured_fields_is_rejected_without_json_fp() {
+        // Lenient base64 decoders (Node Buffer.from, PHP base64_decode) ignore
+        // embedded punctuation like `,`, `(`, `)`, `[`, `]` inside a token.
+        let punctuated = "eyJ,hbGciOiJIUzI1NiJ9.e30.c2ln";
+
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {punctuated}")).unwrap(),
+        );
+        assert!(
+            violation_in_request(&auth_headers, None, b"", &policy()).is_some(),
+            "punctuated Bearer JWT must be rejected"
+        );
+
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            http::header::COOKIE,
+            HeaderValue::from_str(&format!("other=1; jwt={punctuated}; theme=dark")).unwrap(),
+        );
+        assert!(
+            violation_in_request(&cookie_headers, None, b"", &policy()).is_some(),
+            "punctuated Cookie JWT must be rejected"
+        );
+
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(
+            violation_in_request(
+                &json_headers,
+                None,
+                format!(r#"{{"token":"{punctuated}"}}"#).as_bytes(),
+                &policy()
+            )
+            .is_some(),
+            "punctuated JSON string JWT must be rejected"
+        );
+
+        // Benign multi-field JSON whose unrelated fields happen to contain
+        // `eyJ` and two dots across separate values must NOT false-positive.
+        assert_eq!(
+            violation_in_request(
+                &json_headers,
+                None,
+                br#"{"a":"eyJfoo","b":"1.2.3"}"#,
                 &policy()
             ),
             None

@@ -285,7 +285,7 @@ pub fn reload_with_sandbox(
         }
     }
 
-    match prepared.compile_full() {
+    match prepared.compile_for_reload() {
         Ok(new_config) => {
             if let Some(rules_file) = new_config.rules_file.as_deref()
                 && let Some(ts) = rules_update::read_last_success(rules_file)

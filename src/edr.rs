@@ -327,6 +327,9 @@ pub fn analyze(options: &Options) -> Result<Report, Error> {
     for record in read_range(&connection, options.window, MAX_BUCKETS)? {
         window.add(record);
     }
+    if window.covered_minutes() < window.window.minutes() {
+        window.incomplete = true;
+    }
     let baseline_window = Window {
         from_ms: options
             .window
@@ -569,6 +572,7 @@ struct BucketRecord {
     auth_sketch: Option<DistinctSketch>,
     auth_successes: u64,
     auth_success_sources: Vec<(String, u64, u64)>,
+    auth_success_enabled: Option<bool>,
     decoy: DecoyBucketFields,
     status_401: u64,
     status_403: u64,
@@ -592,6 +596,7 @@ impl BucketRecord {
             auth_sketch: fields.auth_sketch,
             auth_successes: fields.auth_successes,
             auth_success_sources: fields.auth_success_sources,
+            auth_success_enabled: fields.auth_success_enabled,
             decoy: fields.decoy,
             status_401,
             status_403,
@@ -619,6 +624,7 @@ impl BucketRecord {
             auth_sketch: fields.auth_sketch,
             auth_successes: fields.auth_successes,
             auth_success_sources: fields.auth_success_sources,
+            auth_success_enabled: fields.auth_success_enabled,
             decoy: fields.decoy,
             status_401,
             status_403,
@@ -636,6 +642,7 @@ struct AdditionalFields {
     auth_sketch: Option<DistinctSketch>,
     auth_successes: u64,
     auth_success_sources: Vec<(String, u64, u64)>,
+    auth_success_enabled: Option<bool>,
     decoy: DecoyBucketFields,
     telemetry_version: Option<u32>,
     incomplete: bool,
@@ -650,6 +657,7 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
             auth_sketch: None,
             auth_successes: 0,
             auth_success_sources: Vec::new(),
+            auth_success_enabled: None,
             decoy: DecoyBucketFields::default(),
             telemetry_version: None,
             incomplete: true,
@@ -690,6 +698,10 @@ fn additional_fields(additional: Option<&AdditionalMeasurements>) -> AdditionalF
         auth_sketch: Some(additional.unique_auth_sources.clone()),
         auth_successes: additional.auth_successes,
         auth_success_sources: ranking_entries(&additional.auth_success_sources),
+        auth_success_enabled: additional
+            .state
+            .as_ref()
+            .and_then(|s| s.auth_success_enabled),
         decoy,
         telemetry_version: Some(additional.version),
         incomplete: additional.incomplete
@@ -765,6 +777,8 @@ struct WindowData {
     records: usize,
     telemetry_present: usize,
     success_telemetry_present: usize,
+    auth_success_enabled_seen: usize,
+    auth_success_disabled_seen: usize,
     decoy_telemetry_present: usize,
     decoy_enabled_seen: usize,
     decoy_disabled_seen: usize,
@@ -806,6 +820,8 @@ impl WindowData {
             records: 0,
             telemetry_present: 0,
             success_telemetry_present: 0,
+            auth_success_enabled_seen: 0,
+            auth_success_disabled_seen: 0,
             decoy_telemetry_present: 0,
             decoy_enabled_seen: 0,
             decoy_disabled_seen: 0,
@@ -909,6 +925,11 @@ impl WindowData {
         }
         if record.telemetry_version.is_some_and(|version| version >= 3) {
             self.success_telemetry_present += 1;
+        }
+        match record.auth_success_enabled {
+            Some(true) => self.auth_success_enabled_seen += 1,
+            Some(false) => self.auth_success_disabled_seen += 1,
+            None => {}
         }
         if record.telemetry_version.is_some_and(|version| version >= 4) {
             self.decoy_telemetry_present += 1;
@@ -1083,13 +1104,32 @@ impl WindowData {
         }
     }
 
+    fn covered_minutes(&self) -> u64 {
+        self.buckets
+            .keys()
+            .map(|start| self.grain_by_start.get(start).copied().unwrap_or(MINUTE_MS) / MINUTE_MS)
+            .sum::<u64>()
+            .min(self.window.minutes())
+    }
+
     fn success_telemetry_state(&self) -> TelemetryState {
         if self.records == 0 || self.success_telemetry_present == 0 {
+            return TelemetryState::Missing;
+        }
+        if self.auth_success_disabled_seen > 0
+            && self.auth_success_enabled_seen == 0
+            && self.auth_successes == 0
+        {
+            return TelemetryState::Missing;
+        }
+        if self.auth_success_enabled_seen == 0 && self.auth_successes == 0 {
             return TelemetryState::Missing;
         }
         if self.success_telemetry_present == self.records
             && !self.incomplete
             && self.success_omitted == 0
+            && self.auth_success_disabled_seen == 0
+            && (self.auth_success_enabled_seen == self.records || self.auth_successes > 0)
         {
             TelemetryState::Present
         } else {
@@ -1136,12 +1176,7 @@ impl WindowData {
             .collect();
         paths.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
         paths.truncate(MAX_REPORTED_PATHS);
-        let minutes_covered = self
-            .buckets
-            .keys()
-            .map(|start| self.grain_by_start.get(start).copied().unwrap_or(MINUTE_MS) / MINUTE_MS)
-            .sum::<u64>()
-            .min(self.window.minutes());
+        let minutes_covered = self.covered_minutes();
         Summary {
             buckets: self.records,
             minutes_covered,
@@ -1225,16 +1260,25 @@ impl WindowData {
         }
         if self.records == 0 {
             notes.push("The selected window contains no console buckets.".to_owned());
-        } else if telemetry == TelemetryState::Present
-            && self
-                .buckets
-                .values()
-                .all(|aggregate| aggregate.auth_failures == 0)
-        {
-            notes.push(
-                "No authentication failures were recorded. This is also what disabled behavioral auth observation looks like; confirm protection.behavior.auth/global_auth and the authentication path list."
-                    .to_owned(),
-            );
+        } else {
+            let covered = self.covered_minutes();
+            let requested = self.window.minutes();
+            if covered < requested {
+                notes.push(format!(
+                    "Console history covers only {covered} of {requested} minutes in the selected window; findings are a lower bound."
+                ));
+            }
+            if telemetry == TelemetryState::Present
+                && self
+                    .buckets
+                    .values()
+                    .all(|aggregate| aggregate.auth_failures == 0)
+            {
+                notes.push(
+                    "No authentication failures were recorded. This is also what disabled behavioral auth observation looks like; confirm protection.behavior.auth/global_auth and the authentication path list."
+                        .to_owned(),
+                );
+            }
         }
         notes
     }
@@ -1873,10 +1917,11 @@ pub fn render_table(report: &Report) -> String {
     let _ = writeln!(output, "database: {}", report.database);
     let _ = writeln!(
         output,
-        "window: {} .. {} ({} minutes)",
+        "window: {} .. {} ({} minutes, {} covered)",
         format_utc(report.window.from_ms),
         format_utc(report.window.until_ms),
-        report.window.minutes()
+        report.window.minutes(),
+        report.summary.minutes_covered
     );
     let _ = writeln!(
         output,
@@ -2118,6 +2163,7 @@ mod tests {
             auth_sketch: None,
             auth_successes: 0,
             auth_success_sources: Vec::new(),
+            auth_success_enabled: None,
             status_401: failures,
             status_403: 0,
             observed_ms: MINUTE_MS,
@@ -2565,5 +2611,35 @@ mod tests {
                 .any(|note| note.contains("No authentication-success telemetry")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn auth_success_enabled_marker_distinguishes_configured_quiet_from_unset() {
+        let window = success_window();
+
+        let mut disabled = WindowData::new(window);
+        let mut rec = record(window.from_ms, 0, "203.0.113.7", "/login");
+        rec.telemetry_version = Some(4);
+        rec.auth_success_enabled = Some(false);
+        disabled.add(rec);
+        assert_eq!(disabled.success_telemetry_state(), TelemetryState::Missing);
+
+        let mut enabled = WindowData::new(window);
+        let mut rec = record(window.from_ms, 0, "203.0.113.7", "/login");
+        rec.telemetry_version = Some(4);
+        rec.auth_success_enabled = Some(true);
+        enabled.add(rec);
+        assert_eq!(enabled.success_telemetry_state(), TelemetryState::Present);
+
+        let mut mixed = WindowData::new(window);
+        let mut rec1 = record(window.from_ms, 0, "203.0.113.7", "/login");
+        rec1.telemetry_version = Some(4);
+        rec1.auth_success_enabled = Some(true);
+        let mut rec2 = record(window.from_ms + MINUTE_MS, 0, "203.0.113.7", "/login");
+        rec2.telemetry_version = Some(4);
+        rec2.auth_success_enabled = Some(false);
+        mixed.add(rec1);
+        mixed.add(rec2);
+        assert_eq!(mixed.success_telemetry_state(), TelemetryState::Partial);
     }
 }

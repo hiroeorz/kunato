@@ -56,8 +56,31 @@ pub async fn run(args: UpgradeArgs) -> Result<(), Error> {
         ));
     }
 
-    let installer = rules_update::fetch_release_asset(&url, MAX_INSTALLER_BYTES).await?;
-    verify_installer(&url, &installer).await?;
+    let checksums_url = checksums_url(tag.as_deref())?;
+    let checksums = rules_update::fetch_release_asset(&checksums_url, MAX_INSTALLER_BYTES).await?;
+    let resolved_tag = resolve_target_tag(tag.as_deref(), &checksums, args.allow_downgrade)?;
+    verify_release_asset(
+        &checksums_url,
+        &checksums,
+        &resolved_tag,
+        "SHA256SUMS",
+        "SHA256SUMS",
+        args.allow_downgrade,
+    )
+    .await?;
+
+    let pinned_installer_url = installer_url(Some(&resolved_tag))?;
+    let installer =
+        rules_update::fetch_release_asset(&pinned_installer_url, MAX_INSTALLER_BYTES).await?;
+    verify_release_asset(
+        &pinned_installer_url,
+        &installer,
+        &resolved_tag,
+        "install.sh",
+        "installer",
+        args.allow_downgrade,
+    )
+    .await?;
     if !installer.starts_with(b"#!/bin/sh") {
         return Err(Error::Message(
             "the downloaded installer does not look like a shell script".to_owned(),
@@ -72,14 +95,11 @@ pub async fn run(args: UpgradeArgs) -> Result<(), Error> {
                 .to_owned(),
         ));
     }
-    let checksums_url = checksums_url(tag.as_deref())?;
-    let checksums = rules_update::fetch_release_asset(&checksums_url, MAX_INSTALLER_BYTES).await?;
-    verify_release_asset(&checksums_url, &checksums, "SHA256SUMS").await?;
     let verified_checksums = write_verified_checksums(&checksums)?;
     let _cleanup = TempFileGuard(&verified_checksums);
-    println!("running the installer from {url}");
+    println!("running the installer from {pinned_installer_url}");
 
-    let mut command = installer_command(tag.as_deref(), args.allow_downgrade);
+    let mut command = installer_command(Some(&resolved_tag), args.allow_downgrade);
     command.env("KUNATO_VERIFIED_SHA256SUMS", &verified_checksums);
     command.env("KUNATO_CURRENT_VERSION", env!("CARGO_PKG_VERSION"));
     command.stdin(Stdio::piped());
@@ -103,14 +123,14 @@ pub async fn run(args: UpgradeArgs) -> Result<(), Error> {
     Ok(())
 }
 
-/// Verify the detached minisign signature of the installer before it runs as
-/// root. With no trusted release key embedded the check is skipped with a
-/// warning, so builds without keys can still upgrade.
-async fn verify_installer(url: &str, installer: &[u8]) -> Result<(), Error> {
-    verify_release_asset(url, installer, "installer").await
-}
-
-async fn verify_release_asset(url: &str, asset: &[u8], label: &str) -> Result<(), Error> {
+async fn verify_release_asset(
+    url: &str,
+    asset: &[u8],
+    expected_tag: &str,
+    expected_file: &str,
+    label: &str,
+    allow_downgrade: bool,
+) -> Result<(), Error> {
     if crate::trust::RELEASE_KEYS.is_empty() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
@@ -124,10 +144,198 @@ async fn verify_release_asset(url: &str, asset: &[u8], label: &str) -> Result<()
     let signature = rules_update::fetch_release_asset(&signature_url, MAX_SIGNATURE_BYTES).await?;
     let signature = std::str::from_utf8(&signature)
         .map_err(|_| Error::Message(format!("{label} signature is not valid UTF-8")))?;
-    match crate::trust::verify_release(asset, signature)? {
-        crate::trust::Verification::Verified => Ok(()),
-        crate::trust::Verification::NoTrustedKeys => Ok(()),
+    verify_release_signature(
+        crate::trust::RELEASE_KEYS,
+        asset,
+        signature,
+        expected_tag,
+        expected_file,
+        label,
+        allow_downgrade,
+    )
+}
+
+/// Verify a detached minisign release signature and enforce tag, role, and
+/// timestamp binding in its signed trusted comment.
+///
+/// Unless `allow_downgrade` is set (for an explicit historical rollback), the
+/// trusted comment must carry `release:<expected_tag>`, `file:<expected_file>`,
+/// and a valid signed timestamp so a historical signed asset from an earlier
+/// release cannot be replayed onto a default or newer upgrade.
+fn verify_release_signature(
+    keys: &[&str],
+    asset: &[u8],
+    signature_text: &str,
+    expected_tag: &str,
+    expected_file: &str,
+    label: &str,
+    allow_downgrade: bool,
+) -> Result<(), Error> {
+    if keys.is_empty() {
+        return Ok(());
     }
+    let parsed = crate::signing::parse_signature(signature_text)?;
+    match crate::trust::verify(keys, asset, signature_text)? {
+        crate::trust::Verification::Verified => {}
+        crate::trust::Verification::NoTrustedKeys => return Ok(()),
+    }
+    let comment = parsed.trusted_comment().ok_or_else(|| {
+        Error::Message(format!(
+            "{label} signature has no signed trusted comment; refusing an unbound release asset"
+        ))
+    })?;
+    if parsed.timestamp().is_none() {
+        return Err(Error::Message(format!(
+            "{label} signature has no signed timestamp; refusing an unbound release asset"
+        )));
+    }
+    let mut release_tag = None;
+    let mut file_role = None;
+    for token in comment.split_whitespace() {
+        if let Some(tag) = token.strip_prefix("release:") {
+            if release_tag.replace(tag).is_some() {
+                return Err(Error::Message(format!(
+                    "{label} signature carries duplicate release tags in its trusted comment"
+                )));
+            }
+        } else if let Some(file) = token.strip_prefix("file:")
+            && file_role.replace(file).is_some()
+        {
+            return Err(Error::Message(format!(
+                "{label} signature carries duplicate file roles in its trusted comment"
+            )));
+        }
+    }
+    match (release_tag, file_role) {
+        (Some(signed_tag), Some(signed_file)) => {
+            let signed_tag = normalize_tag(signed_tag)?;
+            let expected_tag = normalize_tag(expected_tag)?;
+            if signed_tag != expected_tag {
+                return Err(Error::Message(format!(
+                    "{label} signature is bound to release `{signed_tag}`, not `{expected_tag}`"
+                )));
+            }
+            if signed_file != expected_file {
+                return Err(Error::Message(format!(
+                    "{label} signature is bound to `{signed_file}`, not `{expected_file}`"
+                )));
+            }
+            Ok(())
+        }
+        (None, None) if allow_downgrade => {
+            // Historical releases signed before structured release comments
+            // wrote `<basename> <UTC timestamp>`. Accept that legacy shape
+            // only when the operator explicitly requested `--allow-downgrade`
+            // and the leading token matches the expected artifact name.
+            let first = comment.split_whitespace().next().unwrap_or_default();
+            if first != expected_file {
+                return Err(Error::Message(format!(
+                    "{label} legacy signature comment names `{first}`, not `{expected_file}`"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(Error::Message(format!(
+            "{label} signature is missing release/file binding (`release:{expected_tag} file:{expected_file}`); refusing to run an unbound or historical asset"
+        ))),
+    }
+}
+
+/// Extract the single release tag declared by `SHA256SUMS`, verify it matches
+/// any explicitly requested `--version`, and enforce the downgrade guard for
+/// both explicit and default (`latest`) upgrades.
+fn resolve_target_tag(
+    requested_tag: Option<&str>,
+    checksums: &[u8],
+    allow_downgrade: bool,
+) -> Result<String, Error> {
+    let manifest_tag = parse_checksums_tag(checksums)?;
+    if let Some(requested) = requested_tag {
+        let requested = normalize_tag(requested)?;
+        if manifest_tag != requested {
+            return Err(Error::Message(format!(
+                "SHA256SUMS describes release `{manifest_tag}`, not requested `{requested}`"
+            )));
+        }
+    }
+    ensure_not_downgrade(&manifest_tag, allow_downgrade)?;
+    Ok(manifest_tag)
+}
+
+/// Parse the release tag shared by every entry in `SHA256SUMS`.
+///
+/// Release assets follow `kunato-<tag>-<target>.tar.gz`, where `<target>` is a
+/// known Linux target triple (for example `x86_64-unknown-linux-musl`).
+fn parse_checksums_tag(checksums: &[u8]) -> Result<String, Error> {
+    let text = std::str::from_utf8(checksums)
+        .map_err(|_| Error::Message("SHA256SUMS is not valid UTF-8".to_owned()))?;
+    let mut resolved: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(digest) = parts.next() else {
+            continue;
+        };
+        let Some(filename) = parts.next() else {
+            return Err(Error::Message(format!(
+                "malformed SHA256SUMS line: `{trimmed}`"
+            )));
+        };
+        if parts.next().is_some()
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::Message(format!(
+                "malformed SHA256SUMS entry: `{trimmed}`"
+            )));
+        }
+        if !seen.insert(filename.to_owned()) {
+            return Err(Error::Message(format!(
+                "duplicate SHA256SUMS asset `{filename}`"
+            )));
+        }
+        let stem = filename
+            .strip_prefix("kunato-")
+            .and_then(|rest| rest.strip_suffix(".tar.gz"))
+            .ok_or_else(|| {
+                Error::Message(format!("unexpected SHA256SUMS asset name `{filename}`"))
+            })?;
+        let tag_raw = extract_tag_from_asset_stem(stem).ok_or_else(|| {
+            Error::Message(format!(
+                "cannot extract release tag from SHA256SUMS asset `{filename}`"
+            ))
+        })?;
+        let tag = normalize_tag(tag_raw)?;
+        match &resolved {
+            Some(existing) if existing != &tag => {
+                return Err(Error::Message(format!(
+                    "SHA256SUMS mixes multiple release tags (`{existing}` and `{tag}`)"
+                )));
+            }
+            Some(_) => {}
+            None => resolved = Some(tag),
+        }
+    }
+    resolved.ok_or_else(|| Error::Message("SHA256SUMS contains no release entries".to_owned()))
+}
+
+fn extract_tag_from_asset_stem(stem: &str) -> Option<&str> {
+    // Strip the trailing `<arch>-<vendor>-<os>(-<env>)?` target triple.
+    for arch in ["-x86_64-", "-aarch64-", "-armv7-", "-riscv64-"] {
+        if let Some(pos) = stem.rfind(arch) {
+            let tag = &stem[..pos];
+            if tag.starts_with('v') && tag.len() > 1 {
+                return Some(tag);
+            }
+        }
+    }
+    None
 }
 
 /// Whether the installer can consume the checksums this process verified.
@@ -393,5 +601,204 @@ mod tests {
             Some(1000)
         );
         assert_eq!(parse_effective_uid("Name:\tkunato\n"), None);
+    }
+
+    #[test]
+    fn checksums_tag_resolution_rejects_downgrades_even_on_default_latest_upgrade() {
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let older_manifest = format!(
+            "{digest_a}  kunato-v0.0.1-x86_64-unknown-linux-musl.tar.gz\n\
+             {digest_b}  kunato-v0.0.1-aarch64-unknown-linux-musl.tar.gz\n"
+        );
+        // Default upgrade (requested_tag = None) must refuse a replayed older manifest.
+        let err = resolve_target_tag(None, older_manifest.as_bytes(), false)
+            .expect_err("default latest upgrade must refuse downgrade");
+        assert!(err.to_string().contains("downgrade"), "{err}");
+        assert_eq!(
+            resolve_target_tag(None, older_manifest.as_bytes(), true).unwrap(),
+            "v0.0.1"
+        );
+
+        // Current or newer prerelease tag resolves cleanly; mismatched tag fails.
+        let newer_manifest = format!(
+            "{digest_a}  kunato-v99.0.0-rc.1-x86_64-unknown-linux-musl.tar.gz\n\
+             {digest_b}  kunato-v99.0.0-rc.1-aarch64-unknown-linux-musl.tar.gz\n"
+        );
+        assert_eq!(
+            resolve_target_tag(None, newer_manifest.as_bytes(), false).unwrap(),
+            "v99.0.0-rc.1"
+        );
+        assert!(resolve_target_tag(Some("v99.0.0"), newer_manifest.as_bytes(), false).is_err());
+
+        // Mixed tags inside one SHA256SUMS manifest are rejected.
+        let mixed = format!(
+            "{digest_a}  kunato-v99.0.0-x86_64-unknown-linux-musl.tar.gz\n\
+             {digest_b}  kunato-v98.0.0-aarch64-unknown-linux-musl.tar.gz\n"
+        );
+        assert!(parse_checksums_tag(mixed.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn release_signature_requires_matching_tag_role_and_timestamp() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        fn b64(bytes: &[u8]) -> String {
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let mut buf = [0u8; 3];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                let v = (u32::from(buf[0]) << 16) | (u32::from(buf[1]) << 8) | u32::from(buf[2]);
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        out.push(ALPHABET[((v >> (18 - i * 6)) & 0x3f) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        }
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let key_id = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut pub_payload = Vec::new();
+        pub_payload.extend_from_slice(b"Ed");
+        pub_payload.extend_from_slice(&key_id);
+        pub_payload.extend_from_slice(pair.public_key().as_ref());
+        let pub_key = format!("untrusted comment: test key\n{}\n", b64(&pub_payload));
+
+        let sign = |msg: &[u8], comment: Option<&str>| -> String {
+            let sig = pair.sign(msg);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(b"Ed");
+            payload.extend_from_slice(&key_id);
+            payload.extend_from_slice(sig.as_ref());
+            if let Some(comment) = comment {
+                let mut global_msg = Vec::new();
+                global_msg.extend_from_slice(sig.as_ref());
+                global_msg.extend_from_slice(comment.as_bytes());
+                let global = pair.sign(&global_msg);
+                format!(
+                    "untrusted comment: sig\n{}\ntrusted comment: {comment}\n{}\n",
+                    b64(&payload),
+                    b64(global.as_ref())
+                )
+            } else {
+                format!("untrusted comment: sig\n{}\n", b64(&payload))
+            }
+        };
+
+        let asset = b"#!/bin/sh\necho ok\n";
+        let keys = [pub_key.as_str()];
+
+        // Bound tag + role + timestamp passes.
+        let valid = sign(
+            asset,
+            Some("release:v0.36.0 file:install.sh 2026-12-27T00:00:00Z"),
+        );
+        verify_release_signature(
+            &keys,
+            asset,
+            &valid,
+            "v0.36.0",
+            "install.sh",
+            "installer",
+            false,
+        )
+        .expect("valid bound signature");
+
+        // Replaying another release's signature fails.
+        let wrong_tag = sign(
+            asset,
+            Some("release:v0.35.0 file:install.sh 2026-12-27T00:00:00Z"),
+        );
+        assert!(
+            verify_release_signature(
+                &keys,
+                asset,
+                &wrong_tag,
+                "v0.36.0",
+                "install.sh",
+                "installer",
+                false
+            )
+            .is_err()
+        );
+
+        // Swapping SHA256SUMS signature onto install.sh fails.
+        let wrong_role = sign(
+            asset,
+            Some("release:v0.36.0 file:SHA256SUMS 2026-12-27T00:00:00Z"),
+        );
+        assert!(
+            verify_release_signature(
+                &keys,
+                asset,
+                &wrong_role,
+                "v0.36.0",
+                "install.sh",
+                "installer",
+                false
+            )
+            .is_err()
+        );
+
+        // Legacy untagged comment is rejected on normal upgrades and accepted only with --allow-downgrade.
+        let legacy = sign(asset, Some("install.sh 2026-12-27T00:00:00Z"));
+        assert!(
+            verify_release_signature(
+                &keys,
+                asset,
+                &legacy,
+                "v0.36.0",
+                "install.sh",
+                "installer",
+                false
+            )
+            .is_err()
+        );
+        verify_release_signature(
+            &keys,
+            asset,
+            &legacy,
+            "v0.35.0",
+            "install.sh",
+            "installer",
+            true,
+        )
+        .expect("legacy comment permitted with --allow-downgrade");
+
+        // Missing trusted comment or missing timestamp is always rejected.
+        let no_comment = sign(asset, None);
+        assert!(
+            verify_release_signature(
+                &keys,
+                asset,
+                &no_comment,
+                "v0.36.0",
+                "install.sh",
+                "installer",
+                true
+            )
+            .is_err()
+        );
+        let no_timestamp = sign(asset, Some("release:v0.36.0 file:install.sh"));
+        assert!(
+            verify_release_signature(
+                &keys,
+                asset,
+                &no_timestamp,
+                "v0.36.0",
+                "install.sh",
+                "installer",
+                false
+            )
+            .is_err()
+        );
     }
 }

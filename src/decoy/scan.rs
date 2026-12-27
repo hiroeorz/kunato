@@ -421,6 +421,17 @@ impl Observation {
         Reclaim(Arc::downgrade(&self.0))
     }
 
+    /// Release the synchronous head-scan scratch reservation once `head()` has
+    /// finished so stalled request bodies on non-owned decoy paths do not pin
+    /// 32 KiB of the process-wide `InspectionBudget` before any body bytes
+    /// arrive.
+    pub(crate) fn release_pre_body_reservation(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(guard) = state._inspection.as_mut() {
+            guard.shrink_to(0);
+        }
+    }
+
     pub(crate) fn new(
         policy: &Policy,
         site_index: usize,

@@ -459,7 +459,7 @@ decoys:
 | `geoip` | embedded DB-IP Lite | Country database and admission policy. See the GeoIP table below. |
 | `content_routes` | `[]` | Routes whose request body is authored content, not parameters. Body-targeting rules are skipped; every other check remains. |
 | `categories` | `[]` | Inline rule categories. External sources are evaluated around this list; see rule precedence. |
-| `rules_file` | `/var/lib/kunato/rules.yaml` when `host` is set; otherwise none | Managed categories-only rule file. A missing default file starts empty until the updater creates it; an existing but empty or blank managed file is rejected so a truncated set cannot silently disable the rules. A blank `overrides_file` is allowed. |
+| `rules_file` | `/var/lib/kunato/rules.yaml` when `host` is set; otherwise none | Managed categories-only rule file. A missing default file starts empty until the updater creates it; an existing but empty or blank managed file is rejected so a truncated set cannot silently disable the rules. Enabled `ALLOW` categories or rules in `rules_file` are rejected at load/reload time. A blank `overrides_file` is allowed. |
 | `overrides_file` | none | Categories-only local exceptions and `disabled_rules`, evaluated before every other source. The file must exist when configured. |
 | `rules_update` | enabled with project URLs when `host` is set; disabled when omitted without `host` | Daily managed-rule refresh. See the rule update table below. |
 | `timeouts` | see below | Listener, upstream, and tunnel timeouts. |
@@ -521,7 +521,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `timeouts.body_read` | `30s` | Time allowed to read a request body. |
 | `timeouts.upstream_connect` | `5s` | TCP/TLS connection timeout to the upstream. |
 | `timeouts.upstream_response` | `30s` | Time allowed for the upstream response head. |
-| `timeouts.response_body` | `5m` | Total time allowed for the response body. |
+| `timeouts.response_body` | `5m` | Total time allowed for the response body across HTTP/1.1, HTTP/2, and HTTP/3 streams. |
 | `timeouts.shutdown_grace` | `10s` | Grace period for in-flight work during shutdown. |
 | `timeouts.connection_idle` | `60s` | Idle keep-alive connection lifetime. |
 | `timeouts.websocket_idle` | `10m` | Idle WebSocket tunnel lifetime. |
@@ -888,7 +888,9 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
   `rules_file`. Within a category, rules run in document order.
 - `ALLOW` stops evaluation in its phase; `BLOCK` responds and stops; `LOG`
   records and continues. Under `mode: detection`, `BLOCK` is recorded and
-  evaluation continues.
+  evaluation continues. `ALLOW` `headers`, `cookies`, `response_headers`, and
+  `regex` patterns must be anchored at both ends (`^...$`); `ALLOW` `path`
+  patterns must be anchored at the start (`^`).
 - `host` is always in `allowed_hosts`. Add only extra names and IPs to
   `allowed_hosts`.
 - `tls.acme` and static `cert_file`/`key_file` are mutually exclusive.

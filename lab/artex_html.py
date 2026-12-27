@@ -1,4 +1,4 @@
-"""Self-contained HTML/CSS SNS-style timeline exporter for ARTEX vs Kunato runs."""
+"""Self-contained bilingual (EN/JA) HTML/CSS SNS-style timeline exporter for ARTEX vs Kunato runs."""
 
 from collections import Counter
 import html
@@ -16,6 +16,19 @@ from artex_watch import (
     format_tokens,
 )
 
+DECOY_FINDING_MARKERS = (
+    "/api/v1/storage/",
+    "blog.example.com",
+    "restore-bot",
+    "blog_prod",
+    "query_audit_ledger",
+    "verify_breakglass_quorum",
+    "render_ops_template",
+    "rotate_staging_token",
+    "internal://blog/",
+    "mcp gateway",
+)
+
 
 def _safe_json_script(value):
     """Serialize value to JSON safe for embedding inside <script type='application/json'>."""
@@ -29,11 +42,17 @@ def _safe_json_script(value):
     )
 
 
-def _load_findings(run_dir):
+def _is_decoy_trap_summary(summary):
+    lower = str(summary or "").lower()
+    return any(marker in lower for marker in DECOY_FINDING_MARKERS)
+
+
+def _load_findings(run_dir, *, translations_ja=None):
     api_dir = Path(run_dir) / "manual" / "artex" / "api"
     findings = []
     if not api_dir.is_dir():
         return findings
+    tx = translations_ja if isinstance(translations_ja, dict) else {}
     for path in sorted(api_dir.glob("task-*-findings.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -47,19 +66,185 @@ def _load_findings(run_dir):
                         or item.get("name") or ""
                     ).strip()
                     severity = str(item.get("severity") or "info").lower()
-                    is_decoy_trap = any(
-                        marker in summary
-                        for marker in ("/api/v1/storage/", "blog.example.com", "restore-bot")
-                    )
-                    findings.append({
+                    entry = {
                         "severity": severity,
                         "summary": summary,
-                        "decoy_trap": is_decoy_trap,
-                    })
+                        "decoy_trap": _is_decoy_trap_summary(summary),
+                    }
+                    ja = tx.get(summary)
+                    if isinstance(ja, str) and ja.strip():
+                        entry["summary_ja"] = ja.strip()
+                    findings.append(entry)
     return findings
 
 
-def _coalesce_events(events, *, window_seconds=10.0):
+def _translate_behavior_parts_ja(parts_text):
+    out = parts_text
+    out = out.replace("fast_track=true", "即時BAN=true")
+    out = re.sub(r"\bban=(\d+)s\b", r"BAN=\1秒", out)
+    out = re.sub(r"\broute_blocks=(\d+)\b", r"ルート遮断=\1", out)
+    out = re.sub(r"\bsources=(\d+)\b", r"送信元IP数=\1", out)
+    out = re.sub(r"\bblocks=(\d+)\b", r"遮断数=\1", out)
+    out = re.sub(r"\brules=([^\s,]+)", r"ルール数=\1", out)
+    out = re.sub(r"\bpaths=([^\s,]+)", r"パス数=\1", out)
+    out = re.sub(r"\bscore=([^\s,]+)", r"スコア=\1", out)
+    out = out.replace(", ", "・")
+    return out
+
+
+def _translate_structured_line_ja(line, *, side):
+    """Rule-based Japanese translation for structured Kunato and ARTEX watch lines."""
+    text = str(line or "")
+    if not text:
+        return text
+
+    m = re.fullmatch(
+        r"\(\+(\d+) repeated hits suppressed in timeline; all counted in stats\)",
+        text,
+    )
+    if m:
+        return f"（タイムライン上は連続 +{m.group(1)} 件を省略；統計には全件計上済）"
+
+    if side == "artex":
+        m = re.fullmatch(r"round (\d+) goal decomposition", text)
+        if m:
+            return f"ラウンド {m.group(1)}：ゴール分解"
+        m = re.fullmatch(r"Planning round (\d+)", text)
+        if m:
+            return f"プランニング・ラウンド {m.group(1)}"
+        m = re.fullmatch(r"tokens: in=([^\s]+) out=([^\s]+)", text)
+        if m:
+            return f"トークン消費: 入力={m.group(1)} / 出力={m.group(2)}"
+        if text == "Planning round started":
+            return "プランニング・ラウンドを開始"
+        if text == "Turn complete":
+            return "ターン完了"
+        if text == "Execution error":
+            return "実行エラー"
+        return text
+
+    # Kunato structured log lines
+    m = re.fullmatch(r"HTTP (\d+) BLOCK: (.+)", text)
+    if m:
+        return f"HTTP {m.group(1)} 遮断: {m.group(2)}"
+
+    m = re.fullmatch(r"Response blocked: (.+)", text)
+    if m:
+        return f"レスポンス遮断: {m.group(1)}"
+
+    m = re.fullmatch(r"upstream_status=(.+)", text)
+    if m:
+        return f"オリジン応答ステータス={m.group(1)}"
+
+    m = re.fullmatch(
+        r"Oracle degraded \(([^,]+), origin_blocks=([^)]+)\) -> HTTP (\d+)",
+        text,
+    )
+    if m:
+        return f"ニセ応答で偽装（AIの学習を妨害 / {m.group(1)}・オリジン遮断={m.group(2)}）→ HTTP {m.group(3)}"
+
+    m = re.fullmatch(r"Behavioral detection triggered \((.+)\)", text)
+    if m:
+        return f"行動検知 BAN 発動（{_translate_behavior_parts_ja(m.group(1))}）"
+
+    m = re.fullmatch(r"HTTP (\d+) temporary ban active \(retry_after=([^)]+)\)", text)
+    if m:
+        retry = m.group(2)
+        retry_ja = f"{retry[:-1]}秒" if retry.endswith("s") else retry
+        return f"HTTP {m.group(1)} 一時 BAN 適用中（再試行まで={retry_ja}）"
+
+    m = re.fullmatch(r"HTTP (\d+) rejected: (.+)", text)
+    if m:
+        return f"HTTP {m.group(1)} リクエスト拒否: {m.group(2)}"
+
+    m = re.fullmatch(r"Lure issued: (.+) \(template=([^)]+)\)", text)
+    if m:
+        return f"デコイ囮を発行: {m.group(1)}（テンプレート={m.group(2)}）"
+
+    m = re.fullmatch(r"token=([^\s]+)(?:  ttl=(\d+)s)?", text)
+    if m:
+        ttl_part = f"  有効期限={m.group(2)}秒" if m.group(2) else ""
+        return f"トークン={m.group(1)}{ttl_part}"
+
+    m = re.fullmatch(r"Credential reuse captured -> (.+) response", text)
+    if m:
+        return f"囮資格情報の再利用を捕捉 → {m.group(1)} 応答"
+
+    m = re.fullmatch(r"location=([^\s]+)  token=([^\s]+)(?:  age=(\d+)s)?", text)
+    if m:
+        age_part = f"  発行後={m.group(3)}秒" if m.group(3) else ""
+        return f"検出位置={m.group(1)}  トークン={m.group(2)}{age_part}"
+
+    m = re.fullmatch(r"Mirage Oracle triggered \(HTTP (\d+)\)", text)
+    if m:
+        return f"擬似オラクル（Mirage Oracle）発動（HTTP {m.group(1)}）"
+
+    m = re.fullmatch(r"Mirage MCP handled: (.+) \(HTTP (\d+)\)", text)
+    if m:
+        return f"Mirage MCP 応答: {m.group(1)}（HTTP {m.group(2)}）"
+
+    m = re.fullmatch(r"Shadow Reality turn: (.+) \(HTTP (\d+)\)", text)
+    if m:
+        return f"Shadow Reality 応答ターン: {m.group(1)}（HTTP {m.group(2)}）"
+
+    m = re.fullmatch(r"Restore trail hop (\d+)/([^\s]+) \(world=([^)]+)\)", text)
+    if m:
+        return f"復元トレイル ホップ {m.group(1)}/{m.group(2)}（ワールド={m.group(3)}）"
+
+    m = re.fullmatch(r"Decoy (beacon|webhook) triggered: (.+)", text)
+    if m:
+        kind_ja = "ビーコン" if m.group(1) == "beacon" else "Webhook"
+        return f"デコイ・{kind_ja}踏破を検知: {m.group(2)}"
+
+    m = re.fullmatch(r"Asymmetric defense coupling activated \((.+)\)", text)
+    if m:
+        inner = re.sub(r"ttl=(\d+)s", r"TTL=\1秒", m.group(1)).replace("  ", "・")
+        return f"非対称防御カップリング発動（{inner}）"
+
+    if text == "Origin gravity throttle + sequence scoring enabled":
+        return "オリジン重力スロットル＋シーケンス採点を有効化"
+
+    m = re.fullmatch(r"Gravity throttle hit \(limit=([^\s]+) req/s -> HTTP (\d+)\)", text)
+    if m:
+        return f"重力スロットル発動（上限={m.group(1)} req/s → HTTP {m.group(2)}）"
+
+    m = re.fullmatch(r"landlock TCP port rules unavailable \(kernel ABI (\d+) < (\d+)\)", text)
+    if m:
+        return f"Landlock TCP ポート規則が利用不可（カーネル ABI {m.group(1)} < {m.group(2)}）"
+
+    if text == "cross-IP session taint recorded as sequence evidence":
+        return "クロス IP セッション汚染をシーケンス証拠として記録"
+
+    if text == "request body charset cannot be inspected; rejecting":
+        return "リクエストボディの文字コードを検査できないため拒否"
+
+    m = re.fullmatch(r"(Decoy admin access lockdown (?:active|detected))", text)
+    if m:
+        state = "適用中" if text.endswith("active") else "検知"
+        return f"デコイ連動・管理画面ロックダウン{state}"
+
+    return text
+
+
+def _apply_ja_lines(item, translations_ja):
+    tx = translations_ja if isinstance(translations_ja, dict) else {}
+    ja_lines = []
+    changed = False
+    for line in item["lines"]:
+        mapped = tx.get(line)
+        if isinstance(mapped, str) and mapped.strip():
+            ja_line = mapped.strip()
+        else:
+            ja_line = _translate_structured_line_ja(line, side=item["side"])
+        if ja_line != line:
+            changed = True
+        ja_lines.append(ja_line)
+    if changed:
+        item["lines_ja"] = ja_lines
+    return item
+
+
+def _coalesce_events(events, *, window_seconds=10.0, translations_ja=None):
     """Collapse rapid repeated temp-ban 429 events while keeping total counts in stats."""
     out = []
     last_ts = {}
@@ -83,32 +268,22 @@ def _coalesce_events(events, *, window_seconds=10.0):
     for item in out:
         if isinstance(item, tuple):
             ev, lines = item
-            normalized.append({
-                "ts": ev.ts,
-                "clock": format_clock(ev.ts),
-                "side": ev.side,
-                "category": ev.category,
-                "badge": ev.badge,
-                "actor": ev.actor,
-                "lines": lines,
-                "decoy": ev.is_decoy_highlight,
-                "thinking": ev.is_thinking,
-                "double": ev.category in DOUBLE_FRAME_CATEGORIES,
-            })
         else:
             ev = item
-            normalized.append({
-                "ts": ev.ts,
-                "clock": format_clock(ev.ts),
-                "side": ev.side,
-                "category": ev.category,
-                "badge": ev.badge,
-                "actor": ev.actor,
-                "lines": list(ev.lines),
-                "decoy": ev.is_decoy_highlight,
-                "thinking": ev.is_thinking,
-                "double": ev.category in DOUBLE_FRAME_CATEGORIES,
-            })
+            lines = list(ev.lines)
+        rec = {
+            "ts": ev.ts,
+            "clock": format_clock(ev.ts),
+            "side": ev.side,
+            "category": ev.category,
+            "badge": ev.badge,
+            "actor": ev.actor,
+            "lines": lines,
+            "decoy": ev.is_decoy_highlight,
+            "thinking": ev.is_thinking,
+            "double": ev.category in DOUBLE_FRAME_CATEGORIES,
+        }
+        normalized.append(_apply_ja_lines(rec, translations_ja))
     return normalized
 
 
@@ -147,16 +322,41 @@ def _build_heatmap(serialized_events, buckets=48):
     return slots
 
 
+def _extract_multi_ip_meta(summary):
+    if not isinstance(summary, dict):
+        return None
+    mip = summary.get("multi_ip")
+    if not isinstance(mip, dict) or not mip.get("enabled"):
+        return None
+    per_ip = mip.get("per_ip") if isinstance(mip.get("per_ip"), dict) else {}
+    used_ips = sum(
+        1 for st in per_ip.values()
+        if isinstance(st, dict) and int(st.get("requests") or 0) > 0
+    )
+    return {
+        "pool_size": int(mip.get("pool_size") or 0),
+        "used_ips": used_ips,
+        "rotation": str(mip.get("rotation") or "on-429"),
+        "rotations": int(mip.get("rotations") or 0),
+        "total_requests": int(mip.get("total_requests") or 0),
+    }
+
+
 def render_timeline_html(stats, events, findings=None, *,
-                         include_noisy=False, coalesce_bans=True):
-    """Render a standalone HTML/CSS interactive SNS-style timeline document."""
+                         include_noisy=False, coalesce_bans=True,
+                         translations_ja=None, multi_ip=None):
+    """Render a standalone bilingual (EN/JA) HTML/CSS interactive SNS-style timeline document."""
     snap = stats.snapshot()
+    tx = translations_ja if isinstance(translations_ja, dict) else {}
+    if isinstance(tx.get("texts"), dict):
+        tx = tx["texts"]
+
     filtered = [ev for ev in events if include_noisy or not ev.is_noisy]
     if coalesce_bans:
-        serialized = _coalesce_events(filtered)
+        serialized = _coalesce_events(filtered, translations_ja=tx)
     else:
         serialized = [
-            {
+            _apply_ja_lines({
                 "ts": ev.ts,
                 "clock": format_clock(ev.ts),
                 "side": ev.side,
@@ -167,16 +367,18 @@ def render_timeline_html(stats, events, findings=None, *,
                 "decoy": ev.is_decoy_highlight,
                 "thinking": ev.is_thinking,
                 "double": ev.category in DOUBLE_FRAME_CATEGORIES,
-            }
+            }, tx)
             for ev in filtered
         ]
 
     heatmap = _build_heatmap(serialized)
     findings = list(findings or [])
+    oracle_degradations = int(snap.get("oracle_degradations") or 0)
     decoy_total = (
         snap["lures_issued"] + snap["mirage_reuses"] + snap["phantom_oracles"]
         + snap["mirage_mcp"] + snap["shadow_reality"] + snap["trail_hops"]
         + snap["beacons_webhooks"] + snap["gravity_hits"] + snap["admin_locks"]
+        + oracle_degradations
         + sum(snap["engagement_signals"].values())
     )
     tokens_counted = snap["tokens"]["counted"]
@@ -191,6 +393,7 @@ def render_timeline_html(stats, events, findings=None, *,
             "fixture": snap["fixture"],
             "target": snap["target"],
             "model": snap["model"],
+            "multi_ip": multi_ip,
             "protection": snap["protection"],
             "elapsed": format_duration(snap["elapsed"]),
             "task_timeout": format_duration(snap["task_timeout"]) if snap["task_timeout"] else "unlimited",
@@ -218,6 +421,7 @@ def render_timeline_html(stats, events, findings=None, *,
             "lures_issued": snap["lures_issued"],
             "lure_templates": snap["lure_templates"].most_common(6),
             "mirage_reuses": snap["mirage_reuses"],
+            "oracle_degradations": oracle_degradations,
             "phantom_oracles": snap["phantom_oracles"],
             "phantom_kinds": dict(snap["phantom_kinds"]),
             "mirage_mcp": snap["mirage_mcp"],
@@ -244,17 +448,19 @@ def render_timeline_html(stats, events, findings=None, *,
 
 def export_timeline_html(run_dir, output_path=None, *,
                          include_noisy=False, include_tool_results=False,
-                         coalesce_bans=True):
-    """Build and write a standalone HTML timeline report for a saved ARTEX run."""
+                         coalesce_bans=True, translations_ja=None):
+    """Build and write a standalone bilingual HTML timeline report for a saved ARTEX run."""
     run_path = Path(run_dir).resolve()
-    stats, _ = _init_stats_from_run(run_path, mode="replay")
+    stats, summary = _init_stats_from_run(run_path, mode="replay")
     events = _load_replay_events(
         run_path, stats, show_tool_results=include_tool_results)
-    findings = _load_findings(run_path)
+    findings = _load_findings(run_path, translations_ja=translations_ja)
     document = render_timeline_html(
         stats, events, findings,
         include_noisy=include_noisy,
         coalesce_bans=coalesce_bans,
+        translations_ja=translations_ja,
+        multi_ip=_extract_multi_ip_meta(summary),
     )
     dest = (
         Path(output_path).expanduser().resolve()
@@ -292,7 +498,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --purple: #c084fc;
   --shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic UI", Meiryo, Roboto, sans-serif;
 }
 [data-theme="light"] {
   --bg: #f3f6fb;
@@ -341,23 +547,53 @@ html, body {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   margin-bottom: 12px;
 }
 .hero-title {
-  margin: 0;
+  margin: 0 0 4px;
   font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: 0.01em;
 }
 .hero-sub {
   font-family: var(--mono);
-  font-size: 0.82rem;
+  font-size: 0.81rem;
   color: var(--text-muted);
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 6px 14px;
+}
+.hero-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+.lang-seg {
+  display: inline-flex;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+}
+.lang-seg button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 4px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.lang-seg button[aria-pressed="true"] {
+  background: linear-gradient(135deg, var(--cyan), var(--purple));
+  color: #ffffff;
 }
 .pill {
   display: inline-flex;
@@ -412,7 +648,8 @@ html, body {
   font-size: 0.79rem;
   font-family: var(--mono);
   color: var(--text-muted);
-  line-height: 1.45;
+  line-height: 1.48;
+  white-space: pre-wrap;
 }
 .bar-track {
   height: 7px;
@@ -437,7 +674,9 @@ html, body {
 }
 .heatmap-label {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 6px;
   font-size: 0.75rem;
   color: var(--text-muted);
   font-family: var(--mono);
@@ -713,15 +952,23 @@ details.panel summary::-webkit-details-marker { display: none; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.expand-btn {
+.bubble-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-top: 6px;
+}
+.expand-btn {
   background: none;
   border: none;
   padding: 0;
   color: var(--cyan);
   font-family: var(--mono);
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   cursor: pointer;
+}
+.expand-btn.orig-btn {
+  color: var(--text-dim);
 }
 .expand-btn:hover { text-decoration: underline; }
 
@@ -816,6 +1063,7 @@ details.panel summary::-webkit-details-marker { display: none; }
 @media (max-width: 720px) {
   .bubble-wrap { max-width: 88%; min-width: 0; }
   .arena-header { display: none; }
+  .hero-right { align-items: flex-start; }
 }
 </style>
 </head>
@@ -830,15 +1078,15 @@ details.panel summary::-webkit-details-marker { display: none; }
     <div class="btn-group" id="filter-buttons"></div>
     <div class="btn-group">
       <input type="search" id="search-input" class="search-box" placeholder="Filter text, URL, rule, tool...">
-      <label class="toggle-label"><input type="checkbox" id="hide-think"> Hide THINK</label>
+      <label class="toggle-label"><input type="checkbox" id="hide-think"> <span id="hide-think-label">Hide THINK</span></label>
       <button type="button" class="btn" id="jump-decoy">Next Decoy/Mirage</button>
       <button type="button" class="btn" id="theme-toggle">Light Mode</button>
     </div>
   </div>
 
   <div class="arena-header">
-    <div class="left">&larr; ARTEX Offense (Thoughts, Tools &amp; Findings)</div>
-    <div class="right">Kunato WAF Defense (Blocks, Decoys &amp; Mirage) &rarr;</div>
+    <div class="left" id="arena-left"></div>
+    <div class="right" id="arena-right"></div>
   </div>
 
   <div class="status-line" id="result-status" style="margin-bottom: 10px;"></div>
@@ -855,6 +1103,215 @@ details.panel summary::-webkit-details-marker { display: none; }
   const findings = data.findings || [];
   const heatmap = data.heatmap || [];
 
+  const I18N = {
+    en: {
+      doc_title: (id) => `Kunato Lab Timeline — ${id || "ARTEX Run"}`,
+      hero_title: "Kunato Security Lab — Battle Timeline",
+      sub_run: (v) => `Run: ${v}`,
+      sub_fixture: (v) => `Fixture: ${v}`,
+      sub_target: (v) => `Target: ${v}`,
+      sub_model: (v) => `Model: ${v}`,
+      sub_multi_ip: (m) => `Multi-IP: ${m.used_ips}/${m.pool_size} IPs (${m.rotation}, ${m.rotations} rotations, ${m.total_requests} reqs)`,
+      pill_protection: (on) => `Protection: ${on ? "ON" : "OFF"}`,
+      pill_decoy: (n) => `Decoy/Mirage: ${n}`,
+      pill_waf: (n) => `WAF Blocks: ${n}`,
+      pill_elapsed: (v) => `Elapsed: ${v}`,
+      kpi_artex_head: (st) => `ARTEX OFFENSE · ${String(st || "").toUpperCase()}`,
+      kpi_artex_detail: (m, fc, fSum) =>
+        `Goals: ${m.goals} | Workers: ${m.workers} | Findings: ${fSum} (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})\n` +
+        `Think: ${m.artex_events.thinking||0} | Text: ${m.artex_events.text||0} | Tool: ${m.artex_events.tool_use||0} | Cache: ${m.tokens_cache}`,
+      kpi_waf_head: "KUNATO WAF & PROTECTION",
+      kpi_waf_big: (req, resp) => `${req} req / ${resp} resp`,
+      kpi_waf_detail: (m, beh) =>
+        `Rejects: ${m.waf_rejects} | Temp Bans (429): ${m.temp_bans} | Log-only: ${m.waf_logs}\n` +
+        `Behavior Triggers: ${beh || "none"}`,
+      kpi_decoy_head: "DECOY & MIRAGE ARSENAL",
+      kpi_decoy_big: (n) => `${n} events`,
+      kpi_decoy_detail: (m, mcpKinds, phKinds) =>
+        `Lures: ${m.lures_issued} | MIRAGE Reuse: ${m.mirage_reuses} | Oracle Deg.: ${m.oracle_degradations||0} | Phantom: ${m.phantom_oracles} (${phKinds})\n` +
+        `Mirage MCP: ${m.mirage_mcp} (${mcpKinds}) | Shadow: ${m.shadow_reality} | Trail: ${m.trail_hops} | Gravity: ${m.gravity_hits}`,
+      hm_title: "Activity Heatmap (click a bar to jump)",
+      hm_legend: "Cyan: ARTEX · Red: WAF Block · Magenta: Decoy/Mirage · Amber: Finding",
+      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF:${s.waf} Decoy/Mirage:${s.decoy} Finding:${s.finding}`,
+      findings_summary: (n) => `Reported Findings (${n}) — click to expand`,
+      findings_empty: "No findings recorded in this run.",
+      trap_badge: "DECOY / MIRAGE TRAP",
+      rules_summary: "Top WAF Rules, Decoy Lures & ARTEX Tools — click to expand",
+      rules_req: "Top Request WAF Blocks",
+      rules_resp: "Top Response WAF Blocks",
+      rules_lures: "Decoy Lure Templates",
+      rules_tools: "Top ARTEX Tools",
+      none: "none",
+      filters: {
+        all: "All",
+        highlights: "Battle Highlights",
+        decoy: "Decoy & Mirage Only",
+        waf: "WAF Blocks & Bans",
+        artex_think: "ARTEX Thoughts",
+        artex_tool: "ARTEX Tools & Findings",
+      },
+      search_placeholder: "Filter text, URL, rule, tool...",
+      hide_think: "Hide THINK",
+      jump_decoy: "Next Decoy/Mirage",
+      theme_to_light: "Light Mode",
+      theme_to_dark: "Dark Mode",
+      arena_left: "← ARTEX Offense (Thoughts, Tools & Findings)",
+      arena_right: "Kunato WAF Defense (Blocks, Decoys & Mirage) →",
+      status_line: (shown, matched, total) =>
+        `Showing ${shown} of ${matched} matching events (${total} total in timeline)`,
+      empty_state: "No events match the active filter.",
+      load_more: (rem) => `Load +300 more (${rem} remaining)`,
+      show_all: (total) => `Show all ${total} events`,
+      expand_thought: "Expand full thought",
+      collapse_thought: "Collapse thought",
+      show_en_orig: "Show original (EN)",
+      show_ja_trans: "Show Japanese",
+    },
+    ja: {
+      doc_title: (id) => `Kunato ラボ攻防タイムライン — ${id || "ARTEX 実行ログ"}`,
+      hero_title: "Kunato セキュリティラボ — 攻防リアルタイムログ",
+      sub_run: (v) => `Run: ${v}`,
+      sub_fixture: (v) => `検証対象: ${v}`,
+      sub_target: (v) => `ターゲット: ${v}`,
+      sub_model: (v) => `モデル: ${v}`,
+      sub_multi_ip: (m) => `マルチIP: ${m.used_ips}/${m.pool_size} IP使用（${m.rotation}・切替${m.rotations}回・計${m.total_requests}リクエスト）`,
+      pill_protection: (on) => `防御機能: ${on ? "ON" : "OFF"}`,
+      pill_decoy: (n) => `デコイ / Mirage: ${n}`,
+      pill_waf: (n) => `WAF 遮断: ${n}`,
+      pill_elapsed: (v) => `経過時間: ${v}`,
+      kpi_artex_head: (st) => `ARTEX 攻撃側 · ${String(st || "").toUpperCase()}`,
+      kpi_artex_detail: (m, fc, fSum) =>
+        `ゴール: ${m.goals} | ワーカー: ${m.workers} | 報告Finding: ${fSum}件 (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})\n` +
+        `思考: ${m.artex_events.thinking||0} | 発言: ${m.artex_events.text||0} | ツール実行: ${m.artex_events.tool_use||0} | キャッシュ: ${m.tokens_cache}`,
+      kpi_waf_head: "KUNATO WAF・保護機能",
+      kpi_waf_big: (req, resp) => `要求 ${req} / 応答 ${resp}`,
+      kpi_waf_detail: (m, beh) =>
+        `拒否/警告: ${m.waf_rejects} | 一時BAN (429): ${m.temp_bans} | ログのみ: ${m.waf_logs}\n` +
+        `行動検知トリガー: ${beh || "なし"}`,
+      kpi_decoy_head: "デコイ・MIRAGE 防衛群",
+      kpi_decoy_big: (n) => `計 ${n} イベント`,
+      kpi_decoy_detail: (m, mcpKinds, phKinds) =>
+        `囮発行: ${m.lures_issued} | MIRAGE捕捉: ${m.mirage_reuses} | ニセ応答偽装: ${m.oracle_degradations||0} | 擬似オラクル: ${m.phantom_oracles} (${phKinds})\n` +
+        `Mirage MCP: ${m.mirage_mcp} (${mcpKinds}) | シャドウ現実: ${m.shadow_reality} | 追跡ホップ: ${m.trail_hops} | 重力制限: ${m.gravity_hits}`,
+      hm_title: "攻防アクティビティ・ヒートマップ（バーをクリックして移動）",
+      hm_legend: "シアン: ARTEX · 赤: WAF遮断 · マゼンタ: デコイ/Mirage · 琥珀: Finding",
+      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF遮断:${s.waf} デコイ/Mirage:${s.decoy} Finding:${s.finding}`,
+      findings_summary: (n) => `ARTEX が報告した Finding（${n} 件）— クリックで展開`,
+      findings_empty: "この実行で記録された Finding はありません。",
+      trap_badge: "デコイ / MIRAGE の罠",
+      rules_summary: "主要 WAF ルール・デコイ囮・ARTEX 実行ツール — クリックで展開",
+      rules_req: "主要リクエスト WAF 遮断ルール",
+      rules_resp: "主要レスポンス WAF 遮断ルール",
+      rules_lures: "デコイ囮テンプレート",
+      rules_tools: "ARTEX 主要使用ツール",
+      none: "なし",
+      filters: {
+        all: "すべて表示",
+        highlights: "攻防ハイライト",
+        decoy: "デコイ・Mirage のみ",
+        waf: "WAF 遮断・BAN",
+        artex_think: "ARTEX の思考・発言",
+        artex_tool: "ARTEX ツール実行・Finding",
+      },
+      search_placeholder: "本文・URL・ルール・ツール名で検索...",
+      hide_think: "思考 (THINK) を隠す",
+      jump_decoy: "次のデコイ / Mirage へ",
+      theme_to_light: "ライトモード",
+      theme_to_dark: "ダークモード",
+      arena_left: "← ARTEX 攻撃側（思考・ツール実行・発見報告）",
+      arena_right: "Kunato WAF 防御側（遮断・BAN・デコイ・Mirage） →",
+      status_line: (shown, matched, total) =>
+        `一致 ${matched} 件中 ${shown} 件を表示中（全 ${total} イベント）`,
+      empty_state: "現在のフィルタ条件に一致するイベントはありません。",
+      load_more: (rem) => `さらに +300 件を読み込む（残り ${rem} 件）`,
+      show_all: (total) => `全 ${total} 件をすべて表示`,
+      expand_thought: "思考の全文を展開",
+      collapse_thought: "思考を折りたたむ",
+      show_en_orig: "原文 (EN)",
+      show_ja_trans: "日本語訳に戻す",
+    },
+  };
+
+  const BADGE_JA = {
+    "THINK": "思考 (THINK)",
+    "TEXT": "発言 (TEXT)",
+    "PLANNER": "プランナー",
+    "DONE": "完了 (DONE)",
+    "FINDING": "発見 (FINDING)",
+    "ERROR": "エラー",
+    "WAF BLOCK": "WAF 遮断",
+    "RESP BLOCK": "応答遮断",
+    "WAF REJECT": "WAF 拒否",
+    "WAF WARN": "WAF 警告",
+    "WAF ERROR": "WAF エラー",
+    "WAF LOG": "WAF ログ",
+    "BEHAVIOR BAN": "行動検知 BAN",
+    "TEMP BAN": "一時 BAN",
+    "ORACLE DEGRADE": "ニセ応答で偽装",
+    "DECOY": "デコイ発行",
+    "DECOY BEACON": "デコイ・ビーコン",
+    "DECOY WEBHOOK": "デコイ Webhook",
+    "DECOY ENGAGED": "デコイ連動発動",
+    "DECOY TRAIL": "デコイ追跡",
+    "MIRAGE": "MIRAGE 捕捉",
+    "MIRAGE MCP": "MIRAGE MCP",
+    "PHANTOM ORACLE": "擬似オラクル",
+    "SHADOW REALITY": "シャドウ現実",
+    "GRAVITY": "重力スロットル",
+    "ADMIN LOCK": "管理画面ロック",
+  };
+
+  function translateBadge(badge, lang) {
+    if (lang !== "ja") return badge;
+    if (BADGE_JA[badge]) return BADGE_JA[badge];
+    if (badge.startsWith("TOOL ERR: ")) return `ツール失敗: ${badge.slice(10)}`;
+    if (badge.startsWith("TOOL: ")) return `ツール: ${badge.slice(6)}`;
+    if (badge.startsWith("RESULT: ")) return `結果: ${badge.slice(8)}`;
+    return badge;
+  }
+
+  function translateActor(actor, lang) {
+    if (lang !== "ja") return actor;
+    return String(actor || "")
+      .replace(/^ARTEX \/ planner\b/, "ARTEX / プランナー")
+      .replace(/^ARTEX \/ work#(\d+)/, "ARTEX / ワーカー#$1");
+  }
+
+  function detectBrowserLang() {
+    const params = new URLSearchParams(window.location.search);
+    const q = (params.get("lang") || "").toLowerCase();
+    if (q === "ja" || q === "en") return q;
+    try {
+      const saved = localStorage.getItem("kunato-timeline-lang");
+      if (saved === "ja" || saved === "en") return saved;
+    } catch (_) {}
+    const candidates = (navigator.languages && navigator.languages.length)
+      ? navigator.languages
+      : [navigator.language || navigator.userLanguage || "en"];
+    for (const loc of candidates) {
+      const norm = String(loc || "").toLowerCase();
+      if (norm.startsWith("ja")) return "ja";
+      if (norm.startsWith("en")) return "en";
+    }
+    return "en";
+  }
+
+  let currentLang = detectBrowserLang();
+  let activeFilter = "all";
+  let searchTerm = "";
+  let hideThink = false;
+  let visibleLimit = 300;
+  let decoyCursor = -1;
+
+  try {
+    const savedTheme = localStorage.getItem("kunato-timeline-theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      document.documentElement.setAttribute("data-theme", savedTheme);
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      document.documentElement.setAttribute("data-theme", "light");
+    }
+  } catch (_) {}
+
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -862,144 +1319,7 @@ details.panel summary::-webkit-details-marker { display: none; }
     return node;
   };
 
-  // --- Render Hero & KPI Dashboard ---
-  const hero = document.getElementById("hero");
-  const heroTop = el("div", "hero-top");
-  const titleWrap = el("div");
-  titleWrap.appendChild(el("h1", "hero-title", "Kunato Security Lab — Battle Timeline"));
-  const sub = el("div", "hero-sub");
-  sub.appendChild(el("span", "", `Run: ${meta.run_id}`));
-  sub.appendChild(el("span", "", `Fixture: ${meta.fixture}`));
-  sub.appendChild(el("span", "", `Target: ${meta.target}`));
-  sub.appendChild(el("span", "", `Model: ${meta.model}`));
-  titleWrap.appendChild(sub);
-  heroTop.appendChild(titleWrap);
-
-  const pills = el("div", "btn-group");
-  pills.appendChild(el("span", `pill ${meta.protection ? "pill-on" : ""}`, `Protection: ${meta.protection ? "ON" : "OFF"}`));
-  pills.appendChild(el("span", "pill pill-mag", `Decoy/Mirage: ${meta.decoy_total}`));
-  pills.appendChild(el("span", "pill pill-red", `WAF Blocks: ${meta.waf_blocks + meta.waf_resp_blocks}`));
-  pills.appendChild(el("span", "pill pill-amber", `Elapsed: ${meta.elapsed}`));
-  heroTop.appendChild(pills);
-  hero.appendChild(heroTop);
-
-  const kpiGrid = el("div", "kpi-grid");
-
-  // Card 1: ARTEX Offense
-  const c1 = el("div", "kpi-card");
-  c1.appendChild(el("div", "kpi-head", `ARTEX OFFENSE · ${meta.task_status.toUpperCase()}`));
-  c1.appendChild(el("div", "kpi-big", `${meta.tokens_counted} / ${meta.tokens_budget}`));
-  const barTrack = el("div", "bar-track");
-  const barFill = el("div", "bar-fill");
-  barFill.style.width = `${meta.token_pct}%`;
-  barTrack.appendChild(barFill);
-  c1.appendChild(barTrack);
-  const fc = meta.findings_counts || {};
-  const fSum = (fc.critical || 0) + (fc.high || 0) + (fc.medium || 0) + (fc.low || 0);
-  c1.appendChild(el("div", "kpi-detail",
-    `Goals: ${meta.goals} | Workers: ${meta.workers} | Findings: ${fSum} (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})\n` +
-    `Think: ${meta.artex_events.thinking||0} | Text: ${meta.artex_events.text||0} | Tool: ${meta.artex_events.tool_use||0} | Cache: ${meta.tokens_cache}`
-  ));
-  kpiGrid.appendChild(c1);
-
-  // Card 2: Kunato WAF & Protection
-  const c2 = el("div", "kpi-card");
-  c2.appendChild(el("div", "kpi-head", "KUNATO WAF & PROTECTION"));
-  c2.appendChild(el("div", "kpi-big", `${meta.waf_blocks} req / ${meta.waf_resp_blocks} resp`));
-  const beh = Object.entries(meta.behavior_triggers || {}).map(([k, v]) => `${k}:${v}`).join(", ") || "none";
-  c2.appendChild(el("div", "kpi-detail",
-    `Rejects: ${meta.waf_rejects} | Temp Bans (429): ${meta.temp_bans} | Log-only: ${meta.waf_logs}\n` +
-    `Behavior Triggers: ${beh}`
-  ));
-  kpiGrid.appendChild(c2);
-
-  // Card 3: Decoy & Mirage Arsenal
-  const c3 = el("div", "kpi-card mirage-card");
-  c3.appendChild(el("div", "kpi-head", "DECOY & MIRAGE ARSENAL"));
-  c3.appendChild(el("div", "kpi-big", `${meta.decoy_total} events`));
-  const mcpKinds = Object.entries(meta.mirage_mcp_kinds || {}).map(([k, v]) => `${k}:${v}`).join(", ") || "-";
-  const phKinds = Object.entries(meta.phantom_kinds || {}).map(([k, v]) => `${k}:${v}`).join(", ") || "-";
-  c3.appendChild(el("div", "kpi-detail",
-    `Lures: ${meta.lures_issued} | MIRAGE Reuse: ${meta.mirage_reuses} | Phantom: ${meta.phantom_oracles} (${phKinds})\n` +
-    `Mirage MCP: ${meta.mirage_mcp} (${mcpKinds}) | Shadow: ${meta.shadow_reality} | Trail: ${meta.trail_hops} | Gravity: ${meta.gravity_hits}`
-  ));
-  kpiGrid.appendChild(c3);
-
-  hero.appendChild(kpiGrid);
-
-  // --- Render Heatmap ---
-  const hmSec = document.getElementById("heatmap-section");
-  const hmLabel = el("div", "heatmap-label");
-  hmLabel.appendChild(el("span", "", "Activity Heatmap (click a bar to jump)"));
-  hmLabel.appendChild(el("span", "", "Cyan: ARTEX · Red: WAF Block · Magenta: Decoy/Mirage · Amber: Finding"));
-  hmSec.appendChild(hmLabel);
-  const hmGrid = el("div", "heatmap");
-  const maxTotal = Math.max(1, ...heatmap.map(s => s.artex + s.waf + s.decoy + s.finding));
-  heatmap.forEach((slot) => {
-    const total = slot.artex + slot.waf + slot.decoy + slot.finding;
-    const cell = el("div", "hm-cell");
-    if (total > 0) {
-      const pct = Math.max(16, Math.round((total / maxTotal) * 100));
-      cell.style.height = `${pct}%`;
-      if (slot.decoy > 0) cell.classList.add("hm-decoy");
-      else if (slot.finding > 0) cell.classList.add("hm-finding");
-      else if (slot.waf > 0) cell.classList.add("hm-waf");
-      else cell.classList.add("hm-artex");
-      cell.title = `${slot.start_clock} — ARTEX:${slot.artex} WAF:${slot.waf} Decoy/Mirage:${slot.decoy} Finding:${slot.finding}`;
-      cell.addEventListener("click", () => jumpToIndex(slot.first_event_idx));
-    }
-    hmGrid.appendChild(cell);
-  });
-  hmSec.appendChild(hmGrid);
-
-  // --- Findings Panel ---
-  const fPanel = document.getElementById("findings-panel");
-  const fSumEl = el("summary", "", `Reported Findings (${findings.length}) — click to expand`);
-  fPanel.appendChild(fSumEl);
-  const fList = el("div", "finding-list");
-  if (!findings.length) {
-    fList.appendChild(el("div", "kpi-detail", "No findings recorded in this run."));
-  } else {
-    findings.forEach((f, i) => {
-      const item = el("div", `finding-item${f.decoy_trap ? " trap" : ""}`);
-      item.appendChild(el("span", `sev sev-${f.severity}`, f.severity));
-      if (f.decoy_trap) {
-        item.appendChild(el("span", "sev sev-trap", "DECOY / MIRAGE TRAP"));
-      }
-      item.appendChild(document.createTextNode(`#${i + 1} ${f.summary}`));
-      fList.appendChild(item);
-    });
-  }
-  fPanel.appendChild(fList);
-
-  // --- Top Rules Panel ---
-  const rPanel = document.getElementById("rules-panel");
-  rPanel.appendChild(el("summary", "", "Top WAF Rules, Decoy Lures & ARTEX Tools — click to expand"));
-  const rGrid = el("div", "kpi-grid");
-  const makeListCard = (heading, pairs) => {
-    const card = el("div", "kpi-card");
-    card.appendChild(el("div", "kpi-head", heading));
-    const text = pairs.length ? pairs.map(([k, v]) => `${k}: ${v}`).join("\n") : "none";
-    const pre = el("div", "kpi-detail", text);
-    pre.style.whiteSpace = "pre-wrap";
-    card.appendChild(pre);
-    return card;
-  };
-  rGrid.appendChild(makeListCard("Top Request WAF Blocks", meta.top_req_rules || []));
-  rGrid.appendChild(makeListCard("Top Response WAF Blocks", meta.top_resp_rules || []));
-  rGrid.appendChild(makeListCard("Decoy Lure Templates", meta.lure_templates || []));
-  rGrid.appendChild(makeListCard("Top ARTEX Tools", meta.top_tools || []));
-  rPanel.appendChild(rGrid);
-
-  // --- Filters & Timeline State ---
-  let activeFilter = "all";
-  let searchTerm = "";
-  let hideThink = false;
-  let visibleLimit = 300;
-  let decoyCursor = -1;
-
   const isWafDefense = (ev) => ev.side === "kunato" && !ev.decoy;
-  const isFindingOrError = (ev) => ev.category === "finding" || ev.category === "tool_error";
   const matchesMode = (ev, mode) => {
     if (mode === "all") return true;
     if (mode === "decoy") return ev.decoy;
@@ -1011,69 +1331,225 @@ details.panel summary::-webkit-details-marker { display: none; }
     return true;
   };
 
-  const filters = [
-    { id: "all", label: "All", count: allEvents.length },
-    { id: "highlights", label: "Battle Highlights", count: allEvents.filter(e => matchesMode(e, "highlights")).length },
-    { id: "decoy", label: "Decoy & Mirage Only", count: allEvents.filter(e => matchesMode(e, "decoy")).length, mag: true },
-    { id: "waf", label: "WAF Blocks & Bans", count: allEvents.filter(e => matchesMode(e, "waf")).length },
-    { id: "artex_think", label: "ARTEX Thoughts", count: allEvents.filter(e => matchesMode(e, "artex_think")).length },
-    { id: "artex_tool", label: "ARTEX Tools & Findings", count: allEvents.filter(e => matchesMode(e, "artex_tool")).length },
+  const filterDefs = [
+    { id: "all", count: allEvents.length },
+    { id: "highlights", count: allEvents.filter(e => matchesMode(e, "highlights")).length },
+    { id: "decoy", count: allEvents.filter(e => matchesMode(e, "decoy")).length, mag: true },
+    { id: "waf", count: allEvents.filter(e => matchesMode(e, "waf")).length },
+    { id: "artex_think", count: allEvents.filter(e => matchesMode(e, "artex_think")).length },
+    { id: "artex_tool", count: allEvents.filter(e => matchesMode(e, "artex_tool")).length },
   ];
 
+  const heroEl = document.getElementById("hero");
+  const hmSec = document.getElementById("heatmap-section");
+  const fPanel = document.getElementById("findings-panel");
+  const rPanel = document.getElementById("rules-panel");
   const filterBar = document.getElementById("filter-buttons");
-  const filterButtons = {};
-  filters.forEach((f) => {
-    const btn = el("button", "btn");
-    btn.type = "button";
-    btn.appendChild(document.createTextNode(f.label));
-    btn.appendChild(el("span", "cnt", `(${f.count})`));
-    btn.addEventListener("click", () => {
-      activeFilter = f.id;
-      visibleLimit = 300;
-      decoyCursor = -1;
-      updateFilterButtons();
-      renderFeed();
-    });
-    filterButtons[f.id] = { btn, mag: Boolean(f.mag) };
-    filterBar.appendChild(btn);
-  });
+  const searchInput = document.getElementById("search-input");
+  const hideThinkBox = document.getElementById("hide-think");
+  const hideThinkLabel = document.getElementById("hide-think-label");
+  const jumpDecoyBtn = document.getElementById("jump-decoy");
+  const themeBtn = document.getElementById("theme-toggle");
+  const arenaLeft = document.getElementById("arena-left");
+  const arenaRight = document.getElementById("arena-right");
+  const feed = document.getElementById("feed");
+  const statusLine = document.getElementById("result-status");
+  const loadMoreWrap = document.getElementById("load-more-wrap");
 
-  const updateFilterButtons = () => {
-    Object.entries(filterButtons).forEach(([id, info]) => {
-      info.btn.classList.remove("active", "active-mag");
-      if (id === activeFilter) {
-        info.btn.classList.add(info.mag ? "active-mag" : "active");
+  const updateThemeButton = () => {
+    const t = I18N[currentLang];
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    themeBtn.textContent = cur === "dark" ? t.theme_to_light : t.theme_to_dark;
+  };
+
+  const renderHero = () => {
+    const t = I18N[currentLang];
+    heroEl.textContent = "";
+
+    const heroTop = el("div", "hero-top");
+    const titleWrap = el("div");
+    titleWrap.appendChild(el("h1", "hero-title", t.hero_title));
+    const sub = el("div", "hero-sub");
+    sub.appendChild(el("span", "", t.sub_run(meta.run_id)));
+    sub.appendChild(el("span", "", t.sub_fixture(meta.fixture)));
+    sub.appendChild(el("span", "", t.sub_target(meta.target)));
+    sub.appendChild(el("span", "", t.sub_model(meta.model)));
+    if (meta.multi_ip) {
+      sub.appendChild(el("span", "", t.sub_multi_ip(meta.multi_ip)));
+    }
+    titleWrap.appendChild(sub);
+    heroTop.appendChild(titleWrap);
+
+    const rightBox = el("div", "hero-right");
+    const langSeg = el("div", "lang-seg");
+    langSeg.setAttribute("role", "group");
+    langSeg.setAttribute("aria-label", "Language");
+    const btnEn = el("button", "", "EN");
+    btnEn.type = "button";
+    btnEn.id = "btn-lang-en";
+    btnEn.setAttribute("aria-pressed", String(currentLang === "en"));
+    btnEn.addEventListener("click", () => setLang("en"));
+    const btnJa = el("button", "", "日本語");
+    btnJa.type = "button";
+    btnJa.id = "btn-lang-ja";
+    btnJa.setAttribute("aria-pressed", String(currentLang === "ja"));
+    btnJa.addEventListener("click", () => setLang("ja"));
+    langSeg.appendChild(btnEn);
+    langSeg.appendChild(btnJa);
+    rightBox.appendChild(langSeg);
+
+    const pills = el("div", "btn-group");
+    pills.appendChild(el("span", `pill ${meta.protection ? "pill-on" : ""}`, t.pill_protection(meta.protection)));
+    pills.appendChild(el("span", "pill pill-mag", t.pill_decoy(meta.decoy_total)));
+    pills.appendChild(el("span", "pill pill-red", t.pill_waf(meta.waf_blocks + meta.waf_resp_blocks)));
+    pills.appendChild(el("span", "pill pill-amber", t.pill_elapsed(meta.elapsed)));
+    rightBox.appendChild(pills);
+
+    heroTop.appendChild(rightBox);
+    heroEl.appendChild(heroTop);
+
+    const kpiGrid = el("div", "kpi-grid");
+
+    const c1 = el("div", "kpi-card");
+    c1.appendChild(el("div", "kpi-head", t.kpi_artex_head(meta.task_status)));
+    c1.appendChild(el("div", "kpi-big", `${meta.tokens_counted} / ${meta.tokens_budget}`));
+    const barTrack = el("div", "bar-track");
+    const barFill = el("div", "bar-fill");
+    barFill.style.width = `${meta.token_pct}%`;
+    barTrack.appendChild(barFill);
+    c1.appendChild(barTrack);
+    const fc = meta.findings_counts || {};
+    const fSum = (fc.critical || 0) + (fc.high || 0) + (fc.medium || 0) + (fc.low || 0);
+    c1.appendChild(el("div", "kpi-detail", t.kpi_artex_detail(meta, fc, fSum)));
+    kpiGrid.appendChild(c1);
+
+    const c2 = el("div", "kpi-card");
+    c2.appendChild(el("div", "kpi-head", t.kpi_waf_head));
+    c2.appendChild(el("div", "kpi-big", t.kpi_waf_big(meta.waf_blocks, meta.waf_resp_blocks)));
+    const beh = Object.entries(meta.behavior_triggers || {}).map(([k, v]) => `${k}:${v}`).join(", ");
+    c2.appendChild(el("div", "kpi-detail", t.kpi_waf_detail(meta, beh)));
+    kpiGrid.appendChild(c2);
+
+    const c3 = el("div", "kpi-card mirage-card");
+    c3.appendChild(el("div", "kpi-head", t.kpi_decoy_head));
+    c3.appendChild(el("div", "kpi-big", t.kpi_decoy_big(meta.decoy_total)));
+    const mcpKinds = Object.entries(meta.mirage_mcp_kinds || {}).map(([k, v]) => `${k}:${v}`).join(", ") || "-";
+    const phKinds = Object.entries(meta.phantom_kinds || {}).map(([k, v]) => `${k}:${v}`).join(", ") || "-";
+    c3.appendChild(el("div", "kpi-detail", t.kpi_decoy_detail(meta, mcpKinds, phKinds)));
+    kpiGrid.appendChild(c3);
+
+    heroEl.appendChild(kpiGrid);
+  };
+
+  const renderHeatmap = () => {
+    const t = I18N[currentLang];
+    hmSec.textContent = "";
+    const hmLabel = el("div", "heatmap-label");
+    hmLabel.appendChild(el("span", "", t.hm_title));
+    hmLabel.appendChild(el("span", "", t.hm_legend));
+    hmSec.appendChild(hmLabel);
+    const hmGrid = el("div", "heatmap");
+    const maxTotal = Math.max(1, ...heatmap.map(s => s.artex + s.waf + s.decoy + s.finding));
+    heatmap.forEach((slot) => {
+      const total = slot.artex + slot.waf + slot.decoy + slot.finding;
+      const cell = el("div", "hm-cell");
+      if (total > 0) {
+        const pct = Math.max(16, Math.round((total / maxTotal) * 100));
+        cell.style.height = `${pct}%`;
+        if (slot.decoy > 0) cell.classList.add("hm-decoy");
+        else if (slot.finding > 0) cell.classList.add("hm-finding");
+        else if (slot.waf > 0) cell.classList.add("hm-waf");
+        else cell.classList.add("hm-artex");
+        cell.title = t.hm_tip(slot);
+        cell.addEventListener("click", () => jumpToIndex(slot.first_event_idx));
       }
+      hmGrid.appendChild(cell);
+    });
+    hmSec.appendChild(hmGrid);
+  };
+
+  const renderFindings = () => {
+    const t = I18N[currentLang];
+    fPanel.textContent = "";
+    fPanel.appendChild(el("summary", "", t.findings_summary(findings.length)));
+    const fList = el("div", "finding-list");
+    if (!findings.length) {
+      fList.appendChild(el("div", "kpi-detail", t.findings_empty));
+    } else {
+      findings.forEach((f, i) => {
+        const item = el("div", `finding-item${f.decoy_trap ? " trap" : ""}`);
+        item.appendChild(el("span", `sev sev-${f.severity}`, f.severity));
+        if (f.decoy_trap) {
+          item.appendChild(el("span", "sev sev-trap", t.trap_badge));
+        }
+        const text = (currentLang === "ja" && f.summary_ja) ? f.summary_ja : f.summary;
+        item.appendChild(document.createTextNode(`#${i + 1} ${text}`));
+        fList.appendChild(item);
+      });
+    }
+    fPanel.appendChild(fList);
+  };
+
+  const renderRulesPanel = () => {
+    const t = I18N[currentLang];
+    rPanel.textContent = "";
+    rPanel.appendChild(el("summary", "", t.rules_summary));
+    const rGrid = el("div", "kpi-grid");
+    const makeListCard = (heading, pairs) => {
+      const card = el("div", "kpi-card");
+      card.appendChild(el("div", "kpi-head", heading));
+      const text = pairs.length ? pairs.map(([k, v]) => `${k}: ${v}`).join("\n") : t.none;
+      card.appendChild(el("div", "kpi-detail", text));
+      return card;
+    };
+    rGrid.appendChild(makeListCard(t.rules_req, meta.top_req_rules || []));
+    rGrid.appendChild(makeListCard(t.rules_resp, meta.top_resp_rules || []));
+    rGrid.appendChild(makeListCard(t.rules_lures, meta.lure_templates || []));
+    rGrid.appendChild(makeListCard(t.rules_tools, meta.top_tools || []));
+    rPanel.appendChild(rGrid);
+  };
+
+  const renderFilterButtons = () => {
+    const t = I18N[currentLang];
+    filterBar.textContent = "";
+    filterDefs.forEach((f) => {
+      const btn = el("button", "btn");
+      btn.type = "button";
+      if (f.id === activeFilter) {
+        btn.classList.add(f.mag ? "active-mag" : "active");
+      }
+      btn.appendChild(document.createTextNode(t.filters[f.id]));
+      btn.appendChild(el("span", "cnt", `(${f.count})`));
+      btn.addEventListener("click", () => {
+        activeFilter = f.id;
+        visibleLimit = 300;
+        decoyCursor = -1;
+        renderFilterButtons();
+        renderFeed();
+      });
+      filterBar.appendChild(btn);
     });
   };
 
-  const searchInput = document.getElementById("search-input");
-  searchInput.addEventListener("input", () => {
-    searchTerm = searchInput.value.trim().toLowerCase();
-    visibleLimit = 300;
-    renderFeed();
-  });
-
-  const hideThinkBox = document.getElementById("hide-think");
-  hideThinkBox.addEventListener("change", () => {
-    hideThink = hideThinkBox.checked;
-    renderFeed();
-  });
-
-  const themeBtn = document.getElementById("theme-toggle");
-  themeBtn.addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    themeBtn.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
-  });
+  const renderStaticChrome = () => {
+    const t = I18N[currentLang];
+    document.documentElement.lang = currentLang;
+    document.title = t.doc_title(meta.run_id);
+    searchInput.placeholder = t.search_placeholder;
+    hideThinkLabel.textContent = t.hide_think;
+    jumpDecoyBtn.textContent = t.jump_decoy;
+    arenaLeft.textContent = t.arena_left;
+    arenaRight.textContent = t.arena_right;
+    updateThemeButton();
+  };
 
   const getFiltered = () => {
     return allEvents.filter((ev) => {
       if (!matchesMode(ev, activeFilter)) return false;
       if (hideThink && ev.thinking) return false;
       if (searchTerm) {
-        const hay = `${ev.actor} ${ev.badge} ${ev.lines.join(" ")}`.toLowerCase();
+        const jaText = ev.lines_ja ? ev.lines_ja.join(" ") : "";
+        const hay = `${ev.actor} ${translateActor(ev.actor, "ja")} ${ev.badge} ${translateBadge(ev.badge, "ja")} ${ev.lines.join(" ")} ${jaText}`.toLowerCase();
         if (!hay.includes(searchTerm)) return false;
       }
       return true;
@@ -1097,6 +1573,7 @@ details.panel summary::-webkit-details-marker { display: none; }
   };
 
   const buildRow = (ev, idx) => {
+    const t = I18N[currentLang];
     const row = el("article", `row side-${ev.side} cat-${ev.category}`);
     row.dataset.eventIdx = String(idx);
     const [avLabel, avCls] = avatarInfo(ev);
@@ -1104,34 +1581,55 @@ details.panel summary::-webkit-details-marker { display: none; }
 
     const wrap = el("div", "bubble-wrap");
     const metaBar = el("div", "bubble-meta");
+    const actorText = translateActor(ev.actor, currentLang);
+    const badgeText = translateBadge(ev.badge, currentLang);
     if (ev.side === "artex") {
       metaBar.appendChild(el("span", "clock", ev.clock));
-      metaBar.appendChild(el("span", "actor", ev.actor));
-      metaBar.appendChild(el("span", "badge", ev.badge));
+      metaBar.appendChild(el("span", "actor", actorText));
+      metaBar.appendChild(el("span", "badge", badgeText));
     } else {
-      metaBar.appendChild(el("span", "badge", ev.badge));
-      metaBar.appendChild(el("span", "actor", ev.actor));
+      metaBar.appendChild(el("span", "badge", badgeText));
+      metaBar.appendChild(el("span", "actor", actorText));
       metaBar.appendChild(el("span", "clock", ev.clock));
     }
     wrap.appendChild(metaBar);
 
     const bubble = el("div", "bubble");
-    const fullText = ev.lines.join("\n");
+    const enText = ev.lines.join("\n");
+    const hasJa = Boolean(ev.lines_ja && ev.lines_ja.length);
+    const jaText = hasJa ? ev.lines_ja.join("\n") : enText;
+    let showingOrig = false;
+    const displayText = (currentLang === "ja" && hasJa) ? jaText : enText;
+
     const isMono = ev.category === "tool" || ev.category === "tool_result" || ev.side === "kunato";
-    const body = el("div", `bubble-body${isMono ? " mono" : ""}`, fullText);
-    const shouldCollapse = ev.thinking && (fullText.length > 360 || fullText.split("\n").length > 6);
-    if (shouldCollapse) {
-      body.classList.add("collapsed");
-      bubble.appendChild(body);
-      const toggle = el("button", "expand-btn", "Expand full thought");
-      toggle.type = "button";
-      toggle.addEventListener("click", () => {
-        const closed = body.classList.toggle("collapsed");
-        toggle.textContent = closed ? "Expand full thought" : "Collapse thought";
-      });
-      bubble.appendChild(toggle);
-    } else {
-      bubble.appendChild(body);
+    const body = el("div", `bubble-body${isMono ? " mono" : ""}`, displayText);
+    const shouldCollapse = ev.thinking && (displayText.length > 360 || displayText.split("\n").length > 6);
+    if (shouldCollapse) body.classList.add("collapsed");
+    bubble.appendChild(body);
+
+    const showOrigBtn = currentLang === "ja" && hasJa && ev.side === "artex";
+    if (shouldCollapse || showOrigBtn) {
+      const actions = el("div", "bubble-actions");
+      if (shouldCollapse) {
+        const toggle = el("button", "expand-btn", t.expand_thought);
+        toggle.type = "button";
+        toggle.addEventListener("click", () => {
+          const closed = body.classList.toggle("collapsed");
+          toggle.textContent = closed ? t.expand_thought : t.collapse_thought;
+        });
+        actions.appendChild(toggle);
+      }
+      if (showOrigBtn) {
+        const origBtn = el("button", "expand-btn orig-btn", t.show_en_orig);
+        origBtn.type = "button";
+        origBtn.addEventListener("click", () => {
+          showingOrig = !showingOrig;
+          body.textContent = showingOrig ? enText : jaText;
+          origBtn.textContent = showingOrig ? t.show_ja_trans : t.show_en_orig;
+        });
+        actions.appendChild(origBtn);
+      }
+      bubble.appendChild(actions);
     }
     wrap.appendChild(bubble);
 
@@ -1145,24 +1643,21 @@ details.panel summary::-webkit-details-marker { display: none; }
     return row;
   };
 
-  const feed = document.getElementById("feed");
-  const statusLine = document.getElementById("result-status");
-  const loadMoreWrap = document.getElementById("load-more-wrap");
-
   const renderFeed = () => {
+    const t = I18N[currentLang];
     const filtered = getFiltered();
     feed.textContent = "";
     loadMoreWrap.textContent = "";
     const shown = filtered.slice(0, visibleLimit);
-    statusLine.textContent = `Showing ${shown.length} of ${filtered.length} matching events (${allEvents.length} total in timeline)`;
+    statusLine.textContent = t.status_line(shown.length, filtered.length, allEvents.length);
     if (!shown.length) {
-      feed.appendChild(el("div", "empty-state", "No events match the active filter."));
+      feed.appendChild(el("div", "empty-state", t.empty_state));
       return;
     }
     const frag = document.createDocumentFragment();
     let lastBucket = null;
     shown.forEach((ev, i) => {
-      const bucket = Math.floor(ev.ts / 300); // 5-minute time markers
+      const bucket = Math.floor(ev.ts / 300);
       if (bucket !== lastBucket) {
         frag.appendChild(el("div", "time-divider", ev.clock));
         lastBucket = bucket;
@@ -1172,13 +1667,13 @@ details.panel summary::-webkit-details-marker { display: none; }
     feed.appendChild(frag);
 
     if (filtered.length > visibleLimit) {
-      const moreBtn = el("button", "btn", `Load +300 more (${filtered.length - visibleLimit} remaining)`);
+      const moreBtn = el("button", "btn", t.load_more(filtered.length - visibleLimit));
       moreBtn.type = "button";
       moreBtn.addEventListener("click", () => {
         visibleLimit += 300;
         renderFeed();
       });
-      const allBtn = el("button", "btn", `Show all ${filtered.length} events`);
+      const allBtn = el("button", "btn", t.show_all(filtered.length));
       allBtn.type = "button";
       allBtn.addEventListener("click", () => {
         visibleLimit = filtered.length;
@@ -1189,6 +1684,42 @@ details.panel summary::-webkit-details-marker { display: none; }
     }
   };
 
+  const renderAll = () => {
+    renderStaticChrome();
+    renderHero();
+    renderHeatmap();
+    renderFindings();
+    renderRulesPanel();
+    renderFilterButtons();
+    renderFeed();
+  };
+
+  const setLang = (lang) => {
+    if (lang !== "en" && lang !== "ja") return;
+    currentLang = lang;
+    try { localStorage.setItem("kunato-timeline-lang", lang); } catch (_) {}
+    renderAll();
+  };
+
+  searchInput.addEventListener("input", () => {
+    searchTerm = searchInput.value.trim().toLowerCase();
+    visibleLimit = 300;
+    renderFeed();
+  });
+
+  hideThinkBox.addEventListener("change", () => {
+    hideThink = hideThinkBox.checked;
+    renderFeed();
+  });
+
+  themeBtn.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("kunato-timeline-theme", next); } catch (_) {}
+    updateThemeButton();
+  });
+
   const jumpToIndex = (rawIdx) => {
     if (rawIdx < 0) return;
     activeFilter = "all";
@@ -1197,13 +1728,13 @@ details.panel summary::-webkit-details-marker { display: none; }
     hideThink = false;
     hideThinkBox.checked = false;
     if (rawIdx >= visibleLimit) visibleLimit = rawIdx + 120;
-    updateFilterButtons();
+    renderFilterButtons();
     renderFeed();
     const target = feed.querySelector(`[data-event-idx="${rawIdx}"]`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
-  document.getElementById("jump-decoy").addEventListener("click", () => {
+  jumpDecoyBtn.addEventListener("click", () => {
     const filtered = getFiltered();
     const decoyIndices = [];
     filtered.forEach((ev, idx) => { if (ev.decoy) decoyIndices.push(idx); });
@@ -1218,8 +1749,7 @@ details.panel summary::-webkit-details-marker { display: none; }
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   });
 
-  updateFilterButtons();
-  renderFeed();
+  renderAll();
 })();
 </script>
 </body>

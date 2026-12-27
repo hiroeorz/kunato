@@ -73,6 +73,17 @@ pub async fn update_once_with_roots(
     state_file: &Path,
     roots: Arc<rustls::RootCertStore>,
 ) -> Result<UpdateOutcome, Error> {
+    let _lock = acquire_update_lock(rules_file).await?;
+    update_once_locked(main_config, settings, rules_file, state_file, roots).await
+}
+
+async fn update_once_locked(
+    main_config: &Path,
+    settings: &RulesUpdate,
+    rules_file: &Path,
+    state_file: &Path,
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<UpdateOutcome, Error> {
     match update_candidate(main_config, settings, rules_file, state_file, roots).await? {
         true => Ok(UpdateOutcome::Updated),
         false => Ok(UpdateOutcome::NotModified),
@@ -90,15 +101,30 @@ pub async fn update_due_with_roots(
     state_file: &Path,
     roots: Arc<rustls::RootCertStore>,
 ) -> Result<UpdateOutcome, Error> {
+    let _lock = acquire_update_lock(rules_file).await?;
     let state = UpdateState::read(state_file);
     let installed = std::fs::metadata(rules_file).is_ok_and(|meta| meta.len() > 0);
     if installed && delay_until_due(&state, settings).is_some() {
         return Ok(UpdateOutcome::NotDue);
     }
-    match update_once_with_roots(main_config, settings, rules_file, state_file, roots).await {
+    match update_once_locked(main_config, settings, rules_file, state_file, roots).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
-            let current = UpdateState::read(state_file);
+            // Never overwrite an oversized, unreadable, or corrupted state
+            // file on failure: it may carry the signed-timestamp rollback
+            // floor, and clobbering it would erase replay protection on the
+            // next scheduled run.
+            let current = match UpdateState::read_checked(state_file) {
+                Ok(state) => state,
+                Err(state_err) => {
+                    warn!(
+                        path = %state_file.display(),
+                        error = %state_err,
+                        "preserving unreadable or corrupted rules update state after update failure"
+                    );
+                    return Err(err);
+                }
+            };
             let retry = settings.interval.min(FAILURE_RETRY);
             let next = UpdateState {
                 next_due: Some(unix_now().saturating_add(retry.as_secs())),
@@ -296,6 +322,73 @@ pub fn state_path(rules_file: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "rules.yaml".to_owned());
     rules_file.with_file_name(format!("{file_name}.update-state"))
+}
+
+fn lock_path(rules_file: &Path) -> PathBuf {
+    let file_name = rules_file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "rules.yaml".to_owned());
+    rules_file.with_file_name(format!("{file_name}.lock"))
+}
+
+struct UpdateLock {
+    _file: std::fs::File,
+}
+
+/// Serialize concurrent updater processes against the same managed rules file
+/// with an exclusive `flock(2)` on `<rules_file>.lock`.
+async fn acquire_update_lock(rules_file: &Path) -> Result<UpdateLock, Error> {
+    let path = lock_path(rules_file);
+    tokio::task::spawn_blocking(move || acquire_update_lock_sync(&path))
+        .await
+        .map_err(|err| Error::Message(format!("rules update lock worker failed: {err}")))?
+}
+
+fn acquire_update_lock_sync(path: &Path) -> Result<UpdateLock, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|err| {
+            Error::Message(format!(
+                "failed to open rules update lock `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    let meta = file.metadata().map_err(|err| {
+        Error::Message(format!(
+            "failed to inspect rules update lock `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(Error::Message(format!(
+            "rules update lock `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    loop {
+        // SAFETY: `file` holds an open descriptor owned by this function.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(UpdateLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(Error::Message(format!(
+            "failed to lock `{}`: {err}",
+            path.display()
+        )));
+    }
 }
 
 enum Fetched {
@@ -726,13 +819,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         std::fs::rename(&temporary, path)?;
         // A raced rename can install a symlink instead of the inode we wrote.
         // Verify the installed path is our descriptor before reporting success.
+        // Only unlink a non-regular replacement (such as a planted symlink):
+        // never delete a regular file committed by another concurrent writer.
         let written = file.metadata()?;
         let installed = std::fs::symlink_metadata(path)?;
-        if !installed.file_type().is_file()
-            || installed.dev() != written.dev()
-            || installed.ino() != written.ino()
-        {
+        if !installed.file_type().is_file() {
             let _ = std::fs::remove_file(path);
+            return Err(std::io::Error::other(
+                "the rules file was replaced by a non-regular file during the atomic write",
+            ));
+        }
+        if installed.dev() != written.dev() || installed.ino() != written.ino() {
             return Err(std::io::Error::other(
                 "the rules file was replaced during the atomic write",
             ));
@@ -862,7 +959,49 @@ impl UpdateState {
         }
         let text = std::fs::read_to_string(path)
             .map_err(|err| Error::Message(format!("rules update state is unreadable: {err}")))?;
-        Ok(Self::parse(&text))
+        Self::parse_checked(&text)
+    }
+
+    fn parse_checked(text: &str) -> Result<Self, Error> {
+        let mut state = Self::default();
+        let mut seen_signature_timestamp = false;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(Error::Message(
+                    "rules update state contains a malformed entry; refusing a rollback-unsafe update"
+                        .to_owned(),
+                ));
+            };
+            match key.trim() {
+                "last_success" => state.last_success = value.trim().parse().ok(),
+                "next_due" => state.next_due = value.trim().parse().ok(),
+                "etag" if !value.trim().is_empty() => state.etag = Some(value.trim().to_owned()),
+                "last_modified" if !value.trim().is_empty() => {
+                    state.last_modified = Some(value.trim().to_owned());
+                }
+                "signature_timestamp" => {
+                    if seen_signature_timestamp {
+                        return Err(Error::Message(
+                            "rules update state contains duplicate signature_timestamp entries; refusing a rollback-unsafe update"
+                                .to_owned(),
+                        ));
+                    }
+                    let parsed = value.trim().parse::<u64>().map_err(|_| {
+                        Error::Message(
+                            "rules update state contains an invalid signature_timestamp; refusing a rollback-unsafe update"
+                                .to_owned(),
+                        )
+                    })?;
+                    seen_signature_timestamp = true;
+                    state.signature_timestamp = Some(parsed);
+                }
+                _ => {}
+            }
+        }
+        Ok(state)
     }
 
     fn parse(text: &str) -> Self {
@@ -1373,6 +1512,60 @@ mod tests {
             (before.ctime(), before.ctime_nsec()),
             (after.ctime(), after.ctime_nsec()),
             "the descriptor ownership change must not follow the planted link"
+        );
+    }
+
+    #[test]
+    fn corrupted_or_duplicate_signature_timestamp_fails_checked_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, content) in [
+            ("non-numeric", "signature_timestamp=not-a-number\n"),
+            ("empty", "signature_timestamp=\n"),
+            (
+                "duplicate",
+                "signature_timestamp=1700000000\nsignature_timestamp=1600000000\n",
+            ),
+            ("truncated", "signature_timest"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).expect("write");
+            assert!(
+                UpdateState::read_checked(&path).is_err(),
+                "case `{name}` must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn due_update_failure_does_not_clobber_oversized_or_corrupt_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rules_file = dir.path().join("rules.yaml");
+        let state_file = state_path(&rules_file);
+        let config_file = dir.path().join("kunato.yaml");
+        std::fs::write(
+            &config_file,
+            "listen: 127.0.0.1:0\nupstream: http://127.0.0.1:8080\n",
+        )
+        .expect("write config");
+        let original = format!(
+            "signature_timestamp=1700000000\netag=\"{}\"\n",
+            "a".repeat(MAX_STATE_BYTES as usize)
+        );
+        std::fs::write(&state_file, &original).expect("write oversized state");
+
+        let settings = RulesUpdate {
+            enabled: true,
+            url: None, // forces immediate failure
+            ..RulesUpdate::default()
+        };
+        let roots = Arc::new(rustls::RootCertStore::empty());
+        let res =
+            update_due_with_roots(&config_file, &settings, &rules_file, &state_file, roots).await;
+        assert!(res.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&state_file).expect("read state"),
+            original,
+            "oversized state file containing rollback floor must not be overwritten on error"
         );
     }
 }

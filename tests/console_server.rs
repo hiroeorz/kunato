@@ -697,8 +697,8 @@ async fn wrong_bearer_attempts_are_limited_like_logins() {
         }
     }
 
-    // The limiter throttles guessing, not the operator: the correct token
-    // keeps working while the address is over the failure limit.
+    // The limiter must run before token verification so a rate-limited address
+    // cannot use Bearer requests or `/api/v1/session` as a token-guessing oracle.
     let token_path = temp.path().join("console-token");
     let token = std::fs::read_to_string(&token_path).expect("token file");
     let token = token.trim();
@@ -710,10 +710,96 @@ async fn wrong_bearer_attempts_are_limited_like_logins() {
     )
     .await;
     assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "correct bearer must not be limited: {response}"
+        response.starts_with("HTTP/1.1 429"),
+        "rate-limited bearer must return 429 even for valid token: {response}"
+    );
+    let session_response = raw(
+        running.address,
+        &format!(
+            "GET /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        session_response.starts_with("HTTP/1.1 429"),
+        "rate-limited /api/v1/session must return 429 instead of boolean oracle: {session_response}"
     );
 
+    running.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn single_peer_cannot_exhaust_all_console_connection_slots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (reader, packet, health, _) = seeded_collector(temp.path()).await;
+    let live = LiveState {
+        snapshot: Some(packet),
+        health,
+    };
+    let (tx, rx) = watch::channel(Some(Arc::new(live)));
+    let yaml = console_yaml(
+        temp.path(),
+        "  allowed_clients: ['127.0.0.0/8']
+",
+    );
+    let running = start(&yaml, rx, reader).await;
+
+    // Open 24 idle sockets from 127.0.0.1; a single peer must be capped well
+    // below the global 128-connection pool so another allowed peer stays served.
+    let mut held = Vec::new();
+    for _ in 0..24 {
+        let mut s = tokio::net::TcpStream::connect(running.address)
+            .await
+            .expect("connect");
+        tokio::io::AsyncWriteExt::write_all(&mut s, b"GET /login HTTP/1.1\r\n")
+            .await
+            .expect("partial write");
+        held.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // At least one of the 24 sockets from the single peer must have been closed
+    // by the per-peer limit (16).
+    let mut closed = 0usize;
+    for stream in &mut held {
+        let mut buf = [0u8; 16];
+        if let Ok(Ok(0)) = tokio::time::timeout(
+            Duration::from_millis(50),
+            tokio::io::AsyncReadExt::read(stream, &mut buf),
+        )
+        .await
+        {
+            closed += 1;
+        }
+    }
+    assert!(
+        closed >= 1,
+        "expected per-peer connection cap to drop excess sockets from one source"
+    );
+
+    // A second loopback address (127.0.0.2) must still get 200 /login.
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.2:0".parse().expect("addr"))
+        .expect("bind");
+    let mut other = socket.connect(running.address).await.expect("connect");
+    tokio::io::AsyncWriteExt::write_all(
+        &mut other,
+        b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .expect("write");
+    let mut reply = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut other, &mut reply)
+        .await
+        .expect("read");
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "second peer must remain served: {reply}"
+    );
+
+    drop(held);
     running.stop().await;
     drop(tx);
 }

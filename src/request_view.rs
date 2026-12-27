@@ -255,6 +255,35 @@ pub(crate) fn path_forms(path: &str) -> Vec<Cow<'_, str>> {
     forms
 }
 
+/// Routed path variants including segment-noise stripping (trailing dots,
+/// ASCII spaces, and control bytes that origin routers or filesystems discard
+/// before resolving dot segments). Shared by path-scoped gates (`admin_access`,
+/// `php`, `content_routes`).
+pub(crate) fn routed_path_forms(path: &str) -> Vec<Cow<'_, str>> {
+    let mut forms = path_forms(path);
+    let mut extra = Vec::new();
+    for form in &forms {
+        let cleaned = without_segment_noise(form.as_ref());
+        if cleaned != form.as_ref() {
+            if !forms.iter().any(|existing| existing.as_ref() == cleaned)
+                && !extra.iter().any(|existing: &String| existing == &cleaned)
+            {
+                extra.push(cleaned.clone());
+            }
+            if let Some(normalized) = normalize_path(&cleaned)
+                && !forms.iter().any(|existing| existing.as_ref() == normalized)
+                && !extra
+                    .iter()
+                    .any(|existing: &String| existing == &normalized)
+            {
+                extra.push(normalized);
+            }
+        }
+    }
+    forms.extend(extra.into_iter().map(Cow::Owned));
+    forms
+}
+
 pub struct ResponseView<'a> {
     pub status: StatusCode,
     pub headers: &'a HeaderMap,

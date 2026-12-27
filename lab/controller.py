@@ -5227,7 +5227,10 @@ def main():
         help="Override terminal column width (0 auto-detects)")
     watch_parser.add_argument(
         "--html", nargs="?", const="", default=None, metavar="PATH",
-        help="Export a standalone HTML/CSS timeline (default: <run>/manual/timeline.html)")
+        help="Export a standalone bilingual HTML/CSS timeline (default: <run>/manual/timeline.html)")
+    watch_parser.add_argument(
+        "--ja-translations", type=Path, default=None, metavar="JSON",
+        help="Optional English->Japanese JSON map used with --html to translate ARTEX prose")
     report_parser = subs.add_parser("report", help="Render a saved run report")
     report_parser.add_argument("run_directory", type=Path)
     down_parser = subs.add_parser(
@@ -5253,12 +5256,18 @@ def main():
         elif args.operation == "watch":
             target_run = resolve_watch_run(args.run, WORK)
             if args.html is not None:
+                ja_map = None
+                if args.ja_translations is not None:
+                    ja_map = json.loads(
+                        args.ja_translations.expanduser().read_text(encoding="utf-8")
+                    )
                 out_path = export_timeline_html(
                     target_run,
                     output_path=args.html or None,
                     include_noisy=args.verbose,
                     include_tool_results=args.show_tool_results,
                     coalesce_bans=not args.verbose,
+                    translations_ja=ja_map,
                 )
                 print(f"HTML timeline written: {out_path}")
                 return 0

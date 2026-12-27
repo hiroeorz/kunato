@@ -1050,24 +1050,24 @@ impl ProtectionState {
 
             if enumeration_enabled {
                 entry.behavior.requests = entry.behavior.requests.saturating_add(1);
-                if status == StatusCode::NOT_FOUND {
-                    let normalized = normalize_path(path);
-                    let normalized = normalized.as_deref().unwrap_or(path);
-                    if !is_static_asset(normalized) {
+                let normalized = normalize_path(path);
+                let normalized = normalized.as_deref().unwrap_or(path);
+                if !all_path_forms_static(path) {
+                    if status == StatusCode::NOT_FOUND {
                         entry.behavior.not_found = entry.behavior.not_found.saturating_add(1);
                         entry.behavior.add_path(normalized);
                         outcome.observed_not_found = true;
+                    } else {
+                        entry.behavior.add_non_404_path(normalized);
                     }
                 }
             }
 
-            if scraping_enabled && status == StatusCode::OK {
+            if scraping_enabled && status == StatusCode::OK && !all_path_forms_static(path) {
                 let normalized = normalize_path(path);
                 let normalized = normalized.as_deref().unwrap_or(path);
-                if !is_static_asset(normalized) {
-                    entry.behavior.content = entry.behavior.content.saturating_add(1);
-                    entry.behavior.add_content_path(normalized);
-                }
+                entry.behavior.content = entry.behavior.content.saturating_add(1);
+                entry.behavior.add_content_path(normalized);
             }
 
             if auth_enabled && auth_failure {
@@ -1152,9 +1152,7 @@ impl ProtectionState {
             }
 
             if sequence_enabled && entry.banned_until.is_none_or(|until| until <= now) {
-                let normalized = normalize_path(path);
-                let normalized = normalized.as_deref().unwrap_or(path);
-                let kind = if status == StatusCode::NOT_FOUND && !is_static_asset(normalized) {
+                let kind = if status == StatusCode::NOT_FOUND && !all_path_forms_static(path) {
                     Some(SequenceKind::UpstreamNotFound)
                 } else if auth_failure {
                     Some(SequenceKind::UpstreamAuthFailure)
@@ -1234,10 +1232,7 @@ impl ProtectionState {
         path: &str,
         category: Option<&str>,
     ) -> SequenceOutcome {
-        if !config.enabled
-            || !config.behavior.enabled
-            || is_allowlisted(normalize_ip(ip), &config.allowlist)
-        {
+        if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
             return SequenceOutcome::default();
         }
         let now = Instant::now();
@@ -1262,14 +1257,15 @@ impl ProtectionState {
         {
             dc.origin_blocks = dc.origin_blocks.saturating_add(1);
             decoy_origin_blocks = u32::from(dc.origin_blocks);
-            if coupling.sequence.enabled
+            if config.behavior.enabled
+                && coupling.sequence.enabled
                 && coupling.sequence.fast_ban
                 && decoy_origin_blocks >= coupling.sequence.fast_ban_blocks
             {
                 fast_track = true;
             }
         }
-        if !config.behavior.sequence.enabled {
+        if !config.behavior.enabled || !config.behavior.sequence.enabled {
             return SequenceOutcome {
                 recorded: false,
                 flag: None,
@@ -2241,6 +2237,7 @@ struct BehaviorEntry {
     auth_failures: u32,
     global_auth_failures: u32,
     not_found_paths: [u64; 4],
+    non_404_paths: [u64; 4],
     content: u32,
     content_paths: [u64; 4],
     flags: u8,
@@ -2259,6 +2256,7 @@ impl BehaviorEntry {
             auth_failures: 0,
             global_auth_failures: 0,
             not_found_paths: [0; 4],
+            non_404_paths: [0; 4],
             content: 0,
             content_paths: [0; 4],
             flags: 0,
@@ -2281,6 +2279,14 @@ impl BehaviorEntry {
 
     fn distinct_paths(&self) -> u32 {
         estimate_paths(&self.not_found_paths)
+    }
+
+    fn add_non_404_path(&mut self, path: &str) {
+        add_hashed_path(&mut self.non_404_paths, path);
+    }
+
+    fn distinct_non_404_paths(&self) -> u32 {
+        estimate_paths(&self.non_404_paths)
     }
 
     fn add_content_path(&mut self, path: &str) {
@@ -2541,13 +2547,23 @@ struct GlobalWindow {
 }
 
 fn enumeration_flagged(entry: &Entry, behavior: &BehaviorConfig) -> bool {
-    if entry.behavior.requests == 0 {
+    let distinct_404 = entry.behavior.distinct_paths();
+    if entry.behavior.requests < behavior.min_requests
+        || distinct_404 < behavior.enumeration.distinct_paths
+    {
         return false;
     }
-    entry.behavior.requests >= behavior.min_requests
-        && f64::from(entry.behavior.not_found) / f64::from(entry.behavior.requests)
-            >= behavior.enumeration.not_found_ratio
-        && entry.behavior.distinct_paths() >= behavior.enumeration.distinct_paths
+    let raw_ratio = f64::from(entry.behavior.not_found) / f64::from(entry.behavior.requests);
+    // Comparing distinct 404 paths against distinct non-404 paths prevents
+    // repeating a single benign 200 URL from diluting the 404 ratio while still
+    // protecting normal multi-page browsing and busy NATs.
+    let distinct_total = distinct_404.saturating_add(entry.behavior.distinct_non_404_paths());
+    let distinct_ratio = if distinct_total == 0 {
+        0.0
+    } else {
+        f64::from(distinct_404) / f64::from(distinct_total)
+    };
+    raw_ratio.max(distinct_ratio) >= behavior.enumeration.not_found_ratio
 }
 
 fn apply_behavior_ban(entry: &mut Entry, config: &Protection, now: Instant) -> Duration {
@@ -4916,5 +4932,99 @@ mod tests {
         assert!(f5.is_some());
         assert!(f5.unwrap().ban.is_none());
         assert!(state.check_banned(ip6, &detect).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enumeration_cannot_be_diluted_by_repeating_one_benign_path() {
+        let mut cfg = config();
+        cfg.behavior = behavior_config();
+        cfg.behavior.min_requests = 10;
+        cfg.behavior.enumeration.distinct_paths = 5;
+        cfg.behavior.enumeration.not_found_ratio = 0.5;
+        let state = behavior_state(&cfg);
+        let client = ip("10.0.0.1");
+
+        // Repeat a single benign 200 path 30 times to drive raw 404/requests << 0.5.
+        for _ in 0..30 {
+            let outcome = state.observe_response(client, "/article", StatusCode::OK, &cfg);
+            assert!(outcome.source.is_none());
+        }
+        // Now probe distinct missing paths; repeating one benign page must not
+        // prevent enumeration from triggering once distinct_paths is crossed.
+        let mut flagged = false;
+        for i in 0..10 {
+            let outcome =
+                state.observe_response(client, &format!("/probe-{i}"), StatusCode::NOT_FOUND, &cfg);
+            if outcome
+                .source
+                .is_some_and(|flag| flag.signal == BehaviorSignal::Enumeration)
+            {
+                flagged = true;
+                break;
+            }
+        }
+        assert!(
+            flagged,
+            "repeating one benign 200 path must not dilute enumeration detection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_asset_path_obfuscation_does_not_bypass_behavior_observation() {
+        let mut cfg = config();
+        cfg.behavior = behavior_config();
+        let state = behavior_state(&cfg);
+        let client = ip("10.0.0.1");
+
+        for obfuscated in [
+            "/assets/..%2fadmin-a",
+            "/assets/..%2fadmin-b",
+            "/secret;x=.css",
+            "/%2e%2e/missing.js;v=1",
+        ] {
+            let outcome = state.observe_response(client, obfuscated, StatusCode::NOT_FOUND, &cfg);
+            assert!(
+                outcome.observed_not_found,
+                "obfuscated static-looking path must count as non-static 404: {obfuscated}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decoy_coupling_origin_blocks_still_count_when_behavior_is_disabled() {
+        let mut cfg = config();
+        cfg.behavior.enabled = false;
+        let coupling = crate::decoy::config::Coupling {
+            enabled: true,
+            ..crate::decoy::config::Coupling::default()
+        };
+        let state = ProtectionState::new();
+        let client = ip("198.51.100.42");
+        assert_eq!(state.check_request(client, &cfg), Decision::Allow);
+        state.record_decoy_engagement(client, &cfg, &coupling, true);
+
+        let first = state.observe_sequence_with_coupling(
+            client,
+            &cfg,
+            Some(&coupling),
+            SequenceKind::RuleBlock,
+            "/search",
+            Some("sql-injection"),
+        );
+        let second = state.observe_sequence_with_coupling(
+            client,
+            &cfg,
+            Some(&coupling),
+            SequenceKind::RuleBlock,
+            "/search",
+            Some("sql-injection"),
+        );
+        assert_eq!(
+            first.decoy_origin_blocks, 1,
+            "Tier-2 origin blocks must increment even when protection.behavior.enabled is false"
+        );
+        assert_eq!(second.decoy_origin_blocks, 2);
+        assert!(!first.recorded);
+        assert!(first.flag.is_none());
     }
 }

@@ -509,7 +509,7 @@ fn content_type_params(content_type: &str, target: &str) -> Vec<String> {
 /// multi-frame body would otherwise look completely decoded while the frames
 /// after the first are forwarded uninspected. Reinitialize the decoder on the
 /// remaining input and report `Complete` only when the whole input was consumed.
-fn decode_zstd_all(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
+fn decode_zstd_all(input: &[u8], limit: usize, allow_truncated_eof: bool) -> (Vec<u8>, ReadStatus) {
     let mut output: Vec<u8> = Vec::new();
     let mut remaining = input;
     let mut frames = 0usize;
@@ -527,13 +527,21 @@ fn decode_zstd_all(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
         let Ok(mut decoder) =
             ZstdDecoder::new_with_max_window_size(remaining, MAX_ZSTD_WINDOW_BYTES)
         else {
+            if allow_truncated_eof && !output.is_empty() {
+                return (output, ReadStatus::Truncated);
+            }
             return (output, ReadStatus::Malformed);
         };
         let room = limit.saturating_sub(output.len());
-        let (frame, status) = read_bounded(&mut decoder, room);
+        let (frame, status) = read_bounded(&mut decoder, room, allow_truncated_eof);
         output.extend_from_slice(&frame);
         match status {
-            ReadStatus::Malformed => return (output, ReadStatus::Malformed),
+            ReadStatus::Malformed => {
+                if allow_truncated_eof && !output.is_empty() {
+                    return (output, ReadStatus::Truncated);
+                }
+                return (output, ReadStatus::Malformed);
+            }
             ReadStatus::Truncated => return (output, ReadStatus::Truncated),
             ReadStatus::Complete => {}
         }
@@ -546,6 +554,24 @@ fn decode_zstd_all(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
 }
 
 pub fn decode_body_for_inspection(body: &[u8], headers: &HeaderMap, limit: usize) -> DecodeOutcome {
+    decode_body_for_inspection_inner(body, headers, limit, false)
+}
+
+pub fn decode_response_body_for_inspection(
+    body: &[u8],
+    headers: &HeaderMap,
+    limit: usize,
+    input_truncated: bool,
+) -> DecodeOutcome {
+    decode_body_for_inspection_inner(body, headers, limit, input_truncated)
+}
+
+fn decode_body_for_inspection_inner(
+    body: &[u8],
+    headers: &HeaderMap,
+    limit: usize,
+    input_truncated: bool,
+) -> DecodeOutcome {
     if body.is_empty() {
         return DecodeOutcome::NotEncoded;
     }
@@ -564,22 +590,40 @@ pub fn decode_body_for_inspection(body: &[u8], headers: &HeaderMap, limit: usize
 
     let mut decoded: Vec<u8> = Vec::new();
     let mut first = true;
-    for encoding in encodings.iter().rev() {
+    let mut allow_truncated_eof = input_truncated;
+    let mut ever_truncated = false;
+    let last_index = encodings.len() - 1;
+    for (step, encoding) in encodings.iter().rev().enumerate() {
         let input: &[u8] = if first { body } else { &decoded };
         let (layer, status) = match encoding.as_str() {
-            "gzip" | "x-gzip" => read_bounded(MultiGzDecoder::new(input), limit),
-            "deflate" => decode_deflate(input, limit),
-            "br" => read_bounded(BrotliDecoder::new(input, DECODE_BUFFER_BYTES), limit),
-            "zstd" => decode_zstd_all(input, limit),
+            "gzip" | "x-gzip" => {
+                read_bounded(MultiGzDecoder::new(input), limit, allow_truncated_eof)
+            }
+            "deflate" => decode_deflate(input, limit, allow_truncated_eof),
+            "br" => read_bounded(
+                BrotliDecoder::new(input, DECODE_BUFFER_BYTES),
+                limit,
+                allow_truncated_eof,
+            ),
+            "zstd" => decode_zstd_all(input, limit, allow_truncated_eof),
             _ => return DecodeOutcome::Unsupported,
         };
         match status {
             ReadStatus::Malformed => return DecodeOutcome::Malformed,
             ReadStatus::Truncated => {
-                return DecodeOutcome::Decoded {
-                    body: layer,
-                    complete: false,
-                };
+                if step == last_index {
+                    return DecodeOutcome::Decoded {
+                        body: layer,
+                        complete: false,
+                    };
+                }
+                if layer.is_empty() {
+                    return DecodeOutcome::Malformed;
+                }
+                decoded = layer;
+                first = false;
+                allow_truncated_eof = true;
+                ever_truncated = true;
             }
             ReadStatus::Complete => {
                 decoded = layer;
@@ -590,7 +634,7 @@ pub fn decode_body_for_inspection(body: &[u8], headers: &HeaderMap, limit: usize
 
     DecodeOutcome::Decoded {
         body: decoded,
-        complete: true,
+        complete: !ever_truncated,
     }
 }
 
@@ -1206,6 +1250,11 @@ pub fn expand_mysql_executable_comments(input: &str) -> Option<String> {
                 changed = true;
                 continue;
             }
+            if !changed {
+                return None;
+            }
+            output.push_str(&input[index..]);
+            break;
         }
         let Some(character) = input[index..].chars().next() else {
             break;
@@ -1257,13 +1306,18 @@ fn collapse_sql_comments(input: &str) -> Option<String> {
     let mut changed = false;
     let mut index = 0;
     while index < input.len() {
-        if input[index..].starts_with("/*")
-            && let Some(offset) = input[index + 2..].find("*/")
-        {
-            output.push(' ');
-            changed = true;
-            index += 2 + offset + 2;
-            continue;
+        if input[index..].starts_with("/*") {
+            if let Some(offset) = input[index + 2..].find("*/") {
+                output.push(' ');
+                changed = true;
+                index += 2 + offset + 2;
+                continue;
+            }
+            if !changed {
+                return None;
+            }
+            output.push_str(&input[index..]);
+            break;
         }
         let Some(character) = input[index..].chars().next() else {
             break;
@@ -1659,7 +1713,11 @@ enum ReadStatus {
     Malformed,
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, ReadStatus) {
+fn read_bounded(
+    mut reader: impl Read,
+    limit: usize,
+    allow_truncated_eof: bool,
+) -> (Vec<u8>, ReadStatus) {
     if limit == 0 {
         // A zero-length room means the output budget is exhausted. Probe one
         // byte so a caller that continues with a larger input (concatenated
@@ -1679,7 +1737,12 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, ReadStatus) {
         match reader.read(&mut buffer[..want]) {
             Ok(0) => return (output, ReadStatus::Complete),
             Ok(read) => output.extend_from_slice(&buffer[..read]),
-            Err(_) => return (output, ReadStatus::Malformed),
+            Err(_) => {
+                if allow_truncated_eof && !output.is_empty() {
+                    return (output, ReadStatus::Truncated);
+                }
+                return (output, ReadStatus::Malformed);
+            }
         }
     }
 
@@ -1688,16 +1751,22 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, ReadStatus) {
         return match reader.read(&mut probe) {
             Ok(0) => (output, ReadStatus::Complete),
             Ok(_) => (output, ReadStatus::Truncated),
-            Err(_) => (output, ReadStatus::Malformed),
+            Err(_) => {
+                if allow_truncated_eof && !output.is_empty() {
+                    (output, ReadStatus::Truncated)
+                } else {
+                    (output, ReadStatus::Malformed)
+                }
+            }
         };
     }
     (output, ReadStatus::Complete)
 }
 
-fn decode_deflate(input: &[u8], limit: usize) -> (Vec<u8>, ReadStatus) {
-    let decoded = read_bounded(ZlibDecoder::new(input), limit);
+fn decode_deflate(input: &[u8], limit: usize, allow_truncated_eof: bool) -> (Vec<u8>, ReadStatus) {
+    let decoded = read_bounded(ZlibDecoder::new(input), limit, allow_truncated_eof);
     if decoded.0.is_empty() && decoded.1 == ReadStatus::Malformed {
-        read_bounded(DeflateDecoder::new(input), limit)
+        read_bounded(DeflateDecoder::new(input), limit, allow_truncated_eof)
     } else {
         decoded
     }
@@ -1762,6 +1831,13 @@ impl MultipartPart<'_> {
         let value = header_value(&headers, "content-type")?;
         let media_type = value.split(';').next()?.trim();
         (!media_type.is_empty()).then(|| media_type.to_ascii_lowercase())
+    }
+
+    /// The `name` parameter of the part's `Content-Disposition`, if any.
+    pub(crate) fn name(&self) -> Option<String> {
+        let headers = String::from_utf8_lossy(self.headers);
+        let disposition = header_value(&headers, "content-disposition")?;
+        disposition_param(disposition, "name").filter(|name| !name.is_empty())
     }
 
     /// True when the part declares a `filename`, including an empty one: the
@@ -2739,6 +2815,23 @@ mod tests {
         assert!(
             views.iter().any(|view| view == "id=1' OR  1=1"),
             "{views:?}"
+        );
+    }
+
+    #[test]
+    fn unclosed_sql_comments_scan_in_linear_time() {
+        let executable = "/*!x".repeat(16_384);
+        let ordinary = "/*x".repeat(16_384);
+        let mixed = format!("/*!50000OR*/{}", "/*!x".repeat(16_384));
+        let start = std::time::Instant::now();
+        assert_eq!(expand_mysql_executable_comments(&executable), None);
+        assert_eq!(collapse_sql_comments(&ordinary), None);
+        assert!(expand_mysql_executable_comments(&mixed).is_some());
+        assert!(collapse_sql_comments(&mixed).is_some());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "SQL comment scanning took {elapsed:?}, expected linear time"
         );
     }
 

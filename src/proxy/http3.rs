@@ -244,6 +244,13 @@ async fn serve_h3(
     let mut requests = JoinSet::new();
     let mut closing = false;
     let mut shutting_down = false;
+    // Bound pre-header stream failures (empty FIN, reset, or head timeout) per
+    // QUIC connection: `h3 0.0.8` tracks accepted streams before `resolve_request`
+    // constructs its drop guard, so repeated headless streams otherwise leak
+    // `ongoing_streams` and bypass admission rate limits.
+    const MAX_PRE_HEAD_FAILURES: u32 = 8;
+    let pre_head_failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let abort_conn = Arc::new(tokio::sync::Notify::new());
     loop {
         tokio::select! {
             changed = shutdown.changed(), if !closing => {
@@ -252,6 +259,11 @@ async fn serve_h3(
                     closing = true;
                     shutting_down = true;
                 }
+            }
+            _ = abort_conn.notified() => {
+                debug!(client = %peer, "closing HTTP/3 connection after repeated pre-head stream failures");
+                let _ = tokio::time::timeout(close_timeout, connection.shutdown(0)).await;
+                break;
             }
             _ = server::connection_is_idle(
                 Arc::clone(&activity),
@@ -267,7 +279,17 @@ async fn serve_h3(
                     Ok(Some(resolver)) => {
                         let context = context.clone();
                         let active = activity.start();
-                        requests.spawn(handle_request(resolver, peer, context, active));
+                        let failures = Arc::clone(&pre_head_failures);
+                        let notify = Arc::clone(&abort_conn);
+                        requests.spawn(handle_request(
+                            resolver,
+                            peer,
+                            context,
+                            active,
+                            failures,
+                            notify,
+                            MAX_PRE_HEAD_FAILURES,
+                        ));
                     }
                     Ok(None) => break,
                     Err(err) => {
@@ -311,20 +333,32 @@ async fn handle_request(
     peer: SocketAddr,
     context: Context,
     active: server::ActiveRequest,
+    pre_head_failures: Arc<std::sync::atomic::AtomicU32>,
+    abort_conn: Arc<tokio::sync::Notify>,
+    max_pre_head_failures: u32,
 ) {
     let header_read = context.config().timeouts.header_read;
-    let (request, stream) =
-        match tokio::time::timeout(header_read, resolver.resolve_request()).await {
-            Err(_) => {
-                debug!(client = %peer, "HTTP/3 request head timed out");
-                return;
+    let (request, stream) = match tokio::time::timeout(header_read, resolver.resolve_request())
+        .await
+    {
+        Err(_) => {
+            debug!(client = %peer, "HTTP/3 request head timed out");
+            let count = pre_head_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count >= max_pre_head_failures {
+                abort_conn.notify_one();
             }
-            Ok(Err(err)) => {
-                debug!(client = %peer, error = %err, "malformed HTTP/3 request");
-                return;
+            return;
+        }
+        Ok(Err(err)) => {
+            debug!(client = %peer, error = %err, "malformed HTTP/3 request");
+            let count = pre_head_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count >= max_pre_head_failures {
+                abort_conn.notify_one();
             }
-            Ok(Ok(value)) => value,
-        };
+            return;
+        }
+        Ok(Ok(value)) => value,
+    };
 
     let config = context.config();
     let head_request = request.method() == Method::HEAD;
@@ -392,7 +426,8 @@ async fn handle_request(
             recv.stop_sending(Code::H3_NO_ERROR);
             server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(inspection) = server::request_inspection(&context, source, &parts) {
-            match read_prefix(recv, &config, source, inspection, &context).await {
+            let expected_length = server::parsed_content_length(&parts.headers);
+            match read_prefix(recv, &config, source, inspection, &context, expected_length).await {
                 Ok((payload, inspection)) => {
                     server::process_payload(parts, payload, source, &config, &context, inspection)
                         .await
@@ -413,7 +448,7 @@ async fn handle_request(
     .await;
     config.response_headers.apply(response.headers_mut());
     crate::decoy::finalize(&mut response);
-    let active = active.into_streaming();
+    let active = active.into_streaming(config.timeouts.response_body);
     if let Err(err) = send_response(
         &mut send,
         response,
@@ -438,10 +473,11 @@ async fn handle_local_decoy_h3(
     accepts_html: bool,
 ) -> Response<ProxyBody> {
     let limit = target.max_body_bytes();
+    let expected_length = server::parsed_content_length(&parts.headers);
     let bytes = if target.reads_body(&parts.method) {
-        let Some(_guard) = context.inspection_budget().reserve_for_key(
+        let Some(mut guard) = context.inspection_budget().reserve_for_key(
             crate::protection::tracking_key(source.client_ip, &config.protection),
-            limit.saturating_add(1),
+            0,
         ) else {
             context.record_overloaded();
             recv.stop_sending(Code::H3_NO_ERROR);
@@ -455,10 +491,15 @@ async fn handle_local_decoy_h3(
         };
         let deadline = tokio::time::Instant::now() + config.timeouts.body_read;
         let mut buf = Vec::new();
+        let mut received_total: u64 = 0;
+        let mut exceeded_limit = false;
         loop {
             match tokio::time::timeout_at(deadline, recv.recv_data()).await {
                 Err(_) => {
-                    recv.stop_sending(Code::H3_NO_ERROR);
+                    // Do not call `recv.stop_sending` after cancelling an
+                    // in-flight `recv_data()` future: `h3_quinn::RecvStream`
+                    // moves its inner stream into the poll future and panics on
+                    // `stop_sending`. Dropping `recv` cleanly stops the stream.
                     return server::rejected_for(
                         context,
                         config,
@@ -468,7 +509,6 @@ async fn handle_local_decoy_h3(
                     );
                 }
                 Ok(Err(_)) => {
-                    recv.stop_sending(Code::H3_NO_ERROR);
                     return server::rejected_for(
                         context,
                         config,
@@ -480,14 +520,59 @@ async fn handle_local_decoy_h3(
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(mut chunk))) => {
                     let data = chunk.copy_to_bytes(chunk.remaining());
+                    received_total = received_total.saturating_add(data.len() as u64);
+                    if expected_length.is_some_and(|cl| received_total > cl) {
+                        recv.stop_sending(Code::H3_NO_ERROR);
+                        return server::rejected_for(
+                            context,
+                            config,
+                            source,
+                            &HttpError::new(
+                                StatusCode::BAD_REQUEST,
+                                "request body length does not match Content-Length",
+                            ),
+                            accepts_html,
+                        );
+                    }
+                    if let Some(err) =
+                        server::charge_body_bytes(context, source, config, data.len())
+                    {
+                        recv.stop_sending(Code::H3_NO_ERROR);
+                        return server::rejected_for(context, config, source, &err, accepts_html);
+                    }
                     let remaining = limit.saturating_add(1).saturating_sub(buf.len());
                     let take = data.len().min(remaining);
+                    if !guard.grow_to(buf.len().saturating_add(take)) {
+                        context.record_overloaded();
+                        recv.stop_sending(Code::H3_NO_ERROR);
+                        return server::rejected_for(
+                            context,
+                            config,
+                            source,
+                            &server::inspection_capacity_error(),
+                            accepts_html,
+                        );
+                    }
                     buf.extend_from_slice(&data[..take]);
                     if buf.len() > limit {
+                        exceeded_limit = true;
                         break;
                     }
                 }
             }
+        }
+        if !exceeded_limit && expected_length.is_some_and(|cl| received_total != cl) {
+            recv.stop_sending(Code::H3_NO_ERROR);
+            return server::rejected_for(
+                context,
+                config,
+                source,
+                &HttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "request body length does not match Content-Length",
+                ),
+                accepts_html,
+            );
         }
         Bytes::from(buf)
     } else {
@@ -501,12 +586,17 @@ async fn handle_local_decoy_h3(
 /// when only a prefix of the request body was buffered for inspection.
 struct RequestBody {
     recv: RequestStream<BoundedRecv, Bytes>,
+    remaining_expected: Option<u64>,
     done: bool,
 }
 
 impl RequestBody {
-    fn new(recv: RequestStream<BoundedRecv, Bytes>) -> Self {
-        Self { recv, done: false }
+    fn new(recv: RequestStream<BoundedRecv, Bytes>, remaining_expected: Option<u64>) -> Self {
+        Self {
+            recv,
+            remaining_expected,
+            done: false,
+        }
     }
 }
 
@@ -526,10 +616,30 @@ impl Body for RequestBody {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(Some(mut chunk))) => {
                 let data = chunk.copy_to_bytes(chunk.remaining());
+                if let Some(remaining) = &mut this.remaining_expected {
+                    let len = data.len() as u64;
+                    if len > *remaining {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "HTTP/3 request body exceeds Content-Length",
+                        )))));
+                    }
+                    *remaining -= len;
+                }
                 Poll::Ready(Some(Ok(Frame::data(data))))
             }
             Poll::Ready(Ok(None)) => {
                 this.done = true;
+                if this
+                    .remaining_expected
+                    .is_some_and(|remaining| remaining != 0)
+                {
+                    return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "HTTP/3 request body shorter than Content-Length",
+                    )))));
+                }
                 Poll::Ready(None)
             }
             Poll::Ready(Err(err)) => {
@@ -550,11 +660,13 @@ async fn read_prefix(
     source: crate::client_ip::ClientSource,
     mut inspection: InspectionGuard,
     context: &Context,
+    expected_length: Option<u64>,
 ) -> Result<(RequestPayload, InspectionGuard), HttpError> {
     let limit = config.limits.max_body_bytes;
     let deadline = tokio::time::Instant::now() + config.timeouts.body_read;
     let mut prefix: Vec<u8> = Vec::new();
     let mut pending: Vec<Frame<Bytes>> = Vec::new();
+    let mut received: u64 = 0;
     let mut hit_limit = false;
 
     loop {
@@ -576,6 +688,13 @@ async fn read_prefix(
         };
 
         let chunk = chunk.copy_to_bytes(chunk.remaining());
+        received = received.saturating_add(chunk.len() as u64);
+        if expected_length.is_some_and(|cl| received > cl) {
+            return Err(HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "request body length does not match Content-Length",
+            ));
+        }
         if let Some(err) = server::charge_body_bytes(context, source, config, chunk.len()) {
             return Err(err);
         }
@@ -598,16 +717,62 @@ async fn read_prefix(
         prefix.extend_from_slice(&chunk);
     }
 
+    if !hit_limit && expected_length.is_some_and(|cl| received != cl) {
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "request body length does not match Content-Length",
+        ));
+    }
+
     let mut rest = None;
     let mut truncated = hit_limit;
     if hit_limit {
-        let mut tail = RequestBody::new(recv);
-        if pending.is_empty() {
-            // HTTP/3 reports no size hint, so settle the boundary at the
-            // limit with a one-frame look-ahead, mirroring the TCP path.
-            truncated = settle_body_end(&mut tail, Some(deadline), &mut pending).await;
+        if let Some(cl) = expected_length {
+            let remaining_expected = cl.saturating_sub(received);
+            if remaining_expected == 0 && pending.is_empty() {
+                // Verify the peer sends no further DATA frames past Content-Length.
+                loop {
+                    match tokio::time::timeout_at(deadline, recv.recv_data()).await {
+                        Err(_) => {
+                            return Err(HttpError::new(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "request body read timed out",
+                            ));
+                        }
+                        Ok(Err(_)) => {
+                            return Err(HttpError::new(
+                                StatusCode::BAD_REQUEST,
+                                "malformed request body",
+                            ));
+                        }
+                        Ok(Ok(None)) => {
+                            truncated = false;
+                            break;
+                        }
+                        Ok(Ok(Some(chunk))) => {
+                            if chunk.remaining() > 0 {
+                                return Err(HttpError::new(
+                                    StatusCode::BAD_REQUEST,
+                                    "request body length does not match Content-Length",
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let tail = RequestBody::new(recv, Some(remaining_expected));
+                truncated = true;
+                rest = Some(tail.boxed());
+            }
+        } else {
+            let mut tail = RequestBody::new(recv, None);
+            if pending.is_empty() {
+                // HTTP/3 reports no size hint, so settle the boundary at the
+                // limit with a one-frame look-ahead, mirroring the TCP path.
+                truncated = settle_body_end(&mut tail, Some(deadline), &mut pending).await;
+            }
+            rest = Some(tail.boxed());
         }
-        rest = Some(tail.boxed());
     }
     let payload = RequestPayload {
         prefix: Bytes::from(prefix),

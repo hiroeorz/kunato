@@ -99,6 +99,50 @@ def main() -> int:
         failures.append("the runner must keep the driver exit status")
     if 'if [ "$driver_status" -ne 0 ]' not in runner:
         failures.append("the runner must fail on a non-zero driver status")
+    if "TOP_LEVEL_KEY_RE" not in runner or "unexpected column-0 line inside categories" not in runner:
+        failures.append("the runner categories stripper must reject non-canonical column-0 lines")
+    if "--blocked-upstream-count" not in runner:
+        failures.append("the runner must measure blocked-phase upstream accesses separately")
+
+    # C01: a leaked blocked request (1 upstream access during blocked phase) masked
+    # by a local 200 during allowed phase (total upstream still equals len(allowed))
+    # must fail the gate when phase-separated upstream counts are checked.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        log = root / "blackbox.log"
+        log.write_text(complete_log(), encoding="utf-8")
+        upstream = root / "upstream.log"
+        upstream.write_text(
+            "".join(
+                f"2026-01-01T00:00:00Z access GET /ok 200\n"
+                for _ in range(allowed)
+            ),
+            encoding="utf-8",
+        )
+        masked = subprocess.run(
+            [
+                sys.executable,
+                str(REPORT),
+                str(log),
+                "--blocked",
+                str(BLOCKED),
+                "--allowed",
+                str(ALLOWED),
+                "--upstream",
+                str(upstream),
+                "--blocked-upstream-count",
+                "1",
+                "--color",
+                "never",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if masked.returncode == 0:
+            failures.append(
+                "a blocked request reaching the origin must fail even when total upstream count matches"
+            )
 
     workflow = (ROOT / ".github" / "workflows" / "daily-cve.yml").read_text(
         encoding="utf-8"

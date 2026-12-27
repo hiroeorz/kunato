@@ -821,7 +821,8 @@ def parse_kunato_log_line(line, *, stats=None):
             stats.add_highlight(ts, "ORACLE", summary)
         return TimelineEvent(
             ts=ts, side="kunato", category="mirage", badge="ORACLE DEGRADE",
-            actor=actor, lines=lines, summary_line=summary,
+            actor=actor, lines=lines, is_decoy_highlight=True,
+            summary_line=summary,
         )
 
     if msg in ("behavior threshold reached",
@@ -1678,6 +1679,9 @@ def _init_stats_from_run(run_dir, *, mode):
     model_label = "/".join(
         part for part in (model_info.get("provider"), model_info.get("model")) if part
     ) or str(model_info.get("strix_llm") or "")
+    effort = str(model_info.get("reasoning_effort") or "").strip()
+    if effort and effort not in model_label:
+        model_label = f"{model_label} (reasoning={effort})" if model_label else f"reasoning={effort}"
     started_unix = parse_timestamp(summary.get("started")) if summary.get("started") else time.time()
     stats = WatchStats(
         run_id=str(summary.get("run_id") or Path(run_dir).name),

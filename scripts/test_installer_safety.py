@@ -96,6 +96,27 @@ def main() -> int:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)
         return 1
+
+    # Verify packaging/kunato.service does not recursively re-own /var/lib/kunato/acme
+    # (which breaks kunato-console's group-read access to /var/lib/kunato/acme/certs).
+    service_text = (ROOT / "packaging" / "kunato.service").read_text(encoding="utf-8")
+    if "StateDirectory=kunato/acme\n" in service_text:
+        failures.append(
+            "kunato.service must not claim StateDirectory=kunato/acme with Group=kunato"
+        )
+    if "StateDirectory=kunato/acme/account\n" not in service_text:
+        failures.append(
+            "kunato.service must scope StateDirectory to kunato/acme/account"
+        )
+    if "ReadWritePaths=-/var/lib/kunato/acme/certs\n" not in service_text:
+        failures.append(
+            "kunato.service must grant ReadWritePaths=-/var/lib/kunato/acme/certs"
+        )
+
+    if failures:
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+        return 1
     print("installer safety self-test passed")
     return 0
 

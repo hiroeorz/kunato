@@ -10,11 +10,14 @@ header: x-real-ip }`, leaving in-container probes unaffected.
 """
 
 import ipaddress
+import re
 import socket
 import socketserver
 import threading
 
 MAX_HEADER_BYTES = 65536
+_HEADER_NAME_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_CTL_VALUE_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 MAX_KEEPALIVE_REQUESTS = 100
 CLIENT_IDLE_TIMEOUT = 30.0
 UPSTREAM_TIMEOUT = 30.0
@@ -141,12 +144,20 @@ def _parse_headers(header_block):
     if not lines or not lines[0]:
         raise ValueError("Empty HTTP start line")
     start_line = lines[0]
+    if _CTL_VALUE_RE.search(start_line):
+        raise ValueError("Control character in HTTP start line")
     headers = []
     for line in lines[1:]:
+        if line.startswith((b" ", b"\t")):
+            raise ValueError("Obsolete HTTP header line folding is not allowed")
         if b":" not in line:
             raise ValueError("Malformed HTTP header line")
         name, value = line.split(b":", 1)
-        headers.append((name.strip(), value.strip()))
+        if not _HEADER_NAME_RE.match(name):
+            raise ValueError("Invalid HTTP header name")
+        if _CTL_VALUE_RE.search(value):
+            raise ValueError("Control character in HTTP header value")
+        headers.append((name, value.strip(b" \t")))
     return start_line, headers
 
 
@@ -352,7 +363,12 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
                     (version == b"HTTP/1.1" and b"close" not in conn_tokens)
                     or (version == b"HTTP/1.0" and b"keep-alive" in conn_tokens)
                 )
+                te_values = _header_values(headers, b"transfer-encoding")
+                if te_values and _header_values(headers, b"content-length"):
+                    return
                 req_chunked = _is_chunked(headers)
+                if te_values and not req_chunked:
+                    return
                 req_length = None if req_chunked else _content_length(headers)
             except ValueError:
                 return
@@ -405,6 +421,9 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
                     _pipe_bidirectional(client, upstream, leftover, up_leftover)
                     return
 
+                resp_te_values = _header_values(resp_headers, b"transfer-encoding")
+                if resp_te_values and _header_values(resp_headers, b"content-length"):
+                    return
                 resp_chunked = _is_chunked(resp_headers)
                 resp_length = None if resp_chunked else _content_length(resp_headers)
                 no_body = (

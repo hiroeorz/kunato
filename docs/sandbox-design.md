@@ -54,6 +54,15 @@ confinement layers applied in-process with zero added crate dependencies:
   outbound port-443 traffic inside the proxy process): inherent to a
   single-process proxy. Protecting them against arbitrary memory read requires
   splitting into `control` and `worker` processes.
+- **Stage-2 parent-directory inheritance**: Landlock evaluates stacked rulesets
+  by directory hierarchy, so a Stage-1-only file stored inside a directory that
+  remains granted in Stage 2 (for example manual TLS keys under
+  `/etc/kunato/tls/` when `/etc/kunato` stays readable for `kunato.yaml` hot
+  reload, or the default `console-token` inside `console.storage_dir`) stays
+  reachable through that parent grant after Stage 2. Deployments that want
+  strict Stage-2 revocation of manual TLS keys or `console-token` should place
+  those files outside any Stage-2 directory (such as `/etc/kunato-tls/` or
+  `/etc/kunato-console/`).
 - **IP-level egress filtering** (for example blocking `169.254.169.254:80` when
   the upstream itself listens on port 80, or arbitrary hosts on an allowed port,
   or UDP destinations): Landlock ABI 4 filters TCP ports only. See section 8 for
@@ -164,6 +173,10 @@ creation, or `IOCTL_DEV`). Each `O_PATH` descriptor is `fstat`-checked before
 | `rules-updater` | CA roots (if HTTPS URL) | `kunato.yaml`, `overrides_file`, `geoip.database`, resolver (if DNS needed) | `rules_file` parent | `∅` | `url.port`, `checksum_url.port`, `443` (if HTTPS), `53` (if DNS needed) |
 | `edr` | — | `--database` file | none | `∅` | `∅` (`socket`/`connect`/`bind` denied in seccomp) |
 
+> Note on `kunato edr` configuration: `kunato edr` loads `kunato.yaml` via
+> `PreparedSpec::read` and validates its `sandbox` block fail-closed; only a
+> missing config file (`NotFound`) falls back to the default sandbox policy.
+
 > Note on `/etc/resolv.conf`: when `needs_dns` is true, `/run/systemd/resolve`,
 > `/run/NetworkManager`, and `/run/resolvconf` are granted as directories so
 > atomic replacement of stub resolver files keeps working. Plain `/etc/resolv.conf`
@@ -190,17 +203,19 @@ sandbox:
 
 ## 6. Path normalization and hot reload
 
-- `normalize_deep` (`src/sandbox/policy.rs`) lexically collapses `.` and `..`
-  (rejecting traversal above `/`), walks upwards to canonicalize the deepest
-  existing ancestor, re-attaches missing suffix components, and rejects `/`.
-  After `prepare_write_dirs`, canonical paths replace the pre-creation entries
-  so nested nonexistent directories under symlinked parents never break reloads.
+- `normalize_deep` (`src/sandbox/policy.rs`) resolves symlinks left-to-right
+  *before* folding `..` (matching POSIX path resolution so a symlink followed by
+  `..` cannot resolve lexically to a different directory than the kernel sees),
+  re-attaches missing suffix components, and rejects `/`. After
+  `prepare_write_dirs`, canonical paths replace the pre-creation entries so
+  nested nonexistent directories under symlinked parents never break reloads.
 - `watcher::reload_with_sandbox` runs **inside `lock_reload()`** with a single
   `PreparedSpec::read` (no TOCTOU, no double YAML parse):
   - Rejects `sandbox` block changes (even when `mode: off`).
   - When Landlock is active, checks `config_file` (lexical + canonical parent),
     `rules_file`, `overrides_file`, and `geoip.database` (including nonexistent
-    optional directories!), `upstream` IP-to-hostname transitions when DNS was
+    optional directories and dangling leaf symlinks whose target escapes the
+    active domain), `upstream` IP-to-hostname transitions when DNS was
     excluded, and `upstream` port changes when ABI 4 `CONNECT_TCP` is active.
   - Skips restart-only `tls` paths so editing `tls.cert_file` ahead of a restart
     never blocks urgent WAF rule reloads.

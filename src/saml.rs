@@ -112,28 +112,48 @@ struct Message {
     is_response: bool,
 }
 
-/// Inspect a form-encoded or JSON SAML message. Returns `None` when the
-/// request does not carry a `SAMLResponse` or `SAMLRequest` field, so ordinary
-/// traffic pays only a media-type check.
+/// Inspect a form-encoded, JSON, multipart, or query-string SAML message.
+#[cfg(test)]
 pub(crate) fn inspect(headers: &HeaderMap, body: &[u8], limits: &SamlLimits) -> Option<Inspection> {
-    inspect_with(headers, body, false, limits)
+    inspect_with(None, headers, body, false, limits)
+}
+
+pub(crate) fn inspect_request(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    limits: &SamlLimits,
+) -> Option<Inspection> {
+    inspect_with(query, headers, body, false, limits)
 }
 
 /// Inspect a body that was cut at `limits.max_body_bytes`.
-///
-/// The message may sit past the inspected prefix, and no prefix scan can prove
-/// it absent, so a SAML-capable media type fails closed in strict mode. The
-/// trade-off is documented in `docs/development.md`: every over-limit form or
-/// JSON body is rejected while SAML strict mode is on.
+#[cfg(test)]
 pub(crate) fn inspect_truncated(
     headers: &HeaderMap,
     body: &[u8],
     limits: &SamlLimits,
 ) -> Option<Inspection> {
-    inspect_with(headers, body, true, limits)
+    inspect_with(None, headers, body, true, limits)
+}
+
+pub(crate) fn inspect_truncated_request(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    limits: &SamlLimits,
+) -> Option<Inspection> {
+    inspect_with(query, headers, body, true, limits)
+}
+
+pub(crate) fn is_saml_request(query: Option<&str>, headers: &HeaderMap) -> bool {
+    is_saml_content_type(headers)
+        || media_type(headers).as_deref() == Some("multipart/form-data")
+        || query.is_some_and(|q| has_saml_hint(q.as_bytes()))
 }
 
 fn inspect_with(
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     truncated: bool,
@@ -142,30 +162,44 @@ fn inspect_with(
     if limits.mode == SamlInspection::Off || limits.max_decoded_bytes == 0 {
         return None;
     }
+    let query_has_hint = query.is_some_and(|q| has_saml_hint(q.as_bytes()));
     if truncated {
-        if !is_saml_content_type(headers) {
-            return None;
-        }
-        let findings = vec![Finding::TooLarge];
-        let blocking = (limits.mode == SamlInspection::Strict).then_some(Finding::TooLarge);
-        return Some(Inspection { findings, blocking });
-    }
-    if body.is_empty() {
-        return None;
-    }
-    let messages = match messages(headers, body) {
-        Ok(Some(messages)) => messages,
-        Ok(None) => return None,
-        Err(finding) => {
-            // The declared media type and the SAML field hint say a message
-            // may be present, but this build cannot read it. inspect_truncated
-            // fails closed for the same reason: skipping the structural checks
-            // would forward an uninspected assertion.
-            let findings = vec![finding];
-            let blocking = (limits.mode == SamlInspection::Strict).then_some(finding);
+        let is_multipart = media_type(headers).as_deref() == Some("multipart/form-data");
+        if is_saml_content_type(headers) || (is_multipart && has_saml_hint(body)) {
+            let findings = vec![Finding::TooLarge];
+            let blocking = (limits.mode == SamlInspection::Strict).then_some(Finding::TooLarge);
             return Some(Inspection { findings, blocking });
         }
-    };
+        if !query_has_hint {
+            return None;
+        }
+    }
+    let mut collected = Vec::new();
+    if let Some(q) = query
+        && query_has_hint
+        && let Some(query_msgs) = form_messages(q.as_bytes())
+    {
+        collected.extend(query_msgs);
+    }
+    if !truncated && !body.is_empty() {
+        match messages(headers, body) {
+            Ok(Some(body_msgs)) => collected.extend(body_msgs),
+            Ok(None) => {}
+            Err(finding) => {
+                // The declared media type and the SAML field hint say a message
+                // may be present, but this build cannot read it. inspect_truncated
+                // fails closed for the same reason: skipping the structural checks
+                // would forward an uninspected assertion.
+                let findings = vec![finding];
+                let blocking = (limits.mode == SamlInspection::Strict).then_some(finding);
+                return Some(Inspection { findings, blocking });
+            }
+        }
+    }
+    if collected.is_empty() {
+        return None;
+    }
+    let messages = collected;
     if messages.len() > MAX_MESSAGES {
         let findings = vec![Finding::TooLarge];
         let blocking = (limits.mode == SamlInspection::Strict).then_some(Finding::TooLarge);
@@ -215,6 +249,8 @@ fn messages(headers: &HeaderMap, body: &[u8]) -> Result<Option<Vec<Message>>, Fi
     }
     if media_type == "application/x-www-form-urlencoded" {
         Ok(form_messages(body))
+    } else if media_type == "multipart/form-data" {
+        multipart_messages(headers, body)
     } else if media_type == "application/json"
         || media_type.ends_with("+json")
         || media_type.contains("/json")
@@ -222,6 +258,44 @@ fn messages(headers: &HeaderMap, body: &[u8]) -> Result<Option<Vec<Message>>, Fi
         json_messages(body)
     } else {
         Ok(None)
+    }
+}
+
+fn multipart_messages(headers: &HeaderMap, body: &[u8]) -> Result<Option<Vec<Message>>, Finding> {
+    let Some(content_type) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    let Ok(boundaries) = crate::decoding::multipart_boundaries(content_type) else {
+        return Err(Finding::Malformed);
+    };
+    let mut messages = Vec::new();
+    for boundary in boundaries {
+        let Some(parts) = crate::decoding::multipart_parts(body, &boundary) else {
+            return Err(Finding::Malformed);
+        };
+        for part in parts {
+            if part.has_filename() {
+                continue;
+            }
+            let Some(name) = part.name() else {
+                continue;
+            };
+            let Some(is_response) = key_kind(name.as_bytes()) else {
+                continue;
+            };
+            messages.push(Message {
+                value: part.value.trim_ascii().to_vec(),
+                is_response,
+            });
+        }
+    }
+    if messages.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(messages))
     }
 }
 
@@ -286,19 +360,17 @@ fn key_kind(key: &[u8]) -> Option<bool> {
 }
 
 fn form_messages(body: &[u8]) -> Option<Vec<Message>> {
-    let decoded = form_decode(body);
     let mut messages = Vec::new();
-    for pair in decoded.split(|byte| *byte == b'&') {
+    for pair in body.split(|byte| *byte == b'&') {
         let Some(separator) = pair.iter().position(|byte| *byte == b'=') else {
             continue;
         };
-        let Some(is_response) = key_kind(&pair[..separator]) else {
+        let key = form_decode(&pair[..separator]);
+        let Some(is_response) = key_kind(&key) else {
             continue;
         };
-        messages.push(Message {
-            value: pair[separator + 1..].to_vec(),
-            is_response,
-        });
+        let value = form_decode(&pair[separator + 1..]);
+        messages.push(Message { value, is_response });
     }
     if messages.is_empty() {
         None
@@ -486,6 +558,7 @@ struct Analyzer<'a> {
     signatures: Vec<SignatureInfo>,
     signature_stack: Vec<usize>,
     assertions: Vec<AssertionInfo>,
+    encrypted_assertions: usize,
     current_assertion: Option<usize>,
     name_id: Option<NameIdCapture>,
     ids: BTreeSet<String>,
@@ -503,6 +576,7 @@ impl<'a> Analyzer<'a> {
             signatures: Vec::new(),
             signature_stack: Vec::new(),
             assertions: Vec::new(),
+            encrypted_assertions: 0,
             current_assertion: None,
             name_id: None,
             ids: BTreeSet::new(),
@@ -710,10 +784,19 @@ impl<'a> Analyzer<'a> {
             }
             self.root = Some(local.to_owned());
         }
-        let id = attributes
+        let id = match attributes
             .iter()
             .find(|(attribute, _)| local_name(attribute).eq_ignore_ascii_case("id"))
-            .map(|(_, value)| value.clone());
+        {
+            Some((_, raw)) => match normalize_xml_attribute(raw) {
+                Ok(decoded) => Some(decoded),
+                Err(()) => {
+                    self.findings.insert(Finding::Malformed);
+                    None
+                }
+            },
+            None => None,
+        };
         if let Some(id) = &id
             && !self.ids.insert(id.clone())
         {
@@ -729,13 +812,18 @@ impl<'a> Analyzer<'a> {
         }
         if local == "Reference"
             && let Some(&signature) = self.signature_stack.last()
-            && let Some((_, value)) = attributes
+            && let Some((_, raw)) = attributes
                 .iter()
                 .find(|(attribute, _)| local_name(attribute).eq_ignore_ascii_case("uri"))
         {
-            self.signatures[signature].references.push(value.clone());
+            match normalize_xml_attribute(raw) {
+                Ok(decoded) => self.signatures[signature].references.push(decoded),
+                Err(()) => {
+                    self.findings.insert(Finding::Malformed);
+                }
+            }
         }
-        if local == "Assertion" {
+        if local == "Assertion" || local == "EncryptedAssertion" {
             // Only a direct child of the message `Response` is the assertion
             // the signature is expected to cover. Comparing against the root
             // (rather than any ancestor) rejects a wrapper element named
@@ -748,8 +836,12 @@ impl<'a> Analyzer<'a> {
             if !placed_directly {
                 self.findings.insert(Finding::AssertionOutsideResponse);
             }
-            self.assertions.push(AssertionInfo { name_id: None });
-            self.current_assertion = Some(self.assertions.len() - 1);
+            if local == "Assertion" {
+                self.assertions.push(AssertionInfo { name_id: None });
+                self.current_assertion = Some(self.assertions.len() - 1);
+            } else {
+                self.encrypted_assertions += 1;
+            }
         }
         if local == "NameID"
             && !self_closing
@@ -822,7 +914,7 @@ impl<'a> Analyzer<'a> {
     }
 
     fn finish(mut self, is_response: bool) -> BTreeSet<Finding> {
-        if !self.stack.is_empty() {
+        if !self.stack.is_empty() || self.root.is_none() {
             self.findings.insert(Finding::Malformed);
         }
         if self.findings.contains(&Finding::Malformed) {
@@ -856,11 +948,83 @@ impl<'a> Analyzer<'a> {
             .filter_map(|assertion| assertion.name_id.as_deref())
             .filter(|name_id| !name_id.is_empty())
             .collect();
-        if subjects.len() > 1 {
+        if subjects.len() > 1
+            || self.encrypted_assertions > 1
+            || (self.encrypted_assertions > 0 && !self.assertions.is_empty())
+        {
             self.findings.insert(Finding::MultipleNameIds);
         }
         self.findings
     }
+}
+
+/// XML 1.0 attribute-value normalization: normalize literal whitespace to space
+/// and decode numeric character references (`&#...;`, `&#x...;`) and predefined
+/// XML entities (`&lt;`, `&gt;`, `&amp;`, `&apos;`, `&quot;`). Unknown or
+/// malformed entity references fail closed.
+fn normalize_xml_attribute(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                out.push(' ');
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            b'\n' | b'\t' => {
+                out.push(' ');
+                index += 1;
+            }
+            b'&' => {
+                let rest = &raw[index + 1..];
+                let Some(semi) = rest.find(';') else {
+                    return Err(());
+                };
+                let entity = &rest[..semi];
+                let decoded = if let Some(num) = entity.strip_prefix('#') {
+                    let code = if let Some(hex) =
+                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                    {
+                        if hex.is_empty() || hex.len() > 8 {
+                            return Err(());
+                        }
+                        u32::from_str_radix(hex, 16).map_err(|_| ())?
+                    } else {
+                        if num.is_empty() || num.len() > 10 {
+                            return Err(());
+                        }
+                        num.parse::<u32>().map_err(|_| ())?
+                    };
+                    if code == 0 {
+                        return Err(());
+                    }
+                    char::from_u32(code).ok_or(())?
+                } else {
+                    match entity {
+                        "lt" => '<',
+                        "gt" => '>',
+                        "amp" => '&',
+                        "apos" => '\'',
+                        "quot" => '"',
+                        _ => return Err(()),
+                    }
+                };
+                out.push(decoded);
+                index += 1 + semi + 1;
+            }
+            _ => {
+                let ch = raw[index..].chars().next().ok_or(())?;
+                out.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn local_name(name: &str) -> &str {
@@ -1539,5 +1703,139 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn duplicate_id_character_reference_is_detected() {
+        let xml = r##"<samlp:Response ID="_a" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:SignedInfo><ds:Reference URI="#_a"/></ds:SignedInfo></ds:Signature><saml:Assertion ID="&#95;a"><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>"##;
+        let body = form_body(xml);
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            &body,
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("saml inspection");
+        assert!(
+            inspection.findings.contains(&Finding::DuplicateId),
+            "expected DuplicateId, got {:?}",
+            inspection.findings
+        );
+        assert_eq!(inspection.blocking, Some(Finding::DuplicateId));
+    }
+
+    #[test]
+    fn form_encoded_ampersand_inside_saml_value_is_not_split_before_decode() {
+        // `<?xml version="1.0"?>` + `%26` + `<!DOCTYPE x><samlp:Response/>`
+        let encode_form_b64 = |raw: &[u8]| {
+            base64_encode(raw)
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D")
+        };
+        let prefix = encode_form_b64(b"<?xml version=\"1.0\"?>");
+        let suffix = encode_form_b64(b"<!DOCTYPE x><samlp:Response ID=\"_1\"/>");
+        let body = format!("SAMLResponse={prefix}%26{suffix}");
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            body.as_bytes(),
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("saml inspection");
+        assert!(
+            inspection.blocking.is_some(),
+            "encoded ampersand split must be rejected, got {:?}",
+            inspection.findings
+        );
+
+        // A bare XML declaration without a root element must also fail closed.
+        let rootless = form_body("<?xml version=\"1.0\"?>");
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            &rootless,
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("rootless SAML must be inspected");
+        assert_eq!(inspection.blocking, Some(Finding::Malformed));
+    }
+
+    #[test]
+    fn encrypted_assertion_placement_and_mixed_carriers_are_checked() {
+        let nested = r##"<samlp:Response ID="_r" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:SignedInfo><ds:Reference URI="#_r"/></ds:SignedInfo></ds:Signature><saml:Assertion ID="_a"><saml:Advice><saml:EncryptedAssertion/></saml:Advice><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>"##;
+        let body = form_body(nested);
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            &body,
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("saml inspection");
+        assert!(
+            inspection
+                .findings
+                .contains(&Finding::AssertionOutsideResponse),
+            "expected AssertionOutsideResponse, got {:?}",
+            inspection.findings
+        );
+
+        let mixed = r##"<samlp:Response ID="_r" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:SignedInfo><ds:Reference URI="#_r"/></ds:SignedInfo></ds:Signature><saml:Assertion ID="_a"><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion><saml:EncryptedAssertion/></samlp:Response>"##;
+        let body = form_body(mixed);
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            &body,
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("saml inspection");
+        assert!(
+            inspection.findings.contains(&Finding::MultipleNameIds),
+            "expected MultipleNameIds on mixed plaintext+encrypted assertion, got {:?}",
+            inspection.findings
+        );
+
+        // A single direct-child EncryptedAssertion inside a signed Response is valid.
+        let valid_encrypted = r##"<samlp:Response ID="_r" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:SignedInfo><ds:Reference URI="#_r"/></ds:SignedInfo></ds:Signature><saml:EncryptedAssertion/></samlp:Response>"##;
+        let body = form_body(valid_encrypted);
+        let inspection = inspect(
+            &headers("application/x-www-form-urlencoded"),
+            &body,
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("saml inspection");
+        assert!(
+            inspection.findings.is_empty(),
+            "single direct-child EncryptedAssertion should pass, got {:?}",
+            inspection.findings
+        );
+    }
+
+    #[test]
+    fn query_and_multipart_saml_messages_are_inspected() {
+        let dtd = r#"<!DOCTYPE x><samlp:Response ID="_r"/>"#;
+        let encoded = base64_encode(dtd.as_bytes());
+        let encoded_query = encoded
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+
+        // Query-string (HTTP-Redirect binding) channel
+        let query = format!("SAMLResponse={encoded_query}");
+        let inspection = inspect_request(
+            Some(&query),
+            &HeaderMap::new(),
+            b"",
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("query-string SAML must be inspected");
+        assert_eq!(inspection.blocking, Some(Finding::Doctype));
+
+        // Multipart form-data channel
+        let mp_body = format!(
+            "--X\r\nContent-Disposition: form-data; name=\"SAMLResponse\"\r\n\r\n{encoded}\r\n--X--\r\n"
+        );
+        let inspection = inspect(
+            &headers("multipart/form-data; boundary=X"),
+            mp_body.as_bytes(),
+            &limits(SamlInspection::Strict, 65536),
+        )
+        .expect("multipart SAML must be inspected");
+        assert_eq!(inspection.blocking, Some(Finding::Doctype));
     }
 }

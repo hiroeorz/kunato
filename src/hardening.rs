@@ -51,8 +51,11 @@ impl Violation {
 pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> {
     // A truncated body cannot be checked completely. The form, GraphQL, and
     // body-rule guards decide whether the request may stream; hardening only
-    // inspects the bytes it actually received.
-    let inspect_body = body_is_inspectable(view.headers) && !view.body_truncated;
+    // inspects the bytes it actually received. When the entire body is already
+    // buffered, also inspect mislabeled JSON or plain UTF-8 payloads sent with
+    // an empty or `application/octet-stream` Content-Type.
+    let inspect_body =
+        !view.body_truncated && complete_body_is_inspectable(view.headers, view.body);
     if inspect_body
         && (policy.duplicates.enabled || policy.redirects.enabled)
         && json_body_is_uninspectable(view)
@@ -81,6 +84,37 @@ pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> 
         return Some(Violation::CacheDeception);
     }
     None
+}
+
+/// Whether an already-buffered, non-truncated body should be inspected by
+/// hardening checks even if the client omitted `Content-Type` or labelled it
+/// `application/octet-stream`.
+fn complete_body_is_inspectable(headers: &HeaderMap, body: &[u8]) -> bool {
+    if body_is_inspectable(headers) {
+        return true;
+    }
+    if body.is_empty() {
+        return false;
+    }
+    let trimmed = body
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(body)
+        .trim_ascii_start();
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        return true;
+    }
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (content_type.is_empty() || content_type == "application/octet-stream")
+        && !body.contains(&0)
+        && std::str::from_utf8(body).is_ok()
 }
 
 /// Whether the declared body shape is text-like enough that inspecting a
@@ -254,6 +288,12 @@ fn canonical_host(host: &str) -> String {
             other => other.to_ascii_lowercase(),
         })
         .collect();
+    if let Ok(v6) = normalized.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return v4.to_string();
+        }
+        return v6.to_string();
+    }
     match legacy_ipv4(&normalized) {
         Some(address) => address.to_string(),
         None => normalized,
@@ -378,11 +418,108 @@ fn json_body_is_uninspectable(view: &RequestView<'_>) -> bool {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let looks_like_json =
-        content_type.contains("json") || json_body.starts_with(b"{") || json_body.starts_with(b"[");
+    let looks_like_json = content_type.contains("json") || starts_like_json_container(json_body);
     looks_like_json
         && (crate::decoding::structured_body_depth_error(view.headers, view.body).is_some()
-            || serde_json::from_slice::<serde::de::IgnoredAny>(json_body).is_err())
+            || serde_json::from_slice::<JsonReadableValidator>(json_body).is_err())
+}
+
+/// Validates that `serde_json`'s full `deserialize_any` path (including number
+/// range and recursion checks) can read a JSON body without building a DOM.
+/// Unlike `serde::de::IgnoredAny`, this exercises numeric parsing so payloads
+/// like `1e400` cannot pass validation and then silently blind duplicate-key or
+/// redirect inspection.
+struct JsonReadableValidator;
+
+impl<'de> Deserialize<'de> for JsonReadableValidator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonReadableVisitor)?;
+        Ok(Self)
+    }
+}
+
+struct JsonReadableVisitor;
+
+impl<'de> Visitor<'de> for JsonReadableVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        JsonReadableValidator::deserialize(deserializer)?;
+        Ok(())
+    }
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while sequence.next_element::<JsonReadableValidator>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, JsonReadableValidator>()?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+/// Without a JSON `Content-Type`, avoid treating YAML flow mappings such as
+/// `{defaults: &d 1, retry: *d}` or INI sections `[section]` as malformed JSON
+/// while still failing closed on JSON-shaped objects/arrays that exceed parser
+/// limits (for example `{"a":1e400,...}`).
+fn starts_like_json_container(bytes: &[u8]) -> bool {
+    match bytes.first() {
+        Some(b'{') => {
+            let rest = bytes[1..].trim_ascii_start();
+            matches!(rest.first(), Some(b'"' | b'}'))
+        }
+        Some(b'[') => {
+            let rest = bytes[1..].trim_ascii_start();
+            match rest.first() {
+                Some(b'{') => starts_like_json_container(rest),
+                Some(b'[' | b'"' | b']' | b'-' | b'0'..=b'9') => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn duplicate_parameter(
@@ -643,11 +780,13 @@ fn form_value(value: &str) -> String {
     percent_decode(&value.replace('+', " ")).into_owned()
 }
 
-/// PHP normalizes dots, spaces, and `[` in request parameter names to `_`.
-/// Without this mapping, `is.admin` and `is_admin` would reach the same PHP
-/// key while the duplicate check saw two different names.
+/// PHP strips leading ASCII spaces and normalizes dots, spaces, and `[` in
+/// request parameter names to `_` (`php_register_variable_ex`). Without this
+/// mapping, ` admin`, `is.admin`, and `is_admin` would reach the same PHP key
+/// while inspection saw different names.
 pub(crate) fn php_parameter_key(name: &str) -> String {
-    name.chars()
+    name.trim_start_matches(' ')
+        .chars()
         .map(|character| match character {
             '.' | ' ' | '[' => '_',
             character => character,
@@ -660,17 +799,23 @@ pub(crate) fn php_parameter_name(name: &str) -> String {
 }
 
 fn redirect_host(value: &str, policy: &Hardening) -> Option<String> {
-    let candidate = absolute_redirect(value)?;
-    let host = find_host(&candidate)?;
-    if policy
-        .redirects
-        .allowed_hosts
-        .iter()
-        .any(|allowed| allowed == &host)
-    {
-        return None;
+    for form in crate::decoding::percent_decode_forms(value) {
+        let Some(candidate) = absolute_redirect(form.as_ref()) else {
+            continue;
+        };
+        let Some(host) = find_host(&candidate) else {
+            continue;
+        };
+        if !policy
+            .redirects
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed == &host)
+        {
+            return Some(host);
+        }
     }
-    Some(host)
+    None
 }
 
 fn redirect_target(
@@ -1538,6 +1683,103 @@ mod tests {
         assert_eq!(
             inspect(&view(&uri, &headers, b""), &policy()),
             Some(Violation::Redirect("evil.example".to_owned()))
+        );
+    }
+
+    #[test]
+    fn php_parameter_key_strips_leading_spaces() {
+        assert_eq!(php_parameter_key(" admin"), "admin");
+        assert_eq!(
+            php_parameter_key("  PHP_SESSION_UPLOAD_PROGRESS"),
+            "PHP_SESSION_UPLOAD_PROGRESS"
+        );
+        let headers = HeaderMap::new();
+        let uri: Uri = "/edit?role=user&%20role=admin".parse().unwrap();
+        assert!(matches!(
+            inspect(&view(&uri, &headers, b""), &policy()),
+            Some(Violation::DuplicateParameter(_))
+        ));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_hosts_canonicalize_to_ipv4() {
+        assert_eq!(canonical_host("::ffff:203.0.113.10"), "203.0.113.10");
+        assert_eq!(canonical_host("::ffff:cb00:710a"), "203.0.113.10");
+        let mut p = policy();
+        p.ssrf.internal_hosts = vec!["203.0.113.10".to_owned()];
+        p.ssrf.internal_suffixes.clear();
+        let headers = HeaderMap::new();
+        let uri: Uri = "/fetch?url=http%3A%2F%2F%5B%3A%3Affff%3Acb00%3A710a%5D%2F"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            inspect(&view(&uri, &headers, b""), &p),
+            Some(Violation::InternalHost("203.0.113.10".to_owned()))
+        );
+    }
+
+    #[test]
+    fn hardening_inspects_complete_untyped_or_octet_stream_json_and_double_encoded_post_redirect() {
+        let mut octet_headers = HeaderMap::new();
+        octet_headers.insert(
+            CONTENT_TYPE,
+            http::HeaderValue::from_static("application/octet-stream"),
+        );
+        let uri: Uri = "/api".parse().unwrap();
+        let dup_json = br#"{"role":"user","role":"admin"}"#;
+        assert!(matches!(
+            inspect(&view(&uri, &octet_headers, dup_json), &policy()),
+            Some(Violation::DuplicateParameter(_))
+        ));
+
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let body = b"redirect_uri=https%253A%252F%252Fevil.example%252Fcb";
+        assert_eq!(
+            inspect(&view(&uri, &form_headers, body), &policy()),
+            Some(Violation::Redirect("evil.example".to_owned()))
+        );
+    }
+
+    #[test]
+    fn untyped_yaml_flow_mapping_is_not_rejected_as_malformed_json() {
+        let headers = HeaderMap::new();
+        let uri: Uri = "/api/config".parse().unwrap();
+        assert_eq!(
+            inspect(
+                &view(&uri, &headers, b"{defaults: &d 1, retry: *d}"),
+                &policy()
+            ),
+            None
+        );
+        assert_eq!(
+            inspect(&view(&uri, &headers, b"[section]\nkey=value"), &policy()),
+            None
+        );
+        // Unparseable JSON-shaped payloads without Content-Type still fail closed.
+        assert_eq!(
+            inspect(
+                &view(
+                    &uri,
+                    &headers,
+                    br#"{"a":1e400,"role":"user","role":"admin"}"#
+                ),
+                &policy()
+            ),
+            Some(Violation::Uninspectable)
+        );
+        // Explicit application/json still fails closed on non-JSON syntax.
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert_eq!(
+            inspect(
+                &view(&uri, &json_headers, b"{defaults: &d 1, retry: *d}"),
+                &policy()
+            ),
+            Some(Violation::Uninspectable)
         );
     }
 }

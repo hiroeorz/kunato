@@ -1,6 +1,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -14,10 +15,13 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::client_ip::ClientSource;
 use crate::config::CompiledConfig;
+use crate::console::model::{Disposition, Phase, RejectionReason};
+use crate::metrics::Metrics;
+use crate::observations::WebsocketEventContext;
 use crate::protection::{ConnectionGuard, Decision as ProtectionDecision, ProtectionState};
 use crate::proxy::forward::{self, HttpError};
 use crate::proxy::server::{InspectionBudget, InspectionGuard};
@@ -63,6 +67,7 @@ pub(crate) async fn forward_handshake(
     live_config: Arc<Snapshot<CompiledConfig>>,
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
+    metrics: Arc<Metrics>,
     parts: &http::request::Parts,
     body: ProxyBody,
     scheme: &'static str,
@@ -205,6 +210,7 @@ pub(crate) async fn forward_handshake(
         uri: parts.uri.clone(),
         headers: parts.headers.clone(),
     };
+    let site = crate::observations::site_for_request(config, parts);
     tokio::spawn(tunnel(
         upgrade.on_upgrade,
         upstream_upgrade,
@@ -215,7 +221,9 @@ pub(crate) async fn forward_handshake(
         live_config,
         inspection,
         protection,
+        metrics,
         owned,
+        site,
         response_headers,
     ));
     Ok(Handshake::Upgraded(handshake))
@@ -242,7 +250,9 @@ async fn tunnel(
     live_config: Arc<Snapshot<CompiledConfig>>,
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
+    metrics: Arc<Metrics>,
     request: OwnedRequest,
+    site: String,
     response_headers: HeaderMap,
 ) {
     let _guard = guard;
@@ -276,8 +286,10 @@ async fn tunnel(
         close_rx,
         Arc::clone(&live_config),
         inspection.clone(),
+        Arc::clone(&metrics),
         request.clone(),
-        source.client_ip,
+        site.clone(),
+        source,
         response_headers,
         message_limit,
     );
@@ -288,8 +300,10 @@ async fn tunnel(
         live_config,
         protection,
         inspection,
+        metrics,
         request,
-        source.client_ip,
+        site,
+        source,
         message_limit,
     );
 
@@ -318,14 +332,17 @@ async fn pump_upstream_to_client<R, W>(
     mut close: mpsc::Receiver<CloseCommand>,
     live_config: Arc<Snapshot<CompiledConfig>>,
     inspection: Arc<InspectionBudget>,
+    metrics: Arc<Metrics>,
     request: OwnedRequest,
-    source_ip: IpAddr,
+    site: String,
+    source: ClientSource,
     response_headers: HeaderMap,
     message_limit: usize,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let source_ip = source.client_ip;
     let mut message = Message::default();
     let source_key = crate::protection::tracking_key(source_ip, &live_config.load().protection);
     let mut budget = MessageBudget::new(inspection, source_key);
@@ -398,6 +415,7 @@ async fn pump_upstream_to_client<R, W>(
                 // Established tunnels follow a hot reload: each message is
                 // evaluated against the configuration current at that moment.
                 let config = live_config.load();
+                let country = config.geoip.lookup(source_ip);
                 let view = RequestView::with_body_decoding(
                     &request.method,
                     &request.uri,
@@ -406,20 +424,41 @@ async fn pump_upstream_to_client<R, W>(
                     source_ip,
                     false,
                 )
-                .with_country(config.geoip.lookup(source_ip));
+                .with_country(country);
                 let response = ResponseView::new(
                     StatusCode::SWITCHING_PROTOCOLS,
                     &response_headers,
                     &payload,
                     false,
                 );
+                let ws_ctx = WebsocketEventContext {
+                    config: &config,
+                    source,
+                    country,
+                    site: &site,
+                    method: request.method.as_str(),
+                    path: request.uri.path(),
+                };
+                let safe_path = crate::decoy::log_path(request.uri.path());
                 let outcome = evaluate_websocket_response(&config, &view, &response);
                 if let Some(blocked) = outcome.blocked {
+                    metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                    metrics.observations.record_websocket_rejection(
+                        &ws_ctx,
+                        RejectionReason::ResponseRule,
+                        Some((&blocked.category, &blocked.rule)),
+                    );
                     warn!(
-                        client = %source_ip,
+                        event = "response.blocked",
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        method = %request.method,
+                        path = %safe_path,
                         direction = "server_to_client",
                         category = %blocked.category,
                         rule = %blocked.rule,
+                        action = "BLOCK",
+                        status = blocked.response.status,
                         "WebSocket response payload blocked"
                     );
                     let reason = format!("{}/{}", blocked.category, blocked.rule);
@@ -427,17 +466,44 @@ async fn pump_upstream_to_client<R, W>(
                     return;
                 }
                 for record in outcome.logs {
+                    metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                    metrics.observations.record_websocket_rule_match(
+                        &ws_ctx,
+                        Phase::Response,
+                        &record.category,
+                        &record.rule,
+                        record.action,
+                        Disposition::Log,
+                    );
                     warn!(
-                        client = %source_ip,
+                        event = "response.matched",
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        method = %request.method,
+                        path = %safe_path,
                         direction = "server_to_client",
                         category = %record.category,
                         rule = %record.rule,
+                        action = record.action.as_str(),
                         "WebSocket response payload logged"
                     );
                 }
                 for record in outcome.detections {
+                    metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                    metrics.observations.record_websocket_rule_match(
+                        &ws_ctx,
+                        Phase::Response,
+                        &record.category,
+                        &record.rule,
+                        record.action,
+                        Disposition::Observe,
+                    );
                     warn!(
-                        client = %source_ip,
+                        event = "response.detected",
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        method = %request.method,
+                        path = %safe_path,
                         direction = "server_to_client",
                         category = %record.category,
                         rule = %record.rule,
@@ -477,6 +543,85 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_ws_protection(
+    metrics: &Metrics,
+    protection: &ProtectionState,
+    config: &CompiledConfig,
+    source: ClientSource,
+    request: &OwnedRequest,
+    ws_ctx: &WebsocketEventContext<'_>,
+    decision: ProtectionDecision,
+) {
+    let safe_path = crate::decoy::log_path(request.uri.path());
+    match decision {
+        ProtectionDecision::Allow => {}
+        ProtectionDecision::RateLimited { retry_after } => {
+            metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+            metrics.observations.record_websocket_rejection(
+                ws_ctx,
+                RejectionReason::RateLimit,
+                None,
+            );
+            if let Some(report) =
+                protection.record_throttle(source.client_ip, &config.protection, decision)
+            {
+                info!(
+                    event = "protection.rate_limit",
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    retry_after_ms = retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+                    suppressed = report.suppressed,
+                    limit_rps = config.protection.requests_per_second,
+                    method = %request.method,
+                    path = %safe_path,
+                    "WebSocket rate limit exceeded"
+                );
+            }
+        }
+        ProtectionDecision::Banned { retry_after } => {
+            metrics.banned.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .observations
+                .record_websocket_rejection(ws_ctx, RejectionReason::Ban, None);
+            if let Some(report) =
+                protection.record_throttle(source.client_ip, &config.protection, decision)
+            {
+                warn!(
+                    event = "protection.ban",
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    retry_after_ms = retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+                    suppressed = report.suppressed,
+                    method = %request.method,
+                    path = %safe_path,
+                    "WebSocket client temporarily banned"
+                );
+            }
+        }
+        ProtectionDecision::Overloaded { .. } => {
+            metrics.overloaded.fetch_add(1, Ordering::Relaxed);
+            metrics.observations.record_websocket_rejection(
+                ws_ctx,
+                RejectionReason::Overload,
+                None,
+            );
+            warn!(
+                event = "request.rejected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                status = StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                reason = "service overloaded",
+                "WebSocket request overloaded"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn pump_client_to_upstream<R, W>(
     mut reader: R,
     mut writer: W,
@@ -484,13 +629,16 @@ async fn pump_client_to_upstream<R, W>(
     live_config: Arc<Snapshot<CompiledConfig>>,
     protection: Arc<ProtectionState>,
     inspection: Arc<InspectionBudget>,
+    metrics: Arc<Metrics>,
     request: OwnedRequest,
-    source_ip: IpAddr,
+    site: String,
+    source: ClientSource,
     message_limit: usize,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let source_ip = source.client_ip;
     let mut message = Message::default();
     let source_key = crate::protection::tracking_key(source_ip, &live_config.load().protection);
     let mut budget = MessageBudget::new(inspection, source_key);
@@ -545,15 +693,50 @@ async fn pump_client_to_upstream<R, W>(
         // final fragment lets a source hold a message assembly reservation
         // indefinitely while staying under the request rate limit.
         let frame_bytes = frame.payload.len();
+        let frame_config = live_config.load();
         let decision =
-            protection.charge_inspection(source_ip, &live_config.load().protection, frame_bytes);
+            protection.charge_inspection(source_ip, &frame_config.protection, frame_bytes);
         match decision {
             ProtectionDecision::Allow => {}
             ProtectionDecision::RateLimited { .. } | ProtectionDecision::Banned { .. } => {
+                let ws_ctx = WebsocketEventContext {
+                    config: &frame_config,
+                    source,
+                    country: frame_config.geoip.lookup(source_ip),
+                    site: &site,
+                    method: request.method.as_str(),
+                    path: request.uri.path(),
+                };
+                record_ws_protection(
+                    &metrics,
+                    &protection,
+                    &frame_config,
+                    source,
+                    &request,
+                    &ws_ctx,
+                    decision,
+                );
                 send_close(&close, 1008, "rate limited").await;
                 return;
             }
             ProtectionDecision::Overloaded { .. } => {
+                let ws_ctx = WebsocketEventContext {
+                    config: &frame_config,
+                    source,
+                    country: frame_config.geoip.lookup(source_ip),
+                    site: &site,
+                    method: request.method.as_str(),
+                    path: request.uri.path(),
+                };
+                record_ws_protection(
+                    &metrics,
+                    &protection,
+                    &frame_config,
+                    source,
+                    &request,
+                    &ws_ctx,
+                    decision,
+                );
                 send_close(&close, 1013, "service overloaded").await;
                 return;
             }
@@ -588,6 +771,7 @@ async fn pump_client_to_upstream<R, W>(
         // content-route exemption (a route removed by a reload must re-enable
         // body rules on tunnels that are already open).
         let config = live_config.load();
+        let country = config.geoip.lookup(source_ip);
         let exempt = config.is_content_route(&request.method, &request.uri);
         let decode_body =
             !exempt && (config.has_body_target_rules() || config.limits.hardening.ssrf.enabled);
@@ -600,31 +784,84 @@ async fn pump_client_to_upstream<R, W>(
             decode_body,
         )
         .with_body_rules_exempt(exempt)
-        .with_country(config.geoip.lookup(source_ip));
+        .with_country(country);
+        let ws_ctx = WebsocketEventContext {
+            config: &config,
+            source,
+            country,
+            site: &site,
+            method: request.method.as_str(),
+            path: request.uri.path(),
+        };
+        let safe_path = crate::decoy::log_path(request.uri.path());
         // Application messages are user traffic: charge the same per-source
         // budget as an HTTP request so a tunnel cannot bypass rate limits and
         // bans by staying open.
-        match protection.check_request(source_ip, &config.protection) {
+        let decision = protection.check_request(source_ip, &config.protection);
+        match decision {
             ProtectionDecision::Allow => {}
             ProtectionDecision::RateLimited { .. } | ProtectionDecision::Banned { .. } => {
+                record_ws_protection(
+                    &metrics,
+                    &protection,
+                    &config,
+                    source,
+                    &request,
+                    &ws_ctx,
+                    decision,
+                );
                 send_close(&close, 1008, "rate limited").await;
                 return;
             }
             ProtectionDecision::Overloaded { .. } => {
+                record_ws_protection(
+                    &metrics,
+                    &protection,
+                    &config,
+                    source,
+                    &request,
+                    &ws_ctx,
+                    decision,
+                );
                 send_close(&close, 1013, "service overloaded").await;
                 return;
             }
         }
         if let Some(violation) = crate::hardening::inspect(&view, &config.limits.hardening) {
+            metrics.observations.record_websocket_rejection(
+                &ws_ctx,
+                RejectionReason::Hardening,
+                None,
+            );
+            warn!(
+                event = "request.rejected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                category = "hardening",
+                reason = violation.reason(),
+                status = StatusCode::BAD_REQUEST.as_u16(),
+                "WebSocket request rejected by hardening"
+            );
             send_close(&close, 1008, violation.reason()).await;
             return;
         }
         if let Some(reason) =
             crate::jwt::violation_in_request(&request.headers, None, &payload, &config.limits.jwt)
         {
+            metrics
+                .observations
+                .record_websocket_rejection(&ws_ctx, RejectionReason::Jwt, None);
             warn!(
-                client = %source_ip,
+                event = "request.rejected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                category = "jwt",
                 reason = %reason,
+                status = StatusCode::BAD_REQUEST.as_u16(),
                 "WebSocket JWT policy violation"
             );
             send_close(&close, 1008, "jwt policy violation").await;
@@ -647,10 +884,21 @@ async fn pump_client_to_upstream<R, W>(
                 },
             )
         {
+            metrics.graphql_rejected.fetch_add(1, Ordering::Relaxed);
+            metrics.observations.record_websocket_rejection(
+                &ws_ctx,
+                RejectionReason::Graphql,
+                None,
+            );
             warn!(
-                client = %source_ip,
-                path = %crate::decoy::log_path(request.uri.path()),
+                event = "request.rejected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                category = "graphql",
                 ?violation,
+                status = StatusCode::BAD_REQUEST.as_u16(),
                 "WebSocket GraphQL payload rejected"
             );
             send_close(&close, 1008, "graphql policy violation").await;
@@ -658,10 +906,30 @@ async fn pump_client_to_upstream<R, W>(
         }
         let outcome = evaluate_websocket(&config, &view, Some(protection.as_ref()));
         if let Some(blocked) = outcome.blocked {
+            let reason = if blocked.rate_limited {
+                metrics.rule_limited.fetch_add(1, Ordering::Relaxed);
+                RejectionReason::RateLimit
+            } else {
+                metrics.blocked.fetch_add(1, Ordering::Relaxed);
+                RejectionReason::Rule
+            };
+            metrics.observations.record_websocket_rejection(
+                &ws_ctx,
+                reason,
+                Some((&blocked.category, &blocked.rule)),
+            );
             warn!(
-                client = %source_ip,
+                event = "request.blocked",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                direction = "client_to_server",
                 category = %blocked.category,
                 rule = %blocked.rule,
+                action = "BLOCK",
+                status = blocked.response.status,
+                rate_limited = blocked.rate_limited,
                 "WebSocket application payload blocked"
             );
             let reason = format!("{}/{}", blocked.category, blocked.rule);
@@ -669,16 +937,45 @@ async fn pump_client_to_upstream<R, W>(
             return;
         }
         for record in outcome.logs {
+            metrics.logged.fetch_add(1, Ordering::Relaxed);
+            metrics.observations.record_websocket_rule_match(
+                &ws_ctx,
+                Phase::Request,
+                &record.category,
+                &record.rule,
+                record.action,
+                Disposition::Log,
+            );
             warn!(
-                client = %source_ip,
+                event = "request.matched",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                direction = "client_to_server",
                 category = %record.category,
                 rule = %record.rule,
+                action = record.action.as_str(),
                 "WebSocket application payload logged"
             );
         }
         for record in outcome.detections {
+            metrics.detected.fetch_add(1, Ordering::Relaxed);
+            metrics.observations.record_websocket_rule_match(
+                &ws_ctx,
+                Phase::Request,
+                &record.category,
+                &record.rule,
+                record.action,
+                Disposition::Observe,
+            );
             warn!(
-                client = %source_ip,
+                event = "request.detected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %request.method,
+                path = %safe_path,
+                direction = "client_to_server",
                 category = %record.category,
                 rule = %record.rule,
                 action = record.action.as_str(),

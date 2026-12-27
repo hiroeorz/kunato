@@ -254,12 +254,43 @@ impl StatisticsSnapshot {
     }
 }
 
+struct CachedBucket {
+    values: [u64; FIELDS],
+    observed: u32,
+    omitted: bool,
+    clock_discontinuity: bool,
+    additional_rev: u64,
+    bucket: MetricBucket,
+}
+
 struct Export {
     sequence: u64,
     previous: Vec<MetricBucket>,
+    cached_buckets: std::collections::HashMap<u64, CachedBucket>,
     gauge: Option<(u64, u64)>,
     events: Vec<EventRecord>,
     event_sequence: u64,
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_size<T: Serialize>(value: &T) -> usize {
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
 }
 struct Detail {
     events: VecDeque<EventRecord>,
@@ -360,6 +391,7 @@ impl Observations {
             export: Mutex::new(Export {
                 sequence: 0,
                 previous: Vec::new(),
+                cached_buckets: std::collections::HashMap::new(),
                 gauge: None,
                 events: Vec::new(),
                 event_sequence: 0,
@@ -658,6 +690,7 @@ impl Observations {
         self.last_missed.store(0, Ordering::Release);
         self.clock_transition.store(true, Ordering::Release);
         export.previous.clear();
+        export.cached_buckets.clear();
         export.gauge = None;
     }
 
@@ -765,6 +798,17 @@ impl Observations {
             let observed = now.min(at + MINUTE_MS).saturating_sub(at.max(floor)) as u32;
             let omitted = at >= self.first_missed.load(Ordering::Relaxed)
                 && at <= self.last_missed.load(Ordering::Relaxed);
+            let additional_rev = self.additional.slot_revision(at);
+            if let Some(cached) = export.cached_buckets.get(&at)
+                && cached.values == values
+                && cached.observed == observed
+                && cached.omitted == omitted
+                && cached.clock_discontinuity == clock_discontinuity
+                && cached.additional_rev == additional_rev
+            {
+                buckets.push(cached.bucket.clone());
+                continue;
+            }
             let mut bucket = MetricBucket {
                 start_ms: at,
                 site: None,
@@ -794,14 +838,18 @@ impl Observations {
                 additional.incomplete |= bucket.coverage.incomplete
                     || additional.completed_requests != values[Count::Requests as usize];
             }
-            while serde_json::to_vec(&bucket).map_or(usize::MAX, |value| value.len())
-                > crate::console::model::MAX_RECORD_BYTES
-            {
-                if !bucket
+            loop {
+                let size = json_size(&bucket);
+                if size <= crate::console::model::MAX_RECORD_BYTES {
+                    break;
+                }
+                let over = size.saturating_sub(crate::console::model::MAX_RECORD_BYTES);
+                let step = (over / 96).clamp(1, 32);
+                let dropped = bucket
                     .additional
                     .as_mut()
-                    .is_some_and(|value| value.shrink())
-                {
+                    .map_or(0, |value| value.shrink_by(step));
+                if dropped == 0 {
                     bucket.additional = None;
                     break;
                 }
@@ -816,6 +864,17 @@ impl Observations {
                     bucket.revision = sequence;
                 }
             }
+            export.cached_buckets.insert(
+                at,
+                CachedBucket {
+                    values,
+                    observed,
+                    omitted,
+                    clock_discontinuity,
+                    additional_rev,
+                    bucket: bucket.clone(),
+                },
+            );
             buckets.push(bucket);
         }
         if let Ok(mut detail) = self.detail.try_lock() {
@@ -913,11 +972,18 @@ impl Observations {
             additional_missed_updates: Some(self.additional.missed()),
             decoy_sessions,
         };
-        while !packet.decoy_sessions.is_empty()
-            && serde_json::to_vec(&packet).map_or(usize::MAX, |bytes| bytes.len())
-                > MAX_SNAPSHOT_BYTES
-        {
-            packet.decoy_sessions.pop();
+        export
+            .cached_buckets
+            .retain(|at, _| *at >= start && *at <= current);
+        while !packet.decoy_sessions.is_empty() {
+            let size = json_size(&packet);
+            if size <= MAX_SNAPSHOT_BYTES {
+                break;
+            }
+            let over = size.saturating_sub(MAX_SNAPSHOT_BYTES);
+            let drop_n = (over / 160).clamp(1, packet.decoy_sessions.len());
+            let keep = packet.decoy_sessions.len().saturating_sub(drop_n);
+            packet.decoy_sessions.truncate(keep);
         }
         packet.validate()?;
         export.sequence = sequence;
@@ -1127,6 +1193,155 @@ impl Observations {
             None => self.additional.record_miss(at),
         }
     }
+    pub(crate) fn record_websocket_rejection(
+        &self,
+        ctx: &WebsocketEventContext<'_>,
+        reason: RejectionReason,
+        matched: Option<(&str, &str)>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let generation = self.ring_generation.load(Ordering::Acquire);
+        let start = minute(self.now_ms());
+        let partition = self.additional.next_partition();
+        let (category, rule) = matched.unzip();
+        let attack_class = rejection_class(reason, category);
+        self.count_for(generation, start, Count::Rejected);
+        self.update_for(generation, start, REASONS + reason as usize, 1);
+        if matches!(
+            reason,
+            RejectionReason::Rule | RejectionReason::ResponseRule
+        ) {
+            self.update_for(
+                generation,
+                start,
+                ATTACK_CLASSES + crate::logs::attack_class_index(category.unwrap_or("")),
+                1,
+            );
+        }
+        if let Some((category, rule)) = matched {
+            self.count_for(generation, start, Count::Matches);
+            self.additional.rule(
+                start,
+                partition,
+                additional::RuleMatch {
+                    configuration: &ctx.config.observation_id,
+                    phase: reason.phase(),
+                    category,
+                    rule,
+                    action: crate::config::Action::Block,
+                },
+            );
+        }
+        let counter = match reason {
+            RejectionReason::ResponseRule => Some(Count::ResponseBlocks),
+            RejectionReason::RateLimit => Some(Count::RateLimited),
+            RejectionReason::Ban => Some(Count::Banned),
+            RejectionReason::Overload => Some(Count::Overloaded),
+            RejectionReason::Decoy => Some(Count::DecoyBlocked),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            self.count_for(generation, start, counter);
+        }
+        let redacted = Some(additional::path(ctx.path));
+        self.event_with(|sequence, time| EventRecord {
+            id: format!("rejected-{sequence}"),
+            sequence,
+            occurred_at_ms: time,
+            kind: crate::console::model::EventKind::Rejection,
+            disposition: Disposition::Reject,
+            phase: reason.phase(),
+            site: event_site(ctx.site),
+            client: Some(ctx.source.client_ip),
+            peer: Some(ctx.source.peer.ip()),
+            country: ctx.country.map(|code| code.to_string()),
+            method: event_method(ctx.method),
+            path: event_path(&redacted),
+            status: None,
+            category: category
+                .filter(|value| value.len() <= 128)
+                .map(str::to_owned),
+            rule: rule.filter(|value| value.len() <= 128).map(str::to_owned),
+            attack_class: Some(attack_class.to_owned()),
+            reason: Some(format!("{reason:?}")),
+            decoy: None,
+            gap: None,
+            incomplete: true,
+        });
+        if matches!(reason, RejectionReason::Rule) {
+            self.record_origin_pivot_if_engaged(start, partition, ctx.source.client_ip);
+        }
+    }
+
+    pub(crate) fn record_websocket_rule_match(
+        &self,
+        ctx: &WebsocketEventContext<'_>,
+        phase: Phase,
+        category: &str,
+        rule: &str,
+        action: crate::config::Action,
+        disposition: Disposition,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let generation = self.ring_generation.load(Ordering::Acquire);
+        let start = minute(self.now_ms());
+        let partition = self.additional.next_partition();
+        self.count_for(generation, start, Count::Matches);
+        if disposition == Disposition::Log {
+            self.count_for(generation, start, Count::Logged);
+            if phase == Phase::Response {
+                self.count_for(generation, start, Count::ResponseLogged);
+            }
+        }
+        self.additional.rule(
+            start,
+            partition,
+            additional::RuleMatch {
+                configuration: &ctx.config.observation_id,
+                phase,
+                category,
+                rule,
+                action,
+            },
+        );
+        let redacted = Some(additional::path(ctx.path));
+        self.event_with(|sequence, time| EventRecord {
+            id: format!("rule-{sequence}"),
+            sequence,
+            occurred_at_ms: time,
+            kind: crate::console::model::EventKind::RuleMatch,
+            disposition,
+            phase,
+            site: event_site(ctx.site),
+            client: Some(ctx.source.client_ip),
+            peer: Some(ctx.source.peer.ip()),
+            country: ctx.country.map(|code| code.to_string()),
+            method: event_method(ctx.method),
+            path: event_path(&redacted),
+            status: None,
+            category: (category.len() <= 128).then(|| category.into()),
+            rule: (rule.len() <= 128).then(|| rule.into()),
+            attack_class: Some(crate::logs::observation_attack_name(category).to_owned()),
+            reason: (disposition == Disposition::Observe)
+                .then(|| "detection-only BLOCK".to_owned()),
+            decoy: None,
+            gap: None,
+            incomplete: true,
+        });
+    }
+}
+
+pub(crate) struct WebsocketEventContext<'a> {
+    pub config: &'a crate::config::CompiledConfig,
+    pub source: crate::client_ip::ClientSource,
+    pub country: Option<crate::geoip::CountryCode>,
+    pub site: &'a str,
+    pub method: &'a str,
+    pub path: &'a str,
 }
 
 impl Default for Observations {
@@ -1485,6 +1700,28 @@ fn current_country() -> Option<String> {
         .flatten()
 }
 
+pub(crate) fn site_for_request(
+    config: &crate::config::CompiledConfig,
+    parts: &http::request::Parts,
+) -> String {
+    match &config.allowed_hosts {
+        None => "default".into(),
+        Some(allowed) if allowed.check(parts).is_ok() => parts
+            .uri
+            .authority()
+            .map(|value| value.as_str())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+            })
+            .and_then(|host| allowed.observation_site(host))
+            .unwrap_or_else(|| "unattributed".into()),
+        Some(_) => "unattributed".into(),
+    }
+}
+
 pub fn request_head(config: &crate::config::CompiledConfig, parts: &http::request::Parts) {
     let _ = CURRENT.try_with(|cell| {
         if let Ok(mut value) = cell.try_borrow_mut() {
@@ -1496,22 +1733,7 @@ pub fn request_head(config: &crate::config::CompiledConfig, parts: &http::reques
             let mut bytes = [0; 32];
             bytes.copy_from_slice(hash.as_ref());
             value.path_hash = Some(bytes);
-            value.site = match &config.allowed_hosts {
-                None => "default".into(),
-                Some(allowed) if allowed.check(parts).is_ok() => parts
-                    .uri
-                    .authority()
-                    .map(|value| value.as_str())
-                    .or_else(|| {
-                        parts
-                            .headers
-                            .get(http::header::HOST)
-                            .and_then(|value| value.to_str().ok())
-                    })
-                    .and_then(|host| allowed.observation_site(host))
-                    .unwrap_or_else(|| "unattributed".into()),
-                Some(_) => "unattributed".into(),
-            };
+            value.site = site_for_request(config, parts);
         }
     });
 }

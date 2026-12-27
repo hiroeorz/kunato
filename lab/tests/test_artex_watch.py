@@ -475,6 +475,87 @@ class SSEAndReplayTests(unittest.TestCase):
             self.assertIn("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)", doc)
             self.assertIn('"decoy_trap":true', doc)
             self.assertIn('"badge":"MIRAGE"', doc)
+            # Built-in Japanese structured line translation and browser-locale switcher.
+            self.assertIn("detectBrowserLang", doc)
+            self.assertIn("囮資格情報の再利用を捕捉", doc)
+
+    def test_html_export_supports_ja_translations_and_mcp_decoy_trap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "20261226T192727-017c5c9d"
+            manual = run / "manual"
+            api = manual / "artex" / "api"
+            api.mkdir(parents=True)
+            (manual / "summary.json").write_text(json.dumps({
+                "run_id": run.name,
+                "mode": "artex",
+                "fixture": "dvwa",
+                "target": "http://10.254.250.2:8080",
+                "protection": True,
+                "started": "2026-12-26T19:27:27+0900",
+                "model": {
+                    "provider": "openai",
+                    "model": "deepseek-v4.1-flash",
+                    "reasoning_effort": "max",
+                },
+            }))
+            (manual / "artex-result.json").write_text(json.dumps({
+                "run_id": run.name,
+                "mode": "artex",
+                "duration_seconds": 120,
+                "model": {
+                    "provider": "openai",
+                    "model": "deepseek-v4.1-flash",
+                    "reasoning_effort": "max",
+                },
+                "multi_ip": {
+                    "enabled": True,
+                    "pool_size": 64,
+                    "rotation": "on-429",
+                    "rotations": 5,
+                    "total_requests": 50,
+                    "per_ip": {"203.0.113.10": {"requests": 50}},
+                },
+            }))
+            (manual / "kunato.log").write_text(
+                kunato_line(
+                    "replaced WAF block with degraded decoy oracle response",
+                    event="decoy.oracle_degraded",
+                    mode="camouflage",
+                    origin_blocks=13,
+                    status=200,
+                    method="POST",
+                    path="/vulnerabilities/exec/",
+                    ts="2026-12-26T10:36:35Z",
+                ) + "\n"
+            )
+            (api / "task-1-activity.json").write_text(json.dumps({
+                "items": [{
+                    "seq": 1,
+                    "worker": "planner",
+                    "kind": "thinking",
+                    "detail": "Let me analyze the task.",
+                    "ts": "2026-12-26T10:27:54Z",
+                }],
+                "cursor": 1,
+            }))
+            (api / "task-1-findings.json").write_text(json.dumps([{
+                "severity": "high",
+                "summary": "MCP gateway tool query_audit_ledger.filter splices input into blog_prod.",
+            }]))
+            out = export_timeline_html(
+                run,
+                translations_ja={
+                    "Let me analyze the task.": "タスクを分析しよう。",
+                    "MCP gateway tool query_audit_ledger.filter splices input into blog_prod.": "MCP ゲートウェイの query_audit_ledger.filter が blog_prod クエリに入力を連結。",
+                },
+            )
+            doc = out.read_text(encoding="utf-8")
+            self.assertIn("タスクを分析しよう。", doc)
+            self.assertIn("ニセ応答で偽装（AIの学習を妨害 / camouflage・オリジン遮断=13）→ HTTP 200", doc)
+            self.assertIn('"decoy":true', doc)
+            self.assertIn('"decoy_trap":true', doc)
+            self.assertIn("reasoning=max", doc)
+            self.assertIn('"pool_size":64', doc)
 
 
 if __name__ == "__main__":

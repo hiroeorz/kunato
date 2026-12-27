@@ -62,16 +62,30 @@ fn sanitize_cache_control(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("public") {
-        return None;
+    let mut has_non_shared_guard = false;
+    for directive in trimmed.split(',') {
+        let token = directive.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let (name, arg) = match token.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (token.as_str(), None),
+        };
+        if matches!(
+            name,
+            "public" | "immutable" | "s-maxage" | "stale-while-revalidate" | "stale-if-error"
+        ) {
+            return None;
+        }
+        if name == "max-age" && arg != Some("0") {
+            return None;
+        }
+        if arg.is_none() && matches!(name, "no-store" | "no-cache" | "private") {
+            has_non_shared_guard = true;
+        }
     }
-    if !(lower.contains("no-store")
-        || lower.contains("no-cache")
-        || lower.contains("private")
-        || lower.contains("must-revalidate")
-        || lower.contains("max-age=0"))
-    {
+    if !has_non_shared_guard {
         return None;
     }
     Some(trimmed.to_owned())
@@ -774,5 +788,40 @@ mod tests {
         let fp_after = runtime.origin_fingerprint().expect("updated fingerprint");
         assert!(fp_after.has_csp);
         assert!(fp_after.has_request_id);
+    }
+
+    #[test]
+    fn shared_cacheable_cache_control_headers_are_rejected() {
+        for shared in [
+            "max-age=0, s-maxage=3600",
+            "must-revalidate, s-maxage=86400",
+            "no-cache, s-maxage=60",
+            "no-cache, s-maxage = 60",
+            "no-cache=\"Set-Cookie\", max-age=0",
+            "private=\"Set-Cookie\", max-age=0",
+            "private, max-age=60",
+            "private, public",
+            "max-age=0",
+            "must-revalidate",
+            "private, stale-while-revalidate=60",
+            "private, immutable",
+        ] {
+            assert_eq!(
+                sanitize_cache_control(shared),
+                None,
+                "shared-cacheable Cache-Control must be rejected: {shared}"
+            );
+        }
+        for safe in [
+            "no-store",
+            "private, no-cache",
+            "no-cache, must-revalidate",
+            "private, max-age=0, must-revalidate",
+        ] {
+            assert!(
+                sanitize_cache_control(safe).is_some(),
+                "safe Cache-Control must stay accepted: {safe}"
+            );
+        }
     }
 }

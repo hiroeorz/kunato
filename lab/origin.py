@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import socket
+import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +19,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 class Recorder(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     events = 0
+    _emit_lock = threading.Lock()
 
     def setup(self):
         super().setup()
@@ -32,8 +35,12 @@ class Recorder(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def emit(self, event, **fields):
-        Recorder.events += 1
-        print(json.dumps({"event": event, "nonce": os.environ["LAB_NONCE"], **fields}), flush=True)
+        with Recorder._emit_lock:
+            Recorder.events += 1
+            sys.stdout.write(
+                json.dumps({"event": event, "nonce": os.environ["LAB_NONCE"], **fields}) + "\n"
+            )
+            sys.stdout.flush()
 
     def do_GET(self):
         if self.headers.get("Upgrade", "").lower() == "websocket":

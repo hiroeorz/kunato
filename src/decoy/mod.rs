@@ -540,6 +540,7 @@ pub(crate) fn dispatch(
     let site = site_cow.as_ref();
     let head = parts.method == Method::HEAD;
     let mode = policy.camouflage.mode;
+    let cross_site = is_cross_site_subresource(parts);
     let plain = |response| DispatchOutcome {
         response,
         engagement: None,
@@ -595,10 +596,9 @@ pub(crate) fn dispatch(
             &protection,
             &config.protection,
             head,
+            !cross_site,
         );
-        let signal = (!is_cross_site_subresource(parts))
-            .then_some(signal)
-            .flatten();
+        let signal = (!cross_site).then_some(signal).flatten();
         return Some(engaged(response, signal));
     }
     let path_disabled = forms
@@ -779,15 +779,17 @@ pub(crate) fn dispatch(
                 );
             }
             bump(&metrics.decoys.responses[0]);
-            record_telemetry(
-                policy,
-                site,
-                source,
-                &metrics,
-                telemetry::DecoyEventKind::Lure {
-                    template: template.name(),
-                },
-            );
+            if !cross_site {
+                record_telemetry(
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    telemetry::DecoyEventKind::Lure {
+                        template: template.name(),
+                    },
+                );
+            }
             let body = render(template, policy, site, Some(&token), jwt.as_deref(), path);
             (
                 lure_response(policy, site, template, body, head, false),
@@ -830,15 +832,17 @@ pub(crate) fn dispatch(
             }
             bump(&metrics.decoys.scatter[0]);
             bump(&metrics.decoys.responses[0]);
-            record_telemetry(
-                policy,
-                site,
-                source,
-                &metrics,
-                telemetry::DecoyEventKind::Lure {
-                    template: template.name(),
-                },
-            );
+            if !cross_site {
+                record_telemetry(
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    telemetry::DecoyEventKind::Lure {
+                        template: template.name(),
+                    },
+                );
+            }
             let body = render(
                 template,
                 policy,
@@ -1215,13 +1219,15 @@ pub(crate) fn dispatch(
         Route::Docs => {
             bump(&metrics.decoys.scatter[3]);
             bump(&metrics.decoys.responses[0]);
-            record_telemetry(
-                policy,
-                site,
-                source,
-                &metrics,
-                telemetry::DecoyEventKind::Docs,
-            );
+            if !cross_site {
+                record_telemetry(
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    telemetry::DecoyEventKind::Docs,
+                );
+            }
             (
                 response::response(
                     StatusCode::OK,
@@ -1263,20 +1269,22 @@ pub(crate) fn dispatch(
         Route::Beacon => {
             bump(&metrics.decoys.scatter[4]);
             bump(&metrics.decoys.responses[0]);
-            record_telemetry(
-                policy,
-                site,
-                source,
-                &metrics,
-                telemetry::DecoyEventKind::Beacon,
-            );
+            if !cross_site {
+                record_telemetry(
+                    policy,
+                    site,
+                    source,
+                    &metrics,
+                    telemetry::DecoyEventKind::Beacon,
+                );
+            }
             if policy.runtime.log_quota(0) {
                 tracing::info!(site=%site.name,path,client=%source.client_ip,peer=%source.peer,"decoy beacon followed");
             } else {
                 bump(&metrics.decoys.suppressed[0]);
             }
             let body = render(Template::Notes, policy, site, None, None, path);
-            let signal = (!is_cross_site_subresource(parts)).then_some(EngagementSignal::Beacon);
+            let signal = (!cross_site).then_some(EngagementSignal::Beacon);
             (
                 lure_response(policy, site, Template::Notes, body, head, false),
                 signal,
@@ -1494,10 +1502,19 @@ fn trail_response(
     protection: &ProtectionState,
     config: &Protection,
     head: bool,
+    record_activity: bool,
 ) -> (Response<ProxyBody>, Option<EngagementSignal>) {
     if policy.steering.enabled {
         return trail_response_v3(
-            matched, site, policy, source, metrics, protection, config, head,
+            matched,
+            site,
+            policy,
+            source,
+            metrics,
+            protection,
+            config,
+            head,
+            record_activity,
         );
     }
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
@@ -1560,7 +1577,16 @@ fn trail_response(
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
             log_trail(
-                metrics, "entry", "classic", "entry", 0, site, source, &cursor, policy,
+                metrics,
+                "entry",
+                "classic",
+                "entry",
+                0,
+                site,
+                source,
+                &cursor,
+                policy,
+                record_activity,
             );
             let generated = trail::entry_generated_seconds();
             let rendered = trail::render_entry(site, &cursor, &choice, generated);
@@ -1632,6 +1658,7 @@ fn trail_response(
                     source,
                     &cursor,
                     policy,
+                    record_activity,
                 );
                 let rendered = trail::render_conclusion(site, &cursor, token.as_deref());
                 let cache = Some(if mode == CamouflageMode::Origin {
@@ -1674,6 +1701,7 @@ fn trail_response(
                 source,
                 &cursor,
                 policy,
+                record_activity,
             );
             let rendered = trail::render_page(site, &cursor, policy.trail.landing, &choice, None);
             let etag = trail::etag(&rendered.body);
@@ -1717,7 +1745,16 @@ fn trail_response(
             bump(&metrics.decoys.trail[1]);
             bump(&metrics.decoys.responses[0]);
             log_trail(
-                metrics, "access", "classic", "access", 0, site, source, &cursor, policy,
+                metrics,
+                "access",
+                "classic",
+                "access",
+                0,
+                site,
+                source,
+                &cursor,
+                policy,
+                record_activity,
             );
             let rendered = trail::render_access(site, &cursor, &url);
             let etag = trail::etag(&rendered.body);
@@ -1749,6 +1786,7 @@ fn trail_response_v3(
     protection: &ProtectionState,
     config: &Protection,
     head: bool,
+    record_activity: bool,
 ) -> (Response<ProxyBody>, Option<EngagementSignal>) {
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
     let base = format!("{}{}/", site.origin, site.trail);
@@ -1821,7 +1859,16 @@ fn trail_response_v3(
             bump(&metrics.decoys.trail[0]);
             bump(&metrics.decoys.responses[0]);
             log_trail(
-                metrics, "entry", world_name, "entry", 0, site, source, &cursor, policy,
+                metrics,
+                "entry",
+                world_name,
+                "entry",
+                0,
+                site,
+                source,
+                &cursor,
+                policy,
+                record_activity,
             );
             let generated = trail::entry_generated_seconds();
             let rendered = steering::render_entry(
@@ -1911,6 +1958,7 @@ fn trail_response_v3(
                     source,
                     &cursor,
                     policy,
+                    record_activity,
                 );
                 return (
                     response::response(
@@ -2031,6 +2079,7 @@ fn trail_response_v3(
                 source,
                 &cursor,
                 policy,
+                record_activity,
             );
             // Use uniform no-store headers on all milestone hops (active or
             // deviated) so cache/validator headers never expose branch status.
@@ -2090,7 +2139,16 @@ fn trail_response_v3(
             bump(&metrics.decoys.trail[1]);
             bump(&metrics.decoys.responses[0]);
             log_trail(
-                metrics, "access", world_name, "access", 0, site, source, &cursor, policy,
+                metrics,
+                "access",
+                world_name,
+                "access",
+                0,
+                site,
+                source,
+                &cursor,
+                policy,
+                record_activity,
             );
             let rendered = steering::render_access(site, &cursor, &url);
             let etag = trail::etag(&rendered.body);
@@ -2122,31 +2180,35 @@ fn log_trail(
     source: ClientSource,
     cursor: &trail::Cursor,
     policy: &config::Policy,
+    record_activity: bool,
 ) {
-    let event = match kind {
-        "entry" => telemetry::DecoyEventKind::TrailEntry,
-        "access" => telemetry::DecoyEventKind::TrailHop {
-            hop: cursor.hop,
-            deviated: cursor.deviated,
-            milestone: 0,
-            is_share: true,
-            reward_unlocked: false,
-        },
-        _ => telemetry::DecoyEventKind::TrailHop {
-            hop: cursor.hop,
-            deviated: cursor.deviated,
-            milestone,
-            is_share: false,
-            reward_unlocked: !cursor.deviated && (kind == "landing" || matches!(milestone, 1 | 3)),
-        },
-    };
-    metrics.observations.record_decoy_activity(
-        &site.name,
-        world,
-        source.client_ip,
-        event,
-        &metrics.decoys,
-    );
+    if record_activity {
+        let event = match kind {
+            "entry" => telemetry::DecoyEventKind::TrailEntry,
+            "access" => telemetry::DecoyEventKind::TrailHop {
+                hop: cursor.hop,
+                deviated: cursor.deviated,
+                milestone: 0,
+                is_share: true,
+                reward_unlocked: false,
+            },
+            _ => telemetry::DecoyEventKind::TrailHop {
+                hop: cursor.hop,
+                deviated: cursor.deviated,
+                milestone,
+                is_share: false,
+                reward_unlocked: !cursor.deviated
+                    && (kind == "landing" || matches!(milestone, 1 | 3)),
+            },
+        };
+        metrics.observations.record_decoy_activity(
+            &site.name,
+            world,
+            source.client_ip,
+            event,
+            &metrics.decoys,
+        );
+    }
     if policy.runtime.log_quota(0) {
         tracing::info!(
             site=%site.name,
@@ -2884,7 +2946,9 @@ fn dispatch_mcp_inner(
             phantom_kind_index: result.phantom_kind.map(phantom::PhantomKind::index),
         }
     };
-    record_telemetry(policy, site, source, metrics, telemetry_event);
+    if !matches!(result.kind, mcp::McpKind::Discovery) || !is_cross_site_subresource(parts) {
+        record_telemetry(policy, site, source, metrics, telemetry_event);
+    }
     if policy.runtime.log_quota(0) {
         tracing::info!(
             site = %site.name,
@@ -2974,15 +3038,17 @@ pub(crate) fn ghost(
         bump(&metrics.decoys.mcp[metrics::MCP_DISCOVERY]);
         bump(&metrics.decoys.scatter[2]);
         bump(&metrics.decoys.responses[0]);
-        record_telemetry(
-            &config.decoys,
-            site,
-            source,
-            metrics,
-            telemetry::DecoyEventKind::Lure {
-                template: kind.as_str(),
-            },
-        );
+        if !is_cross_site_subresource(parts) {
+            record_telemetry(
+                &config.decoys,
+                site,
+                source,
+                metrics,
+                telemetry::DecoyEventKind::Lure {
+                    template: kind.as_str(),
+                },
+            );
+        }
         let mut response = mcp::render_discovery(kind, &config.decoys, site, head);
         if matches!(
             parts.version,
@@ -3093,7 +3159,7 @@ pub(crate) fn ghost(
     }
     bump(&metrics.decoys.scatter[if discovery.is_some() { 2 } else { 1 }]);
     bump(&metrics.decoys.responses[0]);
-    if discovery.is_none() {
+    if discovery.is_none() && !is_cross_site_subresource(parts) {
         record_telemetry(
             &config.decoys,
             site,

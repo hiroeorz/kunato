@@ -29,6 +29,7 @@ const SECCOMP_DATA_ARGS0_LO: u32 = 16;
 const SECCOMP_DATA_ARGS0_HI: u32 = 20;
 const SECCOMP_DATA_ARGS1_LO: u32 = 24;
 const SECCOMP_DATA_ARGS2_LO: u32 = 32;
+const SECCOMP_DATA_ARGS2_HI: u32 = 36;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 const SECCOMP_RET_ERRNO: u32 = libc::SECCOMP_RET_ERRNO;
@@ -148,35 +149,76 @@ pub(crate) fn build_filter(
     if !profile.network {
         b.jmp(deny_eperm);
     } else {
-        let domain_ok = b.label();
+        let inet_domain = b.label();
+        let inet_stream = b.label();
+        let inet_dgram = b.label();
+        let unix_domain = b.label();
+        let require_zero_proto = b.label();
+
+        // Reject any non-zero high word on `protocol` (`args[2]`).
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_HI);
+        b.jne_k(0, deny_eperm);
+
         b.ld_w_abs(SECCOMP_DATA_ARGS0_LO);
-        b.jeq_k(libc::AF_INET as u32, domain_ok);
-        b.jeq_k(libc::AF_INET6 as u32, domain_ok);
+        b.jeq_k(libc::AF_INET as u32, inet_domain);
+        b.jeq_k(libc::AF_INET6 as u32, inet_domain);
         if profile.allow_unix_socket {
-            b.jeq_k(libc::AF_UNIX as u32, domain_ok);
+            b.jeq_k(libc::AF_UNIX as u32, unix_domain);
         }
         b.jmp(deny_eperm);
 
-        b.bind(domain_ok);
+        b.bind(inet_domain);
         b.ld_w_abs(SECCOMP_DATA_ARGS1_LO);
         b.and_k(SOCK_TYPE_MASK);
-        b.jeq_k(libc::SOCK_STREAM as u32, allow);
-        b.jeq_k(libc::SOCK_DGRAM as u32, allow);
+        b.jeq_k(libc::SOCK_STREAM as u32, inet_stream);
+        b.jeq_k(libc::SOCK_DGRAM as u32, inet_dgram);
+        b.jmp(deny_eperm);
+
+        b.bind(inet_stream);
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_LO);
+        b.jeq_k(0, allow);
+        b.jeq_k(libc::IPPROTO_TCP as u32, allow);
+        b.jmp(deny_eperm);
+
+        b.bind(inet_dgram);
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_LO);
+        b.jeq_k(0, allow);
+        b.jeq_k(libc::IPPROTO_UDP as u32, allow);
+        b.jmp(deny_eperm);
+
+        b.bind(unix_domain);
+        b.ld_w_abs(SECCOMP_DATA_ARGS1_LO);
+        b.and_k(SOCK_TYPE_MASK);
+        b.jeq_k(libc::SOCK_STREAM as u32, require_zero_proto);
+        b.jeq_k(libc::SOCK_DGRAM as u32, require_zero_proto);
+        b.jmp(deny_eperm);
+
+        b.bind(require_zero_proto);
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_LO);
+        b.jeq_k(0, allow);
         b.jmp(deny_eperm);
     }
 
-    // `socketpair(domain, type, protocol, sv)` — only AF_UNIX stream/dgram for
-    // Tokio's Unix signal pipe.
+    // `socketpair(domain, type, protocol, sv)` — only AF_UNIX stream/dgram
+    // with protocol 0 for Tokio's Unix signal pipe.
     b.bind(check_socketpair);
     if !profile.network {
         b.jmp(deny_eperm);
     } else {
+        let pair_type_ok = b.label();
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_HI);
+        b.jne_k(0, deny_eperm);
         b.ld_w_abs(SECCOMP_DATA_ARGS0_LO);
         b.jne_k(libc::AF_UNIX as u32, deny_eperm);
         b.ld_w_abs(SECCOMP_DATA_ARGS1_LO);
         b.and_k(SOCK_TYPE_MASK);
-        b.jeq_k(libc::SOCK_STREAM as u32, allow);
-        b.jeq_k(libc::SOCK_DGRAM as u32, allow);
+        b.jeq_k(libc::SOCK_STREAM as u32, pair_type_ok);
+        b.jeq_k(libc::SOCK_DGRAM as u32, pair_type_ok);
+        b.jmp(deny_eperm);
+
+        b.bind(pair_type_ok);
+        b.ld_w_abs(SECCOMP_DATA_ARGS2_LO);
+        b.jeq_k(0, allow);
         b.jmp(deny_eperm);
     }
 
@@ -417,6 +459,11 @@ fn denied_syscalls(profile: SyscallProfile) -> Vec<i64> {
         libc::SYS_io_uring_register,
         libc::SYS_memfd_create,
         libc::SYS_memfd_secret,
+        // Memory protection keys: block `pkey_mprotect` so Denylist mode
+        // cannot bypass the `mmap`/`mprotect` `PROT_EXEC` W^X check.
+        libc::SYS_pkey_mprotect,
+        libc::SYS_pkey_alloc,
+        libc::SYS_pkey_free,
         libc::SYS_personality,
         libc::SYS_vmsplice,
         libc::SYS_splice,
@@ -890,5 +937,104 @@ mod tests {
             eval(&edr, &SeccompData::new(NATIVE_ARCH, libc::SYS_connect)),
             eperm
         );
+    }
+
+    #[test]
+    fn pkey_syscalls_and_non_tcp_udp_socket_protocols_are_denied() {
+        let eperm = ret_errno(libc::EPERM);
+        for mode in [SandboxSeccompMode::Allowlist, SandboxSeccompMode::Denylist] {
+            let filter = build_filter(mode, GNU_RW_CONSOLE).expect("build");
+
+            // Memory protection key syscalls must be denied in both modes so
+            // Denylist mode cannot bypass PROT_EXEC W^X via pkey_mprotect.
+            for nr in [
+                libc::SYS_pkey_mprotect,
+                libc::SYS_pkey_alloc,
+                libc::SYS_pkey_free,
+            ] {
+                assert_eq!(
+                    eval(&filter, &SeccompData::new(NATIVE_ARCH, nr)),
+                    eperm,
+                    "pkey syscall {nr} must be denied in {mode:?}"
+                );
+            }
+
+            // Explicit TCP/UDP and default 0 protocols are allowed on matching types.
+            for (domain, sock_type, proto) in [
+                (libc::AF_INET, libc::SOCK_STREAM, 0),
+                (libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP),
+                (libc::AF_INET6, libc::SOCK_STREAM, libc::IPPROTO_TCP),
+                (libc::AF_INET, libc::SOCK_DGRAM, 0),
+                (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+                (libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+                (libc::AF_UNIX, libc::SOCK_STREAM, 0),
+            ] {
+                assert_eq!(
+                    eval(
+                        &filter,
+                        &SeccompData::new(NATIVE_ARCH, libc::SYS_socket).with_args([
+                            domain as u64,
+                            (sock_type | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u64,
+                            proto as u64,
+                            0,
+                            0,
+                            0,
+                        ])
+                    ),
+                    SECCOMP_RET_ALLOW,
+                    "expected ALLOW for ({domain}, {sock_type}, {proto}) in {mode:?}"
+                );
+            }
+
+            // MPTCP (262), SCTP (132), ICMP (1), ICMPv6 (58), mismatched proto,
+            // non-zero AF_UNIX proto, and non-zero high word must be denied.
+            for (domain, sock_type, proto) in [
+                (libc::AF_INET, libc::SOCK_STREAM, 262u64), // IPPROTO_MPTCP
+                (libc::AF_INET6, libc::SOCK_STREAM, 262u64),
+                (libc::AF_INET, libc::SOCK_STREAM, 132u64), // IPPROTO_SCTP
+                (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP as u64),
+                (
+                    libc::AF_INET6,
+                    libc::SOCK_DGRAM,
+                    libc::IPPROTO_ICMPV6 as u64,
+                ),
+                (libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_UDP as u64),
+                (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_TCP as u64),
+                (libc::AF_UNIX, libc::SOCK_STREAM, 1u64),
+                (libc::AF_INET, libc::SOCK_STREAM, (1u64 << 32) | 6u64),
+            ] {
+                assert_eq!(
+                    eval(
+                        &filter,
+                        &SeccompData::new(NATIVE_ARCH, libc::SYS_socket).with_args([
+                            domain as u64,
+                            sock_type as u64,
+                            proto,
+                            0,
+                            0,
+                            0,
+                        ])
+                    ),
+                    eperm,
+                    "expected EPERM for ({domain}, {sock_type}, {proto}) in {mode:?}"
+                );
+            }
+
+            // socketpair must also require protocol == 0.
+            assert_eq!(
+                eval(
+                    &filter,
+                    &SeccompData::new(NATIVE_ARCH, libc::SYS_socketpair).with_args([
+                        libc::AF_UNIX as u64,
+                        libc::SOCK_STREAM as u64,
+                        1,
+                        0,
+                        0,
+                        0,
+                    ])
+                ),
+                eperm
+            );
+        }
     }
 }

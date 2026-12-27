@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ const DEFAULT_PARALLELISM: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_BODY_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HPACK_BOMB: usize = 100_000;
 const MAX_PAD_HEADER: usize = 8 * 1024 * 1024;
 const USER_AGENT: &str = "kunato-blackbox/0.1";
@@ -181,19 +182,30 @@ fn send(addr: SocketAddr, request: &RequestSpec) -> Result<String, String> {
 
     match request.protocol {
         Protocol::Http1 => send_http1(&mut stream, addr, request),
-        Protocol::H2c => h2c::send(
-            &mut stream,
-            &h2c::H2Request {
-                method: &request.method,
-                target: &request.target,
-                authority: &addr.to_string(),
-                headers: &request.headers,
-                body: request.body.as_deref().unwrap_or(&[]),
-                hpack_bomb: request.hpack_bomb,
-                pad_header: request.pad_header,
-            },
-        ),
+        Protocol::H2c => {
+            let authority = h2c_authority(addr, &request.headers);
+            h2c::send(
+                &mut stream,
+                &h2c::H2Request {
+                    method: &request.method,
+                    target: &request.target,
+                    authority: &authority,
+                    headers: &request.headers,
+                    body: request.body.as_deref().unwrap_or(&[]),
+                    hpack_bomb: request.hpack_bomb,
+                    pad_header: request.pad_header,
+                },
+            )
+        }
     }
+}
+
+fn h2c_authority(addr: SocketAddr, headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| addr.to_string())
 }
 
 /// Build the HTTP/1.1 head exactly as the corpus describes it.
@@ -541,13 +553,66 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 fn read_body_file(base: &Path, value: &str) -> Result<Vec<u8>, String> {
     let path = Path::new(value);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    fs::read(&resolved)
-        .map_err(|err| format!("failed to read `body_file` `{}`: {err}", resolved.display()))
+    if value.is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "`body_file` `{value}` must be a relative path inside the corpus directory"
+        ));
+    }
+    let canonical_base = fs::canonicalize(base).map_err(|err| {
+        format!(
+            "failed to resolve corpus directory `{}`: {err}",
+            base.display()
+        )
+    })?;
+    let candidate = base.join(path);
+    let resolved = fs::canonicalize(&candidate).map_err(|err| {
+        format!(
+            "failed to read `body_file` `{}`: {err}",
+            candidate.display()
+        )
+    })?;
+    if !resolved.starts_with(&canonical_base) {
+        return Err(format!(
+            "`body_file` `{value}` escapes the corpus directory `{}`",
+            canonical_base.display()
+        ));
+    }
+    let file = fs::File::open(&resolved)
+        .map_err(|err| format!("failed to read `body_file` `{}`: {err}", resolved.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("failed to stat `body_file` `{}`: {err}", resolved.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "`body_file` `{}` is not a regular file",
+            resolved.display()
+        ));
+    }
+    if metadata.len() > MAX_BODY_FILE_BYTES as u64 {
+        return Err(format!(
+            "`body_file` `{}` exceeds the {MAX_BODY_FILE_BYTES} byte limit",
+            resolved.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BODY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read `body_file` `{}`: {err}", resolved.display()))?;
+    if bytes.len() > MAX_BODY_FILE_BYTES {
+        return Err(format!(
+            "`body_file` `{}` exceeds the {MAX_BODY_FILE_BYTES} byte limit",
+            resolved.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 fn split_tokens(line: &str) -> Result<Vec<String>, String> {
@@ -758,5 +823,92 @@ mod tests {
         let error =
             parse_request("GET / proto=h2c hpack_bomb=0", Path::new(".")).expect_err("errs");
         assert!(error.contains("between 1"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn h2c_uses_corpus_host_as_authority_without_duplicate_host_header() {
+        let request = parse_request(
+            "GET /admin proto=h2c header=\"Host: example.com\"",
+            Path::new("."),
+        )
+        .expect("parses");
+        let addr: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let authority = h2c_authority(addr, &request.headers);
+        assert_eq!(authority, "example.com");
+        let block = h2c::encode_headers_for_test(&h2c::H2Request {
+            method: &request.method,
+            target: &request.target,
+            authority: &authority,
+            headers: &request.headers,
+            body: &[],
+            hpack_bomb: None,
+            pad_header: None,
+        });
+        let fields = hpack::decode(&block).expect("decodes");
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| name == ":authority" && value == "example.com"),
+            "missing :authority=example.com in {fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|(name, _)| name == "host"),
+            "duplicate host header must be suppressed when carried by :authority: {fields:?}"
+        );
+        let _ = addr;
+    }
+
+    #[test]
+    fn body_file_rejects_absolute_traversal_symlink_and_oversized_paths() {
+        let dir = env::temp_dir().join(format!("kunato-blackbox-contain-{}", std::process::id()));
+        let outside =
+            env::temp_dir().join(format!("kunato-blackbox-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::create_dir_all(&outside).expect("create outside");
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, b"top-secret").expect("write secret");
+
+        // Absolute path rejected.
+        let abs_line = format!("POST /submit body_file={}", secret.display());
+        assert!(
+            parse_request(&abs_line, &dir).is_err(),
+            "absolute body_file must be rejected"
+        );
+
+        // Parent traversal rejected.
+        let rel_escape = format!(
+            "POST /submit body_file=../kunato-blackbox-outside-{}/secret.txt",
+            std::process::id()
+        );
+        assert!(
+            parse_request(&rel_escape, &dir).is_err(),
+            "parent-directory traversal body_file must be rejected"
+        );
+
+        // Symlink pointing outside base rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, dir.join("escape.bin")).expect("symlink");
+            assert!(
+                parse_request("POST /submit body_file=escape.bin", &dir).is_err(),
+                "symlink escaping corpus base must be rejected"
+            );
+        }
+
+        // Oversized file (> 16 MiB) rejected.
+        let huge = dir.join("huge.bin");
+        {
+            let file = fs::File::create(&huge).expect("create huge");
+            file.set_len(16 * 1024 * 1024 + 1).expect("set len");
+        }
+        assert!(
+            parse_request("POST /submit body_file=huge.bin", &dir).is_err(),
+            "oversized body_file must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

@@ -65,6 +65,149 @@ pub fn full_body(data: impl Into<Bytes>) -> ProxyBody {
     Full::new(data.into()).boxed()
 }
 
+/// Bounded exponential backoff and log rate-limiting for TCP listener `accept()`
+/// loops when the process hits file-descriptor or kernel buffer exhaustion
+/// (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), preventing 100% CPU hot-spins and
+/// log flooding while connections remain pending.
+pub(crate) struct AcceptBackoff {
+    delay: std::time::Duration,
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl AcceptBackoff {
+    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+    const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            delay: Self::INITIAL_DELAY,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    pub(crate) fn on_success(&mut self) {
+        self.delay = Self::INITIAL_DELAY;
+        self.suppressed = 0;
+    }
+
+    pub(crate) fn is_resource_error(err: &std::io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        )
+    }
+
+    /// Record an `accept()` error and return `(optional_sleep, should_log, suppressed_count)`.
+    pub(crate) fn on_error(
+        &mut self,
+        err: &std::io::Error,
+    ) -> (Option<std::time::Duration>, bool, u64) {
+        let now = std::time::Instant::now();
+        let sleep = if Self::is_resource_error(err) {
+            let current = self.delay;
+            self.delay = self.delay.saturating_mul(2).min(Self::MAX_DELAY);
+            Some(current)
+        } else {
+            None
+        };
+        let should_log = match self.last_logged {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= Self::LOG_INTERVAL,
+        };
+        if should_log {
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            self.last_logged = Some(now);
+            (sleep, true, suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            (sleep, false, 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod accept_backoff_tests {
+    use super::AcceptBackoff;
+    use std::time::Duration;
+
+    #[test]
+    fn resource_errors_back_off_exponentially_and_rate_limit_logs() {
+        let mut backoff = AcceptBackoff::new();
+        let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
+        assert!(AcceptBackoff::is_resource_error(&emfile));
+
+        let (sleep1, log1, sup1) = backoff.on_error(&emfile);
+        assert_eq!(sleep1, Some(Duration::from_millis(10)));
+        assert!(log1);
+        assert_eq!(sup1, 0);
+
+        let (sleep2, log2, _) = backoff.on_error(&emfile);
+        assert_eq!(sleep2, Some(Duration::from_millis(20)));
+        assert!(!log2);
+
+        backoff.on_success();
+        let (sleep3, _, _) = backoff.on_error(&emfile);
+        assert_eq!(sleep3, Some(Duration::from_millis(10)));
+
+        let aborted = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+        assert!(!AcceptBackoff::is_resource_error(&aborted));
+        let (sleep_other, _, _) = backoff.on_error(&aborted);
+        assert_eq!(sleep_other, None);
+    }
+}
+
+/// Wraps a streaming response body with a total elapsed deadline
+/// (`timeouts.response_body`) so a dripping or silent upstream cannot pin
+/// connection slots and inspection reservations indefinitely on HTTP/1.1 or
+/// HTTP/2.
+pub(crate) struct DeadlineBody {
+    inner: ProxyBody,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl DeadlineBody {
+    pub(crate) fn new(inner: ProxyBody, total: std::time::Duration) -> Self {
+        Self {
+            inner,
+            deadline: Box::pin(tokio::time::sleep(total)),
+        }
+    }
+}
+
+impl Body for DeadlineBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Poll::Ready(frame) = Pin::new(&mut this.inner).poll_frame(cx) {
+            return Poll::Ready(frame);
+        }
+        if std::future::Future::poll(this.deadline.as_mut(), cx).is_ready() {
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream response body timed out",
+            )))));
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// Follow a buffered allocation through body frames, clones, and slices.
 pub(crate) fn with_bytes_guard<G>(bytes: Bytes, guard: Arc<G>) -> Bytes
 where

@@ -795,6 +795,24 @@ impl ActiveSandbox {
                     parent.display()
                 )));
             }
+            if let Ok(canonical_file) = std::fs::canonicalize(file) {
+                if !self.covers_read_file(&canonical_file) {
+                    return Err(SandboxError::Policy(format!(
+                        "reload `{label}` symlink points outside the active sandbox: {}; restart required",
+                        canonical_file.display()
+                    )));
+                }
+            } else if let Ok(meta) = std::fs::symlink_metadata(file)
+                && meta.file_type().is_symlink()
+            {
+                let resolved = normalize_deep(file)?;
+                if !self.covers_read_file(&resolved) {
+                    return Err(SandboxError::Policy(format!(
+                        "reload `{label}` symlink points outside the active sandbox: {}; restart required",
+                        resolved.display()
+                    )));
+                }
+            }
         }
 
         if candidate.upstream_needs_dns && !self.needs_dns {
@@ -855,9 +873,10 @@ fn parent_dir(path: &Path) -> Result<PathBuf, SandboxError> {
         })
 }
 
-/// Lexically normalize `.` and `..` (rejecting traversal past `/`), then
-/// canonicalize the deepest existing ancestor and re-attach any non-existent
-/// suffix components. Rejects the filesystem root `"/"`.
+/// Normalize a path matching Linux kernel symlink semantics: resolve existing
+/// prefixes and symlinks left-to-right BEFORE folding `..`, while preserving
+/// nonexistent tail components and rejecting traversal past `/` or the root
+/// directory `"/"`.
 pub(crate) fn normalize_deep(path: &Path) -> Result<PathBuf, SandboxError> {
     if path.as_os_str().is_empty() {
         return Err(SandboxError::Policy(
@@ -871,66 +890,86 @@ pub(crate) fn normalize_deep(path: &Path) -> Result<PathBuf, SandboxError> {
         ))
     })?;
 
-    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> =
+        std::collections::VecDeque::new();
     let mut saw_root = false;
     for component in absolute.components() {
         match component {
             Component::RootDir => saw_root = true,
             Component::CurDir => {}
-            Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return Err(SandboxError::Policy(format!(
-                        "sandbox path traverses above root: {}",
-                        path.display()
-                    )));
-                }
-            }
-            Component::Normal(part) => stack.push(part),
+            Component::ParentDir => pending.push_back(std::ffi::OsString::from("..")),
+            Component::Normal(part) => pending.push_back(part.to_os_string()),
             Component::Prefix(_) => {}
         }
     }
-    if !saw_root || stack.is_empty() {
+    if !saw_root {
         return Err(SandboxError::Policy(
             "the filesystem root cannot be granted".to_owned(),
         ));
     }
 
-    let mut normalized = PathBuf::from("/");
-    for part in stack {
-        normalized.push(part);
-    }
-
-    // Walk upwards until an existing ancestor can be canonicalized so multi-
-    // level nonexistent paths beneath a symlinked parent resolve identically
-    // before and after directory creation.
-    let mut probe = normalized.clone();
-    let mut tail = Vec::new();
-    let resolved = loop {
-        match std::fs::canonicalize(&probe) {
-            Ok(mut canonical) => {
-                for part in tail.into_iter().rev() {
-                    canonical.push(part);
-                }
-                break canonical;
+    let mut current = PathBuf::from("/");
+    let mut symlinks_followed = 0usize;
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            if !current.pop() {
+                return Err(SandboxError::Policy(format!(
+                    "sandbox path traverses above root: {}",
+                    path.display()
+                )));
             }
-            Err(_) => {
-                let Some(name) = probe.file_name().map(std::ffi::OsStr::to_os_string) else {
-                    break normalized;
-                };
-                tail.push(name);
-                if !probe.pop() {
-                    break normalized;
-                }
+            if current.as_os_str().is_empty() {
+                current.push("/");
             }
+            continue;
         }
-    };
+        current.push(&part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                symlinks_followed += 1;
+                if symlinks_followed > MAX_SYMLINK_DEPTH {
+                    return Err(SandboxError::Policy(format!(
+                        "sandbox path exceeds symlink resolution depth: {}",
+                        path.display()
+                    )));
+                }
+                let target = std::fs::read_link(&current).map_err(|error| {
+                    SandboxError::Setup(format!(
+                        "failed to read symlink {}: {error}",
+                        current.display()
+                    ))
+                })?;
+                current.pop();
+                if target.is_absolute() {
+                    current = PathBuf::from("/");
+                }
+                let mut target_parts = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                        Component::ParentDir => {
+                            target_parts.push(std::ffi::OsString::from(".."));
+                        }
+                        Component::Normal(seg) => target_parts.push(seg.to_os_string()),
+                    }
+                }
+                for seg in target_parts.into_iter().rev() {
+                    pending.push_front(seg);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
 
-    if resolved == Path::new("/") {
+    if current == Path::new("/") {
         return Err(SandboxError::Policy(
             "the filesystem root cannot be granted".to_owned(),
         ));
     }
-    Ok(resolved)
+    Ok(current)
 }
 
 fn canonical_existing(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -1432,5 +1471,70 @@ mod tests {
         probe
             .assert_single_thread_locked(SandboxMode::Auto)
             .expect("auto mode stays non-fatal on second check");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_deep_resolves_symlinks_before_parent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deep = dir.path().join("real").join("deep").join("v1");
+        let entry_dir = dir.path().join("entry");
+        std::fs::create_dir_all(&deep).expect("create deep");
+        std::fs::create_dir_all(&entry_dir).expect("create entry");
+        let link = entry_dir.join("link");
+        symlink(&deep, &link).expect("symlink");
+
+        // Kernel resolves `entry/link/../..` to `real`, NOT `dir`.
+        let traversed = link.join("..").join("..").join("cfg.yaml");
+        let resolved = normalize_deep(&traversed).expect("normalize");
+        let expected = std::fs::canonicalize(dir.path().join("real"))
+            .expect("canonical")
+            .join("cfg.yaml");
+        assert_eq!(
+            resolved, expected,
+            "normalize_deep must dereference symlinks before folding `..`"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_proxy_reload_rejects_leaf_symlinks_outside_sandbox() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowed_dir = dir.path().join("allowed");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).expect("allowed");
+        std::fs::create_dir_all(&outside_dir).expect("outside");
+        let config_file = allowed_dir.join("kunato.yaml");
+        let rules_link = allowed_dir.join("rules.yaml");
+        let secret_rules = outside_dir.join("secret.yaml");
+        std::fs::write(&config_file, "listen: 127.0.0.1:0\n").expect("cfg");
+        std::fs::write(&secret_rules, "categories: []\n").expect("secret");
+        symlink(&secret_rules, &rules_link).expect("symlink");
+
+        let mut inputs = base_inputs(&allowed_dir);
+        inputs.config_file = config_file;
+        inputs.rules_file = Some(rules_link);
+
+        let canonical_allowed = std::fs::canonicalize(&allowed_dir).expect("canonical");
+        let mut read_dirs = BTreeSet::new();
+        read_dirs.insert(canonical_allowed);
+        let active = ActiveSandbox {
+            spec: inputs.sandbox,
+            landlock_active: true,
+            landlock_net_active: false,
+            read_dirs,
+            read_files: BTreeSet::new(),
+            write_dirs: BTreeSet::new(),
+            connect_tcp_ports: BTreeSet::new(),
+            needs_dns: false,
+        };
+        let err = active
+            .check_proxy_reload(&inputs)
+            .expect_err("leaf symlink pointing outside active sandbox must fail reload preflight");
+        assert!(err.to_string().contains("rules_file"), "{err}");
     }
 }

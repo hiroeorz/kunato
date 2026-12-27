@@ -438,6 +438,7 @@ impl LiveEdr {
                 auth_sketch: Some(value.distinct.clone()),
                 auth_successes: 0,
                 auth_success_sources: Vec::new(),
+                auth_success_enabled: None,
                 status_401: 0,
                 status_403: 0,
                 observed_ms: HOUR_MS,

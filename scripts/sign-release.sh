@@ -52,6 +52,10 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT INT TERM
 
 # Sign exactly what the tag published, not an uncommitted local copy.
+commit=$(git rev-parse --verify "${tag}^{commit}") || {
+    echo "cannot resolve commit for tag $tag (git fetch --tags?)" >&2
+    exit 1
+}
 git show "$tag:scripts/install.sh" >"$dir/install.sh" || {
     echo "cannot read scripts/install.sh at $tag (git fetch --tags?)" >&2
     exit 1
@@ -61,8 +65,13 @@ gh release download "$tag" --pattern SHA256SUMS --dir "$dir" --clobber
 repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 if [ "$allow_unattested" -eq 1 ]; then
     echo "warning: --allow-unattested skips the build-provenance check" >&2
-elif ! gh attestation verify "$dir/SHA256SUMS" --repo "$repo" >/dev/null; then
-    echo "SHA256SUMS has no verified build provenance for $repo; refusing to sign" >&2
+elif ! gh attestation verify "$dir/SHA256SUMS" \
+    --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$tag" \
+    --source-digest "$commit" \
+    --deny-self-hosted-runners >/dev/null; then
+    echo "SHA256SUMS failed build-provenance verification for $repo tag $tag ($commit); refusing to sign" >&2
     echo "use --allow-unattested only for a release that predates the attestation" >&2
     exit 1
 fi
@@ -95,8 +104,9 @@ awk -v tag="$tag" '
 }
 cat "$dir/SHA256SUMS"
 
-scripts/sign-artifact.sh "$key" "$dir/install.sh"
-scripts/sign-artifact.sh "$key" "$dir/SHA256SUMS"
+signed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+scripts/sign-artifact.sh "$key" "$dir/install.sh" "release:$tag file:install.sh $signed_at"
+scripts/sign-artifact.sh "$key" "$dir/SHA256SUMS" "release:$tag file:SHA256SUMS $signed_at"
 
 gh release upload "$tag" "$dir/install.sh.minisig" "$dir/SHA256SUMS.minisig" --clobber
 echo "uploaded signatures for $tag"

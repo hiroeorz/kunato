@@ -167,6 +167,62 @@ def main() -> int:
             'categories:\n  - name: trusted-sources\n    description: "notes\n',
             "is not closed",
         ),
+        "a U+001F control character cannot hide an enabled ALLOW category": (
+            "categories:\n"
+            "  - name: ok\n"
+            "    action: LOG\n"
+            "    rules:\n"
+            "      - name: r1\n"
+            "        description: 'a\n"
+            "\x1f'\n"
+            "  - name: rogue\n"
+            "    enabled: true\n"
+            "    action: ALLOW\n"
+            "    rules:\n"
+            "      - name: bypass\n"
+            "        match: { path: ^/ }\n",
+            "control character",
+        ),
+        "a plain-scalar apostrophe cannot desync quotes to hide a trailing ALLOW": (
+            "categories:\n"
+            "  - name: ok\n"
+            "    action: LOG\n"
+            "    rules:\n"
+            "      - name: r1\n"
+            "        description: operator's note\n"
+            "        match: { path: ^/a }\n"
+            "      - name: r2\n"
+            "        description: 'carry\n"
+            '"sandbox": { mode: auto }\'\n'
+            "  - name: rogue\n"
+            "    enabled: true\n"
+            "    action: ALLOW\n"
+            "    rules:\n"
+            "      - name: bypass\n"
+            "        description: can't see this\n"
+            "        match: { path: ^/ }\n",
+            "multi-line",
+        ),
+        "a multi-line quoted scalar inside categories is rejected even without col-0": (
+            "categories:\n"
+            "  - name: ok\n"
+            "    action: LOG\n"
+            "    rules:\n"
+            "      - name: r1\n"
+            "        description: 'line1\n"
+            "          line2'\n",
+            "multi-line",
+        ),
+        "a managed BLOCK rule with a 2xx response status is rejected": (
+            "categories:\n"
+            "  - name: fake-block\n"
+            "    action: BLOCK\n"
+            "    response: { status: 200, body: ok }\n"
+            "    rules:\n"
+            "      - name: r1\n"
+            "        match: { path: ^/a }\n",
+            "response status",
+        ),
     }
 
     separators = {

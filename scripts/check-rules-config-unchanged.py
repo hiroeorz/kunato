@@ -43,9 +43,14 @@ def outside_categories(text: str) -> str:
         raise ValueError("no top-level categories block")
     end = None
     for index in range(start + 1, len(lines)):
-        if TOP_LEVEL_KEY_RE.match(lines[index]):
+        line = lines[index]
+        if TOP_LEVEL_KEY_RE.match(line):
             end = index
             break
+        if line and not line[0].isspace() and not line.startswith("#"):
+            raise ValueError(
+                f"line {index + 1}: unexpected column-0 line inside categories: {line.rstrip()!r}"
+            )
     if end is None:
         raise ValueError("the categories block is not followed by a top-level key")
     return "".join(lines[:start]) + "".join(lines[end:])

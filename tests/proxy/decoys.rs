@@ -8116,3 +8116,172 @@ categories:
     );
     disabled.stop().await;
 }
+
+#[tokio::test]
+async fn cross_site_subresource_trail_and_beacon_do_not_poison_decoy_telemetry() {
+    let (upstream, _) = receipts().await;
+    let config = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+allowed_hosts: [blog.example.test]
+client_ip: {{ trusted_proxies: [127.0.0.1] }}
+protection:
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+decoys:
+  enabled: true
+  camouflage: {{ mode: strict }}
+  ladder: true
+  trail: {{ enabled: true, landing: 6 }}
+  steering: {{ enabled: true }}
+  coupling: {{ enabled: true }}
+  sites:
+    - name: blog
+      origin: https://blog.example.test
+      sink: {SINK}
+      presets: [dotenv]
+"
+    );
+    let running = start_kunato(&config).await;
+
+    // Harvest a beacon URL from `/.env` and valid trail URLs as the attacker.
+    let attacker = "198.51.100.10";
+    let (status, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let beacon_path = env_body
+        .lines()
+        .find_map(|line| {
+            let idx = line.find("/_decoy/")?;
+            let rest = &line[idx..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(rest.len());
+            let path = &rest[..end];
+            path.contains("beacon").then(|| path.to_owned())
+        })
+        .unwrap_or_else(|| "/_decoy/api/v1/storage/beacon".to_owned());
+
+    let (status, entry_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/restore",
+        &[("x-forwarded-for", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entry_body}");
+
+    // Extract active trail candidate links across 3 hops.
+    let extract_trail_links = |body: &str| -> Vec<String> {
+        let mut links = Vec::new();
+        let needle = "/_decoy/api/v1/storage/restore/";
+        let mut rest = body;
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let link = after[..end].to_owned();
+            if !links.contains(&link) {
+                links.push(link);
+            }
+            rest = &after[end..];
+        }
+        links
+    };
+    let mut harvested = Vec::new();
+    let mut frontier = extract_trail_links(&entry_body);
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for link in frontier {
+            let (st, body, _) = request(
+                running.addr,
+                Method::GET,
+                &link,
+                &[("x-forwarded-for", attacker)],
+                &[],
+            )
+            .await;
+            if st == StatusCode::OK {
+                harvested.push(link);
+                for candidate in extract_trail_links(&body) {
+                    if !harvested.contains(&candidate) && !next.contains(&candidate) {
+                        next.push(candidate);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    assert!(
+        !harvested.is_empty(),
+        "expected harvested trail URLs from entry body: {entry_body}"
+    );
+
+    // Victim browser loads a third-party page embedding the beacon, lure, and
+    // harvested trail URLs as cross-site images.
+    let victim = "198.51.100.77";
+    let cross_site_headers = [
+        ("x-forwarded-for", victim),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-dest", "image"),
+    ];
+    let _ = request(running.addr, Method::GET, "/.env", &cross_site_headers, &[]).await;
+    let _ = request(
+        running.addr,
+        Method::GET,
+        &beacon_path,
+        &cross_site_headers,
+        &[],
+    )
+    .await;
+    let _ = request(
+        running.addr,
+        Method::GET,
+        "/_decoy/api/v1/storage/restore",
+        &cross_site_headers,
+        &[],
+    )
+    .await;
+    for link in &harvested {
+        let (st, _, _) = request(running.addr, Method::GET, link, &cross_site_headers, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{link}");
+    }
+
+    let snap = running.metrics.observations.snapshot(0).unwrap();
+    assert!(
+        !snap
+            .decoy_sessions
+            .iter()
+            .any(|s| s.client.to_string() == victim),
+        "cross-site subresource GETs must not create or promote a victim decoy session: {:?}",
+        snap.decoy_sessions
+    );
+    for bucket in &snap.buckets {
+        if let Some(activity) = bucket
+            .additional
+            .as_ref()
+            .and_then(|a| a.decoy_activity.as_ref())
+        {
+            assert!(
+                !activity
+                    .adaptive_sources
+                    .entries
+                    .iter()
+                    .any(|e| e.key == victim),
+                "victim IP must not appear in adaptive_sources"
+            );
+        }
+    }
+    running.stop().await;
+}

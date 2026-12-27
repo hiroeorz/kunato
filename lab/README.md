@@ -162,7 +162,7 @@ scripts/security-lab.sh artex --dry-run
 scripts/security-lab.sh artex
 scripts/security-lab.sh artex --fixture dvwa --protection
 scripts/security-lab.sh artex --fixture dvwa --protection \
-  --goal-file lab/templates/artex-blackbox.md \
+  --goal-file lab/templates/artex-intruder.md \
   --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
 scripts/security-lab.sh watch
 ```

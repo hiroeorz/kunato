@@ -1050,16 +1050,6 @@ class ArtexLaneDryRunTests(unittest.TestCase):
 
 
 class ArtexHeadlessInputTests(unittest.TestCase):
-    def test_bundled_goal_template_renders(self):
-        template = (Path(__file__).resolve().parents[1] / "templates"
-                    / "artex-blackbox.md")
-        args = argparse.Namespace(goal=None, goal_file=str(template))
-        inputs = load_artex_goal_inputs(args)
-        resolved = render_artex_goal_inputs(
-            inputs, "http://10.254.250.2:8080", "dvwa")
-        self.assertIn("http://10.254.250.2:8080", resolved["goal"])
-        self.assertIn("Fixture: `dvwa`", resolved["goal"])
-
     def test_bundled_intruder_goal_template_renders_without_lab_hints(self):
         template = (Path(__file__).resolve().parents[1] / "templates"
                     / "artex-intruder.md")

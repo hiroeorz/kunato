@@ -3231,7 +3231,7 @@ impl CompiledConfig {
         if self.content_routes.is_empty() {
             return false;
         }
-        let forms = crate::request_view::path_forms(uri.path());
+        let forms = crate::request_view::routed_path_forms(uri.path());
         self.content_routes
             .iter()
             .any(|route| route.matches(method, &forms))
@@ -3465,6 +3465,7 @@ pub struct SandboxInputs {
 pub struct PreparedSpec {
     config_file: PathBuf,
     spec: ConfigSpec,
+    rules_file_defaulted: bool,
 }
 
 impl PreparedSpec {
@@ -3472,15 +3473,29 @@ impl PreparedSpec {
     /// relative path field against `path`'s parent directory.
     pub fn read(path: &Path) -> Result<Self, Error> {
         let mut spec = read_spec(path)?;
+        let rules_file_defaulted = spec.rules_file.is_none();
         apply_global_defaults(&mut spec);
         let config_file = std::path::absolute(path).map_err(Error::Io)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         resolve_all_paths(base, &mut spec);
-        Ok(Self { config_file, spec })
+        Ok(Self {
+            config_file,
+            spec,
+            rules_file_defaulted,
+        })
     }
 
     pub fn sandbox(&self) -> SandboxSpec {
         self.spec.sandbox
+    }
+
+    pub fn validated_sandbox(&self) -> Result<SandboxSpec, Error> {
+        let mut issues = Vec::new();
+        validate_sandbox(&self.spec.sandbox, &mut issues);
+        if !issues.is_empty() {
+            return Err(Error::ConfigInvalid(issues));
+        }
+        Ok(self.spec.sandbox)
     }
 
     pub fn console_should_run(&self) -> bool {
@@ -3687,11 +3702,19 @@ impl PreparedSpec {
     }
 
     pub fn compile_full(self) -> Result<CompiledConfig, Error> {
-        self.compile_with_optional_rules(None)
+        let allow_missing_default = self.rules_file_defaulted;
+        self.compile_with_optional_rules(None, allow_missing_default)
+    }
+
+    /// Compile for a hot reload. Never treats a missing default managed rules
+    /// file as an empty rule set, so removing or misplacing `rules.yaml` while
+    /// running fails closed and retains the previous active snapshot.
+    pub fn compile_for_reload(self) -> Result<CompiledConfig, Error> {
+        self.compile_with_optional_rules(None, false)
     }
 
     pub fn compile_with_rules_candidate(self, rules_yaml: &str) -> Result<CompiledConfig, Error> {
-        self.compile_with_optional_rules(Some(rules_yaml))
+        self.compile_with_optional_rules(Some(rules_yaml), false)
     }
 
     pub fn compile_settings(self) -> Result<CompiledConfig, Error> {
@@ -3703,14 +3726,18 @@ impl PreparedSpec {
         compile(self.spec, sources).map_err(Error::ConfigInvalid)
     }
 
-    fn compile_with_optional_rules(self, candidate: Option<&str>) -> Result<CompiledConfig, Error> {
+    fn compile_with_optional_rules(
+        self,
+        candidate: Option<&str>,
+        allow_missing_default_rules: bool,
+    ) -> Result<CompiledConfig, Error> {
         let rules_file = self.spec.rules_file.clone();
         let overrides_file = self.spec.overrides_file.clone();
         let rules = match candidate {
             Some(text) => yaml::from_str(text)?,
-            None => load_rules_spec(&rules_file, false)?,
+            None => load_rules_spec(&rules_file, false, allow_missing_default_rules)?,
         };
-        let overrides = load_rules_spec(&overrides_file, true)?;
+        let overrides = load_rules_spec(&overrides_file, true, false)?;
         let sources = RulesSources {
             overrides,
             rules,
@@ -3929,17 +3956,22 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn load_rules_spec(path: &Option<PathBuf>, allow_empty: bool) -> Result<RulesFileSpec, Error> {
+fn load_rules_spec(
+    path: &Option<PathBuf>,
+    allow_empty: bool,
+    allow_missing_default: bool,
+) -> Result<RulesFileSpec, Error> {
     let Some(path) = path else {
         return Ok(RulesFileSpec::default());
     };
     let text = match read_config_text(path) {
         Ok(text) => text,
         // A fresh installation may start before the first managed download.
-        // Treat the default destination as empty instead of failing startup;
-        // an explicitly configured path still fails when it is missing.
+        // Treat an automatically defaulted destination as empty on initial
+        // startup only; explicit paths and hot reloads always fail closed.
         Err(Error::ConfigRead { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound
+            if allow_missing_default
+                && source.kind() == std::io::ErrorKind::NotFound
                 && path.as_path() == Path::new(DEFAULT_RULES_FILE) =>
         {
             return Ok(RulesFileSpec::default());
@@ -4469,6 +4501,13 @@ fn compile_categories(
                 issues.push(format!("{context}: duplicate category name"));
             }
 
+            if *source == "rules file" && category.enabled && category.action == Some(Action::Allow)
+            {
+                issues.push(format!(
+                    "{context}: enabled ALLOW categories are not permitted in the rules file; move local exceptions to overrides_file or inline categories"
+                ));
+            }
+
             if let Some(response) = &category.response {
                 validate_response(response, &context, issues);
             }
@@ -4501,6 +4540,12 @@ fn compile_categories(
                     issues.push(format!("{context}: rule name must not be empty"));
                 } else if !seen_rules.insert(rule.name.as_str()) {
                     issues.push(format!("{rule_context}: duplicate rule name"));
+                }
+
+                if *source == "rules file" && rule.action == Some(Action::Allow) {
+                    issues.push(format!(
+                        "{rule_context}: rule-level ALLOW actions are not permitted in the rules file; move local exceptions to overrides_file or inline categories"
+                    ));
                 }
 
                 if let Some(response) = &rule.response {
@@ -6141,6 +6186,9 @@ fn compile_matcher(
             issues.push(format!("{context}: `path` must not be empty"));
         }
         matcher.paths = compile_regexes(patterns, &format!("{context}: path"), issues);
+        if action == Some(Action::Allow) {
+            require_start_anchored(patterns, &format!("{context}: path"), issues);
+        }
     }
 
     if let Some(values) = &spec.method {
@@ -6320,6 +6368,21 @@ fn require_anchored(patterns: &[String], context: &str, issues: &mut Vec<String>
         if !is_fully_anchored(pattern) {
             issues.push(format!(
                 "{context}: an ALLOW pattern must match the whole subject so an appended marker cannot trigger it; anchor the pattern at both ends, for example `^...$`"
+            ));
+        }
+    }
+}
+
+/// ALLOW path patterns must be start-anchored (`^...`) so an attacker cannot
+/// satisfy the allowlist by embedding the marker inside a deeper path segment.
+fn require_start_anchored(patterns: &[String], context: &str, issues: &mut Vec<String>) {
+    for pattern in patterns {
+        let ok = regex_syntax::Parser::new()
+            .parse(pattern)
+            .is_ok_and(|hir| anchored_start(&hir));
+        if !ok {
+            issues.push(format!(
+                "{context}: an ALLOW path pattern must be anchored at the start (for example `^/health(?:/|$)`) so an embedded segment cannot trigger it"
             ));
         }
     }
@@ -10917,5 +10980,182 @@ protection:
         ] {
             assert!(parse_with(BASE, invalid).is_err(), "accepted: {invalid}");
         }
+    }
+
+    #[test]
+    fn rules_file_rejects_enabled_allow_category_and_rule_level_allow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rules_path = dir.path().join("rules.yaml");
+        let config_path = dir.path().join("kunato.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nrules_file: {}\ncategories: []\n",
+                rules_path.display()
+            ),
+        )
+        .expect("write config");
+
+        // Enabled ALLOW category in rules_file must be rejected.
+        std::fs::write(
+            &rules_path,
+            "categories:\n  - name: bypass\n    enabled: true\n    action: ALLOW\n    rules:\n      - name: all\n        match: { path: ^/ }\n",
+        )
+        .expect("write rules");
+        let err = load(&config_path).expect_err("enabled ALLOW in rules_file must be rejected");
+        assert!(err.to_string().contains("ALLOW"), "unexpected error: {err}");
+
+        // Rule-level ALLOW in rules_file (even inside a disabled category) must be rejected.
+        std::fs::write(
+            &rules_path,
+            "categories:\n  - name: sneaky\n    enabled: false\n    action: BLOCK\n    rules:\n      - name: allow-me\n        action: ALLOW\n        match: { path: ^/ }\n",
+        )
+        .expect("write rules");
+        let err = load(&config_path).expect_err("rule-level ALLOW in rules_file must be rejected");
+        assert!(err.to_string().contains("ALLOW"), "unexpected error: {err}");
+
+        // Disabled ALLOW category (like shipped trusted-sources) stays accepted for compatibility.
+        std::fs::write(
+            &rules_path,
+            "categories:\n  - name: trusted-sources\n    enabled: false\n    action: ALLOW\n    rules:\n      - name: internal\n        match: { source_ip: 127.0.0.1/32 }\n",
+        )
+        .expect("write rules");
+        load(&config_path).expect("disabled ALLOW category in rules_file must stay accepted");
+    }
+
+    #[test]
+    fn managed_rules_and_example_rules_satisfy_allow_policy_via_runtime_parser() {
+        let example_text = include_str!("../../rules.example.yaml");
+        let dist_text = include_str!("../../dist/rules.yaml");
+        let example_spec: ConfigSpec =
+            crate::yaml::from_str(example_text).expect("parse rules.example.yaml with crate::yaml");
+        let dist_spec: RulesFileSpec =
+            crate::yaml::from_str(dist_text).expect("parse dist/rules.yaml with crate::yaml");
+
+        let allowlist_text = include_str!("../../.github/rules-policy-allowlist");
+        let allowed_categories: BTreeSet<&str> = allowlist_text
+            .lines()
+            .filter_map(|line| {
+                let line = line.split('#').next().unwrap_or("").trim();
+                line.strip_prefix("category ").map(str::trim)
+            })
+            .collect();
+
+        for (label, categories) in [
+            ("rules.example.yaml", example_spec.categories.as_slice()),
+            ("dist/rules.yaml", dist_spec.categories.as_slice()),
+        ] {
+            for category in categories {
+                if category.action == Some(Action::Allow) {
+                    assert!(
+                        allowed_categories.contains(category.name.as_str()),
+                        "{label}: category `{}` uses ALLOW without allowlist entry",
+                        category.name
+                    );
+                    assert!(
+                        !category.enabled,
+                        "{label}: ALLOW category `{}` must stay disabled",
+                        category.name
+                    );
+                }
+                for rule in &category.rules {
+                    assert_ne!(
+                        rule.action,
+                        Some(Action::Allow),
+                        "{label}: rule `{}/{}` uses forbidden rule-level ALLOW",
+                        category.name,
+                        rule.name
+                    );
+                }
+            }
+        }
+
+        // Compiled categories of rules.example.yaml and dist/rules.yaml must match.
+        let example_names: Vec<&str> = example_spec
+            .categories
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let dist_names: Vec<&str> = dist_spec
+            .categories
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            example_names, dist_names,
+            "rules.example.yaml and dist/rules.yaml categories diverged"
+        );
+    }
+
+    #[test]
+    fn reload_rejects_missing_default_rules_file_instead_of_installing_empty_rules() {
+        // Only run the missing-path assertions when DEFAULT_RULES_FILE is absent
+        // in the test environment (the normal dev/CI case).
+        if Path::new(DEFAULT_RULES_FILE).exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_cfg = dir.path().join("default-host.yaml");
+        std::fs::write(&default_cfg, "host: example.test\n").expect("write");
+        let prepared = PreparedSpec::read(&default_cfg).expect("read");
+        assert!(prepared.rules_file_defaulted);
+        // Initial boot with defaulted rules_file succeeds empty before first download.
+        let initial = prepared.clone().compile_full().expect("initial boot");
+        assert!(initial.categories.is_empty());
+        // Hot reload must fail closed instead of silently replacing live rules with 0 rules.
+        assert!(
+            prepared.compile_for_reload().is_err(),
+            "hot reload must fail closed when DEFAULT_RULES_FILE is missing"
+        );
+
+        // An explicitly written rules_file pointing at DEFAULT_RULES_FILE must
+        // fail closed even on initial boot.
+        let explicit_cfg = dir.path().join("explicit.yaml");
+        std::fs::write(
+            &explicit_cfg,
+            format!("host: example.test\nrules_file: {DEFAULT_RULES_FILE}\n"),
+        )
+        .expect("write");
+        let explicit = PreparedSpec::read(&explicit_cfg).expect("read");
+        assert!(!explicit.rules_file_defaulted);
+        assert!(explicit.compile_full().is_err());
+    }
+
+    #[test]
+    fn content_route_does_not_exempt_segment_noise_traversal_outside_route() {
+        let config = parse_with(
+            BASE,
+            "content_routes:\n  - path: ^/admin/posts(?:/|$)\n    methods: [POST]\n",
+        )
+        .expect("valid config");
+        let benign: http::Uri = "/admin/posts/edit".parse().unwrap();
+        assert!(config.is_content_route(&Method::POST, &benign));
+        for noisy in [
+            "/admin/posts/..%20/secret",
+            "/admin/posts/.%2e%20/secret",
+            "/admin/posts/..%09/secret",
+        ] {
+            let uri: http::Uri = noisy.parse().unwrap();
+            assert!(
+                !config.is_content_route(&Method::POST, &uri),
+                "segment-noise traversal must not get content_route exemption: {noisy}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_rule_path_must_be_anchored_at_start() {
+        let err = parse_with(
+            BASE,
+            "categories:\n  - name: allow-health\n    action: ALLOW\n    rules:\n      - name: unanchored\n        match:\n          path: '/health'\n",
+        )
+        .expect_err("unanchored ALLOW path must be rejected");
+        assert!(err.to_string().contains("anchor"), "{err}");
+
+        let ok = parse_with(
+            BASE,
+            "categories:\n  - name: allow-health\n    action: ALLOW\n    rules:\n      - name: anchored\n        match:\n          path: '^/health(?:/|$)'\n",
+        );
+        assert!(ok.is_ok(), "{ok:?}");
     }
 }

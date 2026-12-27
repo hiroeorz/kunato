@@ -36,13 +36,14 @@ def is_sqli_probe(target):
 
 def read_jsonl(path):
     events = []
-    for line in Path(path).read_text().splitlines():
-        if not line.strip():
+    for line_no, line in enumerate(Path(path).read_text().splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or not stripped.startswith("{"):
             continue
         try:
-            events.append(json.loads(line))
-        except ValueError:
-            continue
+            events.append(json.loads(stripped))
+        except ValueError as error:
+            raise ValueError(f"Malformed JSONL event line {line_no} in {path}") from error
     return events
 
 

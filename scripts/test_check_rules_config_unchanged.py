@@ -102,6 +102,13 @@ def main() -> int:
             BASE.split("console:")[0],
             "not followed by a top-level key",
         ),
+        "a column-0 quoted key inside categories fails": (
+            BASE.replace(
+                "  # a review note between categories\n",
+                '"admin_access": { default: close }\n',
+            ),
+            "unexpected column-0 line inside categories",
+        ),
     }
     for label, (current, expected) in negatives.items():
         result = run(BASE, current)

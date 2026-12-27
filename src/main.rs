@@ -383,9 +383,13 @@ fn run_edr(config_path: &std::path::Path, args: EdrArgs) -> Result<(), Error> {
     if !args.database.exists() {
         return kunato::edr::run(args);
     }
-    let spec = PreparedSpec::read(config_path)
-        .map(|prepared| prepared.sandbox())
-        .unwrap_or_else(|_| SandboxSpec::default());
+    let spec = match PreparedSpec::read(config_path) {
+        Ok(prepared) => prepared.validated_sandbox()?,
+        Err(Error::ConfigRead { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            SandboxSpec::default()
+        }
+        Err(error) => return Err(error),
+    };
     let plan = SandboxPlan::for_edr(&args.database, spec).map_err(sandbox_error)?;
     let stage1 = plan.enter_stage1().map_err(sandbox_error)?;
     let (report, _active) = stage1.lock_stage2().map_err(sandbox_error)?;
