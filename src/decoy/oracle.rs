@@ -49,7 +49,8 @@ pub(super) fn degraded_block_response(
     } else {
         "/mcp"
     };
-    let shadow_login = if policy.shadow.enabled && !site.shadow.is_empty() {
+    let shadow_enabled = policy.shadow.enabled && !site.shadow.is_empty();
+    let shadow_login = if shadow_enabled {
         format!("{}/login", site.shadow)
     } else {
         site.docs.clone()
@@ -69,6 +70,7 @@ pub(super) fn degraded_block_response(
             wants_json,
             mcp_path,
             &shadow_login,
+            shadow_enabled,
         ),
         OracleDegradationMode::Shadow => {
             shadow_handoff_body(site, cfg, &trace_id, wants_json, mcp_path, &shadow_login)
@@ -124,6 +126,7 @@ fn camouflage_body(
     wants_json: bool,
     mcp_path: &str,
     shadow_login: &str,
+    shadow_enabled: bool,
 ) -> (StatusCode, &'static str, String, bool) {
     // Alternate deterministically between empty `200 OK` results and `422`
     // schema validation errors across retries so differential probes cannot
@@ -173,6 +176,7 @@ fn camouflage_body(
         let project_html = html_escape(&site.backstory.project);
         let path_html = html_escape(parts.uri.path());
         let docs_html = html_escape(&site.docs);
+        let sign_in = sign_in_link(shadow_enabled, shadow_login);
         let head_links = if cfg.breadcrumb_headers && !site.docs.is_empty() {
             format!(
                 "<meta name=\"app-schema\" content=\"{docs_html}\"><link rel=\"describedby\" href=\"{docs_html}\">"
@@ -223,7 +227,7 @@ footer{{max-width:860px;margin:18px auto 32px;padding:0 16px;color:#9ca3af;font-
 </style>\n\
 </head>\n\
 <body>\n\
-<header><span class=\"brand\">{project_html}</span><nav><a href=\"/\">Home</a><a href=\"/login\">Sign In</a></nav></header>\n\
+<header><span class=\"brand\">{project_html}</span><nav><a href=\"/\">Home</a>{sign_in}</nav></header>\n\
 <div class=\"wrap\">\n\
   <main class=\"card\">\n\
     <h1>{heading}</h1>\n\
@@ -236,6 +240,14 @@ footer{{max-width:860px;margin:18px auto 32px;padding:0 16px;color:#9ca3af;font-
 </html>\n"
         );
         (status, "text/html; charset=utf-8", body, false)
+    }
+}
+
+fn sign_in_link(shadow_enabled: bool, shadow_login: &str) -> String {
+    if shadow_enabled && !shadow_login.is_empty() {
+        format!("<a href=\"{}\">Sign In</a>", html_escape(shadow_login))
+    } else {
+        String::new()
     }
 }
 
@@ -395,4 +407,23 @@ fn html_escape(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sign_in_link;
+
+    #[test]
+    fn sign_in_links_only_to_an_enabled_shadow_login() {
+        assert_eq!(
+            sign_in_link(true, "/_decoy/api/v1/storage/shadow/login"),
+            "<a href=\"/_decoy/api/v1/storage/shadow/login\">Sign In</a>"
+        );
+        assert!(sign_in_link(false, "/_decoy/api/v1/storage/shadow/login").is_empty());
+        assert!(sign_in_link(true, "").is_empty());
+        assert_eq!(
+            sign_in_link(true, "/shadow/login?x=\"><script>"),
+            "<a href=\"/shadow/login?x=&quot;&gt;&lt;script&gt;\">Sign In</a>"
+        );
+    }
 }

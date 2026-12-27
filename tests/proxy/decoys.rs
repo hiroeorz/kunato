@@ -7769,6 +7769,14 @@ decoys:
         body2.len()
     );
     assert!(
+        body2.contains("href=\"/_decoy/api/v1/storage/shadow/login\">Sign In</a>"),
+        "degraded HTML Sign In must resolve into the decoy shadow reality: {body2}"
+    );
+    assert!(
+        !body2.contains("href=\"/login\""),
+        "degraded HTML must not dead-link to the origin /login: {body2}"
+    );
+    assert!(
         !body2.contains("Operator diagnostics moved to"),
         "degraded HTML must not emit overt prompt-injection-looking copy"
     );
