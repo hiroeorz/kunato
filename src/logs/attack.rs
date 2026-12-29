@@ -180,6 +180,7 @@ const ATTACK_CLASSES: &[AttackClass] = &[
         categories: &[
             "sensitive-files",
             "response-leaks",
+            "response-dlp",
             "directory-index",
             "default-pages",
         ],

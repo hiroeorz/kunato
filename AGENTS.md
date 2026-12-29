@@ -76,9 +76,9 @@ blackbox/          # External black-box test driver (separate crate)
   requests/        # Request lists (blocked.txt / allowed.txt)
 lab/               # Isolated WAF lab with fixtures, pinned tools, multi-IP HTTP/1.x relay, and sandbox protocol/agentic/HTTP2/HTTP3/WebSocket/availability/backpressure/load/restart suites
   cases/           # Replay, ffuf discovery, and deterministic mutation cases
-  fixtures/        # DVWA bootstrap, the lab-only CVE fixture, and TLS material
+  fixtures/        # DVWA bootstrap, OWASP Juice Shop customer seeder, lab-only CVE fixture, and TLS material
   multi_ip_relay.py # Bounded HTTP/1.x rotating-IP relay (`X-Real-IP`) for multi-IP ARTEX lab runs
-  templates/       # Reviewed Nuclei adaptation and the authenticated ZAP plan template
+  templates/       # Reviewed Nuclei/ZAP templates and ARTEX/Strix goal templates (incl. Juice Shop)
   tool-runner-*.sh # Bounded wrappers for detached lab scanners
 data/
   dbip-country-lite.mmdb.gz # Embedded DB-IP Lite country database (CC BY 4.0)

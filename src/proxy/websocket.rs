@@ -68,6 +68,7 @@ pub(crate) async fn forward_handshake(
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
     metrics: Arc<Metrics>,
+    jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     parts: &http::request::Parts,
     body: ProxyBody,
     scheme: &'static str,
@@ -222,6 +223,7 @@ pub(crate) async fn forward_handshake(
         inspection,
         protection,
         metrics,
+        jwt_observer,
         owned,
         site,
         response_headers,
@@ -251,6 +253,7 @@ async fn tunnel(
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
     metrics: Arc<Metrics>,
+    jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     request: OwnedRequest,
     site: String,
     response_headers: HeaderMap,
@@ -301,6 +304,7 @@ async fn tunnel(
         protection,
         inspection,
         metrics,
+        jwt_observer,
         request,
         site,
         source,
@@ -464,6 +468,95 @@ async fn pump_upstream_to_client<R, W>(
                     let reason = format!("{}/{}", blocked.category, blocked.rule);
                     close_and_flush(&mut writer, 1008, &reason).await;
                     return;
+                }
+                if let Some(finding) = crate::response_dlp::inspect_credit_cards(
+                    &HeaderMap::new(),
+                    &payload,
+                    &config.limits.response_dlp.credit_card,
+                    request.uri.path(),
+                ) {
+                    let detection_only =
+                        config.mode() == crate::config::EnforcementMode::Detection;
+                    match config.limits.response_dlp.credit_card.mode {
+                        crate::config::ResponseDlpMode::Block if !detection_only => {
+                            metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                            metrics.observations.record_websocket_rejection(
+                                &ws_ctx,
+                                RejectionReason::ResponseRule,
+                                Some(("response-dlp", "credit-card-pan")),
+                            );
+                            warn!(
+                                event = "response.blocked",
+                                client = %source.client_ip,
+                                peer = %source.peer,
+                                method = %request.method,
+                                path = %safe_path,
+                                direction = "server_to_client",
+                                category = "response-dlp",
+                                rule = "credit-card-pan",
+                                action = "BLOCK",
+                                kind = finding.kind.as_str(),
+                                matches = finding.count,
+                                status = 403u16,
+                                "WebSocket response payload blocked"
+                            );
+                            close_and_flush(&mut writer, 1008, "response-dlp/credit-card-pan")
+                                .await;
+                            return;
+                        }
+                        crate::config::ResponseDlpMode::Block => {
+                            metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                            metrics.observations.record_websocket_rule_match(
+                                &ws_ctx,
+                                Phase::Response,
+                                "response-dlp",
+                                "credit-card-pan",
+                                crate::config::Action::Block,
+                                Disposition::Observe,
+                            );
+                            warn!(
+                                event = "response.detected",
+                                client = %source.client_ip,
+                                peer = %source.peer,
+                                method = %request.method,
+                                path = %safe_path,
+                                direction = "server_to_client",
+                                category = "response-dlp",
+                                rule = "credit-card-pan",
+                                action = "BLOCK",
+                                enforced = false,
+                                kind = finding.kind.as_str(),
+                                matches = finding.count,
+                                "WebSocket response payload would be blocked (detection-only mode)"
+                            );
+                        }
+                        crate::config::ResponseDlpMode::Log => {
+                            metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                            metrics.observations.record_websocket_rule_match(
+                                &ws_ctx,
+                                Phase::Response,
+                                "response-dlp",
+                                "credit-card-pan",
+                                crate::config::Action::Log,
+                                Disposition::Log,
+                            );
+                            warn!(
+                                event = "response.matched",
+                                client = %source.client_ip,
+                                peer = %source.peer,
+                                method = %request.method,
+                                path = %safe_path,
+                                direction = "server_to_client",
+                                category = "response-dlp",
+                                rule = "credit-card-pan",
+                                action = "LOG",
+                                kind = finding.kind.as_str(),
+                                matches = finding.count,
+                                "WebSocket response payload logged"
+                            );
+                        }
+                        crate::config::ResponseDlpMode::Off => {}
+                    }
                 }
                 for record in outcome.logs {
                     metrics.response_logged.fetch_add(1, Ordering::Relaxed);
@@ -630,6 +723,7 @@ async fn pump_client_to_upstream<R, W>(
     protection: Arc<ProtectionState>,
     inspection: Arc<InspectionBudget>,
     metrics: Arc<Metrics>,
+    jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     request: OwnedRequest,
     site: String,
     source: ClientSource,
@@ -847,9 +941,14 @@ async fn pump_client_to_upstream<R, W>(
             send_close(&close, 1008, violation.reason()).await;
             return;
         }
-        if let Some(reason) =
-            crate::jwt::violation_in_request(&request.headers, None, &payload, &config.limits.jwt)
-        {
+        let jwt_origin = crate::jwt::origin_key(config.upstream.authority(), &request.headers);
+        if let Some(reason) = crate::jwt::violation_in_request_with_observer(
+            &request.headers,
+            None,
+            &payload,
+            &config.limits.jwt,
+            Some((&jwt_observer, &jwt_origin)),
+        ) {
             metrics
                 .observations
                 .record_websocket_rejection(&ws_ctx, RejectionReason::Jwt, None);

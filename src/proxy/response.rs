@@ -104,6 +104,7 @@ pub(crate) async fn inspect(
     config: &Arc<CompiledConfig>,
     metrics: &Metrics,
     upload_slots: &Arc<Semaphore>,
+    jwt_observer: &crate::jwt::JwtOriginObserver,
     request: &http::request::Parts,
     inspected_request: InspectedRequest<'_>,
     source: ClientSource,
@@ -122,7 +123,15 @@ pub(crate) async fn inspect(
             "invalid PHP session response",
         ));
     }
-    let buffered = if !config.has_response_body_rules() {
+    let need_dlp_body = config.limits.response_dlp.credit_card.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .credit_card
+            .is_path_excluded(request.uri.path())
+        && crate::response_dlp::should_buffer_for_dlp(response.headers());
+    let need_body = config.has_response_body_rules() || need_dlp_body;
+    let buffered = if !need_body {
         let (parts, body) = response.into_parts();
         Buffered {
             parts,
@@ -182,7 +191,7 @@ pub(crate) async fn inspect(
         ));
     }
 
-    let decoded_prefix = if config.has_response_body_rules()
+    let decoded_prefix = if need_body
         && buffered
             .parts
             .headers
@@ -493,6 +502,132 @@ pub(crate) async fn inspect(
         return Ok(response);
     }
 
+    let mut dlp_detected = false;
+    if need_body
+        && let Some(finding) = crate::response_dlp::inspect_credit_cards(
+            &buffered.parts.headers,
+            inspected_prefix.as_ref(),
+            &config.limits.response_dlp.credit_card,
+            request.uri.path(),
+        )
+    {
+        let detection_only = config.mode() == crate::config::EnforcementMode::Detection;
+        match config.limits.response_dlp.credit_card.mode {
+            crate::config::ResponseDlpMode::Block if !detection_only => {
+                crate::observations::rule_match(crate::console::model::Phase::Response, false);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "credit-card-pan",
+                    crate::config::Action::Block,
+                );
+                crate::observations::reject_rule(
+                    crate::console::model::RejectionReason::ResponseRule,
+                    "response-dlp",
+                    "credit-card-pan",
+                );
+                metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "credit-card-pan",
+                    action = "BLOCK",
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response blocked"
+                );
+                let mut response = forward::block_response_with_stealth(
+                    &crate::config::ResponseSpec::default(),
+                    crate::error_page::accepts_html(&request.headers),
+                    stealth_error,
+                );
+                response.extensions_mut().insert(RuleGenerated);
+                response.extensions_mut().insert(ResponseBlockInfo {
+                    category: "response-dlp".to_owned(),
+                    rule: "credit-card-pan".to_owned(),
+                    enforced: true,
+                });
+                return Ok(response);
+            }
+            crate::config::ResponseDlpMode::Block => {
+                dlp_detected = true;
+                metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "credit-card-pan",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "credit-card-pan",
+                    crate::console::model::Disposition::Observe,
+                );
+                info!(
+                    event = "response.detected",
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "credit-card-pan",
+                    action = "BLOCK",
+                    enforced = false,
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response would be blocked (detection-only mode)"
+                );
+            }
+            crate::config::ResponseDlpMode::Log => {
+                metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "credit-card-pan",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "credit-card-pan",
+                    crate::console::model::Disposition::Log,
+                );
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "credit-card-pan",
+                    action = "LOG",
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response rule matched"
+                );
+            }
+            crate::config::ResponseDlpMode::Off => {}
+        }
+    }
+
+    if config.limits.jwt.algorithm_confusion && buffered.parts.status.is_success() {
+        let origin = crate::jwt::origin_key(config.upstream.authority(), &request.headers);
+        jwt_observer.observe_response(
+            &origin,
+            buffered.parts.status,
+            &request.headers,
+            request.uri.query(),
+            inspected_request.body,
+            &buffered.parts.headers,
+            inspected_prefix.as_ref(),
+        );
+    }
+
     if buffered.truncated {
         metrics.response_truncated.fetch_add(1, Ordering::Relaxed);
         debug!(
@@ -513,6 +648,12 @@ pub(crate) async fn inspect(
         forwarded.extensions_mut().insert(ResponseBlockInfo {
             category: detected.category.clone(),
             rule: detected.rule.clone(),
+            enforced: false,
+        });
+    } else if dlp_detected {
+        forwarded.extensions_mut().insert(ResponseBlockInfo {
+            category: "response-dlp".to_owned(),
+            rule: "credit-card-pan".to_owned(),
             enforced: false,
         });
     }

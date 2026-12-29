@@ -89,7 +89,7 @@ pub fn inspect(view: &RequestView<'_>, policy: &Hardening) -> Option<Violation> 
 /// Whether an already-buffered, non-truncated body should be inspected by
 /// hardening checks even if the client omitted `Content-Type` or labelled it
 /// `application/octet-stream`.
-fn complete_body_is_inspectable(headers: &HeaderMap, body: &[u8]) -> bool {
+pub(crate) fn complete_body_is_inspectable(headers: &HeaderMap, body: &[u8]) -> bool {
     if body_is_inspectable(headers) {
         return true;
     }

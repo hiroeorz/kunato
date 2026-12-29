@@ -308,6 +308,122 @@ impl Drop for InspectionGuard {
     }
 }
 
+/// Non-blocking streaming body tap that observes up to
+/// [`crate::jwt::RESPONSE_OBSERVE_LIMIT_BYTES`] of a 2xx upstream response
+/// body as frames flow to the client, without delaying response headers or
+/// stalling streaming/dripping responses.
+struct JwtObserveState {
+    observer: Arc<crate::jwt::JwtOriginObserver>,
+    origin: String,
+    reflected: std::collections::HashSet<String>,
+    buf: Vec<u8>,
+}
+
+struct JwtObserveBody {
+    inner: ProxyBody,
+    done: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<Option<JwtObserveState>>,
+}
+
+impl JwtObserveBody {
+    fn new(
+        inner: ProxyBody,
+        observer: Arc<crate::jwt::JwtOriginObserver>,
+        origin: String,
+        reflected: std::collections::HashSet<String>,
+    ) -> Self {
+        Self {
+            inner,
+            done: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(Some(JwtObserveState {
+                observer,
+                origin,
+                reflected,
+                buf: Vec::new(),
+            })),
+        }
+    }
+
+    fn flush_observation(&self) {
+        if self.done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(state) = state
+            && !state.buf.is_empty()
+        {
+            state
+                .observer
+                .observe_response_body(&state.origin, &state.reflected, &state.buf);
+        }
+    }
+}
+
+impl Body for JwtObserveBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if !self.done.load(Ordering::Acquire) {
+            match &poll {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        let mut finished = false;
+                        if let Some(state) = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                        {
+                            let room = crate::jwt::RESPONSE_OBSERVE_LIMIT_BYTES
+                                .saturating_sub(state.buf.len());
+                            let take = room.min(data.len());
+                            if take > 0 {
+                                state.buf.extend_from_slice(&data[..take]);
+                            }
+                            if state.buf.len() >= crate::jwt::RESPONSE_OBSERVE_LIMIT_BYTES
+                                || self.inner.is_end_stream()
+                            {
+                                finished = true;
+                            }
+                        }
+                        if finished {
+                            self.flush_observation();
+                        }
+                    }
+                }
+                Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                    self.flush_observation();
+                }
+                Poll::Pending => {}
+            }
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for JwtObserveBody {
+    fn drop(&mut self) {
+        self.flush_observation();
+    }
+}
+
 fn request_inspection_bytes(config: &CompiledConfig, raw_bytes: usize) -> usize {
     raw_bytes
         .min(config.limits.max_body_bytes)
@@ -627,6 +743,7 @@ pub struct Context {
     /// worker busy, so a saturated pool sheds load with `503` instead of
     /// letting every worker start another full-body scan.
     rule_slots: Arc<Semaphore>,
+    jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     tls: TlsMode,
     scheme: &'static str,
     alt_svc: Option<HeaderValue>,
@@ -688,8 +805,9 @@ impl Context {
         &self,
         config: &CompiledConfig,
         source: IpAddr,
+        buffer_body: bool,
     ) -> Option<InspectionGuard> {
-        let bytes = if config.has_response_body_rules() {
+        let bytes = if buffer_body || config.has_response_body_rules() {
             config
                 .limits
                 .max_response_body_bytes
@@ -1014,6 +1132,7 @@ impl Server {
                 inspection: Arc::new(InspectionBudget::new()),
                 upload_slots: Arc::new(Semaphore::new(upload_inspection_concurrency())),
                 rule_slots: Arc::new(Semaphore::new(rule_evaluation_concurrency())),
+                jwt_observer: Arc::new(crate::jwt::JwtOriginObserver::new()),
                 tls,
                 scheme,
                 alt_svc,
@@ -1085,6 +1204,7 @@ impl Server {
                 inspection: Arc::new(InspectionBudget::new()),
                 upload_slots: Arc::new(Semaphore::new(upload_inspection_concurrency())),
                 rule_slots: Arc::new(Semaphore::new(rule_evaluation_concurrency())),
+                jwt_observer: Arc::new(crate::jwt::JwtOriginObserver::new()),
                 tls,
                 scheme,
                 alt_svc,
@@ -4487,21 +4607,40 @@ async fn process_inner(
         );
         return Err(graphql_error(violation));
     }
-    if let Some(reason) = crate::jwt::violation_in_request(
-        &parts.headers,
-        parts.uri.query(),
-        inspected_body.as_ref(),
-        &config.limits.jwt,
-    ) {
-        debug!(
-            client = %source.client_ip, peer = %source.peer,
-            reason = %reason,
-            "jwt rejected by policy"
-        );
-        return Err(
-            HttpError::new(StatusCode::FORBIDDEN, "jwt policy violation")
-                .with_reason(crate::console::model::RejectionReason::Jwt),
-        );
+    if config.limits.jwt.is_active() {
+        let jwt_scan_body = if config.limits.jwt.enabled
+            || (!body_truncated
+                && crate::hardening::complete_body_is_inspectable(
+                    &parts.headers,
+                    inspected_body.as_ref(),
+                )) {
+            inspected_body.as_ref()
+        } else {
+            b""
+        };
+        let jwt_origin = crate::jwt::origin_key(config.upstream.authority(), &parts.headers);
+        if let Some(reason) = crate::jwt::violation_in_request_with_observer(
+            &parts.headers,
+            parts.uri.query(),
+            jwt_scan_body,
+            &config.limits.jwt,
+            Some((&context.jwt_observer, &jwt_origin)),
+        ) {
+            warn!(
+                event = "request.rejected",
+                client = %source.client_ip,
+                peer = %source.peer,
+                method = %parts.method,
+                path = %crate::decoy::log_path(parts.uri.path()),
+                category = "jwt",
+                reason = %reason,
+                "jwt rejected by policy"
+            );
+            return Err(
+                HttpError::new(StatusCode::FORBIDDEN, "jwt policy violation")
+                    .with_reason(crate::console::model::RejectionReason::Jwt),
+            );
+        }
     }
     let view = RequestView::with_body_decoding(
         &parts.method,
@@ -4889,6 +5028,7 @@ async fn process_inner(
             context.inspection_budget(),
             context.protection_state(),
             Arc::clone(&context.metrics),
+            Arc::clone(&context.jwt_observer),
             &parts,
             full_body(with_bytes_guard(
                 payload.prefix.clone(),
@@ -4907,7 +5047,27 @@ async fn process_inner(
             websocket::Handshake::Response(response) => {
                 record_behavior(context, source, &parts, response.status(), config);
                 record_session_response(context, source, &parts, response.headers(), config);
-                if !config.has_response_rules() && !php_profile {
+                let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
+                    && !config
+                        .limits
+                        .response_dlp
+                        .credit_card
+                        .is_path_excluded(parts.uri.path())
+                    && crate::response_dlp::should_buffer_for_dlp(response.headers());
+                if !config.has_response_rules() && !php_profile && !need_response_dlp {
+                    if config.limits.jwt.algorithm_confusion && response.status().is_success() {
+                        let origin =
+                            crate::jwt::origin_key(config.upstream.authority(), &parts.headers);
+                        context.jwt_observer.observe_response(
+                            &origin,
+                            response.status(),
+                            &parts.headers,
+                            parts.uri.query(),
+                            inspected_body.as_ref(),
+                            response.headers(),
+                            b"",
+                        );
+                    }
                     let (parts, body) = response.into_parts();
                     return Ok(Response::from_parts(
                         parts,
@@ -4918,9 +5078,11 @@ async fn process_inner(
                         .boxed(),
                     ));
                 }
-                let Some(response_inspection) =
-                    context.reserve_response_inspection(config, source.client_ip)
-                else {
+                let Some(response_inspection) = context.reserve_response_inspection(
+                    config,
+                    source.client_ip,
+                    need_response_dlp,
+                ) else {
                     context.record_overloaded();
                     return Err(inspection_capacity_error());
                 };
@@ -4928,6 +5090,7 @@ async fn process_inner(
                     config,
                     &context.metrics,
                     &context.upload_slots,
+                    &context.jwt_observer,
                     &parts,
                     crate::proxy::response::InspectedRequest {
                         body: inspected_body.as_ref(),
@@ -5005,8 +5168,15 @@ async fn process_inner(
             .observe_origin_headers(response.headers());
     }
     let upstream_status_code = response.status();
+    let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .credit_card
+            .is_path_excluded(parts.uri.path())
+        && crate::response_dlp::should_buffer_for_dlp(response.headers());
 
-    if !config.has_response_rules() && !php_profile {
+    if !config.has_response_rules() && !php_profile && !need_response_dlp {
         if !crate::decoy::is_local(&response)
             && let Some(ghost) = crate::decoy::ghost(
                 &parts,
@@ -5035,18 +5205,55 @@ async fn process_inner(
         crate::observations::upstream_status(upstream_status_code.as_u16());
         record_behavior(context, source, &parts, upstream_status_code, config);
         record_session_response(context, source, &parts, response.headers(), config);
+        let tap_jwt = if config.limits.jwt.algorithm_confusion
+            && !crate::decoy::is_local(&response)
+            && upstream_status_code.is_success()
+        {
+            let origin = crate::jwt::origin_key(config.upstream.authority(), &parts.headers);
+            context.jwt_observer.observe_response(
+                &origin,
+                upstream_status_code,
+                &parts.headers,
+                parts.uri.query(),
+                inspected_body.as_ref(),
+                response.headers(),
+                b"",
+            );
+            crate::jwt::should_tap_response_body_for_observation(
+                upstream_status_code,
+                response.headers(),
+            )
+            .then(|| {
+                let reflected = crate::jwt::collect_request_tokens_for_reflection(
+                    &parts.headers,
+                    parts.uri.query(),
+                    inspected_body.as_ref(),
+                );
+                (Arc::clone(&context.jwt_observer), origin, reflected)
+            })
+        } else {
+            None
+        };
         let (parts, body) = response.into_parts();
+        let inner: ProxyBody = if let Some((observer, origin, reflected)) = tap_jwt {
+            JwtObserveBody::new(
+                PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
+                observer,
+                origin,
+                reflected,
+            )
+            .boxed()
+        } else {
+            PrefixBody::new(Bytes::new(), Vec::new(), body).boxed()
+        };
         return Ok(Response::from_parts(
             parts,
-            crate::proxy::DeadlineBody::new(
-                PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
-                config.timeouts.response_body,
-            )
-            .boxed(),
+            crate::proxy::DeadlineBody::new(inner, config.timeouts.response_body).boxed(),
         ));
     }
 
-    let Some(response_inspection) = context.reserve_response_inspection(config, source.client_ip)
+    let Some(response_inspection) =
+        context.reserve_response_inspection(config, source.client_ip, need_response_dlp)
     else {
         context.record_overloaded();
         return Err(inspection_capacity_error());
@@ -5055,6 +5262,7 @@ async fn process_inner(
         config,
         &context.metrics,
         &context.upload_slots,
+        &context.jwt_observer,
         &parts,
         crate::proxy::response::InspectedRequest {
             body: inspected_body.as_ref(),
@@ -6099,13 +6307,14 @@ categories:
             .expect("leave response slot");
         let inspection = server
             .context
-            .reserve_response_inspection(&config, "203.0.113.1".parse().expect("source"))
+            .reserve_response_inspection(&config, "203.0.113.1".parse().expect("source"), false)
             .expect("response reservation");
         let (parts, _) = Request::new(()).into_parts();
         let response = crate::proxy::response::inspect(
             &config,
             &server.context.metrics,
             &server.context.upload_slots,
+            &server.context.jwt_observer,
             &parts,
             crate::proxy::response::InspectedRequest {
                 body: b"",

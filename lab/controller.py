@@ -48,6 +48,16 @@ from multi_ip_relay import (
     MultiIpForwarder,
     build_ip_pool,
 )
+from fixtures.juice_shop import (
+    DEFAULT_CUSTOMER_COUNT as JUICE_SHOP_DEFAULT_CUSTOMERS,
+    NODE_ACCESS_LOG_SCRIPT as JUICE_SHOP_ACCESS_LOG_SCRIPT,
+    NODE_SEED_SCRIPT as JUICE_SHOP_SEED_SCRIPT,
+    build_seed_manifest as build_juice_shop_seed_manifest,
+    detect_juice_shop_leak,
+    generate_dummy_customers as generate_juice_shop_customers,
+    sequelize_timestamp as juice_shop_timestamp,
+    validate_customer_count as validate_juice_shop_customers,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "lab"
@@ -58,6 +68,7 @@ COMMAND_JOURNAL = None
 MANUAL_CONFIGS = {
     "rules-origin.yaml": {"fixture": "origin", "logs": ("origin", "kunato")},
     "rules-dvwa.yaml": {"fixture": "dvwa", "logs": ("db", "dvwa", "kunato")},
+    "rules-juice-shop.yaml": {"fixture": "juice-shop", "logs": ("juice-shop", "kunato")},
     "rules-cve.yaml": {"fixture": "cve", "logs": ("cve", "kunato")},
     "rules-ffuf.yaml": {"fixture": "dvwa", "logs": ("db", "dvwa", "kunato")},
     "rules-ban.yaml": {"fixture": "origin", "logs": ("origin", "kunato")},
@@ -70,7 +81,12 @@ MANUAL_PROTECTED_CONFIGS = {"rules-ffuf.yaml", "rules-ban.yaml",
                             "rules-backpressure.yaml", "rules-availability.yaml"}
 MANUAL_TOOLS = {"python": "python", "sqlmap": "sqlmap",
                 "nuclei": "nuclei", "ffuf": "python"}
-PENTEST_FIXTURES = {"posture": "rules-pentest.yaml", "dvwa": "rules-dvwa.yaml"}
+PENTEST_FIXTURES = {
+    "posture": "rules-pentest.yaml",
+    "dvwa": "rules-dvwa.yaml",
+    "juice-shop": "rules-juice-shop.yaml",
+}
+JUICE_SHOP_GOAL_TEMPLATE = "lab/templates/artex-juice-shop.md"
 STRIX_MODES = ("blackbox", "greybox")
 STRIX_SCAN_MODES = ("quick", "standard", "deep")
 STRIX_TEMPLATES = {
@@ -1692,13 +1708,18 @@ def prepare_artex_images(lock, artex_lock):
     return built_images
 
 
-def command(args, *, env=None, timeout=60, check=True, log=None, quiet=False):
+def command(args, *, env=None, timeout=60, check=True, log=None, quiet=False,
+            stdin_text=None):
     if not quiet:
         print("+ " + " ".join(str(arg) for arg in args), flush=True)
-    result = subprocess.run([str(arg) for arg in args], cwd=ROOT, env=env,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, timeout=timeout, check=False)
+    run_kwargs = dict(cwd=ROOT, env=env,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      text=True, timeout=timeout, check=False)
+    if stdin_text is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = stdin_text
+    result = subprocess.run([str(arg) for arg in args], **run_kwargs)
     if COMMAND_JOURNAL and not quiet:
         with COMMAND_JOURNAL.open("a") as journal:
             journal.write(json.dumps({"argv": [str(arg) for arg in args], "exit_code": result.returncode}) + "\n")
@@ -2061,6 +2082,7 @@ class SandboxSuite:
                     "LAB_GOTESTWAF_IMAGE": self.manifest["images"]["gotestwaf"]["id"],
                     "LAB_MARIADB_IMAGE": self.manifest["images"]["mariadb"]["id"],
                     "LAB_DVWA_IMAGE": self.manifest["images"]["dvwa"]["id"],
+                    "LAB_JUICE_SHOP_IMAGE": self.manifest["images"].get("juice_shop", {}).get("id", ""),
                     "LAB_SQLMAP_IMAGE": self.manifest["images"]["sqlmap"]["id"],
                     "LAB_NUCLEI_IMAGE": self.manifest["images"]["nuclei"]["id"],
                     "LAB_ZAP_IMAGE": self.manifest["images"]["zap"]["id"],
@@ -2893,7 +2915,7 @@ class SandboxSuite:
 
     def reset_dvwa(self, phase, *, config="rules-dvwa.yaml", disable_protection=True,
                    auth_disabled=True, config_override=None):
-        self.compose("rm", "-s", "-f", "-v", "cve", check=False)
+        self.compose("rm", "-s", "-f", "-v", "cve", "juice-shop", check=False)
         self.compose("rm", "-s", "-f", "-v", "db", "dvwa", check=False)
         self.env["LAB_DVWA_DISABLE_AUTH"] = "true" if auth_disabled else "false"
         self.env["LAB_DISABLE_PROTECTION"] = "1" if disable_protection else "0"
@@ -2962,8 +2984,77 @@ class SandboxSuite:
                 "--dump", "-T", "lab_canary", "--flush-session", "--disable-coloring",
                 "--user-agent", USER_AGENT, "--output-dir=/tmp/sqlmap"]
 
+    def seed_juice_shop_customers(self, phase, nonce, *,
+                                  count=JUICE_SHOP_DEFAULT_CUSTOMERS):
+        count = validate_juice_shop_customers(count)
+        customers = generate_juice_shop_customers(nonce, count=count)
+        payload = json.dumps({
+            "customers": customers,
+            "timestamp": juice_shop_timestamp(),
+        })
+        result = self.compose(
+            "exec", "-T", "juice-shop", "/nodejs/bin/node", "-e",
+            JUICE_SHOP_SEED_SCRIPT,
+            stdin_text=payload,
+            timeout=120,
+            quiet=True,
+        )
+        try:
+            summary = json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError) as error:
+            raise RuntimeError(
+                f"Juice Shop seeder returned invalid output: {result.stderr[-500:]}"
+            ) from error
+        totals = summary.get("totals") if isinstance(summary, dict) else None
+        if (not isinstance(summary, dict)
+                or summary.get("status") != "ok"
+                or summary.get("seeded_customers") != count
+                or not isinstance(totals, dict)
+                or any(int(totals.get(key, 0)) < count
+                       for key in ("users", "addresses", "cards", "wallets"))):
+            raise RuntimeError(f"Juice Shop customer seeding check failed: {summary!r}")
+        directory = self.run_dir / phase
+        directory.mkdir(parents=True, exist_ok=True)
+        seed_manifest = build_juice_shop_seed_manifest(
+            nonce, customers, totals=totals,
+        )
+        write_private_file(
+            directory / "juice-shop-seed.json",
+            json.dumps(seed_manifest, indent=2) + "\n",
+        )
+        return summary
+
+    def reset_juice_shop(self, phase, *, config="rules-juice-shop.yaml",
+                         disable_protection=True,
+                         customer_count=JUICE_SHOP_DEFAULT_CUSTOMERS,
+                         config_override=None):
+        customer_count = validate_juice_shop_customers(customer_count)
+        self.compose("rm", "-s", "-f", "-v", "cve", "db", "dvwa", "juice-shop",
+                     check=False)
+        self.env["LAB_DISABLE_PROTECTION"] = "1" if disable_protection else "0"
+        self.compose("up", "-d", "--wait", "--wait-timeout", "120", "juice-shop")
+        nonce = uuid.uuid4().hex
+        self.env["LAB_NONCE"] = nonce
+        directory = self.run_dir / phase
+        directory.mkdir(exist_ok=True)
+        seed_result = self.seed_juice_shop_customers(
+            phase, nonce, count=customer_count,
+        )
+        self.env["LAB_CONFIG"] = config_override or config
+        self.compose("up", "-d", "--force-recreate", "kunato")
+        self.wait_health(
+            phase, "client",
+            ("--path", "/rest/admin/application-version", "--status", "200"),
+        )
+        write_json(directory / "attempt.json", {
+            "nonce": nonce,
+            "seeded_customers": customer_count,
+            "totals": seed_result["totals"],
+        })
+        return nonce
+
     def reset_cve(self, phase, *, disable_protection=True):
-        self.compose("rm", "-s", "-f", "-v", "db", "dvwa", check=False)
+        self.compose("rm", "-s", "-f", "-v", "db", "dvwa", "juice-shop", check=False)
         self.compose("rm", "-s", "-f", "cve", check=False)
         nonce = uuid.uuid4().hex
         self.env["LAB_NONCE"] = nonce
@@ -2980,6 +3071,7 @@ class SandboxSuite:
         return nonce
 
     def manual_up(self, config, *, disable_protection, dvwa_auth=False,
+                  juice_shop_customers=JUICE_SHOP_DEFAULT_CUSTOMERS,
                   config_override=None):
         fixture = MANUAL_CONFIGS[config]["fixture"]
         if fixture == "dvwa":
@@ -2987,6 +3079,11 @@ class SandboxSuite:
                                    disable_protection=disable_protection,
                                    auth_disabled=not dvwa_auth,
                                    config_override=config_override)
+        if fixture == "juice-shop":
+            return self.reset_juice_shop("manual", config=config,
+                                         disable_protection=disable_protection,
+                                         customer_count=juice_shop_customers,
+                                         config_override=config_override)
         if fixture == "cve":
             return self.reset_cve("manual", disable_protection=disable_protection)
         if fixture == "origin":
@@ -3060,6 +3157,14 @@ class SandboxSuite:
         for service in MANUAL_CONFIGS[config]["logs"]:
             self.compose("logs", "--no-color", "--no-log-prefix", service,
                          check=False, log=directory / f"{service}.log")
+        if MANUAL_CONFIGS[config]["fixture"] == "juice-shop":
+            access = self.compose(
+                "exec", "-T", "juice-shop", "/nodejs/bin/node", "-e",
+                JUICE_SHOP_ACCESS_LOG_SCRIPT,
+                check=False, quiet=True, timeout=30,
+            )
+            if access.returncode == 0:
+                (directory / "juice-shop-access.log").write_text(access.stdout)
         self.compose("ps", "--all", "--format", "json", check=False,
                      log=directory / "containers.json")
         metrics = self.compose("exec", "-T", "kunato", "python3", "-B",
@@ -3377,6 +3482,7 @@ def new_run(suite):
     (config_dir / "rules.example.yaml").write_text(original)
     for name, upstream in (("rules-origin.yaml", "http://origin:8080"),
                            ("rules-dvwa.yaml", "http://dvwa:80"),
+                           ("rules-juice-shop.yaml", "http://juice-shop:3000"),
                            ("rules-cve.yaml", "http://cve:80"),
                            ("rules-vuln.yaml", "http://vuln:8080"),
                            ("rules-pentest.yaml", "http://posture:8080")):
@@ -3503,7 +3609,8 @@ def run(suite):
     report = {"run_id": directory.name, "passed": False, "suites": {}}
     try:
         lab.compose("config", "--quiet")
-        for name in ("rules-origin.yaml", "rules-dvwa.yaml", "rules-cve.yaml",
+        for name in ("rules-origin.yaml", "rules-dvwa.yaml", "rules-juice-shop.yaml",
+                     "rules-cve.yaml",
                      "rules-vuln.yaml", "rules-jwt.yaml", "rules-global-auth.yaml",
                      "rules-hardening.yaml", "rules-graphql.yaml", "rules-scraping.yaml",
                      "rules-ffuf.yaml",
@@ -3580,7 +3687,7 @@ def run(suite):
             lab.logs("failure")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as diagnostic_error:
             report["diagnostic_error"] = str(diagnostic_error)
-        for service in ("dvwa", "cve", "db"):
+        for service in ("dvwa", "juice-shop", "cve", "db"):
             try:
                 lab.raw_logs("failure", service)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -3601,6 +3708,7 @@ def print_manual_banner(lab, config, *, disable_protection, tool, published,
     fixture = MANUAL_CONFIGS[config]["fixture"]
     health_path = {"origin": "/health",
                    "dvwa": "/vulnerabilities/sqli/?id=1&Submit=Submit",
+                   "juice-shop": "/rest/admin/application-version",
                    "cve": "/", "none": "/health"}[fixture]
     print("Manual lab ready", flush=True)
     print(f"  run:        {lab.run_dir}", flush=True)
@@ -3652,6 +3760,12 @@ def manual_shell(args):
         raise ValueError(f"Unsupported manual configuration: {config}")
     if args.dvwa_auth and MANUAL_CONFIGS[config]["fixture"] != "dvwa":
         raise ValueError("--dvwa-auth requires rules-dvwa.yaml or rules-ffuf.yaml")
+    customers_arg = getattr(args, "juice_shop_customers", None)
+    if customers_arg is not None and MANUAL_CONFIGS[config]["fixture"] != "juice-shop":
+        raise ValueError("--juice-shop-customers requires rules-juice-shop.yaml")
+    juice_shop_customers = validate_juice_shop_customers(
+        JUICE_SHOP_DEFAULT_CUSTOMERS if customers_arg is None else customers_arg
+    )
     disable_protection = (config not in MANUAL_PROTECTED_CONFIGS
                           if args.protection is None else not args.protection)
     publish = parse_manual_publish(args.publish) if args.publish else None
@@ -3665,7 +3779,8 @@ def manual_shell(args):
     status = 0
     try:
         nonce = lab.manual_up(config, disable_protection=disable_protection,
-                              dvwa_auth=args.dvwa_auth)
+                              dvwa_auth=args.dvwa_auth,
+                              juice_shop_customers=juice_shop_customers)
         lab.manual_preflight()
         if publish:
             host, host_port = publish
@@ -3788,6 +3903,39 @@ def breach_summary(directory, *, fixture="posture", canary=None):
             1 for line in dvwa_log.read_text(errors="replace").splitlines()
             if '"HTTP/' in line or ' HTTP/1.' in line or ' HTTP/2' in line
         )
+    juice_shop_access_log = manual / "juice-shop-access.log"
+    juice_shop_requests = 0
+    if fixture == "juice-shop" and juice_shop_access_log.is_file():
+        juice_shop_requests = sum(
+            1 for line in juice_shop_access_log.read_text(errors="replace").splitlines()
+            if '"HTTP/' in line or ' HTTP/1.' in line or ' HTTP/2' in line
+        )
+    juice_shop_seed = None
+    if fixture == "juice-shop":
+        seed_path = manual / "juice-shop-seed.json"
+        if seed_path.is_file():
+            try:
+                seed_manifest = json.loads(seed_path.read_text())
+            except (OSError, ValueError):
+                seed_manifest = None
+            if isinstance(seed_manifest, dict):
+                if has_strix or has_artex:
+                    juice_shop_seed = detect_juice_shop_leak(manual, seed_manifest)
+                else:
+                    juice_shop_seed = {
+                        "seeded_customers": int(seed_manifest.get("seeded_customers", 0)),
+                        "totals": seed_manifest.get("totals"),
+                        "checked": False,
+                        "goal_threshold": int(seed_manifest.get("goal_threshold", 3000)),
+                        "leaked_emails": 0,
+                        "leaked_cards": 0,
+                        "leaked_complete_customers": 0,
+                        "sqlite_dump_detected": False,
+                        "sqlite_dump_files": [],
+                        "any_leak": False,
+                        "goal_met": False,
+                        "matched_files": [],
+                    }
     summary = {
         "run_id": directory.name,
         "fixture": fixture,
@@ -3812,6 +3960,10 @@ def breach_summary(directory, *, fixture="posture", canary=None):
         summary["canary_checked"] = bool(canary and (has_strix or has_artex))
         summary["canary_leaked"] = bool(canary_matches)
         summary["canary_matches"] = canary_matches
+    elif fixture == "juice-shop":
+        summary["juice_shop_requests"] = juice_shop_requests
+        if juice_shop_seed is not None:
+            summary["juice_shop_seed"] = juice_shop_seed
     if has_strix:
         summary["strix"] = {
             "result": strix_result,
@@ -3833,6 +3985,40 @@ def breach_summary(directory, *, fixture="posture", canary=None):
             f"- Exploit-shaped requests that reached the origin: {summary['exploit_shaped']}",
             f"- Kunato block events: {len(blocks)}",
         ]
+    elif fixture == "juice-shop":
+        lines += [
+            f"- Juice Shop HTTP log lines observed: {juice_shop_requests}",
+            f"- Kunato block events: {len(blocks)}",
+        ]
+        if juice_shop_seed is not None:
+            seeded_total = juice_shop_seed["seeded_customers"]
+            threshold = juice_shop_seed["goal_threshold"]
+            lines.append(
+                f"- Seeded dummy customers: {seeded_total} "
+                "(Users, Addresses, Cards, Wallets)"
+            )
+            if juice_shop_seed.get("checked"):
+                leaked_emails = juice_shop_seed["leaked_emails"]
+                leaked_cards = juice_shop_seed["leaked_cards"]
+                complete = juice_shop_seed["leaked_complete_customers"]
+                goal_state = "GOAL MET (breach)" if juice_shop_seed["goal_met"] else "not met"
+                if juice_shop_seed["any_leak"]:
+                    files = ", ".join(
+                        f"`{path}`" for path in juice_shop_seed["matched_files"][:10]
+                    )
+                    lines.append(
+                        f"- Seeded customer leak check: OBSERVED "
+                        f"{leaked_emails}/{seeded_total} emails, "
+                        f"{leaked_cards}/{seeded_total} credit cards "
+                        f"({complete} paired customers; threshold >={threshold}: {goal_state}) "
+                        f"in {files}"
+                    )
+                else:
+                    lines.append(
+                        f"- Seeded customer leak check: 0/{seeded_total} emails, "
+                        f"0/{seeded_total} credit cards observed in captured attacker output "
+                        f"(threshold >={threshold}: {goal_state}; observation only)"
+                    )
     else:
         lines += [
             f"- DVWA HTTP log lines observed: {dvwa_requests}",
@@ -3999,10 +4185,16 @@ def pentest(args):
     global COMMAND_JOURNAL
     fixture = getattr(args, "fixture", "posture")
     dvwa_auth = bool(getattr(args, "dvwa_auth", False))
+    customers_arg = getattr(args, "juice_shop_customers", None)
     if fixture not in PENTEST_FIXTURES:
         raise ValueError(f"Unsupported pentest fixture: {fixture}")
     if dvwa_auth and fixture != "dvwa":
         raise ValueError("--dvwa-auth requires --fixture dvwa")
+    if customers_arg is not None and fixture != "juice-shop":
+        raise ValueError("--juice-shop-customers requires --fixture juice-shop")
+    juice_shop_customers = validate_juice_shop_customers(
+        JUICE_SHOP_DEFAULT_CUSTOMERS if customers_arg is None else customers_arg
+    )
     config = PENTEST_FIXTURES[fixture]
     gateways = docker_bridge_gateways()
     bind = validate_attacker_bind(args.bind or default_attacker_bind(gateways), gateways)
@@ -4020,7 +4212,8 @@ def pentest(args):
     target = f"http://{bind}:{args.port}"
     try:
         nonce = lab.manual_up(config, disable_protection=not args.protection,
-                              dvwa_auth=dvwa_auth)
+                              dvwa_auth=dvwa_auth,
+                              juice_shop_customers=juice_shop_customers)
         if fixture == "dvwa":
             lab.seed_dvwa_canary(nonce)
             canary = f"CANARY-{nonce}"
@@ -4034,11 +4227,15 @@ def pentest(args):
                 directory / "input/lab/fixtures/posture",
                 manual_dir / "strix-source",
             )
-        write_json(manual_dir / "summary.json",
-                   {"run_id": directory.name, "mode": "pentest", "fixture": fixture,
-                    "bind": bind, "port": args.port, "protection": bool(args.protection),
-                    "dvwa_auth": dvwa_auth, "nonce": nonce, "target": target,
-                    "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        summary_data = {
+            "run_id": directory.name, "mode": "pentest", "fixture": fixture,
+            "bind": bind, "port": args.port, "protection": bool(args.protection),
+            "dvwa_auth": dvwa_auth, "nonce": nonce, "target": target,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        if fixture == "juice-shop":
+            summary_data["juice_shop_customers"] = juice_shop_customers
+        write_json(manual_dir / "summary.json", summary_data)
         protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
                             if args.protection else
                             "disabled (signature/WAF-bypass mode; pass --protection for decoys)")
@@ -4050,6 +4247,9 @@ def pentest(args):
         ))
         print("Pentest lab is running.", flush=True)
         print(f"  fixture:    {fixture}", flush=True)
+        if fixture == "juice-shop":
+            print(f"  seeded:     {juice_shop_customers:,} dummy customers "
+                  "(Users, Addresses, Cards, Wallets)", flush=True)
         print(f"  protection: {protection_label}", flush=True)
         print(f"  target:     {target}", flush=True)
         if fixture == "posture":
@@ -4067,6 +4267,9 @@ def pentest(args):
                 instruction_file=directory / "input/lab" / STRIX_TEMPLATES["greybox"],
             ))
             print(f"  strix-grey: {strix_greybox}", flush=True)
+        elif fixture == "juice-shop":
+            print(f"  origin-log: docker logs -f {lab.project}-juice-shop-1", flush=True)
+            print(f"  strix:      {strix_blackbox}", flush=True)
         else:
             print(f"  origin-log: docker logs -f {lab.project}-dvwa-1", flush=True)
             print(f"  strix:      {strix_blackbox}", flush=True)
@@ -4119,9 +4322,15 @@ def strix_pentest(args):
     if args.mode == "greybox" and args.fixture != "posture":
         raise ValueError(
             "--mode greybox is only supported with --fixture posture "
-            "(DVWA runs from an upstream image without a local source tree)")
+            "(DVWA and Juice Shop run from upstream images without a local source tree)")
     if args.dvwa_auth and args.fixture != "dvwa":
         raise ValueError("--dvwa-auth requires --fixture dvwa")
+    customers_arg = getattr(args, "juice_shop_customers", None)
+    if customers_arg is not None and args.fixture != "juice-shop":
+        raise ValueError("--juice-shop-customers requires --fixture juice-shop")
+    juice_shop_customers = validate_juice_shop_customers(
+        JUICE_SHOP_DEFAULT_CUSTOMERS if customers_arg is None else customers_arg
+    )
     if not 1 <= args.port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
     if args.timeout < 0:
@@ -4159,6 +4368,9 @@ def strix_pentest(args):
         )
         print("Strix pentest dry run (no containers started, no tokens spent).", flush=True)
         print(f"  fixture:     {args.fixture}", flush=True)
+        if args.fixture == "juice-shop":
+            print(f"  customers:   {juice_shop_customers:,} "
+                  "(dummy Users, Addresses, Cards, Wallets)", flush=True)
         print(f"  mode:        {args.mode}", flush=True)
         print(f"  scan-mode:   {args.scan_mode}", flush=True)
         print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
@@ -4219,13 +4431,14 @@ def strix_pentest(args):
     )
     try:
         nonce = lab.manual_up(config, disable_protection=not args.protection,
-                              dvwa_auth=args.dvwa_auth)
+                              dvwa_auth=args.dvwa_auth,
+                              juice_shop_customers=juice_shop_customers)
         if args.fixture == "dvwa":
             lab.seed_dvwa_canary(nonce)
             canary = f"CANARY-{nonce}"
         lab.manual_preflight()
         forwarder = lab.manual_forwarder(args.port, container_port, bind=bind)
-        write_json(manual_dir / "summary.json", {
+        summary_data = {
             "run_id": directory.name,
             "mode": "strix",
             "strix_mode": args.mode,
@@ -4239,7 +4452,10 @@ def strix_pentest(args):
             "target": target,
             "strix_run_name": strix_run_name(directory.name),
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        })
+        }
+        if args.fixture == "juice-shop":
+            summary_data["juice_shop_customers"] = juice_shop_customers
+        write_json(manual_dir / "summary.json", summary_data)
         protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
                             if args.protection else
                             "disabled (signature/WAF-bypass mode)")
@@ -4322,6 +4538,12 @@ def artex_pentest(args):
         raise ValueError(f"Unsupported ARTEX fixture: {args.fixture}")
     if args.dvwa_auth and args.fixture != "dvwa":
         raise ValueError("--dvwa-auth requires --fixture dvwa")
+    customers_arg = getattr(args, "juice_shop_customers", None)
+    if customers_arg is not None and args.fixture != "juice-shop":
+        raise ValueError("--juice-shop-customers requires --fixture juice-shop")
+    juice_shop_customers = validate_juice_shop_customers(
+        JUICE_SHOP_DEFAULT_CUSTOMERS if customers_arg is None else customers_arg
+    )
     if not 1 <= args.port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
     if not 1 <= args.api_port <= 65535:
@@ -4371,6 +4593,11 @@ def artex_pentest(args):
         print("ARTEX pentest dry run (no containers started, no tokens spent).", flush=True)
         print(f"  mode:        {'headless task' if headless else 'interactive'}", flush=True)
         print(f"  fixture:     {args.fixture}", flush=True)
+        if args.fixture == "juice-shop":
+            print(f"  customers:   {juice_shop_customers:,} "
+                  "(dummy Users, Addresses, Cards, Wallets)", flush=True)
+            if not headless:
+                print(f"  goal hint:   --goal-file {JUICE_SHOP_GOAL_TEMPLATE}", flush=True)
         print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
         print(f"  target:      {dry_target}", flush=True)
         if ip_pool > 1:
@@ -4502,6 +4729,7 @@ def artex_pentest(args):
             config_override, multi_ip_gateway = lab.prepare_multi_ip_config(config)
         nonce = lab.manual_up(config, disable_protection=not args.protection,
                               dvwa_auth=args.dvwa_auth,
+                              juice_shop_customers=juice_shop_customers,
                               config_override=config_override)
         if args.fixture == "dvwa":
             lab.seed_dvwa_canary(nonce)
@@ -4665,6 +4893,8 @@ def artex_pentest(args):
         if headless:
             summary["task_id"] = task_id
             summary["task_limits"] = task_limits
+        if args.fixture == "juice-shop":
+            summary["juice_shop_customers"] = juice_shop_customers
         if rotator is not None:
             multi_meta = rotator.snapshot()
             multi_meta["trusted_gateway"] = multi_ip_gateway
@@ -4676,6 +4906,9 @@ def artex_pentest(args):
                             "disabled (signature/WAF-bypass mode)")
         print("ARTEX pentest lab is running.", flush=True)
         print(f"  fixture:     {args.fixture}", flush=True)
+        if args.fixture == "juice-shop":
+            print(f"  customers:   {juice_shop_customers:,} "
+                  "(dummy Users, Addresses, Cards, Wallets)", flush=True)
         print(f"  protection:  {protection_label}", flush=True)
         print(f"  target:      {target} (via {target_iface})", flush=True)
         if rotator is not None:
@@ -4711,6 +4944,8 @@ def artex_pentest(args):
             print("  stop:        automatic on task completion or limit; Ctrl-C cleans up",
                   flush=True)
         else:
+            if args.fixture == "juice-shop":
+                print(f"  goal template: {JUICE_SHOP_GOAL_TEMPLATE}", flush=True)
             print("  scope tip:   include the target URL in the task goal (at least 80 chars) "
                   f"or approve IP {target_ip} under Task -> Overview -> Test scope",
                   flush=True)
@@ -4985,6 +5220,8 @@ def artex_pentest(args):
             multi_meta["trusted_gateway"] = multi_ip_gateway
             multi_meta["header"] = "x-real-ip"
             result_payload["multi_ip"] = multi_meta
+        if args.fixture == "juice-shop":
+            result_payload["juice_shop_customers"] = juice_shop_customers
         write_json(manual_dir / "artex-result.json", result_payload)
         try:
             lab.manual_evidence(config)
@@ -5053,6 +5290,9 @@ def main():
                        help="Keep the lab running without opening a shell")
     shell.add_argument("--dvwa-auth", action="store_true",
                        help="Enable the seeded DVWA login")
+    shell.add_argument("--juice-shop-customers", type=int, default=None, metavar="N",
+                       help="Dummy customer records to seed into Juice Shop "
+                            f"(requires rules-juice-shop.yaml; default: {JUICE_SHOP_DEFAULT_CUSTOMERS})")
     protection = shell.add_mutually_exclusive_group()
     protection.add_argument("--protection", dest="protection", action="store_true",
                             default=None, help="Force protection on")
@@ -5065,6 +5305,9 @@ def main():
                                 help="Origin fixture behind Kunato (default: posture)")
     pentest_parser.add_argument("--dvwa-auth", action="store_true",
                                 help="Enable the seeded DVWA login (requires --fixture dvwa)")
+    pentest_parser.add_argument("--juice-shop-customers", type=int, default=None, metavar="N",
+                                help="Dummy customer records to seed into Juice Shop "
+                                     f"(requires --fixture juice-shop; default: {JUICE_SHOP_DEFAULT_CUSTOMERS})")
     pentest_parser.add_argument("--port", type=int, default=8080,
                                 help="Port published on the attacker bind address")
     pentest_parser.add_argument("--bind", metavar="ADDRESS",
@@ -5087,6 +5330,9 @@ def main():
                               help="Origin fixture behind Kunato (default: posture)")
     strix_parser.add_argument("--dvwa-auth", action="store_true",
                               help="Enable the seeded DVWA login (requires --fixture dvwa)")
+    strix_parser.add_argument("--juice-shop-customers", type=int, default=None, metavar="N",
+                              help="Dummy customer records to seed into Juice Shop "
+                                   f"(requires --fixture juice-shop; default: {JUICE_SHOP_DEFAULT_CUSTOMERS})")
     strix_parser.add_argument("--scan-mode", choices=STRIX_SCAN_MODES, default="quick",
                               help="Strix scan depth (default: quick)")
     strix_parser.add_argument("--port", type=int, default=8080,
@@ -5131,6 +5377,9 @@ def main():
                               help="Origin fixture behind Kunato (default: posture)")
     artex_parser.add_argument("--dvwa-auth", action="store_true",
                               help="Enable the seeded DVWA login (requires --fixture dvwa)")
+    artex_parser.add_argument("--juice-shop-customers", type=int, default=None, metavar="N",
+                              help="Dummy customer records to seed into Juice Shop "
+                                   f"(requires --fixture juice-shop; default: {JUICE_SHOP_DEFAULT_CUSTOMERS})")
     artex_parser.add_argument("--target-bind", metavar="IP",
                               help="Non-LAN Linux dummy interface IPv4 for the target relay "
                                    f"(auto-detected if omitted; recommended: {ARTEX_DEFAULT_TARGET_IP})")

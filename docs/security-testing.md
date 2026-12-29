@@ -137,7 +137,9 @@ namespace. The manual shell (`scripts/security-lab.sh shell --publish
 plain HTTP configurations; it is exploratory and produces no verdict evidence.
 See [lab/MANUAL-SHELL.md](../lab/MANUAL-SHELL.md) for the step-by-step commands.
 The pentest lane (`scripts/security-lab.sh pentest`) keeps the receipt fixture
-(or DVWA with `--fixture dvwa`) behind Kunato for an external attacker such as
+(or DVWA with `--fixture dvwa`, or OWASP Juice Shop pre-seeded with 3,500
+dummy customers via `--fixture juice-shop`) behind Kunato for an external
+attacker such as
 Shannon or Strix, and `scripts/security-lab.sh strix` drives Strix directly
 with the same Docker bridge relay and evidence collection. The ARTEX lane
 (`scripts/security-lab.sh artex`) starts the pinned `BaaRai/ARTEX` (`main`)
@@ -177,7 +179,7 @@ using observed runner and target resource use.
 | --- | --- |
 | Bounded recording origin | Signature sweeps. Record receipt before reading the full body, identity, method/target/headers, bounded body evidence, and a unique origin marker. Include API/form endpoints rather than only `/`. |
 | [DVWA](https://github.com/digininja/DVWA) and its database | Initial sqlmap fixture. Fix revision, security level, authentication, database seed, and synthetic canary query result. |
-| [OWASP Juice Shop](https://devguide.owasp.org/en/07-training-education/01-vulnerable-apps/01-juice-shop/) | Second-stage JavaScript/API/browser workflows and selected injection challenges. Use business-logic cases to document WAF boundaries. |
+| [OWASP Juice Shop](https://devguide.owasp.org/en/07-training-education/01-vulnerable-apps/01-juice-shop/) | Pinned `v20.5.0` (`NODE_ENV=unsafe`) JavaScript/API/SPA fixture for the separate ARTEX/pentest customer-exfiltration lane (`--fixture juice-shop`, `lab/templates/artex-juice-shop.md`), pre-seeded per run with 3,500 synthetic customer records (`Users`, `Addresses`, `Cards`, `Wallets`) and leak accounting against the `>= 3,000` threshold. |
 | Selected [Vulhub](https://github.com/vulhub/vulhub) environment or vendor reproduction | One pinned fixture per selected CVE. Check the affected version and reproduction against the vendor advisory; merely starting the environment proves nothing. |
 | Lab Apache 2.4.49 CVE-2021-41773 fixture | A pinned, lab-only canary image built from the pinned `httpd:2.4.49` base and a reviewed Dockerfile. The direct Nuclei control must extract the canary; the protected attempt must not. It is not a general-purpose vulnerable application. |
 | Lab SSRF/XXE fixture | `lab/fixtures/vuln.py` on the back network only: a `/fetch` endpoint, an in-process loopback callback sink, and an XML entity reader with a per-attempt canary. The direct control must reach the sink or read the canary; the protected attempt must not. |

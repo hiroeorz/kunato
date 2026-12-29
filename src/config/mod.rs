@@ -881,6 +881,8 @@ pub struct LimitsSpec {
     pub json: JsonLimits,
     #[serde(default)]
     pub saml: SamlLimits,
+    #[serde(default)]
+    pub response_dlp: ResponseDlpSpec,
 }
 
 impl Default for LimitsSpec {
@@ -903,6 +905,7 @@ impl Default for LimitsSpec {
             form: FormLimits::default(),
             json: JsonLimits::default(),
             saml: SamlLimits::default(),
+            response_dlp: ResponseDlpSpec::default(),
         }
     }
 }
@@ -2068,10 +2071,11 @@ pub struct Limits {
     pub form: FormLimits,
     pub json: JsonLimits,
     pub saml: SamlLimits,
+    pub response_dlp: ResponseDlp,
 }
 
-impl From<&LimitsSpec> for Limits {
-    fn from(spec: &LimitsSpec) -> Self {
+impl Limits {
+    fn compile(spec: &LimitsSpec, issues: &mut Vec<String>) -> Self {
         Self {
             max_path_bytes: spec.max_path_bytes,
             max_header_bytes: spec.max_header_bytes,
@@ -2090,7 +2094,107 @@ impl From<&LimitsSpec> for Limits {
             form: spec.form.clone(),
             json: spec.json,
             saml: spec.saml,
+            response_dlp: compile_response_dlp(&spec.response_dlp, issues),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseDlpMode {
+    #[default]
+    Block,
+    Log,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponseDlpSpec {
+    pub credit_card: CreditCardDlpSpec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreditCardDlpSpec {
+    pub mode: ResponseDlpMode,
+    pub bulk_threshold: usize,
+    pub min_luhn_ratio: f64,
+    pub exclude_paths: Vec<String>,
+}
+
+impl Default for CreditCardDlpSpec {
+    fn default() -> Self {
+        Self {
+            mode: ResponseDlpMode::Block,
+            bulk_threshold: 5,
+            min_luhn_ratio: 0.7,
+            exclude_paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponseDlp {
+    pub credit_card: CreditCardDlp,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreditCardDlp {
+    pub mode: ResponseDlpMode,
+    pub bulk_threshold: usize,
+    pub min_luhn_ratio: f64,
+    pub exclude_paths: Vec<Regex>,
+}
+
+impl CreditCardDlp {
+    pub fn is_active(&self) -> bool {
+        self.mode != ResponseDlpMode::Off
+    }
+
+    /// True only when every decoded and normalized form of `raw_path` matches
+    /// at least one configured exclusion pattern.
+    pub fn is_path_excluded(&self, raw_path: &str) -> bool {
+        if self.exclude_paths.is_empty() {
+            return false;
+        }
+        let forms = crate::request_view::routed_path_forms(raw_path);
+        self.exclude_paths
+            .iter()
+            .any(|pattern| forms.iter().all(|form| pattern.is_match(form)))
+    }
+}
+
+fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> ResponseDlp {
+    let cc = &spec.credit_card;
+    if cc.bulk_threshold == 0 || cc.bulk_threshold > 1000 {
+        issues.push(
+            "limits.response_dlp.credit_card.bulk_threshold must be between 1 and 1000".to_owned(),
+        );
+    }
+    if !cc.min_luhn_ratio.is_finite() || !(0.1..=1.0).contains(&cc.min_luhn_ratio) {
+        issues.push(
+            "limits.response_dlp.credit_card.min_luhn_ratio must be between 0.1 and 1.0".to_owned(),
+        );
+    }
+    if cc.exclude_paths.len() > 64 {
+        issues.push(
+            "limits.response_dlp.credit_card.exclude_paths must contain at most 64 entries"
+                .to_owned(),
+        );
+    }
+    let exclude_paths = compile_regexes(
+        &cc.exclude_paths,
+        "limits.response_dlp.credit_card.exclude_paths",
+        issues,
+    );
+    ResponseDlp {
+        credit_card: CreditCardDlp {
+            mode: cc.mode,
+            bulk_threshold: cc.bulk_threshold,
+            min_luhn_ratio: cc.min_luhn_ratio,
+            exclude_paths,
+        },
     }
 }
 
@@ -2141,10 +2245,12 @@ impl Graphql {
     }
 }
 
-/// Optional JWT algorithm policy. The check is disabled until a block names at
-/// least one accepted algorithm because the list is application-specific; when
-/// configured, bearer tokens and JWT-shaped cookie values that name another
-/// algorithm are rejected before rule evaluation.
+/// JWT inspection policy. Explicit algorithm and claim pinning (`enabled` /
+/// `allowed_algorithms`) stays opt-in because allowed issuers and algorithms
+/// are application-specific, while scalar identity-claim validation and
+/// origin-observed algorithm-confusion detection are independent guards enabled
+/// by default unless disabled with `scalar_identity_claims: false` or
+/// `algorithm_confusion: false`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JwtSpec {
@@ -2160,6 +2266,10 @@ pub struct JwtSpec {
     pub allowed_audiences: Vec<String>,
     #[serde(default = "secs60", deserialize_with = "de_duration")]
     pub leeway: Duration,
+    #[serde(default = "default_true")]
+    pub scalar_identity_claims: bool,
+    #[serde(default = "default_true")]
+    pub algorithm_confusion: bool,
 }
 
 impl Default for JwtSpec {
@@ -2171,6 +2281,8 @@ impl Default for JwtSpec {
             allowed_issuers: Vec::new(),
             allowed_audiences: Vec::new(),
             leeway: secs60(),
+            scalar_identity_claims: true,
+            algorithm_confusion: true,
         }
     }
 }
@@ -2183,6 +2295,8 @@ pub struct Jwt {
     pub allowed_issuers: Vec<String>,
     pub allowed_audiences: Vec<String>,
     pub leeway: Duration,
+    pub scalar_identity_claims: bool,
+    pub algorithm_confusion: bool,
 }
 
 impl From<&JwtSpec> for Jwt {
@@ -2198,6 +2312,8 @@ impl From<&JwtSpec> for Jwt {
             allowed_issuers: spec.allowed_issuers.clone(),
             allowed_audiences: spec.allowed_audiences.clone(),
             leeway: spec.leeway,
+            scalar_identity_claims: spec.scalar_identity_claims,
+            algorithm_confusion: spec.algorithm_confusion,
         }
     }
 }
@@ -2213,6 +2329,10 @@ impl Jwt {
         } else {
             &[]
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled || self.scalar_identity_claims || self.algorithm_confusion
     }
 }
 
@@ -4109,6 +4229,8 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         &mut issues,
     );
 
+    let limits = Limits::compile(&spec.limits, &mut issues);
+
     if !issues.is_empty() {
         return Err(issues);
     }
@@ -4137,7 +4259,7 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         decoys,
         categories,
         timeouts: Timeouts::from(&spec.timeouts),
-        limits: Limits::from(&spec.limits),
+        limits,
         protection,
         admin: Admin::from(&spec.admin),
         console,
@@ -10321,6 +10443,9 @@ categories:
         assert!(!config.limits.jwt.enabled);
         assert!(config.limits.jwt.allowed_algorithms.is_empty());
         assert!(config.limits.jwt.allowed().is_empty());
+        assert!(config.limits.jwt.scalar_identity_claims);
+        assert!(config.limits.jwt.algorithm_confusion);
+        assert!(config.limits.jwt.is_active());
     }
 
     #[test]
@@ -10329,6 +10454,8 @@ categories:
             .expect("valid config");
         assert!(config.limits.jwt.enabled);
         assert_eq!(config.limits.jwt.allowed(), &["RS256".to_owned()]);
+        assert!(config.limits.jwt.scalar_identity_claims);
+        assert!(config.limits.jwt.algorithm_confusion);
 
         let config = parse_with(
             BASE,
@@ -10336,6 +10463,56 @@ categories:
         )
         .expect("valid config");
         assert!(!config.limits.jwt.enabled);
+        assert!(config.limits.jwt.scalar_identity_claims);
+        assert!(config.limits.jwt.algorithm_confusion);
+        assert!(config.limits.jwt.is_active());
+
+        let config = parse_with(
+            BASE,
+            "limits:\n  jwt:\n    scalar_identity_claims: false\n    algorithm_confusion: false\n",
+        )
+        .expect("valid config");
+        assert!(!config.limits.jwt.enabled);
+        assert!(!config.limits.jwt.scalar_identity_claims);
+        assert!(!config.limits.jwt.algorithm_confusion);
+        assert!(!config.limits.jwt.is_active());
+    }
+
+    #[test]
+    fn response_dlp_credit_card_defaults_to_block_and_validates() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        let cc = &config.limits.response_dlp.credit_card;
+        assert_eq!(cc.mode, ResponseDlpMode::Block);
+        assert!(cc.is_active());
+        assert_eq!(cc.bulk_threshold, 5);
+        assert!((cc.min_luhn_ratio - 0.7).abs() < f64::EPSILON);
+        assert!(cc.exclude_paths.is_empty());
+
+        let custom = parse_with(
+            BASE,
+            "limits:\n  response_dlp:\n    credit_card:\n      mode: log\n      bulk_threshold: 8\n      min_luhn_ratio: 0.8\n      exclude_paths: ['^/docs/stripe-test-cards$']\n",
+        )
+        .expect("valid custom response_dlp");
+        let cc = &custom.limits.response_dlp.credit_card;
+        assert_eq!(cc.mode, ResponseDlpMode::Log);
+        assert_eq!(cc.bulk_threshold, 8);
+        assert!(cc.is_path_excluded("/docs/stripe-test-cards"));
+        assert!(!cc.is_path_excluded("/docs/stripe-test-cards/../api/cards"));
+
+        assert!(
+            parse_with(
+                BASE,
+                "limits:\n  response_dlp:\n    credit_card:\n      bulk_threshold: 0\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                BASE,
+                "limits:\n  response_dlp:\n    credit_card:\n      min_luhn_ratio: 0.05\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

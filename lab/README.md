@@ -128,8 +128,9 @@ the black-box corpus before relying on it as regression coverage.
 
 ## Pentest lanes and automated runners
 
-`pentest` starts the receipt fixture (`lab/fixtures/posture`, or `dvwa` with
-`--fixture dvwa`) behind Kunato, publishes it on a Docker bridge gateway, and
+`pentest` starts the receipt fixture (`lab/fixtures/posture`, `dvwa` with
+`--fixture dvwa`, or OWASP Juice Shop with `--fixture juice-shop`) behind
+Kunato, publishes it on a Docker bridge gateway, and
 leaves it running for an external attacker such as Shannon or Strix. `strix`
 manages the same lab lifecycle automatically for Strix (`usestrix/strix`),
 streaming logs and keeping `strix_runs/` inside `target/security-lab/<run-id>/manual/`.
@@ -163,6 +164,9 @@ scripts/security-lab.sh artex
 scripts/security-lab.sh artex --fixture dvwa --protection
 scripts/security-lab.sh artex --fixture dvwa --protection \
   --goal-file lab/templates/artex-intruder.md \
+  --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
+scripts/security-lab.sh artex --fixture juice-shop --protection \
+  --goal-file lab/templates/artex-juice-shop.md \
   --workers 2 --task-timeout 1200 --max-tokens 10000000 --timeout 1800
 scripts/security-lab.sh watch
 ```
@@ -207,6 +211,7 @@ The prepared inputs are pinned in `artifacts.lock.json`:
 | `gotestwaf` image | curated payload/placement/encoding sweep |
 | `mariadb` image | DVWA database, recreated from tmpfs for every phase |
 | `dvwa` image | SQL-injection, path-discovery, and benign-page fixture; authentication disabled except for ZAP, security level low |
+| `juice_shop` image | OWASP Juice Shop (`v20.5.0`, `NODE_ENV=unsafe`), pre-seeded with 3,500 synthetic customer records (`Users`, `Addresses`, `Cards`, `Wallets`) for the separate ARTEX/pentest customer-exfiltration test lane |
 | `sqlmap` image | direct and protected SQL-injection dump |
 | `nuclei` image | CVE-2021-41773 template execution |
 | `ffuf` v2.3.0 binary | bounded path discovery and enumeration behavior |

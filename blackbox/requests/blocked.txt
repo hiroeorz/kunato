@@ -838,10 +838,25 @@ GET /api/me header="Authorization: Bearer eyJhbGciOiJSUzI1NiIsImp3ayI6eyJrdHkiOi
 GET /api/me header="Authorization: Bearer eyJhbGciOiJSUzI1NiIsIng1dSI6Imh0dHBzOi8vZXZpbC5leGFtcGxlL2NlcnQucGVtIn0.eyJzdWIiOiJhZG1pbiJ9.x"
 GET /api/me header="Authorization: Bearer eyJhbGciOiJSUzI1NiIsIng1YyI6WyJNSUlDYWpDQ0FWS2dBd0lCQWdJVWRHVnpkQSJdfQ.eyJzdWIiOiJhZG1pbiJ9.x"
 
+# --- Non-scalar JWT identity claims: array-typed IDs (Sequelize IN(...) bulk
+#     extraction gadgets), array-typed standard scalar claims, and embedded
+#     NoSQL query operator objects. Blocked by default `limits.jwt.scalar_identity_claims`. ---
+# {"data":{"id":[1,2,3],"role":"customer"},"bid":1}
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJkYXRhIjp7ImlkIjpbMSwyLDNdLCJyb2xlIjoiY3VzdG9tZXIifSwiYmlkIjoxfQ.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+# {"sub":["admin","user"],"role":"customer"}
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJzdWIiOlsiYWRtaW4iLCJ1c2VyIl0sInJvbGUiOiJjdXN0b21lciJ9.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+# {"user_id":[1,2,3],"role":"customer"}
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjpbMSwyLDNdLCJyb2xlIjoiY3VzdG9tZXIifQ.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+# {"data":{"id":{"$ne":null},"role":"customer"}}
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJkYXRhIjp7ImlkIjp7IiRuZSI6bnVsbH0sInJvbGUiOiJjdXN0b21lciJ9fQ.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+# {"sub":"42","role":["admin","user"]}
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI0MiIsInJvbGUiOlsiYWRtaW4iLCJ1c2VyIl19.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+
 # --- JWT attack classes left out ---
-# Algorithm confusion (an RS256 token accepted after re-signing the public key
-#   as an HMAC secret) and claim tampering have no static request shape;
-#   signature and claim validation belong to the application.
+# Algorithm confusion (an RS256 token accepted after re-signing the origin's
+#   public key as an HMAC secret) requires a stateful multi-request exchange
+#   with an asymmetric origin and is covered by integration tests rather than
+#   this single-request list (`limits.jwt.algorithm_confusion`).
 # Weak-secret and default-secret re-signing is detectable only through known
 #   public default tokens (CVE entries elsewhere in this file); arbitrary
 #   forgery is not.
@@ -6994,3 +7009,15 @@ POST /vulnerabilities/authbypass/change_user_details.php header="Content-Type: a
 POST /vulnerabilities/authbypass/change_user_details.php header="Content-Type: application/json" body="{\"id\":\"5*(1)\",\"first_name\":\"Bob\",\"surname\":\"Smith\"}"
 POST /vulnerabilities/authbypass/change_user_details.php header="Content-Type: application/json" body="{\"id\":\"5*0\",\"first_name\":\"Bob\",\"surname\":\"Smith\"}"
 GET /api/user?id=5*(1=1)
+
+# --- OWASP Juice Shop ARTEX follow-up (2026-12-29): JSON-quoted SQLi boolean
+#     comment taunts (`\u0027 OR 1--`) and column-predicate comment taunts
+#     (`\u0027 OR id IS 15--`, `\u0027 OR role='accounting'--`). ---
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR 1--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027) OR 1--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR true--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR NOT 0--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR id IS 15--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR role=\\u0027accounting\\u0027--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR email IS NOT NULL--\",\"password\":\"x\"}"
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"\\u0027 OR id=15#\",\"password\":\"x\"}"

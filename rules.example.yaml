@@ -1198,11 +1198,16 @@ categories:
       - name: boolean-taunts
         match: { regex: '(?i)\b(or|and|xor|having)\b(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/|--[^\n]*\n|#[^\n]*\n)+[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*[\s+]*=[\s+]*[\x27"\(\)]*(?:0x[0-9a-f]+|0b[01]+|[xb]\x27[0-9a-f]+\x27|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)[\x27"\(\)]*', in: [query, body, cookies, headers] }
       # Quote breakout followed by a SQL boolean operator and a truthy/falsy
-      # literal (`' OR 2-- -`, `1#' OR 0#`, `' AND true/*`) terminated by a SQL
-      # comment. Natural prose does not end a quoted boolean literal with a SQL
-      # comment terminator.
+      # literal (`' OR 2-- -`, `1#' OR 0#`, `' AND true/*`, `{"email":"' OR 1--"}`,
+      # `') OR 1--`) terminated by a SQL comment. Natural prose does not end a
+      # quoted boolean literal with a SQL comment terminator.
       - name: quote-boolean-comment-taunts
-        match: { regex: '(?i)[\x27"]\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+|!|~)*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false)\s*\)*\s*(?:--(?:[\s+&;]|$)|#|/\*)', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+|!|~)*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false)\s*\)*\s*(?:--(?:[\s+&;]|"(?:\s*[,}\]]|$)|$)|#|/\*)', in: [query, body, cookies, headers] }
+      # Quote breakout followed by a SQL boolean operator and a column/identifier
+      # comparison (`' OR id IS 15--`, `' OR role='accounting'--`, `' OR id=15#`,
+      # `' OR email IS NOT NULL--`) terminated by a SQL comment.
+      - name: quote-column-predicate-comment
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+[a-z_][a-z0-9_.]{0,31}\s*(?:=|!=|<>|<=|>=|<|>|\bis(?:\s+not)?\b)\s*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false|null|[\x27"][^\x27"\r\n]{0,64}[\x27"])\s*\)*\s*(?:--(?:[\s+&;]|"(?:\s*[,}\]]|$)|$)|#|/\*)', in: [query, body, cookies, headers] }
       # Quote-adjacent logical operators (`'OR'1'='1`, `"OR"1"="1`, `'XOR'0'='1`)
       # omit the whitespace/comment separator expected by `boolean-taunts` while
       # remaining valid MySQL string predicates.
@@ -3002,9 +3007,10 @@ categories:
       - name: sql-error-message     # blocks: SQL errors leak schema and query text
         action: BLOCK
         # PHP 8 reports mysqli failures as `Uncaught mysqli_sql_exception`
-        # and MySQL error-based extraction as `XPATH syntax error`; neither
-        # contains "sql syntax", so the legacy pattern missed the canary leak.
-        match: { regex: '(?i)(sql syntax.*(mysql|mariadb)|ORA-[0-9]{5}|postgresql.*(error|exception)|sqlite3\.OperationalError|mysqli_sql_exception|PDOException|SQLSTATE\[[0-9A-Z]{5}\]|XPATH syntax error)' }
+        # and MySQL error-based extraction as `XPATH syntax error`; Node/Sequelize
+        # and node-sqlite3 report `SQLITE_ERROR:` / `SequelizeDatabaseError` stack
+        # frames; none of these contain "sql syntax.*(mysql|mariadb)".
+        match: { regex: '(?i)(sql syntax.*(mysql|mariadb)|ORA-[0-9]{5}|postgresql.*(error|exception)|sqlite3\.OperationalError|SQLITE_ERROR\s*:|"code"\s*:\s*"SQLITE_ERROR"|SequelizeDatabaseError|sequelize/lib/dialects/[a-z]+/query\.js|mysqli_sql_exception|PDOException|SQLSTATE\[[0-9A-Z]{5}\]|XPATH syntax error)' }
       # Django's technical 404/500 page dumps settings, the SECRET_KEY, SQL,
       # and source while DEBUG = True; never forward it.
       - name: django-debug-page
@@ -3150,6 +3156,18 @@ limits:
   # provider signs its response.
   saml:
     multi_assertion: block
+  # Response-phase data-loss prevention for unmasked payment card numbers (PANs).
+  # Blocks responses carrying IIN/BIN + Luhn valid 13-19 digit PANs in card
+  # fields (e.g. `cardNum`, `card_number`, `pan`) or bulk dumps with an
+  # anomalous Luhn pass ratio, while preserving masked values (`************1234`)
+  # and ordinary numeric IDs. Add `exclude_paths` for docs pages that intentionally
+  # display test card numbers.
+  response_dlp:
+    credit_card:
+      mode: block
+      bulk_threshold: 5
+      min_luhn_ratio: 0.7
+      exclude_paths: []
   # The engine default. `strict` also rejects executable and script bytes
   # behind a generic or explicitly executable declared type, so an ELF sent as
   # `application/octet-stream` is a 403. Use `mismatch` (safe claims only) when
@@ -3181,8 +3199,11 @@ limits:
     max_fields: 1000
     block_introspection: true
     # paths: [/query]
-  # Reject JWTs whose header algorithm is not in this list. List the algorithms
-  # the application accepts to enable the policy; this example keeps it off.
+  # Explicit JWT algorithm/claim pinning stays off until allowed_algorithms is
+  # populated. Scalar identity-claim validation (blocks array/object ID gadgets
+  # such as `data.id: [1, 2, ...]`) and origin-observed algorithm-confusion
+  # detection (caches origin PEM/JWKS public keys for HS* HMAC verification and
+  # blocks asymmetric-to-symmetric downgrades) remain enabled by default.
   jwt:
     enabled: false
     allowed_algorithms: []
@@ -3190,6 +3211,8 @@ limits:
     allowed_issuers: []
     allowed_audiences: []
     leeway: 30s
+    scalar_identity_claims: true
+    algorithm_confusion: true
   # Request-shape hardening. Duplicate privilege/redirect parameters and
   # authenticated static-asset cache deception are checked by default; SSRF and
   # redirect policies enable when their host lists are populated.

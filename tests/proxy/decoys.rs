@@ -8293,3 +8293,138 @@ decoys:
     }
     running.stop().await;
 }
+
+#[tokio::test]
+async fn oracle_degradation_serves_json_auth_and_rest_camouflage_for_wildcard_accept() {
+    let (upstream, upstream_hits) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: blocking
+client_ip: {{ trusted_proxies: [127.0.0.1/32], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: LOG
+      window: 2m
+      min_blocks: 2
+      min_rules: 1
+      ban: 2m
+    under_fire: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    session: {{ enabled: false }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  camouflage: {{ mode: origin }}
+  mcp: {{ enabled: true }}
+  shadow: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      breadcrumb_headers: true
+      on_probing: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)union\\s+select', in: [query, body] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker = "203.0.113.91";
+
+    // Blocks 1 & 2 confirm probing.
+    for n in [1, 2] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::POST,
+            "/rest/user/login",
+            &[
+                ("x-real-ip", attacker),
+                ("accept", "*/*"),
+                ("content-type", "application/json"),
+            ],
+            format!("{{\"email\":\"{n} UNION SELECT 1\",\"password\":\"x\"}}").as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Block 3 on JSON auth endpoint with curl-like `Accept: */*`:
+    // must return 401 or 422 JSON (never HTML blog search results or 200 OK).
+    let hits_before = upstream_hits.load(Ordering::Relaxed);
+    let (st_login, body_login, hdrs_login) = request(
+        running.addr,
+        Method::POST,
+        "/rest/user/login",
+        &[
+            ("x-real-ip", attacker),
+            ("accept", "*/*"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"email":"3 UNION SELECT 1","password":"x"}"#,
+    )
+    .await;
+    assert!(
+        st_login == StatusCode::UNAUTHORIZED || st_login == StatusCode::UNPROCESSABLE_ENTITY,
+        "JSON auth endpoint must degrade to 401 or 422, got {st_login}: {body_login}"
+    );
+    assert_eq!(
+        hdrs_login
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert!(!body_login.contains("<html"), "{body_login}");
+    assert!(!body_login.contains("blog"), "{body_login}");
+    assert!(!body_login.contains("items"), "{body_login}");
+    assert!(body_login.contains("\"error\""), "{body_login}");
+    assert!(body_login.contains("\"request_id\""), "{body_login}");
+    assert!(hdrs_login.contains_key("x-request-id"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+
+    // Block 4 on `/rest/products/search` with `Accept: */*` (no Content-Type):
+    // must still degrade to JSON (200 or 422) without `"service":"blog"` in origin mode.
+    let (st_rest, body_rest, hdrs_rest) = request(
+        running.addr,
+        Method::GET,
+        "/rest/products/search?q=4%20UNION%20SELECT%201",
+        &[("x-real-ip", attacker), ("accept", "*/*")],
+        &[],
+    )
+    .await;
+    assert!(
+        st_rest == StatusCode::OK || st_rest == StatusCode::UNPROCESSABLE_ENTITY,
+        "REST search endpoint must degrade to 200 or 422 JSON, got {st_rest}: {body_rest}"
+    );
+    assert_eq!(
+        hdrs_rest
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert!(!body_rest.contains("<html"), "{body_rest}");
+    assert!(!body_rest.contains("\"service\":\"blog\""), "{body_rest}");
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+    running.stop().await;
+}

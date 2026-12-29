@@ -11385,3 +11385,392 @@ categories: []
     running.stop().await;
     upstream_task.abort();
 }
+
+#[tokio::test]
+async fn jwt_default_guards_block_array_claims_and_algorithm_confusion() {
+    use aws_lc_rs::hmac;
+
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut buf = 0u32;
+            for (idx, &byte) in chunk.iter().enumerate() {
+                buf |= u32::from(byte) << (16 - idx * 8);
+            }
+            for idx in 0..4 {
+                if idx <= chunk.len() {
+                    out.push(TABLE[((buf >> (18 - idx * 6)) & 0x3f) as usize] as char);
+                }
+            }
+        }
+        out
+    }
+
+    fn sign_hs256(payload_json: &str, secret: &[u8]) -> String {
+        let header = b64url(br#"{"typ":"JWT","alg":"HS256"}"#);
+        let payload = b64url(payload_json.as_bytes());
+        let signing = format!("{header}.{payload}");
+        let mac = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, secret),
+            signing.as_bytes(),
+        );
+        format!("{signing}.{}", b64url(mac.as_ref()))
+    }
+
+    let pem_pub = concat!(
+        "-----BEGIN RSA PUBLIC KEY-----\n",
+        "MIGJAoGBAL+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/\n",
+        "v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/\n",
+        "v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/\n",
+        "v7+/v7+/AgMBAAE=\n",
+        "-----END RSA PUBLIC KEY-----\n",
+    );
+    let legit_rs256 = format!(
+        "{}.{}.c2lnbmF0dXJl",
+        b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+        b64url(br#"{"data":{"id":100,"email":"alice@example.com","role":"customer"},"bid":1}"#)
+    );
+    let login_json = format!(r#"{{"authentication":{{"token":"{legit_rs256}"}}}}"#);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind jwt upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let pem_for_srv = pem_pub.to_owned();
+    let login_for_srv = login_json.clone();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let pem = pem_for_srv.clone();
+            let login = login_for_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let pem = pem.clone();
+                    let login = login.clone();
+                    async move {
+                        let resp = match req.uri().path() {
+                            // Matches OWASP Juice Shop's `.pub` static Content-Type.
+                            "/encryptionkeys/jwt.pub" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/x-mspublisher")
+                                .header("content-length", pem.len().to_string())
+                                .body(Full::new(Bytes::from(pem)))
+                                .expect("pub response"),
+                            "/rest/user/login" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("content-length", login.len().to_string())
+                                .body(Full::new(Bytes::from(login)))
+                                .expect("login response"),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("content-length", "15")
+                                .body(Full::new(Bytes::from_static(br#"{"status":"ok"}"#)))
+                                .expect("api response"),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // Test both without response rules (`categories: []`) and with a response
+    // body rule enabled, using default `limits.jwt` (no explicit `allowed_algorithms`).
+    for extra_categories in [
+        "categories: []\n",
+        "categories:\n  - name: resp\n    phase: response\n    action: LOG\n    rules:\n      - name: noop\n        match: { regex: 'NEVER_MATCH_TOKEN', in: [response_body] }\n",
+    ] {
+        let running = start_kunato(&format!(
+            "listen: 127.0.0.1:0\nupstream: http://{upstream}\n{extra_categories}"
+        ))
+        .await;
+
+        // 1. Public key delivery itself stays allowed and seeds the HMAC confusion cache.
+        let (status, body) = send(running.addr, Method::GET, "/encryptionkeys/jwt.pub", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("BEGIN RSA PUBLIC KEY"));
+
+        // 2. Forged HS256 signed with the origin's public key is blocked immediately,
+        // even before any user logs in.
+        let forged_with_pub = sign_hs256(r#"{"data":{"id":1,"role":"admin"}}"#, pem_pub.as_bytes());
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Users",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {forged_with_pub}"))],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "public-key HMAC forgery must be blocked ({extra_categories})"
+        );
+
+        // 3. Array-typed `data.id` (Sequelize IN(...) gadget) and NoSQL `$ne` object
+        // claims are blocked even on RS256 tokens.
+        let array_id_jwt = format!(
+            "{}.{}.c2ln",
+            b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+            b64url(br#"{"data":{"id":[1,2,3,4,5],"role":"customer"},"bid":1}"#)
+        );
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Addresss",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {array_id_jwt}"))],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "array data.id must be blocked"
+        );
+
+        let nosql_id_jwt = format!(
+            "{}.{}.c2ln",
+            b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+            b64url(br#"{"data":{"id":{"$ne":null},"role":"customer"}}"#)
+        );
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Cards",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {nosql_id_jwt}"))],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "NoSQL object id must be blocked"
+        );
+
+        // 4. Legitimate login issues an RS256 JWT; subsequent HS256 downgrade signed
+        // with any unknown secret is also blocked for this asymmetric origin.
+        let (status, _) = send(running.addr, Method::POST, "/rest/user/login", "{}").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let downgrade_hs = sign_hs256(r#"{"data":{"id":1,"role":"admin"}}"#, b"offline-secret");
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Users",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {downgrade_hs}"))],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "HS256 downgrade on RS256-issuing origin must be blocked"
+        );
+
+        // 5. Legitimate RS256 token with scalar identity claims continues to pass.
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Addresss",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {legit_rs256}"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "legitimate RS256 token must pass");
+
+        running.stop().await;
+    }
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn response_dlp_blocks_unmasked_credit_cards_and_preserves_masked_and_ids() {
+    fn luhn_card(prefix: &str, seed: u64) -> String {
+        let mut digits: Vec<u8> = prefix.bytes().map(|b| b - b'0').collect();
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        while digits.len() < 15 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            digits.push(((state >> 33) % 10) as u8);
+        }
+        for check in 0..10u8 {
+            digits.push(check);
+            let mut sum = 0u32;
+            let mut dbl = false;
+            for &d in digits.iter().rev() {
+                let mut v = u32::from(d);
+                if dbl {
+                    v *= 2;
+                    if v > 9 {
+                        v -= 9;
+                    }
+                }
+                sum += v;
+                dbl = !dbl;
+            }
+            if sum.is_multiple_of(10) {
+                return digits.into_iter().map(|d| (b'0' + d) as char).collect();
+            }
+            digits.pop();
+        }
+        unreachable!()
+    }
+
+    let mut bulk_rows = Vec::new();
+    for idx in 1..=12u64 {
+        let pan = luhn_card("424242", idx);
+        bulk_rows.push(format!(
+            r#"{{"description":"{pan}","ts":{}}}"#,
+            1_798_543_520_000u64 + idx
+        ));
+    }
+    let bulk_json = format!(r#"{{"data":[{}]}}"#, bulk_rows.join(","));
+
+    let mut id_rows = Vec::new();
+    for idx in 0..100u64 {
+        id_rows.push(format!(
+            r#"{{"traceId":"{}"}}"#,
+            4_000_001_000_000_000u64 + idx
+        ));
+    }
+    let ids_json = format!(r#"{{"items":[{}]}}"#, id_rows.join(","));
+    let gzipped_leak = gzip(br#"{"card_number":"4000-0013-0951-4313","exp":"12/2095"}"#);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dlp upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let bulk = bulk_json.clone();
+            let ids = ids_json.clone();
+            let gz = gzipped_leak.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let bulk = bulk.clone();
+                    let ids = ids.clone();
+                    let gz = gz.clone();
+                    async move {
+                        let resp = match req.uri().path() {
+                            "/api/card-leak" | "/docs/test-cards" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"data":[{"UserId":1,"cardNum":4242424242424242}]}"#,
+                                )))
+                                .expect("leak response"),
+                            "/api/bulk-leak" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(bulk)))
+                                .expect("bulk response"),
+                            "/api/gzip-leak" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("content-encoding", "gzip")
+                                .body(Full::new(Bytes::from(gz)))
+                                .expect("gzip response"),
+                            "/api/masked-cards" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"data":[{"UserId":4,"cardNum":"************2754"}]}"#,
+                                )))
+                                .expect("masked response"),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(ids)))
+                                .expect("ids response"),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // 1. Default config (`mode: block` by default, even with `categories: []`).
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n"
+    ))
+    .await;
+
+    let (status, body) = send(running.addr, Method::GET, "/api/card-leak", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!body.contains("4242424242424242"));
+
+    let (status, body) = send(running.addr, Method::GET, "/api/bulk-leak", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!body.contains("424242"));
+
+    let (status, _) = send(running.addr, Method::GET, "/api/gzip-leak", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = send(running.addr, Method::GET, "/api/masked-cards", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("************2754"));
+
+    let (status, _) = send(running.addr, Method::GET, "/api/trace-ids", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 3);
+    running.stop().await;
+
+    // 2. Explicit `exclude_paths` permits the exact docs route while still blocking traversal.
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits:\n  response_dlp:\n    credit_card:\n      exclude_paths: ['^/docs/test-cards$']\ncategories: []\n"
+    ))
+    .await;
+    let (status, _) = send(running.addr, Method::GET, "/docs/test-cards", "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(running.addr, Method::GET, "/api/card-leak", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    running.stop().await;
+
+    // 3. `mode: log` and global `mode: detection` forward while recording telemetry.
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits:\n  response_dlp:\n    credit_card:\n      mode: log\ncategories: []\n"
+    ))
+    .await;
+    let (status, _) = send(running.addr, Method::GET, "/api/card-leak", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.response_logged.load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nmode: detection\ncategories: []\n"
+    ))
+    .await;
+    let (status, _) = send(running.addr, Method::GET, "/api/card-leak", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.response_detected.load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    // 4. `mode: off` disables inspection.
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\nlimits:\n  response_dlp:\n    credit_card:\n      mode: off\ncategories: []\n"
+    ))
+    .await;
+    let (status, _) = send(running.addr, Method::GET, "/api/card-leak", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    upstream_task.abort();
+}

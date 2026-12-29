@@ -165,6 +165,8 @@ limits:
     allowed_issuers: [https://issuer.example.com]
     allowed_audiences: [kunato]
     leeway: 60s
+    scalar_identity_claims: true
+    algorithm_confusion: true
   hardening:
     ssrf:
       internal_hosts: [localhost, 127.0.0.1]
@@ -199,6 +201,12 @@ limits:
     max_decoded_bytes: 1048576
     multi_assertion: block
     unsigned: log
+  response_dlp:
+    credit_card:
+      mode: block
+      bulk_threshold: 5
+      min_luhn_ratio: 0.7
+      exclude_paths: []
 
 protection:
   enabled: true
@@ -551,12 +559,14 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.graphql.max_depth` | `20` | Maximum selection depth. |
 | `limits.graphql.max_fields` | `1000` | Maximum expanded field selections. |
 | `limits.graphql.block_introspection` | `true` | Reject `__schema` and `__type` queries. |
-| `limits.jwt.enabled` | `false`; enabled when `allowed_algorithms` is non-empty | Enable JWT algorithm/claim policy; explicit `false` disables it. |
-| `limits.jwt.allowed_algorithms` | `[]` | Accepted JWT `alg` values; required when enabled. |
+| `limits.jwt.enabled` | `false`; enabled when `allowed_algorithms` is non-empty | Enable explicit JWT algorithm/claim pinning; explicit `false` disables pinning without turning off the independent default guards below. |
+| `limits.jwt.allowed_algorithms` | `[]` | Accepted JWT `alg` values; required when explicit pinning is enabled. |
 | `limits.jwt.require_exp` | `false` | Require an `exp` claim. |
 | `limits.jwt.allowed_issuers` | `[]` | Accepted `iss` values. |
 | `limits.jwt.allowed_audiences` | `[]` | Accepted `aud` values. |
 | `limits.jwt.leeway` | `60s` | Clock skew allowance for time claims. |
+| `limits.jwt.scalar_identity_claims` | `true` | Reject JWT payloads whose standard scalar claims (`sub`, `iss`, `jti`, `exp`, `nbf`, `iat`, `auth_time`) or singular identity claims (e.g., `id`, `data.id`, `user_id`, `role`, `email`) carry JSON arrays/objects or NoSQL `$` query operators; preserves OIDC multi-value claims (`aud`, `roles`, `groups`, `firebase.identities`). |
+| `limits.jwt.algorithm_confusion` | `true` | Cache origin-served PEM/JWKS public keys to reject `HS256`/`HS384`/`HS512` JWTs signed with an origin public key, and reject symmetric HMAC JWTs when the upstream origin has been observed issuing asymmetric JWTs (`RS*`/`PS*`/`ES*`/`EdDSA`) without issuing symmetric HMAC JWTs. |
 | `limits.hardening.ssrf.enabled` | enabled when a host or suffix is listed | Reject SSRF-shaped internal destinations; explicit `false` disables it. |
 | `limits.hardening.ssrf.internal_hosts` | `[]` | Exact internal host names to protect. |
 | `limits.hardening.ssrf.internal_suffixes` | `[]` | Internal suffixes; a leading dot is optional. |
@@ -585,6 +595,10 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.saml.max_decoded_bytes` | `1048576` (1 MiB) | Request-wide decoded SAML budget. |
 | `limits.saml.multi_assertion` | `block` | `log` or `block` for multiple assertions with different subjects. |
 | `limits.saml.unsigned` | `log` | `log` or `block` for an unsigned SAML response. |
+| `limits.response_dlp.credit_card.mode` | `block` | `block`, `log`, or `off` for response-phase unmasked credit-card PAN detection (`response-dlp/credit-card-pan`). |
+| `limits.response_dlp.credit_card.bulk_threshold` | `5` | Minimum distinct IIN/BIN + Luhn valid PANs required for unlabeled bulk-dump detection, `1..=1000`. |
+| `limits.response_dlp.credit_card.min_luhn_ratio` | `0.7` | Minimum ratio of Luhn-valid PAN occurrences over IIN-matching 13–19 digit candidates for bulk detection, `0.1..=1.0`. |
+| `limits.response_dlp.credit_card.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from credit-card DLP when every decoded/normalized path form matches (for example documentation pages listing test cards). |
 
 ## Protection
 

@@ -1764,11 +1764,34 @@ subscription transported over a WebSocket tunnel sends its operations in frames
 after the `101` handshake; those frames are matched by body and `response_body`
 rules but are not parsed for GraphQL depth or complexity.
 
-### JWT algorithm policy
+### JWT algorithm policy and default guards
 
-An application-specific JWT policy can pin the accepted header algorithms. The
-policy is off until a block lists at least one algorithm; writing the list is
-enough to enable it. Set `enabled: false` to keep the list for later:
+Two zero-config JWT guards are enabled by default (`limits.jwt.scalar_identity_claims: true`
+and `limits.jwt.algorithm_confusion: true`) and operate independently of explicit
+algorithm pinning (`limits.jwt.enabled: false` disables pinning only; disable
+each guard explicitly with `scalar_identity_claims: false` or
+`algorithm_confusion: false`):
+
+- **Scalar identity-claim validation** inspects decoded JWT claim objects and
+  rejects JSON arrays or objects in RFC 7519 scalar claims (`sub`, `iss`, `jti`,
+  `exp`, `nbf`, `iat`, `auth_time`) or singular identity/attribute claims
+  (including nested keys such as `data.id`, `user_id`, `account_id`, `role`,
+  and `email`) as well as NoSQL `$` query-operator keys, closing ORM `IN (...)`
+  bulk-extraction gadgets while allowing standard OIDC arrays (`aud`, `roles`,
+  `groups`, `permissions`, `firebase.identities`).
+- **Origin-observed algorithm-confusion detection** inspects 2xx upstream
+  responses per origin to cache served PEM public keys / certificates (with
+  PKCS#1↔SPKI and newline normalizations) and RSA JWKS keys, rejecting any
+  `HS256`/`HS384`/`HS512` token whose HMAC matches a cached public key. It also
+  tracks whether each origin issues asymmetric (`RS*`/`PS*`/`ES*`/`EdDSA`) or
+  symmetric (`HS*`) JWTs — ignoring client-supplied tokens echoed back in the
+  response — and rejects symmetric HMAC tokens once an origin is observed
+  issuing asymmetric JWTs without issuing symmetric HMAC JWTs.
+
+An application-specific JWT policy can additionally pin the accepted header
+algorithms. Explicit pinning is off until a block lists at least one algorithm;
+writing the list is enough to enable it. Set `enabled: false` to keep the list
+for later without disabling the default guards above:
 
 ```yaml
 limits:
@@ -1778,6 +1801,8 @@ limits:
     allowed_issuers: [https://issuer.example]
     allowed_audiences: [kunato-lab]
     leeway: 30s
+    scalar_identity_claims: true
+    algorithm_confusion: true
 ```
 
 When enabled, `Authorization: Bearer` tokens and JWT-shaped cookie values whose
@@ -1802,6 +1827,39 @@ unescaping), so a token written as `eyJ...%2E...` or `eyJ...\u002E...` is still
 checked. Algorithm names are compared
 case-insensitively after normalization; each entry is 1-32 ASCII letters,
 digits, `-`, or `_`, and at most 16 entries are accepted.
+
+### Response credit-card DLP
+
+`limits.response_dlp.credit_card` runs by default (`mode: block`) on decoded
+HTTP response prefixes (up to `limits.max_response_body_bytes`, capped at 1 MiB)
+and WebSocket server-to-client frames to block unmasked 13–19 digit payment
+card numbers (PANs) as a last-line defense:
+
+```yaml
+limits:
+  response_dlp:
+    credit_card:
+      mode: block           # block | log | off
+      bulk_threshold: 5
+      min_luhn_ratio: 0.7
+      exclude_paths: []
+```
+
+Detection validates both major-network IIN/BIN prefixes (Visa, Mastercard,
+American Express, Discover, JCB, Diners Club, UnionPay) and Luhn checksums,
+skipping masked values (`************1234`), binary/media/script assets, and
+non-card digit runs. It triggers on either (1) a single valid PAN immediately
+following a structured card field name (`cardNum`, `card_number`, `pan`,
+`<cardNumber>`, etc.) or (2) at least `bulk_threshold` distinct valid PANs
+whose Luhn pass ratio across IIN-matching candidates meets `min_luhn_ratio`
+(distinguishing real card dumps at ~100% from random numeric IDs at ~10%). Raw
+PAN values are never written to logs. Enforced blocks return `403` under
+`response-dlp/credit-card-pan` and couple into response-block behavioral
+tracking (Gravity, Sequence, probing, under-fire, and Oracle Degradation); under
+global `mode: detection` or `credit_card.mode: log`, matches are recorded
+without blocking. Routes that intentionally publish test card numbers (such as
+developer documentation) can be exempted with `exclude_paths`, which requires
+every decoded and normalized path form to match.
 
 ### Request hardening
 

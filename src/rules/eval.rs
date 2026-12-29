@@ -3159,4 +3159,115 @@ categories:
             );
         }
     }
+
+    #[test]
+    fn bundled_rules_cover_json_sqli_boolean_column_comments_and_sequelize_sqlite_errors() {
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        let mut json_hdr = HeaderMap::new();
+        json_hdr.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        let login_uri: Uri = "/rest/user/login".parse().expect("valid URI");
+        let source = "198.51.100.9".parse().expect("valid IP");
+
+        for (body, expected_rule) in [
+            (
+                br#"{"email":"\u0027 OR 1--","password":"x"}"#.as_slice(),
+                "quote-boolean-comment-taunts",
+            ),
+            (
+                br#"{"email":"\u0027) OR 1--","password":"x"}"#.as_slice(),
+                "quote-boolean-comment-taunts",
+            ),
+            (
+                br#"{"email":"\u0027 OR true--","password":"x"}"#.as_slice(),
+                "quote-boolean-comment-taunts",
+            ),
+            (
+                br#"{"email":"\u0027 OR NOT 0--","password":"x"}"#.as_slice(),
+                "quote-boolean-comment-taunts",
+            ),
+            (
+                br#"{"email":"\u0027 OR id IS 15--","password":"x"}"#.as_slice(),
+                "quote-column-predicate-comment",
+            ),
+            (
+                br#"{"email":"\u0027 OR role=\u0027accounting\u0027--","password":"x"}"#.as_slice(),
+                "quote-column-predicate-comment",
+            ),
+            (
+                br#"{"email":"\u0027 OR email IS NOT NULL--","password":"x"}"#.as_slice(),
+                "quote-column-predicate-comment",
+            ),
+            (
+                br#"{"email":"\u0027 OR id=15#","password":"x"}"#.as_slice(),
+                "quote-column-predicate-comment",
+            ),
+        ] {
+            let state = crate::protection::ProtectionState::new();
+            let view = RequestView::with_body_decoding(
+                &Method::POST,
+                &login_uri,
+                &json_hdr,
+                body,
+                source,
+                true,
+            );
+            let outcome = evaluate(&config, &view, Some(&state));
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        for benign in [
+            br#"{"email":"alice.o-brien@example.com","password":"correct-horse-battery-staple"}"#
+                .as_slice(),
+            br#"{"note":"Alice's plan or 1 item -- confirmed","status":"ok"}"#.as_slice(),
+            br#"{"note":"We don't know if id is 15 yet","status":"draft"}"#.as_slice(),
+            br#"{"args":["--port","8080"],"role":"customer"}"#.as_slice(),
+        ] {
+            let state = crate::protection::ProtectionState::new();
+            let view = RequestView::with_body_decoding(
+                &Method::POST,
+                &login_uri,
+                &json_hdr,
+                benign,
+                source,
+                true,
+            );
+            let outcome = evaluate(&config, &view, Some(&state));
+            assert!(
+                outcome.blocked.is_none(),
+                "benign JSON {} must pass (got {:?})",
+                String::from_utf8_lossy(benign),
+                outcome.blocked
+            );
+        }
+
+        for error_body in [
+            b"<h1>App (Express ^4.22.1)</h1><h2>500 SequelizeDatabaseError: SQLITE_ERROR: near \"bbb\": syntax error</h2>".as_slice(),
+            br#"{"error":{"code":"SQLITE_ERROR","message":"syntax error"}}"#.as_slice(),
+            b"at Query.formatError (/app/node_modules/sequelize/lib/dialects/sqlite/query.js:185:27)".as_slice(),
+        ] {
+            let outcome = evaluate_bundled_response(&config, "/rest/user/login", error_body);
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("sql-error-message"),
+                "{}",
+                String::from_utf8_lossy(error_body)
+            );
+        }
+
+        let benign_docs = evaluate_bundled_response(
+            &config,
+            "/docs/errors",
+            b"<p>How to handle SQLITE_ERROR codes in Node.js Sequelize migrations</p>",
+        );
+        assert!(benign_docs.blocked.is_none(), "error guide prose must pass");
+    }
 }

@@ -146,6 +146,23 @@ services:
       back: {}
       data: {}
 
+  juice-shop:
+    <<: *fixture
+    image: ${LAB_JUICE_SHOP_IMAGE:?Run prepare first}
+    user: "65532:65532"
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 128
+    environment:
+      NODE_ENV: unsafe
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/rest/admin/application-version').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+    networks:
+      back: {}
+
   cve:
     <<: *fixture
     image: ${LAB_CVE_IMAGE:?Run prepare first}

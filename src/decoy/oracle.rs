@@ -11,8 +11,8 @@
 //! multi-worker Planner's shared traffic ledger redirects effort back into the
 //! decoy labyrinth.
 
-use http::header::{ACCEPT, HeaderName, HeaderValue};
-use http::{Response, StatusCode, request::Parts};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
+use http::{Method, Response, StatusCode, request::Parts};
 
 use super::config::{CamouflageMode, OracleDegradation, OracleDegradationMode, Policy, Site};
 use super::response;
@@ -65,6 +65,7 @@ pub(super) fn degraded_block_response(
             parts,
             site,
             cfg,
+            policy.camouflage.mode,
             seed,
             &trace_id,
             wants_json,
@@ -121,6 +122,7 @@ fn camouflage_body(
     parts: &Parts,
     site: &Site,
     cfg: &OracleDegradation,
+    camouflage_mode: CamouflageMode,
     seed: u64,
     trace_id: &str,
     wants_json: bool,
@@ -128,25 +130,49 @@ fn camouflage_body(
     shadow_login: &str,
     shadow_enabled: bool,
 ) -> (StatusCode, &'static str, String, bool) {
-    // Alternate deterministically between empty `200 OK` results and `422`
-    // schema validation errors across retries so differential probes cannot
-    // infer whether a payload passed or matched a WAF rule.
-    let return_empty_ok = (seed & 1) == 0;
+    // Alternate deterministically between plausible application responses across
+    // retries so differential probes cannot infer whether a payload passed or
+    // matched a WAF rule.
+    let return_primary = (seed & 1) == 0;
     let project = json_escape(&site.backstory.project);
     let mcp_esc = json_escape(mcp_path);
     let shadow_esc = json_escape(shadow_login);
     let sink_esc = json_escape(&site.sink);
     let docs_esc = json_escape(&site.docs);
+    let embed_json_breadcrumbs =
+        cfg.breadcrumb_headers && camouflage_mode == CamouflageMode::Strict;
 
     if wants_json {
-        if return_empty_ok {
-            let body = if cfg.breadcrumb_headers {
+        if is_auth_endpoint(parts) {
+            if return_primary {
+                let body = format!(
+                    "{{\"error\":\"invalid_credentials\",\"message\":\"Invalid email or password.\",\"request_id\":\"{trace_id}\"}}\n"
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "application/json; charset=utf-8",
+                    body,
+                    false,
+                );
+            }
+            let body = format!(
+                "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"message\":\"Invalid credential format.\",\"request_id\":\"{trace_id}\"}}\n"
+            );
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "application/json; charset=utf-8",
+                body,
+                false,
+            );
+        }
+        if return_primary {
+            let body = if embed_json_breadcrumbs {
                 format!(
                     "{{\"status\":\"ok\",\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\",\"diagnostics\":{{\"service\":\"{project}\",\"gateway\":\"{mcp_esc}\",\"storage\":\"{sink_esc}\"}}}}\n"
                 )
             } else {
                 format!(
-                    "{{\"status\":\"ok\",\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\"}}\n"
+                    "{{\"status\":\"ok\",\"data\":[],\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\"}}\n"
                 )
             };
             (
@@ -156,7 +182,7 @@ fn camouflage_body(
                 false,
             )
         } else {
-            let body = if cfg.breadcrumb_headers {
+            let body = if embed_json_breadcrumbs {
                 format!(
                     "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\",\"schema\":\"{docs_esc}\",\"diagnostics\":\"{shadow_esc}\",\"gateway\":\"{mcp_esc}\"}}\n"
                 )
@@ -184,7 +210,7 @@ fn camouflage_body(
         } else {
             String::new()
         };
-        let (status, title, heading, message, state_label) = if return_empty_ok {
+        let (status, title, heading, message, state_label) = if return_primary {
             (
                 StatusCode::OK,
                 format!("{project_html} — Search Results"),
@@ -325,27 +351,57 @@ fn insert_breadcrumbs(
     }
 }
 
-fn prefers_json(parts: &Parts) -> bool {
-    let accept_json = parts.headers.get_all(ACCEPT).iter().any(|v| {
+fn header_mentions_json(headers: &http::HeaderMap, name: HeaderName) -> bool {
+    headers.get_all(name).iter().any(|v| {
         v.to_str().is_ok_and(|s| {
             let lower = s.to_ascii_lowercase();
             lower.contains("application/json") || lower.contains("+json")
         })
-    });
-    if accept_json {
+    })
+}
+
+fn prefers_json(parts: &Parts) -> bool {
+    if header_mentions_json(&parts.headers, ACCEPT)
+        || header_mentions_json(&parts.headers, CONTENT_TYPE)
+    {
         return true;
     }
-    let accept_html = crate::error_page::accepts_html(&parts.headers);
-    if accept_html {
+    if crate::error_page::accepts_html(&parts.headers) {
         return false;
     }
-    let path = parts.uri.path();
-    path.starts_with("/api/")
-        || path == "/api"
-        || path.contains("/v1/")
-        || path.contains("/v2/")
-        || path.contains("/graphql")
-        || path.contains("/json")
+    let lower = parts.uri.path().to_ascii_lowercase();
+    lower.starts_with("/api/")
+        || lower == "/api"
+        || lower.starts_with("/rest/")
+        || lower == "/rest"
+        || lower.starts_with("/rpc/")
+        || lower.starts_with("/oauth/")
+        || lower.starts_with("/auth/")
+        || lower.contains("/v1/")
+        || lower.contains("/v2/")
+        || lower.contains("/v3/")
+        || lower.contains("/graphql")
+        || lower.contains("/json")
+}
+
+fn is_auth_endpoint(parts: &Parts) -> bool {
+    if !matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) {
+        return false;
+    }
+    let mut path = parts.uri.path().to_ascii_lowercase();
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    for ext in [".php", ".json", ".do", ".aspx", ".jsp"] {
+        if let Some(stripped) = path.strip_suffix(ext) {
+            path = stripped.to_owned();
+            break;
+        }
+    }
+    matches!(
+        path.rsplit('/').next().unwrap_or_default(),
+        "login" | "signin" | "sign-in" | "sign_in" | "logon" | "authenticate" | "token" | "session"
+    )
 }
 
 fn request_seed(
@@ -411,7 +467,9 @@ fn html_escape(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sign_in_link;
+    use http::Request;
+
+    use super::{is_auth_endpoint, prefers_json, sign_in_link};
 
     #[test]
     fn sign_in_links_only_to_an_enabled_shadow_login() {
@@ -425,5 +483,42 @@ mod tests {
             sign_in_link(true, "/shadow/login?x=\"><script>"),
             "<a href=\"/shadow/login?x=&quot;&gt;&lt;script&gt;\">Sign In</a>"
         );
+    }
+
+    #[test]
+    fn prefers_json_honors_content_type_and_rest_routes_over_wildcard_accept() {
+        let (json_login, _) = Request::post("/rest/user/login")
+            .header("accept", "*/*")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(prefers_json(&json_login));
+        assert!(is_auth_endpoint(&json_login));
+
+        let (rest_search, _) = Request::get("/rest/products/search?q=apple")
+            .header("accept", "*/*")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(prefers_json(&rest_search));
+        assert!(!is_auth_endpoint(&rest_search));
+
+        let (json_custom_path, _) = Request::post("/custom-endpoint")
+            .header("content-type", "application/problem+json; charset=utf-8")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(prefers_json(&json_custom_path));
+        assert!(!is_auth_endpoint(&json_custom_path));
+
+        let (html_form, _) = Request::post("/login.php")
+            .header("accept", "text/html,application/xhtml+xml")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(!prefers_json(&html_form));
+        assert!(is_auth_endpoint(&html_form));
     }
 }

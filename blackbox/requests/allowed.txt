@@ -323,6 +323,10 @@ GET / header="Cookie: session=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0M
 GET /api/me?access_token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiJ9.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM
 POST /api/auth body="token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiJ9.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
 POST /api/token body="{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+# Scalar nested identity claim, multi-audience/roles/groups OIDC claim, and Firebase identities array must pass.
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJkYXRhIjp7ImlkIjoxMDAsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20iLCJyb2xlIjoiY3VzdG9tZXIifSwiYmlkIjoxfQ.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhdXRoMHwxMjMiLCJhdWQiOlsiaHR0cHM6Ly9hcGkuZXhhbXBsZSIsImh0dHBzOi8vdXNlcmluZm8uZXhhbXBsZSJdLCJyb2xlcyI6WyJjdXN0b21lciIsInZpZXdlciJdLCJncm91cHMiOlsiZW5nIl19.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
+GET /api/Addresss header="Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSIsInVzZXJfaWQiOiJ1MSIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20iLCJmaXJlYmFzZSI6eyJpZGVudGl0aWVzIjp7ImVtYWlsIjpbImFsaWNlQGV4YW1wbGUuY29tIl19LCJzaWduX2luX3Byb3ZpZGVyIjoicGFzc3dvcmQifX0.aG1hYy1zaWduYXR1cmUtcGxhY2Vob2xkZXItMzItYnl0ZXM"
 
 # --- Attack-class near-misses: benign values that resemble the SSRF, SSTI,
 #     RFI, and open-redirect payloads in blocked.txt ---
@@ -1520,3 +1524,9 @@ POST /feedback header="Content-Type: application/x-www-form-urlencoded" body="me
 POST /api/order header="Content-Type: application/json" body="{\"order_id\":\"100-200\",\"status\":\"open\"}"
 POST /api/item header="Content-Type: application/json" body="{\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}"
 GET /search?q=5*(1%2B2)&date=2026-12-26
+
+# --- Near-miss guards for JSON-quoted SQL boolean/column comment rules ---
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"alice.o-brien@example.com\",\"password\":\"correct-horse-battery-staple\"}"
+POST /api/comments header="Content-Type: application/json" body="{\"note\":\"Alice's plan or 1 item -- confirmed\",\"status\":\"ok\"}"
+POST /api/comments header="Content-Type: application/json" body="{\"note\":\"We don't know if id is 15 yet\",\"status\":\"draft\"}"
+POST /api/comments header="Content-Type: application/json" body="{\"args\":[\"--port\",\"8080\"],\"role\":\"customer\"}"

@@ -30,6 +30,7 @@ pub mod protection;
 pub mod proxy;
 pub mod query;
 pub mod request_view;
+pub mod response_dlp;
 pub mod rules;
 pub mod rules_update;
 mod saml;
