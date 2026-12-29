@@ -135,6 +135,7 @@ docs/
   security-lab-testing-model.md # Lab control/evidence model, verdicts, and diagrams
   security-testing.md # Local attack-tool lab design and verification process
   sandbox-design.md   # Landlock and seccomp design for the proxy and console
+  spa-metaframework-design.md # SPA and meta-framework WAF, proxy, decoy, and mirage design
 packaging/
   kunato.service              # systemd unit for proxy (`kunato`)
   kunato-console.service      # systemd unit for `kunato console` (`kunato-console`)
