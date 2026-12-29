@@ -9,7 +9,7 @@ use http::{
 };
 
 use super::config::CamouflageMode;
-use super::runtime::OriginFingerprint;
+use super::runtime::{EtagStyle, OriginFingerprint};
 use crate::proxy::{ProxyBody, full_body};
 
 #[derive(Clone)]
@@ -20,6 +20,13 @@ struct Local {
     cache_control: Option<Cow<'static, str>>,
     csp: Option<&'static str>,
     validators: Option<(String, String)>,
+    /// Optional synthetic `ETag` applied only to degraded WAF oracle responses
+    /// when `OriginFingerprint` observed an upstream `ETag` style.
+    degraded_etag: Option<String>,
+    /// Mirror static `Access-Control-Allow-Origin: *` strictly on secret-free
+    /// degraded WAF oracle responses when the real origin sends static `*`
+    /// without credentials. Lures and decoy APIs keep CORS stripped.
+    degraded_allow_origin_wildcard: bool,
     camouflage: CamouflageMode,
 }
 
@@ -91,6 +98,8 @@ fn build(
         cache_control: cache_control.map(Cow::Borrowed),
         csp: None,
         validators,
+        degraded_etag: None,
+        degraded_allow_origin_wildcard: false,
         camouflage,
     });
     response.extensions_mut().insert(LocalResponse);
@@ -113,16 +122,21 @@ pub(super) fn with_csp(
     response
 }
 
-/// Overlay passively observed origin structural headers onto a local decoy
-/// response so `camouflage.mode: origin` responses match the upstream's header
-/// profile. Site-wide `response_headers.apply` still runs afterward, so
-/// configured removals (such as `server` / `x-powered-by`) apply identically to
-/// both real upstream and degraded responses.
+/// Overlay passively observed origin structural headers onto a secret-free
+/// degraded WAF oracle response so `camouflage.mode: origin` responses match
+/// the upstream's header profile (including security headers, static custom
+/// headers, ETag style, and static non-credentialed wildcard CORS). Site-wide
+/// `response_headers.apply` still runs afterward, so configured removals (such
+/// as `server` / `x-powered-by`) apply identically to both real upstream and
+/// degraded responses.
 pub(super) fn with_origin_headers(
     mut response: Response<ProxyBody>,
     fp: &OriginFingerprint,
+    wants_json: bool,
+    body_bytes: &[u8],
 ) -> Response<ProxyBody> {
-    if let Some(cc) = &fp.cache_control
+    if !wants_json
+        && let Some(cc) = &fp.cache_control
         && let Ok(val) = HeaderValue::from_str(cc)
     {
         if let Some(local) = response.extensions_mut().get_mut::<Local>() {
@@ -130,13 +144,29 @@ pub(super) fn with_origin_headers(
         }
         response.headers_mut().insert(CACHE_CONTROL, val);
     }
+    if let Some(local) = response.extensions_mut().get_mut::<Local>() {
+        if wants_json && fp.etag_style != EtagStyle::None {
+            local.degraded_etag = Some(synthetic_etag(fp.etag_style, body_bytes));
+        }
+        if fp.allow_origin_wildcard {
+            local.degraded_allow_origin_wildcard = true;
+        }
+    }
+    let vary = if wants_json {
+        fp.api_vary.as_deref().or(fp.vary.as_deref())
+    } else {
+        fp.vary.as_deref()
+    };
     let headers = response.headers_mut();
     for (name, value) in [
         ("server", fp.server.as_deref()),
         ("x-powered-by", fp.powered_by.as_deref()),
-        ("pragma", fp.pragma.as_deref()),
-        ("expires", fp.expires.as_deref()),
-        ("vary", fp.vary.as_deref()),
+        ("vary", vary),
+        ("x-content-type-options", fp.content_type_options.as_deref()),
+        ("x-frame-options", fp.frame_options.as_deref()),
+        ("referrer-policy", fp.referrer_policy.as_deref()),
+        ("permissions-policy", fp.permissions_policy.as_deref()),
+        ("feature-policy", fp.feature_policy.as_deref()),
     ] {
         if let Some(raw) = value
             && let Ok(val) = HeaderValue::from_str(raw)
@@ -144,7 +174,40 @@ pub(super) fn with_origin_headers(
             headers.insert(HeaderName::from_static(name), val);
         }
     }
+    if !wants_json {
+        for (name, value) in [
+            ("pragma", fp.pragma.as_deref()),
+            ("expires", fp.expires.as_deref()),
+        ] {
+            if let Some(raw) = value
+                && let Ok(val) = HeaderValue::from_str(raw)
+            {
+                headers.insert(HeaderName::from_static(name), val);
+            }
+        }
+    }
+    for (name, value) in &fp.static_custom_headers {
+        if let (Ok(header_name), Ok(header_val)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(header_name, header_val);
+        }
+    }
     response
+}
+
+fn synthetic_etag(style: EtagStyle, body: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in body {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    match style {
+        EtagStyle::Weak => format!("W/\"{:x}-{:012x}\"", body.len(), hash & 0xffff_ffff_ffff),
+        EtagStyle::Strong => format!("\"{:016x}\"", hash),
+        EtagStyle::None => String::new(),
+    }
 }
 
 pub(crate) fn is_local(response: &Response<ProxyBody>) -> bool {
@@ -217,6 +280,16 @@ pub(crate) fn finalize(response: &mut Response<ProxyBody>) {
                 headers.insert(HeaderName::from_static(name), value);
             }
         }
+    } else if let Some(etag) = &local.degraded_etag
+        && let Ok(value) = HeaderValue::from_str(etag)
+    {
+        headers.insert(ETAG, value);
+    }
+    if local.degraded_allow_origin_wildcard {
+        headers.insert(
+            HeaderName::from_static("access-control-allow-origin"),
+            HeaderValue::from_static("*"),
+        );
     }
     // RFC 9110 §8.6 forbids Content-Length on 204 No Content and 1xx responses.
     if status == StatusCode::NO_CONTENT || status.is_informational() {

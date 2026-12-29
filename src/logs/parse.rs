@@ -50,6 +50,7 @@ impl LogEntry {
                         "rate-limit"
                     }
                 }
+                "decoy.gravity_tarpit" => "decoy",
                 "protection.ban" => "ban",
                 "request.blocked" | "response.blocked" => "block",
                 "request.detected" | "response.detected" => "detect",
@@ -612,6 +613,11 @@ mod tests {
             "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy gravity rate limit exceeded event=\"decoy.gravity\" client=203.0.113.9 enforced=false"
         ));
         assert_eq!(gravity_detected.event(), "detect");
+
+        let gravity_tarpit = parse_line(&format!(
+            "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::proxy::server: decoy gravity stealth tarpit absorbed over-budget request event=\"decoy.gravity_tarpit\" client=203.0.113.9 delay_ms=800 grace_used=1 enforced=true"
+        ));
+        assert_eq!(gravity_tarpit.event(), "decoy");
 
         let mirage = parse_line(&format!(
             "{PREFIX}2026-10-21T09:35:17.234772Z  INFO kunato::decoy::scan: decoy credential returned site=blog action=\"MIRAGE\" enforced=false client=203.0.113.9"

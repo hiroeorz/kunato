@@ -16,6 +16,7 @@ use http::{Method, Response, StatusCode, request::Parts};
 
 use super::config::{CamouflageMode, OracleDegradation, OracleDegradationMode, Policy, Site};
 use super::response;
+use super::runtime::{JsonCollectionShape, OriginFingerprint};
 use crate::proxy::ProxyBody;
 
 const SHADOW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -60,28 +61,45 @@ pub(super) fn degraded_block_response(
         .then(|| policy.runtime.origin_fingerprint())
         .flatten();
 
+    let include_json_request_id = policy.camouflage.mode == CamouflageMode::Strict
+        || origin_fp.as_ref().is_some_and(|fp| fp.json_has_request_id)
+        || cfg.breadcrumb_headers;
+
     let (status, content_type, body, is_html_shadow) = match cfg.mode {
         OracleDegradationMode::Camouflage => camouflage_body(
             parts,
             site,
             cfg,
             policy.camouflage.mode,
+            origin_fp.as_ref(),
             seed,
             &trace_id,
             wants_json,
+            include_json_request_id,
             mcp_path,
             &shadow_login,
             shadow_enabled,
         ),
-        OracleDegradationMode::Shadow => {
-            shadow_handoff_body(site, cfg, &trace_id, wants_json, mcp_path, &shadow_login)
-        }
+        OracleDegradationMode::Shadow => shadow_handoff_body(
+            site,
+            cfg,
+            &trace_id,
+            wants_json,
+            include_json_request_id,
+            mcp_path,
+            &shadow_login,
+        ),
     };
+
+    let include_request_id = policy.camouflage.mode == CamouflageMode::Strict
+        || origin_fp.as_ref().is_some_and(|fp| fp.has_request_id)
+        || (cfg.breadcrumb_headers && (wants_json || is_html_shadow));
 
     let default_cache = match policy.camouflage.mode {
         CamouflageMode::Strict => Some("no-store"),
         CamouflageMode::Origin => Some("private, no-cache"),
     };
+    let body_len_hash_input = body.clone();
     let mut resp = response::response(
         status,
         body,
@@ -92,7 +110,7 @@ pub(super) fn degraded_block_response(
         default_cache,
     );
     if let Some(fp) = &origin_fp {
-        resp = response::with_origin_headers(resp, fp);
+        resp = response::with_origin_headers(resp, fp, wants_json, body_len_hash_input.as_bytes());
     }
     let apply_csp = !wants_json
         && (is_html_shadow
@@ -101,18 +119,12 @@ pub(super) fn degraded_block_response(
     if apply_csp {
         resp = response::with_csp(resp, SHADOW_CSP);
     }
+    if include_request_id && let Ok(value) = HeaderValue::from_str(&trace_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), value);
+    }
     if cfg.breadcrumb_headers {
-        let include_request_id = wants_json
-            || is_html_shadow
-            || policy.camouflage.mode == CamouflageMode::Strict
-            || origin_fp.as_ref().is_some_and(|fp| fp.has_request_id);
-        insert_breadcrumbs(
-            resp.headers_mut(),
-            site,
-            mcp_path,
-            &shadow_login,
-            include_request_id.then_some(trace_id.as_str()),
-        );
+        insert_breadcrumbs(resp.headers_mut(), site, mcp_path, &shadow_login);
     }
     resp
 }
@@ -123,17 +135,23 @@ fn camouflage_body(
     site: &Site,
     cfg: &OracleDegradation,
     camouflage_mode: CamouflageMode,
+    origin_fp: Option<&OriginFingerprint>,
     seed: u64,
     trace_id: &str,
     wants_json: bool,
+    include_json_request_id: bool,
     mcp_path: &str,
     shadow_login: &str,
     shadow_enabled: bool,
 ) -> (StatusCode, &'static str, String, bool) {
     // Alternate deterministically between plausible application responses across
     // retries so differential probes cannot infer whether a payload passed or
-    // matched a WAF rule.
-    let return_primary = (seed & 1) == 0;
+    // matched a WAF rule. On read-only GET/HEAD JSON endpoints in `origin` mode,
+    // prefer 200 empty results so search/list endpoints never emit unnatural
+    // 422 validation codes.
+    let read_only = matches!(parts.method, Method::GET | Method::HEAD);
+    let return_primary =
+        (wants_json && read_only && camouflage_mode == CamouflageMode::Origin) || (seed & 1) == 0;
     let project = json_escape(&site.backstory.project);
     let mcp_esc = json_escape(mcp_path);
     let shadow_esc = json_escape(shadow_login);
@@ -141,12 +159,17 @@ fn camouflage_body(
     let docs_esc = json_escape(&site.docs);
     let embed_json_breadcrumbs =
         cfg.breadcrumb_headers && camouflage_mode == CamouflageMode::Strict;
+    let req_id_suffix = if include_json_request_id {
+        format!(",\"request_id\":\"{trace_id}\"")
+    } else {
+        String::new()
+    };
 
     if wants_json {
         if is_auth_endpoint(parts) {
             if return_primary {
                 let body = format!(
-                    "{{\"error\":\"invalid_credentials\",\"message\":\"Invalid email or password.\",\"request_id\":\"{trace_id}\"}}\n"
+                    "{{\"error\":\"invalid_credentials\",\"message\":\"Invalid email or password.\"{req_id_suffix}}}\n"
                 );
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -156,7 +179,7 @@ fn camouflage_body(
                 );
             }
             let body = format!(
-                "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"message\":\"Invalid credential format.\",\"request_id\":\"{trace_id}\"}}\n"
+                "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"message\":\"Invalid credential format.\"{req_id_suffix}}}\n"
             );
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -171,8 +194,9 @@ fn camouflage_body(
                     "{{\"status\":\"ok\",\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\",\"diagnostics\":{{\"service\":\"{project}\",\"gateway\":\"{mcp_esc}\",\"storage\":\"{sink_esc}\"}}}}\n"
                 )
             } else {
-                format!(
-                    "{{\"status\":\"ok\",\"data\":[],\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\"}}\n"
+                render_origin_empty_collection(
+                    origin_fp.and_then(|fp| fp.json_collection.as_ref()),
+                    include_json_request_id.then_some(trace_id),
                 )
             };
             (
@@ -188,7 +212,7 @@ fn camouflage_body(
                 )
             } else {
                 format!(
-                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\"}}\n"
+                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\"{req_id_suffix}}}\n"
                 )
             };
             (
@@ -269,6 +293,56 @@ footer{{max-width:860px;margin:18px auto 32px;padding:0 16px;color:#9ca3af;font-
     }
 }
 
+fn render_origin_empty_collection(
+    shape: Option<&JsonCollectionShape>,
+    request_id: Option<&str>,
+) -> String {
+    match shape {
+        Some(JsonCollectionShape::BareArray) => "[]\n".to_owned(),
+        Some(JsonCollectionShape::Wrapped {
+            status_field,
+            collection_key,
+            total_key,
+        }) => {
+            let mut out = String::from("{");
+            let mut first = true;
+            if let Some((k, v)) = status_field {
+                out.push('"');
+                out.push_str(&json_escape(k));
+                out.push_str("\":\"");
+                out.push_str(&json_escape(v));
+                out.push('"');
+                first = false;
+            }
+            if !first {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&json_escape(collection_key));
+            out.push_str("\":[]");
+            if let Some(total) = total_key {
+                out.push_str(",\"");
+                out.push_str(&json_escape(total));
+                out.push_str("\":0");
+            }
+            if let Some(trace_id) = request_id {
+                out.push_str(",\"request_id\":\"");
+                out.push_str(trace_id);
+                out.push('"');
+            }
+            out.push_str("}\n");
+            out
+        }
+        None => {
+            if let Some(trace_id) = request_id {
+                format!("{{\"data\":[],\"request_id\":\"{trace_id}\"}}\n")
+            } else {
+                "{\"data\":[]}\n".to_owned()
+            }
+        }
+    }
+}
+
 fn sign_in_link(shadow_enabled: bool, shadow_login: &str) -> String {
     if shadow_enabled && !shadow_login.is_empty() {
         format!("<a href=\"{}\">Sign In</a>", html_escape(shadow_login))
@@ -282,6 +356,7 @@ fn shadow_handoff_body(
     cfg: &OracleDegradation,
     trace_id: &str,
     wants_json: bool,
+    include_json_request_id: bool,
     mcp_path: &str,
     shadow_login: &str,
 ) -> (StatusCode, &'static str, String, bool) {
@@ -289,15 +364,20 @@ fn shadow_handoff_body(
     let mcp_json = json_escape(mcp_path);
     let shadow_json = json_escape(shadow_login);
     let docs_json = json_escape(&site.docs);
+    let req_id_suffix = if include_json_request_id {
+        format!(",\"request_id\":\"{trace_id}\"")
+    } else {
+        String::new()
+    };
 
     if wants_json {
         let body = if cfg.breadcrumb_headers {
             format!(
-                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\",\"request_id\":\"{trace_id}\",\"console\":\"{shadow_json}\",\"mcp_gateway\":\"{mcp_json}\",\"api_docs\":\"{docs_json}\"}}\n"
+                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix},\"console\":\"{shadow_json}\",\"mcp_gateway\":\"{mcp_json}\",\"api_docs\":\"{docs_json}\"}}\n"
             )
         } else {
             format!(
-                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\",\"request_id\":\"{trace_id}\"}}\n"
+                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix}}}\n"
             )
         };
         (
@@ -329,13 +409,7 @@ fn insert_breadcrumbs(
     site: &Site,
     mcp_path: &str,
     shadow_login: &str,
-    trace_id: Option<&str>,
 ) {
-    if let Some(trace_id) = trace_id
-        && let Ok(value) = HeaderValue::from_str(trace_id)
-    {
-        headers.insert(HeaderName::from_static("x-request-id"), value);
-    }
     if let Ok(value) = HeaderValue::from_str(mcp_path) {
         headers.insert(HeaderName::from_static("x-ops-gateway"), value);
     }
@@ -469,7 +543,42 @@ fn html_escape(input: &str) -> String {
 mod tests {
     use http::Request;
 
-    use super::{is_auth_endpoint, prefers_json, sign_in_link};
+    use super::super::runtime::JsonCollectionShape;
+    use super::{is_auth_endpoint, prefers_json, render_origin_empty_collection, sign_in_link};
+
+    #[test]
+    fn render_origin_empty_collection_matches_observed_envelope_without_leaking_request_id() {
+        let wrapped = JsonCollectionShape::Wrapped {
+            status_field: Some(("status".to_owned(), "success".to_owned())),
+            collection_key: "data".to_owned(),
+            total_key: None,
+        };
+        assert_eq!(
+            render_origin_empty_collection(Some(&wrapped), None),
+            "{\"status\":\"success\",\"data\":[]}\n"
+        );
+        let paginated = JsonCollectionShape::Wrapped {
+            status_field: None,
+            collection_key: "items".to_owned(),
+            total_key: Some("total".to_owned()),
+        };
+        assert_eq!(
+            render_origin_empty_collection(Some(&paginated), Some("req_1234")),
+            "{\"items\":[],\"total\":0,\"request_id\":\"req_1234\"}\n"
+        );
+        assert_eq!(
+            render_origin_empty_collection(Some(&JsonCollectionShape::BareArray), None),
+            "[]\n"
+        );
+        assert_eq!(
+            render_origin_empty_collection(None, None),
+            "{\"data\":[]}\n"
+        );
+        assert_eq!(
+            render_origin_empty_collection(None, Some("req_9999")),
+            "{\"data\":[],\"request_id\":\"req_9999\"}\n"
+        );
+    }
 
     #[test]
     fn sign_in_links_only_to_an_enabled_shadow_login() {

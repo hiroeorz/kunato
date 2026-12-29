@@ -1,5 +1,6 @@
-//! Bounded session-country tracking. A session is identified only by a
-//! configured cookie's hashed value; the raw cookie is never retained.
+//! Bounded session-country and cross-IP taint tracking. A session is
+//! identified only by a configured cookie's or `Authorization: Bearer` token's
+//! hashed value; raw credentials are never retained.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::time::Instant;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use http::HeaderMap;
-use http::header::SET_COOKIE;
+use http::header::{AUTHORIZATION, SET_COOKIE};
 
 use crate::config::SessionConfig;
 use crate::geoip::CountryCode;
@@ -19,6 +20,30 @@ const SHARD_COUNT: usize = 16;
 const MAX_SEEN_COUNTRIES: usize = 8;
 const MAX_TAINT_SCORED_IPS: usize = 64;
 const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+const MIN_BEARER_TOKEN_BYTES: usize = 16;
+
+/// Extract a well-formed `Authorization: Bearer <token>` value when a single
+/// unambiguous header is present. Callers hash the value immediately and never
+/// retain or log the raw token.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut all = headers.get_all(AUTHORIZATION).iter();
+    let first = all.next()?;
+    if all.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    let (scheme, rest) = raw.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if !(MIN_BEARER_TOKEN_BYTES..=MAX_COOKIE_VALUE_BYTES).contains(&token.len())
+        || !token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some(token)
+}
 
 #[derive(Debug)]
 pub(crate) struct SessionEvidence {
@@ -71,7 +96,9 @@ struct Entry {
     seen_overflow: bool,
     tainted_until: Option<Instant>,
     tainted_by: Option<IpAddr>,
+    taint_decoy_cors_immune: bool,
     taint_scored: Vec<IpAddr>,
+    decoy_propagated: Vec<IpAddr>,
     tainted_blocks: u16,
     updated: Instant,
 }
@@ -116,98 +143,137 @@ impl SessionTracker {
         self.observe_response_at(host, headers, country, config, Instant::now());
     }
 
-    /// Mark the request's configured session cookie as tainted by `source_key`
-    /// so a different IP presenting the same session cookie can inherit a
-    /// low-weight cross-IP continuity signal. Works even without GeoIP.
+    /// Mark the request's configured session cookie and/or bearer token as
+    /// tainted by `source_key` so a different IP presenting the same
+    /// credential inherits cross-IP continuity evidence (and, when
+    /// `decoy_cors_immune` is true, Tier-2 decoy coupling). Works even without
+    /// GeoIP.
     pub(crate) fn taint_session(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
+        decoy_cors_immune: bool,
     ) {
-        self.taint_session_at(host, cookies, source_key, config, Instant::now());
+        self.taint_session_at(
+            host,
+            cookies,
+            bearer,
+            source_key,
+            config,
+            decoy_cors_immune,
+            Instant::now(),
+        );
     }
 
-    /// Observe whether `source_key` is presenting a session cookie tainted by
-    /// a different IP. Returns at most one evidence record per `(session, ip)`
-    /// per taint episode.
+    /// Observe whether `source_key` is presenting a session cookie or bearer
+    /// token tainted by a different IP. Returns at most one evidence record
+    /// per `(session, ip)` per taint episode.
     pub(crate) fn observe_taint(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
     ) -> Option<SessionTaintEvidence> {
-        self.observe_taint_at(host, cookies, source_key, config, Instant::now())
+        self.observe_taint_at(host, cookies, bearer, source_key, config, Instant::now())
+    }
+
+    /// Check whether `source_key` is presenting a decoy-tainted session cookie
+    /// or bearer token from a different source IP so it can immediately
+    /// inherit Tier-2 decoy coupling at request head. Returns at most once per
+    /// `(session, ip)` per taint episode.
+    pub(crate) fn propagate_decoy_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        source_key: IpAddr,
+        config: &SessionConfig,
+    ) -> Option<SessionTaintEvidence> {
+        self.propagate_decoy_taint_at(host, cookies, bearer, source_key, config, Instant::now())
     }
 
     /// Record a WAF rule block on a request carrying an already-tainted
-    /// session cookie. Returns `None` when the session is clean or expired.
-    /// Extends the active taint TTL and increments the cross-IP block counter
-    /// on the session entry so multi-IP rotation cannot reset block counts.
+    /// session cookie or bearer token. Returns `None` when the session is
+    /// clean or expired. Extends the active taint TTL and increments the
+    /// cross-IP block counter on the session entry so multi-IP rotation cannot
+    /// reset block counts.
     pub(crate) fn record_tainted_block(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
     ) -> Option<TaintedSessionBlock> {
-        self.record_tainted_block_at(host, cookies, source_key, config, Instant::now())
+        self.record_tainted_block_at(host, cookies, bearer, source_key, config, Instant::now())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn taint_session_at(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
+        decoy_cors_immune: bool,
         now: Instant,
     ) {
         if !config.enabled || config.taint_ttl.is_zero() {
             return;
         }
-        let Some((name, value)) = selected_cookie(cookies, &config.cookies) else {
-            return;
-        };
-        if value.len() > MAX_COOKIE_VALUE_BYTES {
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        if keys.len == 0 {
             return;
         }
-        let key = session_key(host, name, value);
         let expires = now + config.taint_ttl;
-        let mut shard = lock(&self.shards[shard_index(&key)]);
-        self.prune(&mut shard, &key, config, now);
-        if let Some(entry) = shard.entries.get_mut(&key) {
-            entry.updated = now;
-            if entry.tainted_until.is_none_or(|until| until <= now) {
-                entry.taint_scored.clear();
-                entry.tainted_blocks = 0;
+        for &(key, identity) in &keys.items[..keys.len] {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            if let Some(entry) = shard.entries.get_mut(&key) {
+                entry.updated = now;
+                if entry.tainted_until.is_none_or(|until| until <= now) {
+                    entry.taint_scored.clear();
+                    entry.decoy_propagated.clear();
+                    entry.tainted_blocks = 0;
+                    entry.taint_decoy_cors_immune = decoy_cors_immune;
+                } else {
+                    entry.taint_decoy_cors_immune |= decoy_cors_immune;
+                }
+                entry.tainted_until = Some(expires);
+                entry.tainted_by = Some(source_key);
+                continue;
             }
-            entry.tainted_until = Some(expires);
-            entry.tainted_by = Some(source_key);
-            return;
+            let entry = Entry {
+                identity,
+                baseline: None,
+                observations: 0,
+                confirmed: false,
+                ambiguous: false,
+                seen: Vec::new(),
+                seen_overflow: false,
+                tainted_until: Some(expires),
+                tainted_by: Some(source_key),
+                taint_decoy_cors_immune: decoy_cors_immune,
+                taint_scored: Vec::new(),
+                decoy_propagated: Vec::new(),
+                tainted_blocks: 0,
+                updated: now,
+            };
+            self.insert(&mut shard, key, entry, config.max_tracked);
         }
-        let entry = Entry {
-            identity: session_identity(host, name),
-            baseline: None,
-            observations: 0,
-            confirmed: false,
-            ambiguous: false,
-            seen: Vec::new(),
-            seen_overflow: false,
-            tainted_until: Some(expires),
-            tainted_by: Some(source_key),
-            taint_scored: Vec::new(),
-            tainted_blocks: 0,
-            updated: now,
-        };
-        self.insert(&mut shard, key, entry, config.max_tracked);
     }
 
     fn observe_taint_at(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
         now: Instant,
@@ -215,37 +281,78 @@ impl SessionTracker {
         if !config.enabled || config.taint_ttl.is_zero() {
             return None;
         }
-        let (name, value) = selected_cookie(cookies, &config.cookies)?;
-        if value.len() > MAX_COOKIE_VALUE_BYTES {
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        for &(key, _) in &keys.items[..keys.len] {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            let Some(entry) = shard.entries.get_mut(&key) else {
+                continue;
+            };
+            entry.updated = now;
+            let Some(until) = entry.tainted_until else {
+                continue;
+            };
+            if until <= now {
+                clear_taint(entry);
+                continue;
+            }
+            if entry.tainted_by == Some(source_key)
+                || entry.taint_scored.contains(&source_key)
+                || entry.taint_scored.len() >= MAX_TAINT_SCORED_IPS
+            {
+                continue;
+            }
+            entry.taint_scored.push(source_key);
+            return Some(SessionTaintEvidence { key });
+        }
+        None
+    }
+
+    fn propagate_decoy_taint_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        source_key: IpAddr,
+        config: &SessionConfig,
+        now: Instant,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled || !config.propagate_decoy_coupling || config.taint_ttl.is_zero() {
             return None;
         }
-        let key = session_key(host, name, value);
-        let mut shard = lock(&self.shards[shard_index(&key)]);
-        self.prune(&mut shard, &key, config, now);
-        let entry = shard.entries.get_mut(&key)?;
-        entry.updated = now;
-        let until = entry.tainted_until?;
-        if until <= now {
-            entry.tainted_until = None;
-            entry.tainted_by = None;
-            entry.taint_scored.clear();
-            entry.tainted_blocks = 0;
-            return None;
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        for &(key, _) in &keys.items[..keys.len] {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            let Some(entry) = shard.entries.get_mut(&key) else {
+                continue;
+            };
+            let Some(until) = entry.tainted_until else {
+                continue;
+            };
+            if until <= now {
+                clear_taint(entry);
+                continue;
+            }
+            if !entry.taint_decoy_cors_immune
+                || entry.tainted_by == Some(source_key)
+                || entry.decoy_propagated.contains(&source_key)
+                || entry.decoy_propagated.len() >= MAX_TAINT_SCORED_IPS
+            {
+                continue;
+            }
+            entry.updated = now;
+            entry.decoy_propagated.push(source_key);
+            return Some(SessionTaintEvidence { key });
         }
-        if entry.tainted_by == Some(source_key)
-            || entry.taint_scored.contains(&source_key)
-            || entry.taint_scored.len() >= MAX_TAINT_SCORED_IPS
-        {
-            return None;
-        }
-        entry.taint_scored.push(source_key);
-        Some(SessionTaintEvidence { key })
+        None
     }
 
     fn record_tainted_block_at(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         source_key: IpAddr,
         config: &SessionConfig,
         now: Instant,
@@ -253,30 +360,34 @@ impl SessionTracker {
         if !config.enabled || config.taint_ttl.is_zero() {
             return None;
         }
-        let (name, value) = selected_cookie(cookies, &config.cookies)?;
-        if value.len() > MAX_COOKIE_VALUE_BYTES {
-            return None;
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        let mut best: Option<TaintedSessionBlock> = None;
+        for &(key, _) in &keys.items[..keys.len] {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            let Some(entry) = shard.entries.get_mut(&key) else {
+                continue;
+            };
+            let Some(until) = entry.tainted_until else {
+                continue;
+            };
+            if until <= now {
+                clear_taint(entry);
+                continue;
+            }
+            entry.updated = now;
+            entry.tainted_until = Some(now + config.taint_ttl);
+            entry.tainted_blocks = entry.tainted_blocks.saturating_add(1);
+            let hit = TaintedSessionBlock {
+                key,
+                blocks: u32::from(entry.tainted_blocks),
+                cross_ip: entry.tainted_by != Some(source_key),
+            };
+            if best.as_ref().is_none_or(|prior| hit.blocks > prior.blocks) {
+                best = Some(hit);
+            }
         }
-        let key = session_key(host, name, value);
-        let mut shard = lock(&self.shards[shard_index(&key)]);
-        self.prune(&mut shard, &key, config, now);
-        let entry = shard.entries.get_mut(&key)?;
-        let until = entry.tainted_until?;
-        if until <= now {
-            entry.tainted_until = None;
-            entry.tainted_by = None;
-            entry.taint_scored.clear();
-            entry.tainted_blocks = 0;
-            return None;
-        }
-        entry.updated = now;
-        entry.tainted_until = Some(now + config.taint_ttl);
-        entry.tainted_blocks = entry.tainted_blocks.saturating_add(1);
-        Some(TaintedSessionBlock {
-            key,
-            blocks: u32::from(entry.tainted_blocks),
-            cross_ip: entry.tainted_by != Some(source_key),
-        })
+        best
     }
 
     fn observe_request_at(
@@ -344,7 +455,9 @@ impl SessionTracker {
             seen_overflow: false,
             tainted_until: None,
             tainted_by: None,
+            taint_decoy_cors_immune: false,
             taint_scored: Vec::new(),
+            decoy_propagated: Vec::new(),
             tainted_blocks: 0,
             updated: now,
         };
@@ -406,7 +519,9 @@ impl SessionTracker {
                 seen_overflow: false,
                 tainted_until: None,
                 tainted_by: None,
+                taint_decoy_cors_immune: false,
                 taint_scored: Vec::new(),
+                decoy_propagated: Vec::new(),
                 tainted_blocks: 0,
                 updated: now,
             };
@@ -521,6 +636,68 @@ fn unquote(value: &str) -> &str {
     }
 }
 
+struct TaintKeys {
+    items: [([u8; 16], [u8; 16]); 2],
+    len: usize,
+}
+
+fn collect_taint_keys(
+    host: &str,
+    cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+    bearer: Option<&str>,
+    config: &SessionConfig,
+) -> TaintKeys {
+    let mut keys = TaintKeys {
+        items: [([0; 16], [0; 16]); 2],
+        len: 0,
+    };
+    if let Some((name, value)) = selected_cookie(cookies, &config.cookies)
+        && value.len() <= MAX_COOKIE_VALUE_BYTES
+    {
+        keys.items[keys.len] = (session_key(host, name, value), session_identity(host, name));
+        keys.len += 1;
+    }
+    if config.track_bearer
+        && let Some(token) = bearer
+        && (MIN_BEARER_TOKEN_BYTES..=MAX_COOKIE_VALUE_BYTES).contains(&token.len())
+    {
+        keys.items[keys.len] = (bearer_session_key(host, token), bearer_identity(host));
+        keys.len += 1;
+    }
+    keys
+}
+
+fn clear_taint(entry: &mut Entry) {
+    entry.tainted_until = None;
+    entry.tainted_by = None;
+    entry.taint_decoy_cors_immune = false;
+    entry.taint_scored.clear();
+    entry.decoy_propagated.clear();
+    entry.tainted_blocks = 0;
+}
+
+fn bearer_identity(host: &str) -> [u8; 16] {
+    let mut context = Context::new(&SHA256);
+    context.update(b"kunato-bearer-identity\0");
+    context.update(host.trim_end_matches('.').to_ascii_lowercase().as_bytes());
+    let digest = context.finish();
+    let mut identity = [0; 16];
+    identity.copy_from_slice(&digest.as_ref()[..16]);
+    identity
+}
+
+fn bearer_session_key(host: &str, token: &str) -> [u8; 16] {
+    let mut context = Context::new(&SHA256);
+    context.update(b"kunato-bearer-session\0");
+    context.update(host.trim_end_matches('.').to_ascii_lowercase().as_bytes());
+    context.update(b"\0");
+    context.update(token.as_bytes());
+    let digest = context.finish();
+    let mut key = [0; 16];
+    key.copy_from_slice(&digest.as_ref()[..16]);
+    key
+}
+
 fn session_identity(host: &str, name: &str) -> [u8; 16] {
     let mut context = Context::new(&SHA256);
     context.update(b"kunato-session-identity\0");
@@ -573,6 +750,8 @@ mod tests {
             max_tracked: 100,
             taint_ttl: Duration::from_secs(900),
             taint_fast_ban_blocks: 3,
+            track_bearer: true,
+            propagate_decoy_coupling: true,
         }
     }
 
@@ -804,12 +983,20 @@ mod tests {
         let ip_c: IpAddr = "203.0.113.12".parse().expect("ip");
 
         // Tainting works even when no GeoIP baseline exists for the session.
-        tracker.taint_session_at("example.test", &cookies("sess1"), ip_a, &cfg, now);
+        tracker.taint_session_at(
+            "example.test",
+            &cookies("sess1"),
+            None,
+            ip_a,
+            &cfg,
+            false,
+            now,
+        );
 
         // Same IP is never self-scored.
         assert!(
             tracker
-                .observe_taint_at("example.test", &cookies("sess1"), ip_a, &cfg, now)
+                .observe_taint_at("example.test", &cookies("sess1"), None, ip_a, &cfg, now)
                 .is_none()
         );
 
@@ -818,6 +1005,7 @@ mod tests {
             .observe_taint_at(
                 "example.test",
                 &cookies("sess1"),
+                None,
                 ip_b,
                 &cfg,
                 now + Duration::from_secs(5),
@@ -829,6 +1017,7 @@ mod tests {
                 .observe_taint_at(
                     "example.test",
                     &cookies("sess1"),
+                    None,
                     ip_b,
                     &cfg,
                     now + Duration::from_secs(10),
@@ -843,6 +1032,7 @@ mod tests {
                 .observe_taint_at(
                     "example.test",
                     &cookies("sess1"),
+                    None,
                     ip_c,
                     &cfg,
                     now + Duration::from_secs(61),
@@ -852,10 +1042,18 @@ mod tests {
 
         // Zero taint_ttl disables cross-IP session tainting cleanly.
         cfg.taint_ttl = Duration::ZERO;
-        tracker.taint_session_at("example.test", &cookies("sess2"), ip_a, &cfg, now);
+        tracker.taint_session_at(
+            "example.test",
+            &cookies("sess2"),
+            None,
+            ip_a,
+            &cfg,
+            false,
+            now,
+        );
         assert!(
             tracker
-                .observe_taint_at("example.test", &cookies("sess2"), ip_b, &cfg, now)
+                .observe_taint_at("example.test", &cookies("sess2"), None, ip_b, &cfg, now)
                 .is_none()
         );
     }
@@ -871,11 +1069,19 @@ mod tests {
         // Untainted session does not record tainted blocks.
         assert!(
             tracker
-                .record_tainted_block_at("example.test", &cookies("s1"), origin_ip, &cfg, now)
+                .record_tainted_block_at("example.test", &cookies("s1"), None, origin_ip, &cfg, now)
                 .is_none()
         );
 
-        tracker.taint_session_at("example.test", &cookies("s1"), origin_ip, &cfg, now);
+        tracker.taint_session_at(
+            "example.test",
+            &cookies("s1"),
+            None,
+            origin_ip,
+            &cfg,
+            false,
+            now,
+        );
 
         // At least 16 distinct rotated IPs must each receive SessionTaint and accumulate blocks.
         for idx in 11u8..=26u8 {
@@ -883,6 +1089,7 @@ mod tests {
             let ev = tracker.observe_taint_at(
                 "example.test",
                 &cookies("s1"),
+                None,
                 rotated,
                 &cfg,
                 now + Duration::from_secs(u64::from(idx)),
@@ -892,6 +1099,7 @@ mod tests {
                 .record_tainted_block_at(
                     "example.test",
                     &cookies("s1"),
+                    None,
                     rotated,
                     &cfg,
                     now + Duration::from_secs(u64::from(idx)),
@@ -908,10 +1116,111 @@ mod tests {
                 .record_tainted_block_at(
                     "example.test",
                     &cookies("s1"),
+                    None,
                     late,
                     &cfg,
                     now + Duration::from_secs(26 + 61),
                 )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bearer_token_taint_propagates_blocks_and_decoy_coupling_across_rotating_ips() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig123456"),
+        );
+        let token = bearer_token(&hdrs).expect("valid bearer token");
+        assert_eq!(token, "eyJhbGciOiJSUzI1NiJ9.payload.sig123456");
+
+        // Short, Basic, whitespace-containing, and duplicate Authorization headers are rejected.
+        for bad in [
+            "Bearer short",
+            "Basic dXNlcjpwYXNz",
+            "Bearer a b c d e f g h",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(AUTHORIZATION, HeaderValue::from_str(bad).unwrap());
+            assert!(bearer_token(&h).is_none(), "must reject {bad}");
+        }
+        let mut dup = HeaderMap::new();
+        dup.append(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer token-one-1234567890"),
+        );
+        dup.append(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer token-two-1234567890"),
+        );
+        assert!(bearer_token(&dup).is_none());
+
+        let tracker = SessionTracker::new();
+        let mut cfg = config();
+        cfg.taint_ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        let ip1: IpAddr = "203.0.113.40".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.41".parse().unwrap();
+        let ip3: IpAddr = "203.0.113.42".parse().unwrap();
+
+        // Taint bearer token on IP1 with decoy_cors_immune=true (no cookies present).
+        tracker.taint_session_at("api.test", &[], Some(token), ip1, &cfg, true, now);
+
+        // Fresh rotated IP2 inherits decoy coupling once and receives SessionTaint once.
+        let prop = tracker
+            .propagate_decoy_taint_at("api.test", &[], Some(token), ip2, &cfg, now)
+            .expect("decoy propagation on IP2");
+        assert_eq!(prop.fingerprint().len(), 8);
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("api.test", &[], Some(token), ip2, &cfg, now)
+                .is_none(),
+            "same rotated IP inherits decoy coupling at most once per taint episode"
+        );
+        assert!(
+            tracker
+                .observe_taint_at("api.test", &[], Some(token), ip2, &cfg, now)
+                .is_some()
+        );
+
+        // Innocent NAT neighbor presenting a different bearer token on IP2 is completely unaffected.
+        let innocent = "innocent-user-bearer-token-999999";
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("api.test", &[], Some(innocent), ip2, &cfg, now)
+                .is_none()
+        );
+        assert!(
+            tracker
+                .record_tainted_block_at("api.test", &[], Some(innocent), ip2, &cfg, now)
+                .is_none()
+        );
+
+        // Blocks accumulate across IP2 -> IP3 on the tainted bearer token.
+        let b1 = tracker
+            .record_tainted_block_at("api.test", &[], Some(token), ip2, &cfg, now)
+            .expect("block 1");
+        assert_eq!(b1.blocks, 1);
+        assert!(b1.cross_ip);
+        let b2 = tracker
+            .record_tainted_block_at("api.test", &[], Some(token), ip3, &cfg, now)
+            .expect("block 2");
+        assert_eq!(b2.blocks, 2);
+        assert!(b2.cross_ip);
+
+        // Disabling track_bearer or propagate_decoy_coupling cleanly suppresses tracking.
+        let mut disabled = cfg.clone();
+        disabled.propagate_decoy_coupling = false;
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("api.test", &[], Some(token), ip3, &disabled, now)
+                .is_none()
+        );
+        disabled.track_bearer = false;
+        assert!(
+            tracker
+                .observe_taint_at("api.test", &[], Some(token), ip3, &disabled, now)
                 .is_none()
         );
     }

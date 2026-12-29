@@ -3330,6 +3330,8 @@ protection:
       max_tracked: 10000
       taint_ttl: 15m
       taint_fast_ban_blocks: 3
+      track_bearer: true
+      propagate_decoy_coupling: true
     # Cross-request continuity: evidence from upstream outcomes and from the
     # requests Kunato rejects itself accumulates with decay, and only a source
     # that returns in a later short window can reach the action (except when
@@ -3401,6 +3403,10 @@ decoys:
       mutation_cost: 2
       block_penalty: 2
       exempt_static: true
+      tarpit_min_delay: 250ms
+      tarpit_max_delay: 1200ms
+      tarpit_grace_requests: 0
+      tarpit_max_concurrent: 32
     sequence:
       enabled: true
       weight: 4
@@ -3414,7 +3420,7 @@ decoys:
       enabled: true
       min_blocks: 2
       mode: camouflage
-      breadcrumb_headers: true
+      breadcrumb_headers: false
       on_probing: true
   # Semantic Steering: subtle architectural framing on lures/API responses,
   # polymorphic multi-axis trail (4 scenario worlds, 3-way branching, 8 axes),
@@ -3435,6 +3441,7 @@ decoys:
   ghost:
     upstream_404: true
     rule_404: true
+    spa_soft_404: true
   discovery:
     robots: true
     sitemap: true

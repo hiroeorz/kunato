@@ -1819,11 +1819,21 @@ pub struct SessionSpec {
     #[serde(default = "minutes15", deserialize_with = "de_duration")]
     pub taint_ttl: Duration,
     /// Total WAF rule blocks across all IPs carrying an already-tainted
-    /// session cookie before the offending IP is immediately fast-banned
-    /// inside window 1 (`0` disables session-taint fast-ban while keeping
-    /// `SequenceKind::SessionTaint` scoring).
+    /// session cookie or bearer token before the offending IP is immediately
+    /// fast-banned inside window 1 (`0` disables session-taint fast-ban while
+    /// keeping `SequenceKind::SessionTaint` scoring).
     #[serde(default = "default_session_taint_fast_ban_blocks")]
     pub taint_fast_ban_blocks: u32,
+    /// Also hash `Authorization: Bearer <token>` headers for cross-IP taint
+    /// tracking and fast-banning on token-authenticated APIs. Raw tokens are
+    /// never retained or logged.
+    #[serde(default = "default_true")]
+    pub track_bearer: bool,
+    /// Inherit Tier-2 CORS-immune decoy coupling (Gravity, Oracle Degradation,
+    /// and Shadow eligibility) on a fresh source IP when it presents a
+    /// decoy-tainted session cookie or bearer token.
+    #[serde(default = "default_true")]
+    pub propagate_decoy_coupling: bool,
 }
 
 impl Default for SessionSpec {
@@ -1836,6 +1846,8 @@ impl Default for SessionSpec {
             max_tracked: default_max_tracked_sessions(),
             taint_ttl: minutes15(),
             taint_fast_ban_blocks: default_session_taint_fast_ban_blocks(),
+            track_bearer: true,
+            propagate_decoy_coupling: true,
         }
     }
 }
@@ -2869,6 +2881,8 @@ impl BehaviorConfig {
                 max_tracked: default_max_tracked_sessions(),
                 taint_ttl: Duration::ZERO,
                 taint_fast_ban_blocks: 0,
+                track_bearer: false,
+                propagate_decoy_coupling: false,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -2949,6 +2963,8 @@ pub struct SessionConfig {
     pub max_tracked: usize,
     pub taint_ttl: Duration,
     pub taint_fast_ban_blocks: u32,
+    pub track_bearer: bool,
+    pub propagate_decoy_coupling: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3141,10 +3157,16 @@ impl CompiledConfig {
                     family.name()
                 ));
             }
-            if self.decoys.ghost.upstream_404 || self.decoys.ghost.rule_404 {
+            if self.decoys.ghost.upstream_404
+                || self.decoys.ghost.rule_404
+                || self.decoys.ghost.spa_soft_404
+            {
                 routes.push(format!(
-                    "decoy site={} ghost=upstream:{},rules:{}",
-                    site.name, self.decoys.ghost.upstream_404, self.decoys.ghost.rule_404
+                    "decoy site={} ghost=upstream:{},rules:{},spa-soft-404:{}",
+                    site.name,
+                    self.decoys.ghost.upstream_404,
+                    self.decoys.ghost.rule_404,
+                    self.decoys.ghost.spa_soft_404
                 ));
             }
             if self.decoys.discovery.robots
@@ -3218,7 +3240,7 @@ impl CompiledConfig {
             .map(|index| self.decoys.sites[index].name.as_str())
             .unwrap_or("none");
         Some(format!(
-            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} steering={} mcp={} shadow={} families=[{}] ghost=upstream:{},rules:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
+            "decoys active: sites={} on_reuse={} camouflage={} phantom={} coupling={} steering={} mcp={} shadow={} families=[{}] ghost=upstream:{},rules:{},spa-soft-404:{} discovery=robots:{},sitemap:{},security-txt:{} ladder:{} trail:{}:{} default_site={}",
             self.decoys.sites.len(),
             self.decoys.on_reuse.as_str(),
             self.decoys.camouflage.mode.as_str(),
@@ -3230,6 +3252,7 @@ impl CompiledConfig {
             families,
             self.decoys.ghost.upstream_404,
             self.decoys.ghost.rule_404,
+            self.decoys.ghost.spa_soft_404,
             self.decoys.discovery.robots,
             self.decoys.discovery.sitemap,
             self.decoys.discovery.security_txt,
@@ -6021,6 +6044,8 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             max_tracked: spec.session.max_tracked,
             taint_ttl: spec.session.taint_ttl,
             taint_fast_ban_blocks: spec.session.taint_fast_ban_blocks,
+            track_bearer: spec.session.track_bearer,
+            propagate_decoy_coupling: spec.session.propagate_decoy_coupling,
         },
         sequence: SequenceConfig {
             enabled: spec.sequence.enabled,
@@ -11110,6 +11135,8 @@ console: { enabled: true }
             Duration::from_secs(15 * 60)
         );
         assert_eq!(cfg.protection.behavior.session.taint_fast_ban_blocks, 3);
+        assert!(cfg.protection.behavior.session.track_bearer);
+        assert!(cfg.protection.behavior.session.propagate_decoy_coupling);
 
         let custom = parse_with(
             BASE,
@@ -11121,7 +11148,7 @@ protection:
     retry_after_max: 45s
     probe_extension: 0s
   behavior:
-    session: { taint_ttl: 0s, taint_fast_ban_blocks: 5 }
+    session: { taint_ttl: 0s, taint_fast_ban_blocks: 5, track_bearer: false, propagate_decoy_coupling: false }
     probing: { enabled: true, action: LOG, window: 60s, min_blocks: 5, min_rules: 1, ban: 90s }
     under_fire: { enabled: true, action: LOG, window: 30s, min_blocks: 6, min_sources: 3, ban: 60s }
 ",
@@ -11133,6 +11160,8 @@ protection:
         assert_eq!(custom.protection.ban.probe_extension, Duration::ZERO);
         assert_eq!(custom.protection.behavior.session.taint_ttl, Duration::ZERO);
         assert_eq!(custom.protection.behavior.session.taint_fast_ban_blocks, 5);
+        assert!(!custom.protection.behavior.session.track_bearer);
+        assert!(!custom.protection.behavior.session.propagate_decoy_coupling);
         assert_eq!(
             custom.protection.behavior.probing.action,
             BehaviorAction::Log

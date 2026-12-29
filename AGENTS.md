@@ -409,16 +409,27 @@ rule-set updates.
   Phase 7 adds multi-agent and role-splitting AI defenses: single-window
   Fast-Path Coupling (`decoys.coupling.sequence.{fast_ban, fast_ban_blocks}`),
   Two-Tier Dynamic Gravity (`decoys.coupling.gravity.{confirmed_requests_per_second,
-  confirmed_burst, mutation_cost, block_penalty}` with 404-ghost decoy
-  exemption), stateless zero-execution WAF Oracle Degradation
+  confirmed_burst, mutation_cost, block_penalty, tarpit_min_delay,
+  tarpit_max_delay, tarpit_grace_requests, tarpit_max_concurrent}` with
+  404-ghost decoy exemption and bounded concurrency-capped stealth tarpit
+  delays), stateless zero-execution WAF Oracle Degradation
   (`decoys.coupling.oracle_degradation.{enabled, min_blocks, mode,
-  breadcrumb_headers}`), stealth error pages (`error_page.{mode,
+  breadcrumb_headers}` — `breadcrumb_headers` defaults to `false` under
+  `camouflage.mode: origin` while mirroring passively observed upstream API
+  headers, verified static custom headers, `ETag` style, static non-credentialed
+  wildcard CORS on secret-free blocks, and 2xx JSON collection envelopes),
+  SPA `200 text/html` soft-404 ghost discovery for strictly non-HTML machine
+  discovery/specification routes (`decoys.ghost.spa_soft_404`), stealth error
+  pages (`error_page.{mode,
   stealth_for_engaged}`) and anti-Planner wire `Retry-After` obfuscation /
   capped `probe_extension` (`protection.ban.{obfuscate_retry_after,
   retry_after_min, retry_after_max, probe_extension}`), origin-route decoy
   credential escalation (`EngagementSignal::OriginCredentialReuse`), cross-IP
-  session cookie tainting (`protection.behavior.session.taint_ttl`,
-  `SequenceKind::SessionTaint`), iterative WAF evasion-probing detection
+  session cookie and `Authorization: Bearer` token tainting
+  (`protection.behavior.session.{taint_ttl, taint_fast_ban_blocks,
+  track_bearer, propagate_decoy_coupling}`, `SequenceKind::SessionTaint` with
+  head-level cross-IP Tier-2 decoy coupling inheritance), iterative WAF
+  evasion-probing detection
   (`protection.behavior.probing`, `kunato_behavior_probing_flags_total`), and
   distributed route-level under-fire protection
   (`protection.behavior.under_fire`, `kunato_behavior_under_fire_flags_total`).

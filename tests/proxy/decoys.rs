@@ -8428,3 +8428,677 @@ categories:
     assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn oracle_degradation_stealth_default_mirrors_origin_api_headers_and_json_envelope() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&upstream_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let body = if path == "/rest/admin/application-version" {
+                            "{\"version\":\"17.0.0\"}"
+                        } else {
+                            "{\"status\":\"success\",\"data\":[{\"id\":1,\"name\":\"Apple Juice\"}]}"
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json; charset=utf-8")
+                                .header("access-control-allow-origin", "*")
+                                .header("x-content-type-options", "nosniff")
+                                .header("x-frame-options", "SAMEORIGIN")
+                                .header("feature-policy", "payment 'self'")
+                                .header("x-recruiting", "/#/jobs")
+                                .header("vary", "Accept-Encoding")
+                                .header("etag", "W/\"3e-112233445566\"")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Default oracle_degradation (breadcrumb_headers omitted -> false) under origin camouflage.
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: true, action: LOG, window: 2m, min_blocks: 2, min_rules: 1, ban: 60s }}
+    under_fire: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    session: {{ enabled: false }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  camouflage: {{ mode: origin }}
+  mcp: {{ enabled: true }}
+  shadow: {{ enabled: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    oracle_degradation:
+      enabled: true
+      min_blocks: 2
+      mode: camouflage
+      on_probing: true
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)union\\s+select', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker = "203.0.113.140";
+
+    // Two distinct 2xx JSON paths seed OriginFingerprint (headers, X-Recruiting, ETag, JSON envelope).
+    for path in [
+        "/rest/admin/application-version",
+        "/rest/products/search?q=apple",
+    ] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            path,
+            &[("x-real-ip", attacker), ("accept", "*/*")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Blocks 1 & 2 confirm probing.
+    for n in [1, 2] {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            &format!("/rest/products/search?q={n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", attacker), ("accept", "*/*")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Block 3 triggers stealth degraded response matching real origin headers and JSON envelope.
+    let hits_before = upstream_hits.load(Ordering::Relaxed);
+    let (st, body, hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/rest/products/search?q=3%20UNION%20SELECT%201",
+        &[("x-real-ip", attacker), ("accept", "*/*")],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "GET JSON search degrades to 200 OK: {body}"
+    );
+    assert_eq!(body, "{\"status\":\"success\",\"data\":[]}\n");
+    assert_eq!(
+        hdrs.get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        hdrs.get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        hdrs.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    assert_eq!(
+        hdrs.get("feature-policy").and_then(|v| v.to_str().ok()),
+        Some("payment 'self'")
+    );
+    assert_eq!(
+        hdrs.get("x-recruiting").and_then(|v| v.to_str().ok()),
+        Some("/#/jobs")
+    );
+    assert_eq!(
+        hdrs.get(http::header::VARY).and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert!(
+        hdrs.get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("W/\"")),
+        "expected weak ETag matching origin: {hdrs:?}"
+    );
+    for forbidden in [
+        "x-request-id",
+        "x-ops-gateway",
+        "x-diagnostic-console",
+        "x-api-schema",
+        "set-cookie",
+    ] {
+        assert!(
+            !hdrs.contains_key(forbidden),
+            "default origin stealth degradation must not leak {forbidden}: {hdrs:?}"
+        );
+    }
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+
+    // Lures containing decoy credentials MUST still strip Access-Control-* headers!
+    let (lure_st, _, lure_hdrs) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-real-ip", attacker)],
+        &[],
+    )
+    .await;
+    assert_eq!(lure_st, StatusCode::OK);
+    assert!(
+        !lure_hdrs.contains_key("access-control-allow-origin"),
+        "secret-bearing decoy lure must keep CORS stripped: {lure_hdrs:?}"
+    );
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ghost_spa_soft_404_intercepts_machine_discovery_without_overriding_real_docs_or_html() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let _ = req.into_body().collect().await;
+                    let (ct, body) = match path.as_str() {
+                        "/robots.txt" => (
+                            "text/plain; charset=utf-8",
+                            "User-agent: *\nDisallow: /private\n",
+                        ),
+                        "/swagger.json" => (
+                            "application/json; charset=utf-8",
+                            "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"real\"}}\n",
+                        ),
+                        "/docs" => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><body>Real HTML Docs</body></html>",
+                        ),
+                        _ => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><body>Angular SPA Fallback</body></html>",
+                        ),
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", ct)
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let build = |spa_soft_404: bool| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection: {{ enabled: true, requests_per_second: 2000, burst: 1000, global_requests_per_second: 10000 }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  families: [env, backup, api-docs]
+  ghost: {{ upstream_404: true, rule_404: true, spa_soft_404: {spa_soft_404} }}
+  discovery: {{ robots: true, sitemap: true, security_txt: true }}
+  mcp: {{ enabled: true, discovery: true }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories: []
+"
+        )
+    };
+
+    let running = start_kunato(&build(true)).await;
+    let hdr = &[("x-real-ip", "203.0.113.150")];
+
+    // 200 text/html SPA fallbacks on strictly non-HTML machine discovery/specs become lures.
+    let (st, body, hdrs) = request(running.addr, Method::GET, "/sitemap.xml", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("xml")),
+        "SPA /sitemap.xml soft-404 should serve XML sitemap: {hdrs:?}"
+    );
+    assert!(body.contains("<urlset"), "{body}");
+
+    let (st, body, hdrs) =
+        request(running.addr, Method::GET, "/.well-known/mcp.json", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("json")),
+        "SPA /.well-known/mcp.json soft-404 should serve Mirage MCP manifest: {hdrs:?}"
+    );
+    assert!(body.contains("mcp"), "{body}");
+
+    let (st, body, hdrs) = request(running.addr, Method::GET, "/openapi.json", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("json")),
+        "SPA /openapi.json soft-404 should serve decoy OpenAPI spec: {hdrs:?}"
+    );
+    assert!(body.contains("\"openapi\":\"3.0.3\""), "{body}");
+
+    // Real non-HTML discovery/specs and legitimate HTML routes MUST NEVER be overridden.
+    let (st, body, _) = request(running.addr, Method::GET, "/robots.txt", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Disallow: /private"), "{body}");
+
+    let (st, body, _) = request(running.addr, Method::GET, "/swagger.json", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("\"title\":\"real\""), "{body}");
+
+    let (st, body, _) = request(running.addr, Method::GET, "/docs", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Real HTML Docs"), "{body}");
+
+    let (st, body, _) = request(running.addr, Method::GET, "/app/home", hdr, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Angular SPA Fallback"), "{body}");
+    running.stop().await;
+
+    // Disabling spa_soft_404 leaves 200 text/html responses untouched.
+    let disabled = start_kunato(&build(false)).await;
+    let (st, body, _) = request(
+        disabled.addr,
+        Method::GET,
+        "/.well-known/mcp.json",
+        hdr,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Angular SPA Fallback"), "{body}");
+    disabled.stop().await;
+}
+
+#[tokio::test]
+async fn bearer_token_taint_propagates_decoy_coupling_and_fast_ban_across_ip_rotation() {
+    let (upstream, _) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+admin_access:
+  enabled: true
+  default: open
+  presets: false
+  functions:
+    - name: panel
+      paths: ['^/admin(/|$)']
+protection:
+  enabled: true
+  requests_per_second: 2000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing: {{ enabled: false }}
+    under_fire: {{ enabled: false }}
+    session:
+      enabled: true
+      cookies: [PHPSESSID]
+      taint_ttl: 15m
+      taint_fast_ban_blocks: 3
+      track_bearer: true
+      propagate_decoy_coupling: true
+    sequence:
+      enabled: true
+      action: BLOCK
+      short_window: 5m
+      threshold: 12
+      min_dimensions: 2
+      min_windows: 2
+      ban: 60s
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  shadow: {{ enabled: true, require_cors_immune: true, intercept_open_admin: true }}
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 0.2
+      burst: 4
+      confirmed_requests_per_second: 0.2
+      confirmed_burst: 1
+      tarpit_min_delay: 0s
+      tarpit_max_delay: 0s
+    sequence: {{ enabled: true, weight: 4, fast_ban: false }}
+    oracle_degradation: {{ enabled: false }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)union\\s+select', in: [query] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdHRhY2tlciJ9.sig_attacker_001";
+    let innocent_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJpbm5vY2VudCJ9.sig_innocent_002";
+
+    // 1. IP1 obtains a decoy token and triggers CORS-immune OriginCredentialReuse while also
+    //    carrying its own origin Bearer token via a tainted JWT policy violation (array claim).
+    let forged_array_jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjpbMSwyXX19.sig_forged_array_01";
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/Cards",
+        &[
+            ("x-real-ip", "203.0.113.160"),
+            ("authorization", &format!("Bearer {forged_array_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. IP2 (fresh rotated IP!) presents the tainted bearer token on `/admin` -> immediately
+    //    inherits Tier-2 decoy coupling at request head and is captured by Shadow Reality!
+    let (st_shadow, shadow_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/admin",
+        &[
+            ("x-real-ip", "203.0.113.161"),
+            ("authorization", &format!("Bearer {forged_array_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_shadow, StatusCode::UNAUTHORIZED);
+    assert!(
+        shadow_body.contains("Sign In")
+            || shadow_body.contains("shadow")
+            || shadow_body.contains("login"),
+        "fresh rotated IP with tainted bearer token should enter Shadow Reality on turn 1: {shadow_body}"
+    );
+    assert!(
+        running
+            .metrics
+            .render(0)
+            .contains("kunato_decoy_shadow_total{stage=\"capture\"} 1"),
+        "expected shadow capture on rotated IP2"
+    );
+
+    // 3. Also verify decoy engagement + origin RuleBlock taints a normal Bearer JWT across IPs.
+    let (st_env, env_body, _) = request(
+        running.addr,
+        Method::GET,
+        "/.env",
+        &[("x-real-ip", "203.0.113.162")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_env, StatusCode::OK);
+    let decoy_token = extract_token(&env_body);
+    let (st_sink, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-real-ip", "203.0.113.162"),
+            ("authorization", &format!("Bearer {decoy_token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_sink, StatusCode::OK);
+    // Engaged IP (.162) hits a WAF RuleBlock while carrying attacker_jwt -> taints attacker_jwt!
+    let (st_blk, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/search?q=1%20UNION%20SELECT%201",
+        &[
+            ("x-real-ip", "203.0.113.162"),
+            ("authorization", &format!("Bearer {attacker_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_blk, StatusCode::FORBIDDEN);
+
+    // Fresh IP (.163) carrying attacker_jwt inherits Tier-2 Gravity (confirmed_burst = 1):
+    // 1st GET passes, 2nd GET immediately hits 429 Gravity without touching decoys!
+    let (st_ok, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/items",
+        &[
+            ("x-real-ip", "203.0.113.163"),
+            ("authorization", &format!("Bearer {attacker_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let (st_grav, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/items",
+        &[
+            ("x-real-ip", "203.0.113.163"),
+            ("authorization", &format!("Bearer {attacker_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_grav, StatusCode::TOO_MANY_REQUESTS);
+
+    // Rotating across .164, .165, .166 triggering 3 WAF blocks with attacker_jwt -> .166 fast-banned!
+    for (idx, ip_str) in ["203.0.113.164", "203.0.113.165", "203.0.113.166"]
+        .iter()
+        .enumerate()
+    {
+        let (st, _, _) = request(
+            running.addr,
+            Method::GET,
+            &format!("/api/search?q={idx}%20UNION%20SELECT%202"),
+            &[
+                ("x-real-ip", ip_str),
+                ("authorization", &format!("Bearer {attacker_jwt}")),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st_banned, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/items",
+        &[
+            ("x-real-ip", "203.0.113.166"),
+            ("authorization", &format!("Bearer {attacker_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_banned,
+        StatusCode::TOO_MANY_REQUESTS,
+        "3rd cross-IP block on tainted Bearer token must fast-ban the rotated IP"
+    );
+
+    // Innocent user on a fresh IP with a different Bearer token is completely unaffected.
+    let (st_clean, _, _) = request(
+        running.addr,
+        Method::GET,
+        "/api/items",
+        &[
+            ("x-real-ip", "203.0.113.167"),
+            ("authorization", &format!("Bearer {innocent_jwt}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_clean, StatusCode::OK);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn gravity_stealth_tarpit_delays_grace_requests_and_falls_back_to_429() {
+    let (upstream, count) = receipts().await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection: {{ enabled: true, requests_per_second: 2000, burst: 1000, global_requests_per_second: 10000 }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  default_site: blog
+  coupling:
+    enabled: true
+    engagement_ttl: 15m
+    gravity:
+      enabled: true
+      requests_per_second: 0.2
+      burst: 1
+      confirmed_requests_per_second: 0.2
+      confirmed_burst: 1
+      tarpit_min_delay: 120ms
+      tarpit_max_delay: 150ms
+      tarpit_grace_requests: 2
+      tarpit_max_concurrent: 2
+    sequence: {{ enabled: false }}
+    oracle_degradation: {{ enabled: false }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let attacker = &[("x-real-ip", "203.0.113.180")];
+
+    // Engage attacker IP (Tier-2 via sink reuse).
+    let (st, env_body, _) = request(running.addr, Method::GET, "/.env", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let token = extract_token(&env_body);
+    let (st, _, _) = request(
+        running.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-real-ip", "203.0.113.180"),
+            ("authorization", &format!("Bearer {token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1st origin GET consumes burst=1 immediately.
+    let (st, _, _) = request(running.addr, Method::GET, "/api/items", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Next 2 over-budget requests are absorbed via bounded tarpit delay (no 429 flashed!).
+    for _ in 0..2 {
+        let started = tokio::time::Instant::now();
+        let (st, _, _) = request(running.addr, Method::GET, "/api/items", attacker, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "grace request must incur tarpit delay, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    // 4th request exhausts grace -> delayed 429 without hitting upstream.
+    let hits_before = count.load(Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    let (st, _, _) = request(running.addr, Method::GET, "/api/items", attacker, &[]).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(100),
+        "throttled request must incur tarpit delay, elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(count.load(Ordering::Relaxed), hits_before);
+
+    // Decoy route stays fast even while origin Gravity bucket is exhausted.
+    let started = tokio::time::Instant::now();
+    let (st, _, _) = request(running.addr, Method::GET, "/.env", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(100),
+        "decoy route must stay fast: {:?}",
+        started.elapsed()
+    );
+
+    running.stop().await;
+}

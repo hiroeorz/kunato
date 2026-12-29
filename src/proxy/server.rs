@@ -1769,51 +1769,54 @@ async fn handle_request_inner(
         Err(err)
     } else if let Some(response) = maintenance_response(&context, &parts) {
         Ok(response)
-    } else if let Some(target) = crate::decoy::match_shadow_route(
-        &parts,
-        &config,
-        source,
-        &context.protection,
-        &context.admin_access,
-    ) {
-        handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
-    } else if let Some(response) = admin_access_response(&context, &config, source, &parts) {
-        Ok(response)
-    } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
-        handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
-    } else if let Some(response) = decoy_head(&context, &config, source, &mut parts) {
-        Ok(response)
-    } else if let Some(err) = decoy_gravity_error(&context, &config, source, &parts) {
-        Err(err)
-    } else if upgrade.is_some()
-        && !parts.headers.contains_key(CONTENT_LENGTH)
-        && !parts.headers.contains_key(TRANSFER_ENCODING)
-    {
-        if let Some(inspection) = request_inspection(&context, source, &parts) {
-            let payload = RequestPayload {
-                prefix: Bytes::new(),
-                pending: Vec::new(),
-                rest: None,
-                truncated: false,
-            };
-            process(
-                parts, payload, source, &config, &context, upgrade, inspection,
-            )
-            .await
+    } else {
+        propagate_session_decoy_coupling(&context, &config, source, &parts);
+        if let Some(target) = crate::decoy::match_shadow_route(
+            &parts,
+            &config,
+            source,
+            &context.protection,
+            &context.admin_access,
+        ) {
+            handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
+        } else if let Some(response) = admin_access_response(&context, &config, source, &parts) {
+            Ok(response)
+        } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
+            handle_local_decoy_http(&context, &config, source, &mut parts, body, target).await
+        } else if let Some(response) = decoy_head(&context, &config, source, &mut parts) {
+            Ok(response)
+        } else if let Some(err) = decoy_gravity_error(&context, &config, source, &parts).await {
+            Err(err)
+        } else if upgrade.is_some()
+            && !parts.headers.contains_key(CONTENT_LENGTH)
+            && !parts.headers.contains_key(TRANSFER_ENCODING)
+        {
+            if let Some(inspection) = request_inspection(&context, source, &parts) {
+                let payload = RequestPayload {
+                    prefix: Bytes::new(),
+                    pending: Vec::new(),
+                    rest: None,
+                    truncated: false,
+                };
+                process(
+                    parts, payload, source, &config, &context, upgrade, inspection,
+                )
+                .await
+            } else {
+                context.record_overloaded();
+                Err(inspection_capacity_error())
+            }
+        } else if let Some(inspection) = request_inspection(&context, source, &parts) {
+            match read_body(body, &config, source, inspection, &context).await {
+                Ok((body, inspection)) => {
+                    process(parts, body, source, &config, &context, upgrade, inspection).await
+                }
+                Err(err) => Err(err),
+            }
         } else {
             context.record_overloaded();
             Err(inspection_capacity_error())
         }
-    } else if let Some(inspection) = request_inspection(&context, source, &parts) {
-        match read_body(body, &config, source, inspection, &context).await {
-            Ok((body, inspection)) => {
-                process(parts, body, source, &config, &context, upgrade, inspection).await
-            }
-            Err(err) => Err(err),
-        }
-    } else {
-        context.record_overloaded();
-        Err(inspection_capacity_error())
     };
     let mut response = match result {
         Ok(response) => response,
@@ -2049,7 +2052,7 @@ fn apply_decoy_coupling(
     let site = &config.decoys.sites[event.site_index];
     let cors_immune = event.signal.is_cors_immune();
     if cors_immune && let Some(parts) = parts {
-        taint_session_from_parts(context, source, parts, config);
+        taint_session_from_parts(context, source, parts, config, true);
     }
     let update = context.protection.record_decoy_engagement(
         source.client_ip,
@@ -2142,10 +2145,11 @@ fn apply_decoy_coupling(
     }
 }
 
-/// Apply origin-only Asymmetric Gravity throttling to sources currently
-/// engaged in decoys. Called strictly after `decoy_head()` returns `None` so
-/// decoy-owned routes stay fast while real-origin probing hits `429`.
-pub(crate) fn decoy_gravity_error(
+/// Apply origin-only Asymmetric Gravity throttling (and optional bounded
+/// stealth tarpit sleep) to sources currently engaged in decoys. Called
+/// strictly after `decoy_head()` returns `None` so decoy-owned routes stay
+/// fast while real-origin probing is slowed or rejected with `429`.
+pub(crate) async fn decoy_gravity_error(
     context: &Context,
     config: &CompiledConfig,
     source: ClientSource,
@@ -2168,11 +2172,38 @@ pub(crate) fn decoy_gravity_error(
         &config.decoys.coupling,
     ) {
         GravityDecision::Allow => None,
+        GravityDecision::TarpitAllow {
+            delay,
+            guard,
+            limit_rps,
+            grace_used,
+        } => {
+            let _guard = guard;
+            tokio::time::sleep(delay).await;
+            info!(
+                event = "decoy.gravity_tarpit",
+                client = %source.client_ip,
+                peer = %source.peer,
+                delay_ms = duration_millis(delay),
+                grace_used,
+                limit_rps,
+                enforced = true,
+                method = parts.method.as_str(),
+                path = %crate::decoy::log_path(parts.uri.path()),
+                "decoy gravity stealth tarpit absorbed over-budget request"
+            );
+            None
+        }
         GravityDecision::Throttled {
             retry_after,
             limit_rps,
             log,
+            tarpit,
         } => {
+            if let Some((delay, guard)) = tarpit {
+                let _guard = guard;
+                tokio::time::sleep(delay).await;
+            }
             crate::decoy::metrics::bump(
                 &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_GRAVITY_THROTTLED],
             );
@@ -3439,11 +3470,13 @@ fn observe_probing_and_under_fire(
         && !config.protection.behavior.session.taint_ttl.is_zero()
     {
         let cookies = crate::request_view::cookie_pairs(&parts.headers);
-        if !cookies.is_empty() {
+        let bearer = crate::protection::bearer_token(&parts.headers);
+        if !cookies.is_empty() || bearer.is_some() {
             let host = session_host(parts);
             let (blocks, flag) = context.protection.observe_tainted_session_block(
                 &host,
                 &cookies,
+                bearer,
                 source.client_ip,
                 &config.protection,
             );
@@ -3528,7 +3561,13 @@ fn observe_probing_and_under_fire(
                 .metrics
                 .behavior_blocked
                 .fetch_add(1, Ordering::Relaxed);
-            taint_session_from_parts(context, source, parts, config);
+            let engaged = context.protection.is_shadow_qualified(
+                source.client_ip,
+                &config.protection,
+                &config.decoys.coupling,
+                true,
+            );
+            taint_session_from_parts(context, source, parts, config, engaged);
         }
     }
     let mut under_fire_blocks = 0u32;
@@ -3565,7 +3604,13 @@ fn observe_probing_and_under_fire(
                 .metrics
                 .behavior_blocked
                 .fetch_add(1, Ordering::Relaxed);
-            taint_session_from_parts(context, source, parts, config);
+            let engaged = context.protection.is_shadow_qualified(
+                source.client_ip,
+                &config.protection,
+                &config.decoys.coupling,
+                true,
+            );
+            taint_session_from_parts(context, source, parts, config, engaged);
         }
     }
     context
@@ -3608,6 +3653,9 @@ fn apply_response_block_coupling(
             &config.decoys.coupling,
         );
     }
+    if info.enforced && (info.category == "response-dlp" || seq_outcome.decoy_origin_blocks > 0) {
+        taint_session_from_parts(context, source, parts, config, true);
+    }
     let probing_blocks = observe_probing_and_under_fire(
         context,
         source,
@@ -3648,11 +3696,63 @@ fn apply_response_block_coupling(
     response
 }
 
+pub(crate) fn propagate_session_decoy_coupling(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &http::request::Parts,
+) {
+    if !crate::decoy::active(config)
+        || !config.decoys.coupling.enabled
+        || !config.protection.behavior.enabled
+        || !config.protection.behavior.session.enabled
+        || !config.protection.behavior.session.propagate_decoy_coupling
+        || config.protection.behavior.session.taint_ttl.is_zero()
+        || crate::decoy::exempt(source.client_ip, &config.protection)
+    {
+        return;
+    }
+    let cookies = crate::request_view::cookie_pairs(&parts.headers);
+    let bearer = crate::protection::bearer_token(&parts.headers);
+    if cookies.is_empty() && bearer.is_none() {
+        return;
+    }
+    let host = session_host(parts);
+    let Some(evidence) = context.protection.propagate_decoy_session_taint(
+        &host,
+        &cookies,
+        bearer,
+        source.client_ip,
+        &config.protection,
+    ) else {
+        return;
+    };
+    let newly_engaged = context.protection.inherit_decoy_engagement(
+        source.client_ip,
+        &config.protection,
+        &config.decoys.coupling,
+    );
+    if newly_engaged {
+        crate::decoy::metrics::bump(
+            &context.metrics.decoys.coupling[crate::decoy::metrics::COUPLING_ENGAGED],
+        );
+        info!(
+            signal = "session-taint",
+            session = %evidence.fingerprint(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            ttl_seconds = config.decoys.coupling.engagement_ttl.as_secs(),
+            "decoy active engagement inherited from tainted session across IP rotation"
+        );
+    }
+}
+
 fn taint_session_from_parts(
     context: &Context,
     source: ClientSource,
     parts: &http::request::Parts,
     config: &CompiledConfig,
+    decoy_cors_immune: bool,
 ) {
     if !config.protection.behavior.session.enabled
         || config.protection.behavior.session.taint_ttl.is_zero()
@@ -3660,14 +3760,17 @@ fn taint_session_from_parts(
         return;
     }
     let cookies = crate::request_view::cookie_pairs(&parts.headers);
-    if cookies.is_empty() {
+    let bearer = crate::protection::bearer_token(&parts.headers);
+    if cookies.is_empty() && bearer.is_none() {
         return;
     }
     context.protection.taint_session(
         &session_host(parts),
         &cookies,
+        bearer,
         source.client_ip,
         &config.protection,
+        decoy_cors_immune,
     );
 }
 
@@ -3697,6 +3800,7 @@ fn record_session_request(
         return;
     }
     let cookies = crate::request_view::cookie_pairs(&parts.headers);
+    let bearer = crate::protection::bearer_token(&parts.headers);
     let host = session_host(parts);
     let country = config.geoip.lookup(source.client_ip);
     if let Some(evidence) =
@@ -3724,6 +3828,7 @@ fn record_session_request(
     if let Some(taint) = context.protection.observe_session_taint(
         &host,
         &cookies,
+        bearer,
         source.client_ip,
         &config.protection,
     ) {
@@ -3807,7 +3912,13 @@ fn record_sequence_flag(
             .behavior_blocked
             .fetch_add(1, Ordering::Relaxed);
         if let Some(parts) = parts {
-            taint_session_from_parts(context, source, parts, config);
+            let engaged = context.protection.is_shadow_qualified(
+                source.client_ip,
+                &config.protection,
+                &config.decoys.coupling,
+                true,
+            );
+            taint_session_from_parts(context, source, parts, config, engaged);
         }
     }
 }
@@ -3908,6 +4019,7 @@ async fn process_inner(
         if let Some(response) = maintenance_response(context, &parts) {
             return Ok(response);
         }
+        propagate_session_decoy_coupling(context, config, source, &parts);
         if let Some(target) = crate::decoy::match_shadow_route(
             &parts,
             config,
@@ -3942,7 +4054,7 @@ async fn process_inner(
         if let Some(response) = decoy_head(context, config, source, &mut parts) {
             return Ok(response);
         }
-        if let Some(error) = decoy_gravity_error(context, config, source, &parts) {
+        if let Some(error) = decoy_gravity_error(context, config, source, &parts).await {
             return Err(error);
         }
     }
@@ -4636,6 +4748,7 @@ async fn process_inner(
                 reason = %reason,
                 "jwt rejected by policy"
             );
+            taint_session_from_parts(context, source, &parts, config, true);
             return Err(
                 HttpError::new(StatusCode::FORBIDDEN, "jwt policy violation")
                     .with_reason(crate::console::model::RejectionReason::Jwt),
@@ -4889,6 +5002,9 @@ async fn process_inner(
                 &config.decoys.coupling,
             );
         }
+        if seq_outcome.decoy_origin_blocks > 0 {
+            taint_session_from_parts(context, source, &parts, config, true);
+        }
         if !blocked.rate_limited {
             let probing_blocks = observe_probing_and_under_fire(
                 context,
@@ -4937,6 +5053,7 @@ async fn process_inner(
             &context.protection,
             response.status(),
             true,
+            None,
         ) {
             if let Some(event) = ghost.engagement {
                 apply_decoy_coupling(context, config, source, Some(&parts), event);
@@ -5162,10 +5279,11 @@ async fn process_inner(
     }
     let response = result?;
     if config.decoys.enabled {
-        config
-            .decoys
-            .runtime
-            .observe_origin_headers(response.headers());
+        config.decoys.runtime.observe_origin_response_headers(
+            response.status(),
+            parts.uri.path(),
+            response.headers(),
+        );
     }
     let upstream_status_code = response.status();
     let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
@@ -5177,6 +5295,10 @@ async fn process_inner(
         && crate::response_dlp::should_buffer_for_dlp(response.headers());
 
     if !config.has_response_rules() && !php_profile && !need_response_dlp {
+        let upstream_ct = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
         if !crate::decoy::is_local(&response)
             && let Some(ghost) = crate::decoy::ghost(
                 &parts,
@@ -5187,6 +5309,7 @@ async fn process_inner(
                 &context.protection,
                 upstream_status_code,
                 false,
+                upstream_ct,
             )
         {
             // Ghost-root `/mcp` absorbs valid MCP turns locally without counting
@@ -5291,6 +5414,10 @@ async fn process_inner(
         .extensions()
         .get::<crate::proxy::response::RuleGenerated>()
         .is_some();
+    let upstream_ct = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
     if !crate::decoy::is_local(&response)
         && let Some(ghost) = crate::decoy::ghost(
             &parts,
@@ -5301,6 +5428,7 @@ async fn process_inner(
             &context.protection,
             response.status(),
             rule_generated,
+            upstream_ct,
         )
     {
         if !(ghost_mcp && !rule_generated) {

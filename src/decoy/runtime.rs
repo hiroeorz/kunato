@@ -1,18 +1,45 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
+use http::StatusCode;
 use http::header::{HeaderMap, SERVER};
 
 use super::config::{Issuance, Verification};
 use super::token::{self, Invalid, Key};
 
-/// Passive server/runtime and structural response-header metadata observed from
-/// real upstream responses prior to `response_headers.remove`. Used under
-/// `camouflage.mode: origin` so diagnostic lures (`phpinfo()`, `server-status`)
-/// and degraded oracle responses agree with the real stack.
+/// Observed ETag validator style on real upstream responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EtagStyle {
+    #[default]
+    None,
+    Weak,
+    Strong,
+}
+
+/// Passively observed 2xx JSON collection response envelope shape. Only
+/// structural key names and short fixed status literals (`ok`/`success`) are
+/// stored; upstream response values are never retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonCollectionShape {
+    /// Top-level JSON array (`[...]`).
+    BareArray,
+    /// Top-level JSON object wrapping a collection array field, for example
+    /// `{"status":"success","data":[...]}` or `{"items":[...],"total":0}`.
+    Wrapped {
+        status_field: Option<(String, String)>,
+        collection_key: String,
+        total_key: Option<String>,
+    },
+}
+
+/// Passive server/runtime, structural response-header, and JSON envelope
+/// metadata observed from real upstream responses prior to
+/// `response_headers.remove`. Used under `camouflage.mode: origin` so
+/// diagnostic lures (`phpinfo()`, `server-status`) and degraded oracle
+/// responses agree with the real stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OriginFingerprint {
     pub php_version: Option<String>,
@@ -26,14 +53,65 @@ pub(crate) struct OriginFingerprint {
     pub vary: Option<String>,
     pub has_csp: bool,
     pub has_request_id: bool,
+    pub content_type_options: Option<String>,
+    pub frame_options: Option<String>,
+    pub referrer_policy: Option<String>,
+    pub permissions_policy: Option<String>,
+    pub feature_policy: Option<String>,
+    pub api_vary: Option<String>,
+    pub allow_origin_wildcard: bool,
+    pub etag_style: EtagStyle,
+    /// Bounded set (up to 4) of short, non-sensitive, static custom headers
+    /// observed with identical values across at least two distinct 2xx origin
+    /// paths.
+    pub static_custom_headers: Vec<(String, String)>,
+    pub json_collection: Option<JsonCollectionShape>,
+    pub json_has_request_id: bool,
 }
 
-const FP_SERVER: u8 = 1 << 0;
-const FP_POWERED_BY: u8 = 1 << 1;
-const FP_HTML_META: u8 = 1 << 2;
-const FP_CSP: u8 = 1 << 3;
-const FP_REQUEST_ID: u8 = 1 << 4;
-const FP_ALL: u8 = FP_SERVER | FP_POWERED_BY | FP_HTML_META | FP_CSP | FP_REQUEST_ID;
+#[derive(Debug, Default)]
+struct OriginObserverState {
+    fingerprint: OriginFingerprint,
+    custom_paths: Vec<u64>,
+    custom_candidates: Vec<CustomHeaderCandidate>,
+    json_observations: u8,
+}
+
+#[derive(Debug)]
+struct CustomHeaderCandidate {
+    name: String,
+    value: String,
+    first_path: u64,
+    confirmed: bool,
+    rejected: bool,
+}
+
+const MAX_STATIC_CUSTOM_HEADERS: usize = 4;
+const MAX_CUSTOM_CANDIDATES: usize = 16;
+const MAX_CUSTOM_PATHS: usize = 8;
+const MAX_JSON_OBSERVATIONS: u8 = 8;
+const JSON_PREFIX_SCAN_BYTES: usize = 4096;
+
+const FP_SERVER: u16 = 1 << 0;
+const FP_POWERED_BY: u16 = 1 << 1;
+const FP_HTML_META: u16 = 1 << 2;
+const FP_CSP: u16 = 1 << 3;
+const FP_REQUEST_ID: u16 = 1 << 4;
+const FP_API_SEC: u16 = 1 << 5;
+const FP_CORS_WILDCARD: u16 = 1 << 6;
+const FP_ETAG: u16 = 1 << 7;
+const FP_CUSTOM_DONE: u16 = 1 << 8;
+const FP_JSON_DONE: u16 = 1 << 9;
+const FP_HAS_DATA: u16 = 1 << 10;
+const FP_ALL_HEADERS: u16 = FP_SERVER
+    | FP_POWERED_BY
+    | FP_HTML_META
+    | FP_CSP
+    | FP_REQUEST_ID
+    | FP_API_SEC
+    | FP_CORS_WILDCARD
+    | FP_ETAG
+    | FP_CUSTOM_DONE;
 
 fn sanitize_banner(raw: &str, max_len: usize) -> Option<String> {
     let trimmed = raw.trim();
@@ -128,6 +206,537 @@ fn sanitize_vary(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn sanitize_content_type_options(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    trimmed
+        .eq_ignore_ascii_case("nosniff")
+        .then(|| trimmed.to_owned())
+}
+
+fn sanitize_frame_options(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("DENY") || trimmed.eq_ignore_ascii_case("SAMEORIGIN") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_referrer_policy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+    for token in trimmed.split(',') {
+        let token = token.trim().to_ascii_lowercase();
+        if !matches!(
+            token.as_str(),
+            "no-referrer"
+                | "no-referrer-when-downgrade"
+                | "origin"
+                | "origin-when-cross-origin"
+                | "same-origin"
+                | "strict-origin"
+                | "strict-origin-when-cross-origin"
+                | "unsafe-url"
+        ) {
+            return None;
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_policy_header(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b' ' | b','
+                        | b';'
+                        | b'='
+                        | b'('
+                        | b')'
+                        | b'-'
+                        | b'_'
+                        | b'\''
+                        | b'*'
+                        | b'/'
+                        | b':'
+                        | b'.'
+                )
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn detect_etag_style(raw: &str) -> Option<EtagStyle> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("W/\"") && trimmed.ends_with('"') && trimmed.len() >= 4 {
+        Some(EtagStyle::Weak)
+    } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        Some(EtagStyle::Strong)
+    } else {
+        None
+    }
+}
+
+fn is_static_custom_header_allowed(name: &str) -> bool {
+    if !(2..=32).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    if matches!(
+        name,
+        "server"
+            | "x-powered-by"
+            | "date"
+            | "content-type"
+            | "content-length"
+            | "content-encoding"
+            | "content-disposition"
+            | "content-range"
+            | "content-language"
+            | "content-location"
+            | "content-security-policy"
+            | "content-security-policy-report-only"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "www-authenticate"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "cache-control"
+            | "pragma"
+            | "expires"
+            | "age"
+            | "vary"
+            | "etag"
+            | "last-modified"
+            | "accept-ranges"
+            | "location"
+            | "refresh"
+            | "link"
+            | "allow"
+            | "retry-after"
+            | "strict-transport-security"
+            | "x-content-type-options"
+            | "x-frame-options"
+            | "referrer-policy"
+            | "permissions-policy"
+            | "feature-policy"
+            | "cross-origin-opener-policy"
+            | "cross-origin-embedder-policy"
+            | "cross-origin-resource-policy"
+            | "timing-allow-origin"
+            | "server-timing"
+            | "alt-svc"
+            | "via"
+            | "nel"
+            | "report-to"
+            | "reporting-endpoints"
+            | "expect-ct"
+            | "traceparent"
+            | "tracestate"
+            | "x-robots-tag"
+            | "x-xss-protection"
+            | "x-dns-prefetch-control"
+            | "x-download-options"
+            | "x-permitted-cross-domain-policies"
+            | "x-runtime"
+            | "x-response-time"
+            | "x-served-by"
+            | "x-timer"
+            | "x-cache"
+            | "x-cache-hits"
+            | "x-varnish"
+            | "x-envoy-upstream-service-time"
+            | "ratelimit-limit"
+            | "ratelimit-remaining"
+            | "ratelimit-reset"
+    ) {
+        return false;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "access-control-",
+        "sec-",
+        "cf-",
+        "x-cf-",
+        "x-amz-",
+        "x-amzn-",
+        "x-goog-",
+        "x-cloud-",
+        "x-ms-",
+        "x-csrf",
+        "x-xsrf",
+        "x-nonce",
+        "x-auth",
+        "x-token",
+        "x-session",
+        "x-api-key",
+        "x-secret",
+        "x-signature",
+        "x-forwarded-",
+        "x-real-",
+        "x-ratelimit",
+        "x-trace",
+        "x-request",
+        "x-correlation",
+        "x-b3-",
+        "x-sentry",
+        "x-datadog",
+        "x-newrelic",
+        "x-github-",
+        "x-gitlab-",
+        "x-vercel-",
+        "x-netlify-",
+        "x-heroku-",
+        "fly-",
+        "x-ops-",
+        "x-diagnostic-",
+        "x-api-schema",
+    ];
+    !EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn has_token_like_run(value: &str) -> bool {
+    let mut run_len = 0usize;
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    let mut hex_len = 0usize;
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
+            run_len += 1;
+            has_digit |= b.is_ascii_digit();
+            has_alpha |= b.is_ascii_alphabetic();
+            if b.is_ascii_hexdigit() {
+                hex_len += 1;
+            } else {
+                hex_len = 0;
+            }
+            if (run_len >= 20 && has_digit && has_alpha) || hex_len >= 24 {
+                return true;
+            }
+        } else {
+            run_len = 0;
+            has_digit = false;
+            has_alpha = false;
+            hex_len = 0;
+        }
+    }
+    false
+}
+
+fn sanitize_static_custom_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        || trimmed.contains(['<', '>'])
+        || (trimmed.contains(';') && trimmed.contains('='))
+        || trimmed.contains("eyJ")
+        || trimmed.contains("kdt1")
+        || trimmed.contains("ksh1_")
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bearer ") || lower.starts_with("basic ") || has_token_like_run(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn path_fingerprint(path: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in path.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            media == "application/json" || media.ends_with("+json")
+        })
+}
+
+struct JsonPrefixObservation {
+    collection: Option<JsonCollectionShape>,
+    has_request_id: bool,
+}
+
+fn is_valid_json_key(key: &str) -> bool {
+    (1..=24).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_preferred_collection_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "data"
+            | "items"
+            | "results"
+            | "records"
+            | "rows"
+            | "entries"
+            | "list"
+            | "objects"
+            | "values"
+            | "hits"
+    )
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos >= bytes.len() || bytes[*pos] != b'"' {
+        return None;
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        match b {
+            b'"' => return Some(out),
+            b'\\' => {
+                if *pos >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[*pos];
+                *pos += 1;
+                if out.len() < 48 {
+                    match esc {
+                        b'"' | b'\\' | b'/' => out.push(esc as char),
+                        _ => return None,
+                    }
+                }
+            }
+            0x20..=0x7e => {
+                if out.len() < 48 {
+                    out.push(b as char);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+/// Skip a JSON value starting at `*pos` inside a bounded prefix. Returns
+/// `false` if the prefix ends before the value finishes.
+fn skip_json_value(bytes: &[u8], pos: &mut usize) -> bool {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return false;
+    }
+    match bytes[*pos] {
+        b'"' => {
+            *pos += 1;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                *pos += 1;
+                if b == b'\\' {
+                    if *pos >= bytes.len() {
+                        return false;
+                    }
+                    *pos += 1;
+                } else if b == b'"' {
+                    return true;
+                }
+            }
+            false
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                *pos += 1;
+                if in_str {
+                    if b == b'\\' {
+                        if *pos >= bytes.len() {
+                            return false;
+                        }
+                        *pos += 1;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        _ => {
+            while *pos < bytes.len()
+                && !matches!(
+                    bytes[*pos],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                *pos += 1;
+            }
+            *pos < bytes.len()
+        }
+    }
+}
+
+/// Inspect only the leading bounded prefix of a 2xx JSON response to detect its
+/// top-level collection envelope shape (`[...]` vs `{"status":"success","data":[...]}`).
+/// Never retains arbitrary data values and never panics on truncated prefixes.
+fn parse_json_envelope_prefix(body: &[u8]) -> Option<JsonPrefixObservation> {
+    let slice = &body[..body.len().min(JSON_PREFIX_SCAN_BYTES)];
+    let mut pos = 0;
+    skip_ws(slice, &mut pos);
+    if pos >= slice.len() {
+        return None;
+    }
+    if slice[pos] == b'[' {
+        return Some(JsonPrefixObservation {
+            collection: Some(JsonCollectionShape::BareArray),
+            has_request_id: false,
+        });
+    }
+    if slice[pos] != b'{' {
+        return None;
+    }
+    pos += 1;
+
+    let mut status_field: Option<(String, String)> = None;
+    let mut collection_key: Option<String> = None;
+    let mut preferred_collection = false;
+    let mut total_key: Option<String> = None;
+    let mut has_request_id = false;
+    let mut fields_seen = 0usize;
+
+    while pos < slice.len() && fields_seen < 24 {
+        skip_ws(slice, &mut pos);
+        if pos >= slice.len() || slice[pos] == b'}' {
+            break;
+        }
+        if slice[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        let Some(key) = parse_json_string(slice, &mut pos) else {
+            break;
+        };
+        fields_seen += 1;
+        skip_ws(slice, &mut pos);
+        if pos >= slice.len() || slice[pos] != b':' {
+            break;
+        }
+        pos += 1;
+        skip_ws(slice, &mut pos);
+        if pos >= slice.len() {
+            break;
+        }
+
+        if key == "request_id" || key == "requestId" {
+            has_request_id = true;
+        }
+        match slice[pos] {
+            b'[' => {
+                if is_valid_json_key(&key) {
+                    let preferred = is_preferred_collection_key(&key);
+                    if collection_key.is_none() || (preferred && !preferred_collection) {
+                        collection_key = Some(key);
+                        preferred_collection = preferred;
+                    }
+                }
+                if !skip_json_value(slice, &mut pos) {
+                    break;
+                }
+            }
+            b'"' => {
+                let is_status_key = matches!(key.as_str(), "status" | "result" | "state");
+                if is_status_key && status_field.is_none() {
+                    if let Some(val) = parse_json_string(slice, &mut pos) {
+                        if matches!(val.as_str(), "ok" | "OK" | "success" | "SUCCESS") {
+                            status_field = Some((key, val));
+                        }
+                    } else {
+                        break;
+                    }
+                } else if !skip_json_value(slice, &mut pos) {
+                    break;
+                }
+            }
+            b'0'..=b'9' => {
+                if total_key.is_none()
+                    && matches!(
+                        key.as_str(),
+                        "total" | "count" | "totalCount" | "total_count"
+                    )
+                {
+                    total_key = Some(key);
+                }
+                if !skip_json_value(slice, &mut pos) {
+                    break;
+                }
+            }
+            _ => {
+                if !skip_json_value(slice, &mut pos) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let collection = collection_key.map(|key| JsonCollectionShape::Wrapped {
+        status_field,
+        collection_key: key,
+        total_key,
+    });
+    Some(JsonPrefixObservation {
+        collection,
+        has_request_id,
+    })
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -270,8 +879,8 @@ pub struct Runtime {
     key: OnceLock<Key>,
     initialize: Mutex<()>,
     global: Mutex<Global>,
-    origin_flags: AtomicU8,
-    origin_fingerprint: Mutex<OriginFingerprint>,
+    origin_flags: AtomicU16,
+    origin_fingerprint: Mutex<OriginObserverState>,
     oracle_salt: u64,
     oracle_seq: AtomicU64,
     #[cfg(test)]
@@ -300,8 +909,8 @@ impl Runtime {
             started: now,
             key: OnceLock::new(),
             initialize: Mutex::new(()),
-            origin_flags: AtomicU8::new(0),
-            origin_fingerprint: Mutex::new(OriginFingerprint::default()),
+            origin_flags: AtomicU16::new(0),
+            origin_fingerprint: Mutex::new(OriginObserverState::default()),
             oracle_salt: splitmix64(salt_seed),
             oracle_seq: AtomicU64::new(1),
             global: Mutex::new(Global {
@@ -487,9 +1096,19 @@ impl Runtime {
     /// responses before `response_headers.remove` strips banners. Uses an
     /// atomic bitmask fast path so steady-state proxying takes zero locks once
     /// observed.
+    #[cfg(test)]
     pub(crate) fn observe_origin_headers(&self, headers: &HeaderMap) {
+        self.observe_origin_response_headers(StatusCode::OK, "/", headers);
+    }
+
+    pub(crate) fn observe_origin_response_headers(
+        &self,
+        status: StatusCode,
+        path: &str,
+        headers: &HeaderMap,
+    ) {
         let flags = self.origin_flags.load(Ordering::Relaxed);
-        if flags == FP_ALL {
+        if flags & FP_ALL_HEADERS == FP_ALL_HEADERS {
             return;
         }
         let mut new_php = None;
@@ -511,42 +1130,104 @@ impl Runtime {
             new_os = os;
             new_server = sanitize_banner(raw, 96);
         }
+        let is_html = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+        let is_json = is_json_content_type(headers);
         let mut new_cache_control = None;
         let mut new_pragma = None;
         let mut new_expires = None;
         let mut new_vary = None;
-        if flags & FP_HTML_META == 0 {
-            let is_html = headers
-                .get(http::header::CONTENT_TYPE)
+        if flags & FP_HTML_META == 0 && is_html {
+            new_cache_control = headers
+                .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
-            if is_html {
-                new_cache_control = headers
-                    .get(http::header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(sanitize_cache_control);
-                new_pragma = headers
-                    .get(http::header::PRAGMA)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(sanitize_pragma);
-                new_expires = headers
-                    .get(http::header::EXPIRES)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(sanitize_expires);
-                new_vary = headers
-                    .get(http::header::VARY)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(sanitize_vary);
-            }
+                .and_then(sanitize_cache_control);
+            new_pragma = headers
+                .get(http::header::PRAGMA)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_pragma);
+            new_expires = headers
+                .get(http::header::EXPIRES)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_expires);
+            new_vary = headers
+                .get(http::header::VARY)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_vary);
         }
         let saw_csp =
             flags & FP_CSP == 0 && headers.contains_key(http::header::CONTENT_SECURITY_POLICY);
         let saw_request_id = flags & FP_REQUEST_ID == 0 && headers.contains_key("x-request-id");
 
+        let mut new_cto = None;
+        let mut new_frame = None;
+        let mut new_referrer = None;
+        let mut new_permissions = None;
+        let mut new_feature = None;
+        let mut new_api_vary = None;
+        if status.is_success() && flags & FP_API_SEC == 0 && (is_json || is_html) {
+            new_cto = headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_content_type_options);
+            new_frame = headers
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_frame_options);
+            new_referrer = headers
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_referrer_policy);
+            new_permissions = headers
+                .get("permissions-policy")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_policy_header);
+            new_feature = headers
+                .get("feature-policy")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_policy_header);
+            if is_json {
+                new_api_vary = headers
+                    .get(http::header::VARY)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_vary);
+            }
+        }
+        let saw_cors_wildcard = status.is_success()
+            && flags & FP_CORS_WILDCARD == 0
+            && (is_json || is_html)
+            && headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "*")
+            && !headers.contains_key("access-control-allow-credentials");
+        let new_etag_style = if status.is_success() && flags & FP_ETAG == 0 && is_json {
+            headers
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .and_then(detect_etag_style)
+        } else {
+            None
+        };
+        let has_custom_candidates = status.is_success()
+            && flags & FP_CUSTOM_DONE == 0
+            && (is_json || is_html)
+            && headers
+                .keys()
+                .any(|name| is_static_custom_header_allowed(name.as_str()));
+
         let has_html_meta = new_cache_control.is_some()
             || new_pragma.is_some()
             || new_expires.is_some()
             || new_vary.is_some();
+        let has_api_sec = new_cto.is_some()
+            || new_frame.is_some()
+            || new_referrer.is_some()
+            || new_permissions.is_some()
+            || new_feature.is_some()
+            || new_api_vary.is_some();
         if new_php.is_none()
             && new_powered_by.is_none()
             && new_apache.is_none()
@@ -555,13 +1236,18 @@ impl Runtime {
             && !has_html_meta
             && !saw_csp
             && !saw_request_id
+            && !has_api_sec
+            && !saw_cors_wildcard
+            && new_etag_style.is_none()
+            && !has_custom_candidates
         {
             return;
         }
-        let mut fp = self
+        let mut state = self
             .origin_fingerprint
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let fp = &mut state.fingerprint;
         let mut updated_flags = flags;
         if new_php.is_some() || new_powered_by.is_some() {
             if let Some(php) = new_php
@@ -574,7 +1260,7 @@ impl Runtime {
             {
                 fp.powered_by = Some(powered_by);
             }
-            updated_flags |= FP_POWERED_BY;
+            updated_flags |= FP_POWERED_BY | FP_HAS_DATA;
         }
         if new_apache.is_some() || new_server.is_some() {
             if let Some(apache) = new_apache
@@ -592,7 +1278,7 @@ impl Runtime {
             {
                 fp.server = Some(server);
             }
-            updated_flags |= FP_SERVER;
+            updated_flags |= FP_SERVER | FP_HAS_DATA;
         }
         if has_html_meta {
             if let Some(cc) = new_cache_control
@@ -615,27 +1301,192 @@ impl Runtime {
             {
                 fp.vary = Some(vary);
             }
-            updated_flags |= FP_HTML_META;
+            updated_flags |= FP_HTML_META | FP_HAS_DATA;
         }
         if saw_csp {
             fp.has_csp = true;
-            updated_flags |= FP_CSP;
+            updated_flags |= FP_CSP | FP_HAS_DATA;
         }
         if saw_request_id {
             fp.has_request_id = true;
-            updated_flags |= FP_REQUEST_ID;
+            updated_flags |= FP_REQUEST_ID | FP_HAS_DATA;
+        }
+        if has_api_sec {
+            if let Some(cto) = new_cto
+                && fp.content_type_options.is_none()
+            {
+                fp.content_type_options = Some(cto);
+            }
+            if let Some(frame) = new_frame
+                && fp.frame_options.is_none()
+            {
+                fp.frame_options = Some(frame);
+            }
+            if let Some(referrer) = new_referrer
+                && fp.referrer_policy.is_none()
+            {
+                fp.referrer_policy = Some(referrer);
+            }
+            if let Some(perms) = new_permissions
+                && fp.permissions_policy.is_none()
+            {
+                fp.permissions_policy = Some(perms);
+            }
+            if let Some(feat) = new_feature
+                && fp.feature_policy.is_none()
+            {
+                fp.feature_policy = Some(feat);
+            }
+            if let Some(api_vary) = new_api_vary
+                && fp.api_vary.is_none()
+            {
+                fp.api_vary = Some(api_vary);
+            }
+            if fp.api_vary.is_some() || is_json {
+                updated_flags |= FP_API_SEC;
+            }
+            updated_flags |= FP_HAS_DATA;
+        }
+        if saw_cors_wildcard {
+            fp.allow_origin_wildcard = true;
+            updated_flags |= FP_CORS_WILDCARD | FP_HAS_DATA;
+        }
+        if let Some(style) = new_etag_style {
+            fp.etag_style = style;
+            updated_flags |= FP_ETAG | FP_HAS_DATA;
+        }
+        if has_custom_candidates {
+            let OriginObserverState {
+                fingerprint,
+                custom_paths,
+                custom_candidates,
+                ..
+            } = &mut *state;
+            let p_hash = path_fingerprint(path);
+            if !custom_paths.contains(&p_hash) {
+                custom_paths.push(p_hash);
+            }
+            for (name, raw_value) in headers {
+                let name_str = name.as_str();
+                if !is_static_custom_header_allowed(name_str) {
+                    continue;
+                }
+                let Some(val) = raw_value
+                    .to_str()
+                    .ok()
+                    .and_then(sanitize_static_custom_value)
+                else {
+                    if let Some(existing) =
+                        custom_candidates.iter_mut().find(|c| c.name == name_str)
+                    {
+                        existing.rejected = true;
+                    }
+                    continue;
+                };
+                if let Some(existing) = custom_candidates.iter_mut().find(|c| c.name == name_str) {
+                    if existing.rejected {
+                        continue;
+                    }
+                    if existing.value != val {
+                        existing.rejected = true;
+                        existing.confirmed = false;
+                        fingerprint
+                            .static_custom_headers
+                            .retain(|(n, _)| n != name_str);
+                    } else if !existing.confirmed
+                        && existing.first_path != p_hash
+                        && fingerprint.static_custom_headers.len() < MAX_STATIC_CUSTOM_HEADERS
+                    {
+                        existing.confirmed = true;
+                        fingerprint
+                            .static_custom_headers
+                            .push((existing.name.clone(), existing.value.clone()));
+                        updated_flags |= FP_HAS_DATA;
+                    }
+                } else if custom_candidates.len() < MAX_CUSTOM_CANDIDATES {
+                    custom_candidates.push(CustomHeaderCandidate {
+                        name: name_str.to_owned(),
+                        value: val,
+                        first_path: p_hash,
+                        confirmed: false,
+                        rejected: false,
+                    });
+                }
+            }
+            if custom_paths.len() >= MAX_CUSTOM_PATHS
+                || fingerprint.static_custom_headers.len() >= MAX_STATIC_CUSTOM_HEADERS
+            {
+                updated_flags |= FP_CUSTOM_DONE;
+            }
+        }
+        self.origin_flags.store(updated_flags, Ordering::Relaxed);
+    }
+
+    /// Passively observe the top-level JSON envelope structure of a 2xx
+    /// upstream JSON response (bounded prefix scan, zero data retention).
+    pub(crate) fn observe_origin_json_body(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) {
+        if !status.is_success() || body.is_empty() {
+            return;
+        }
+        let flags = self.origin_flags.load(Ordering::Relaxed);
+        if flags & FP_JSON_DONE != 0 || !is_json_content_type(headers) {
+            return;
+        }
+        let Some(obs) = parse_json_envelope_prefix(body) else {
+            return;
+        };
+        let mut state = self
+            .origin_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.json_observations = state.json_observations.saturating_add(1);
+        let mut updated_flags = flags;
+        if obs.has_request_id {
+            state.fingerprint.json_has_request_id = true;
+            updated_flags |= FP_HAS_DATA;
+        }
+        if let Some(shape) = obs.collection {
+            let should_replace = matches!(
+                (&state.fingerprint.json_collection, &shape),
+                (None, _)
+                    | (
+                        Some(JsonCollectionShape::Wrapped {
+                            status_field: None,
+                            ..
+                        }),
+                        JsonCollectionShape::Wrapped {
+                            status_field: Some(_),
+                            ..
+                        },
+                    )
+            );
+            if should_replace {
+                state.fingerprint.json_collection = Some(shape);
+                updated_flags |= FP_HAS_DATA;
+            }
+        }
+        if state.json_observations >= MAX_JSON_OBSERVATIONS
+            || (state.fingerprint.json_collection.is_some() && state.json_observations >= 4)
+        {
+            updated_flags |= FP_JSON_DONE;
         }
         self.origin_flags.store(updated_flags, Ordering::Relaxed);
     }
 
     pub(crate) fn origin_fingerprint(&self) -> Option<OriginFingerprint> {
-        if self.origin_flags.load(Ordering::Relaxed) == 0 {
+        if self.origin_flags.load(Ordering::Relaxed) & FP_HAS_DATA == 0 {
             return None;
         }
         Some(
             self.origin_fingerprint
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .fingerprint
                 .clone(),
         )
     }
@@ -823,5 +1674,123 @@ mod tests {
                 "safe Cache-Control must stay accepted: {safe}"
             );
         }
+    }
+
+    #[test]
+    fn origin_fingerprint_learns_api_headers_static_custom_headers_and_rejects_secrets() {
+        let runtime = Runtime::new(Issuance::default(), Verification::default());
+
+        let mut resp1 = HeaderMap::new();
+        resp1.insert(
+            http::header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        resp1.insert("access-control-allow-origin", "*".parse().unwrap());
+        resp1.insert("x-content-type-options", "nosniff".parse().unwrap());
+        resp1.insert("x-frame-options", "SAMEORIGIN".parse().unwrap());
+        resp1.insert("feature-policy", "payment 'self'".parse().unwrap());
+        resp1.insert(http::header::VARY, "Accept-Encoding".parse().unwrap());
+        resp1.insert(http::header::ETAG, "W/\"14-abcdef\"".parse().unwrap());
+        resp1.insert("x-recruiting", "/#/jobs".parse().unwrap());
+        resp1.insert("x-build-nonce", "build-1".parse().unwrap());
+        resp1.insert("x-csrf-token", "static-looking".parse().unwrap());
+        resp1.insert(
+            "x-custom-jwt",
+            "eyJhbGciOiJSUzI1NiJ9.aaa.bbb".parse().unwrap(),
+        );
+        resp1.insert("x-custom-rand", "a1b2c3d4e5f6g7h8i9j0k1l2".parse().unwrap());
+        runtime.observe_origin_response_headers(
+            StatusCode::OK,
+            "/rest/admin/application-version",
+            &resp1,
+        );
+
+        // Single path must NOT yet promote custom static headers.
+        let fp1 = runtime.origin_fingerprint().expect("api fingerprint");
+        assert!(fp1.allow_origin_wildcard);
+        assert_eq!(fp1.etag_style, EtagStyle::Weak);
+        assert_eq!(fp1.content_type_options.as_deref(), Some("nosniff"));
+        assert_eq!(fp1.frame_options.as_deref(), Some("SAMEORIGIN"));
+        assert_eq!(fp1.feature_policy.as_deref(), Some("payment 'self'"));
+        assert_eq!(fp1.api_vary.as_deref(), Some("Accept-Encoding"));
+        assert!(fp1.static_custom_headers.is_empty());
+
+        // Second distinct 2xx path confirms identical x-recruiting and rejects changing x-build-nonce.
+        let mut resp2 = resp1.clone();
+        resp2.insert("x-build-nonce", "build-2".parse().unwrap());
+        runtime.observe_origin_response_headers(StatusCode::OK, "/rest/products/search", &resp2);
+
+        let fp2 = runtime.origin_fingerprint().expect("confirmed fingerprint");
+        assert_eq!(
+            fp2.static_custom_headers,
+            vec![("x-recruiting".to_owned(), "/#/jobs".to_owned())]
+        );
+        assert!(!fp2.has_request_id);
+
+        // Credentialed wildcard CORS must never be learned.
+        let rt_cred = Runtime::new(Issuance::default(), Verification::default());
+        let mut cred = HeaderMap::new();
+        cred.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        cred.insert("access-control-allow-origin", "*".parse().unwrap());
+        cred.insert("access-control-allow-credentials", "true".parse().unwrap());
+        rt_cred.observe_origin_response_headers(StatusCode::OK, "/api/me", &cred);
+        assert!(rt_cred.origin_fingerprint().is_none());
+    }
+
+    #[test]
+    fn origin_fingerprint_parses_json_collection_envelopes_from_bounded_prefix() {
+        let runtime = Runtime::new(Issuance::default(), Verification::default());
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+
+        // Non-collection object first does not prevent learning the real collection shape next.
+        runtime.observe_origin_json_body(StatusCode::OK, &json_hdrs, br#"{"version":"17.0.0"}"#);
+        assert!(runtime.origin_fingerprint().is_none());
+
+        // Large truncated 2xx JSON collection (Juice Shop envelope).
+        let mut large = br#"{"status":"success","data":[{"id":1,"name":"Apple Juice"}"#.to_vec();
+        large.extend(std::iter::repeat_n(b' ', 6000));
+        runtime.observe_origin_json_body(StatusCode::OK, &json_hdrs, &large);
+        let fp = runtime.origin_fingerprint().expect("json envelope");
+        assert_eq!(
+            fp.json_collection,
+            Some(JsonCollectionShape::Wrapped {
+                status_field: Some(("status".to_owned(), "success".to_owned())),
+                collection_key: "data".to_owned(),
+                total_key: None,
+            })
+        );
+        assert!(!fp.json_has_request_id);
+
+        // Paginated shape with total and request_id.
+        let rt_pag = Runtime::new(Issuance::default(), Verification::default());
+        rt_pag.observe_origin_json_body(
+            StatusCode::OK,
+            &json_hdrs,
+            br#"{"items":[{"id":1}],"total":42,"request_id":"req_abc"}"#,
+        );
+        let fp_pag = rt_pag.origin_fingerprint().expect("paginated envelope");
+        assert_eq!(
+            fp_pag.json_collection,
+            Some(JsonCollectionShape::Wrapped {
+                status_field: None,
+                collection_key: "items".to_owned(),
+                total_key: Some("total".to_owned()),
+            })
+        );
+        assert!(fp_pag.json_has_request_id);
+
+        // Bare top-level JSON array.
+        let rt_arr = Runtime::new(Issuance::default(), Verification::default());
+        rt_arr.observe_origin_json_body(StatusCode::OK, &json_hdrs, br#"  [{"id":1}]"#);
+        let fp_arr = rt_arr.origin_fingerprint().expect("array envelope");
+        assert_eq!(fp_arr.json_collection, Some(JsonCollectionShape::BareArray));
+        assert!(!fp_arr.json_has_request_id);
     }
 }

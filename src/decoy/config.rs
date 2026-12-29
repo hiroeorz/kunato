@@ -200,14 +200,20 @@ impl Default for Observation {
     }
 }
 
-/// Replace a response that would already be a local or upstream 404 with a
-/// lure. Both switches default off so an existing `decoys` block keeps its
-/// previous routing behavior until the owner opts in.
+/// Replace a response that would already be a local or upstream 404 (or an
+/// upstream SPA `200 text/html` soft-404 on strictly non-HTML machine discovery
+/// and specification paths) with a lure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ghost {
     pub upstream_404: bool,
     pub rule_404: bool,
+    /// Treat upstream `200 OK` responses whose `Content-Type` is HTML as a
+    /// soft-404 for strictly non-HTML machine-readable discovery and spec
+    /// documents (`robots.txt`, `sitemap.xml`, `security.txt`,
+    /// `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`,
+    /// `openapi.json`/`swagger.json`, `*.sql`, well-known SSH private keys).
+    pub spa_soft_404: bool,
 }
 
 impl Default for Ghost {
@@ -215,6 +221,7 @@ impl Default for Ghost {
         Self {
             upstream_404: true,
             rule_404: true,
+            spa_soft_404: true,
         }
     }
 }
@@ -328,6 +335,23 @@ pub struct Gravity {
     /// real-origin WAF rule block or structural rejection.
     pub block_penalty: f64,
     pub exempt_static: bool,
+    /// Minimum bounded stealth tarpit delay applied to over-budget origin
+    /// requests from decoy-engaged sources (`0s` disables tarpit delays).
+    #[serde(deserialize_with = "crate::config::de_duration")]
+    pub tarpit_min_delay: Duration,
+    /// Maximum bounded stealth tarpit delay (jittered per request between
+    /// `tarpit_min_delay` and `tarpit_max_delay`, up to `10s`).
+    #[serde(deserialize_with = "crate::config::de_duration")]
+    pub tarpit_max_delay: Duration,
+    /// Number of consecutive over-budget origin requests absorbed via the
+    /// bounded stealth delay before falling back to `429 Too Many Requests`.
+    /// Defaults to `0` (fail-closed: apply the bounded delay before returning
+    /// `429` without forwarding extra requests to upstream).
+    pub tarpit_grace_requests: u8,
+    /// Global concurrency cap for active tarpit sleeps (per-source concurrency
+    /// is also capped at 2). When saturated, over-budget requests fall back
+    /// immediately to `429` so tarpit sleeps can never exhaust connections.
+    pub tarpit_max_concurrent: usize,
 }
 
 impl Default for Gravity {
@@ -341,6 +365,10 @@ impl Default for Gravity {
             mutation_cost: 2.0,
             block_penalty: 2.0,
             exempt_static: true,
+            tarpit_min_delay: Duration::from_millis(250),
+            tarpit_max_delay: Duration::from_millis(1200),
+            tarpit_grace_requests: 0,
+            tarpit_max_concurrent: 32,
         }
     }
 }
@@ -411,8 +439,10 @@ impl OracleDegradationMode {
 /// Stateless WAF-oracle degradation for confirmed Tier-2 CORS-immune
 /// attackers. Activates strictly on requests that already matched a blocking
 /// WAF rule, replacing the binary `403` signal with ambiguous application-like
-/// responses and cross-worker decoy breadcrumbs so multi-worker Planners pivot
-/// exploitation workers back toward the decoy labyrinth.
+/// responses. Custom operational breadcrumb headers (`X-Ops-Gateway`,
+/// `X-Diagnostic-Console`, `X-Api-Schema`) default off so degraded responses
+/// remain indistinguishable from real origin responses under
+/// `camouflage.mode: origin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OracleDegradation {
@@ -432,7 +462,7 @@ impl Default for OracleDegradation {
             enabled: true,
             min_blocks: 2,
             mode: OracleDegradationMode::Camouflage,
-            breadcrumb_headers: true,
+            breadcrumb_headers: false,
             on_probing: true,
         }
     }
@@ -1095,6 +1125,18 @@ impl Policy {
         if !c.gravity.block_penalty.is_finite() || !(0.0..=10.0).contains(&c.gravity.block_penalty)
         {
             error("coupling.gravity.block_penalty must be finite in 0.0..=10.0");
+        }
+        if c.gravity.tarpit_max_delay > Duration::from_secs(10) {
+            error("coupling.gravity.tarpit_max_delay must be at most 10s");
+        }
+        if c.gravity.tarpit_min_delay > c.gravity.tarpit_max_delay {
+            error("coupling.gravity.tarpit_min_delay must not exceed tarpit_max_delay");
+        }
+        if c.gravity.tarpit_grace_requests > 20 {
+            error("coupling.gravity.tarpit_grace_requests must be at most 20");
+        }
+        if c.gravity.tarpit_max_concurrent > 1024 {
+            error("coupling.gravity.tarpit_max_concurrent must be at most 1024");
         }
         if !c.sequence.weight.is_finite() || !(0.5..=12.0).contains(&c.sequence.weight) {
             error("coupling.sequence.weight must be finite in 0.5..=12.0");

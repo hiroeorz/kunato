@@ -901,6 +901,18 @@ fn coupling_configuration_defaults_on_validates_bounds_and_emits_warnings() {
         ),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{mutation_cost: 0.5}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{block_penalty: 11.0}}}}\n"),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{tarpit_max_delay: 11s}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{tarpit_min_delay: 2s, tarpit_max_delay: 1s}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{tarpit_grace_requests: 21}}}}\n"
+        ),
+        format!(
+            "{BASE}{DECOYS}  coupling: {{enabled: true, gravity: {{tarpit_max_concurrent: 1025}}}}\n"
+        ),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 0.1}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{weight: 13}}}}\n"),
         format!("{BASE}{DECOYS}  coupling: {{enabled: true, sequence: {{fast_ban_blocks: 0}}}}\n"),

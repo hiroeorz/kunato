@@ -2712,7 +2712,7 @@ decoys:
   shadow: {enabled: true, require_cors_immune: true, intercept_open_admin: true, console: true, sql: true}
   default_site: blog
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
-  ghost: {upstream_404: true, rule_404: true}
+  ghost: {upstream_404: true, rule_404: true, spa_soft_404: true}
   discovery: {robots: true, sitemap: true, security_txt: true}
   ladder: true
   trail: {enabled: true, landing: 40}
@@ -2775,6 +2775,7 @@ The table below describes the defaults.
 | `families` | all nine | Shape families; at most 16, duplicates are ignored |
 | `ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document |
 | `ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response |
+| `ghost.spa_soft_404` | `true` | Treat upstream `200 text/html` responses as soft-404 strictly on non-HTML machine discovery and spec routes (`robots.txt`, `sitemap.xml`, `security.txt`, `/.well-known/mcp.json`, `agent-card.json`, `/llms.txt`, `openapi`/`swagger` `.json`/`.yaml`, `*.sql`, well-known SSH keys) |
 | `discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404 |
 | `discovery.sitemap` | `true` | Synthesize `/sitemap.xml` when the upstream returns 404 |
 | `discovery.security_txt` | `true` | Synthesize `/.well-known/security.txt` when the upstream returns 404 |
@@ -2792,6 +2793,10 @@ The table below describes the defaults.
 | `coupling.gravity.requests_per_second` | `2.0` | Finite rate in 0.1..=100.0 requests/second for engaged sources on real-origin paths |
 | `coupling.gravity.burst` | `4.0` | Finite burst in 1.0..=100.0 tokens; never refilled by re-triggering decoys while active |
 | `coupling.gravity.exempt_static` | `true` | Exempt `GET`/`HEAD` (non-Upgrade) requests whose every decoded, normalized, and matrix-stripped path form matches `is_static_asset()` |
+| `coupling.gravity.tarpit_min_delay` | `250ms` | Minimum bounded stealth tarpit delay on over-budget origin requests (`0s` disables delays) |
+| `coupling.gravity.tarpit_max_delay` | `1200ms` | Maximum bounded stealth tarpit delay (jittered between min and max, up to `10s`) |
+| `coupling.gravity.tarpit_grace_requests` | `0` | Over-budget origin requests absorbed with the tarpit delay before falling back to `429` (`0` delays the `429` itself without forwarding extra requests to upstream) |
+| `coupling.gravity.tarpit_max_concurrent` | `32` | Global concurrent tarpit cap (per-source cap `2`); overflow falls back immediately to `429` |
 | `coupling.sequence.enabled` | `true` | Feed one deduplicated `SequenceKind::DecoyEngagement` dimension per `sequence.short_window` |
 | `coupling.sequence.weight` | `4.0` | Finite continuity weight in 0.5..=12.0; cannot cross default `min_dimensions: 2` on decoy traffic alone |
 | `coupling.lock_admin_access.enabled` | `false` | Opt-in tripwire locking `admin_access` functions on CORS-immune active decoy signals (`CredentialReuse`, `PhantomOracle`) |

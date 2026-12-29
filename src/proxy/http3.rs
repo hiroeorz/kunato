@@ -387,62 +387,72 @@ async fn handle_request(
             server::rejected_for(&context, &config, source, &err, accepts_html)
         } else if let Some(response) = server::maintenance_response(&context, &parts) {
             response
-        } else if let Some(target) = crate::decoy::match_shadow_route(
-            &parts,
-            &config,
-            source,
-            &context.protection_state(),
-            &context.admin_access_state(),
-        ) {
-            handle_local_decoy_h3(
-                &context,
-                &config,
-                source,
-                &mut parts,
-                &mut recv,
-                target,
-                accepts_html,
-            )
-            .await
-        } else if let Some(response) =
-            server::admin_access_response(&context, &config, source, &parts)
-        {
-            response
-        } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
-            handle_local_decoy_h3(
-                &context,
-                &config,
-                source,
-                &mut parts,
-                &mut recv,
-                target,
-                accepts_html,
-            )
-            .await
-        } else if let Some(response) = server::decoy_head(&context, &config, source, &mut parts) {
-            recv.stop_sending(Code::H3_NO_ERROR);
-            response
-        } else if let Some(err) = server::decoy_gravity_error(&context, &config, source, &parts) {
-            recv.stop_sending(Code::H3_NO_ERROR);
-            server::rejected_for(&context, &config, source, &err, accepts_html)
-        } else if let Some(inspection) = server::request_inspection(&context, source, &parts) {
-            let expected_length = server::parsed_content_length(&parts.headers);
-            match read_prefix(recv, &config, source, inspection, &context, expected_length).await {
-                Ok((payload, inspection)) => {
-                    server::process_payload(parts, payload, source, &config, &context, inspection)
-                        .await
-                }
-                Err(err) => server::rejected_for(&context, &config, source, &err, accepts_html),
-            }
         } else {
-            context.record_overloaded();
-            server::rejected_for(
-                &context,
+            server::propagate_session_decoy_coupling(&context, &config, source, &parts);
+            if let Some(target) = crate::decoy::match_shadow_route(
+                &parts,
                 &config,
                 source,
-                &server::inspection_capacity_error(),
-                accepts_html,
-            )
+                &context.protection_state(),
+                &context.admin_access_state(),
+            ) {
+                handle_local_decoy_h3(
+                    &context,
+                    &config,
+                    source,
+                    &mut parts,
+                    &mut recv,
+                    target,
+                    accepts_html,
+                )
+                .await
+            } else if let Some(response) =
+                server::admin_access_response(&context, &config, source, &parts)
+            {
+                response
+            } else if let Some(target) = crate::decoy::match_mcp_owned(&parts, &config) {
+                handle_local_decoy_h3(
+                    &context,
+                    &config,
+                    source,
+                    &mut parts,
+                    &mut recv,
+                    target,
+                    accepts_html,
+                )
+                .await
+            } else if let Some(response) = server::decoy_head(&context, &config, source, &mut parts)
+            {
+                recv.stop_sending(Code::H3_NO_ERROR);
+                response
+            } else if let Some(err) =
+                server::decoy_gravity_error(&context, &config, source, &parts).await
+            {
+                recv.stop_sending(Code::H3_NO_ERROR);
+                server::rejected_for(&context, &config, source, &err, accepts_html)
+            } else if let Some(inspection) = server::request_inspection(&context, source, &parts) {
+                let expected_length = server::parsed_content_length(&parts.headers);
+                match read_prefix(recv, &config, source, inspection, &context, expected_length)
+                    .await
+                {
+                    Ok((payload, inspection)) => {
+                        server::process_payload(
+                            parts, payload, source, &config, &context, inspection,
+                        )
+                        .await
+                    }
+                    Err(err) => server::rejected_for(&context, &config, source, &err, accepts_html),
+                }
+            } else {
+                context.record_overloaded();
+                server::rejected_for(
+                    &context,
+                    &config,
+                    source,
+                    &server::inspection_capacity_error(),
+                    accepts_html,
+                )
+            }
         }
     })
     .await;

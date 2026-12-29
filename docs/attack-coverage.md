@@ -363,10 +363,10 @@ containment, `/logout`, and `/admin%09` capture), and Phase 7 multi-agent /
 role-splitting defenses (Fast-Path Coupling banning Tier-2 engaged attackers
 inside window 1, Two-Tier Dynamic Gravity with mutation/block penalties and
 ghost-decoy exemption, stateless Oracle Degradation in `camouflage` and `shadow`
-modes with cross-worker breadcrumbs, including `on_probing: true` for probing-confirmed sources and response-phase `BLOCK` coupling into `sequence`, Gravity, `probing`, `under_fire`, and `oracle_degradation`), stealth error pages and wire `Retry-After`
-obfuscation with capped `probe_extension`, origin-consistent camouflage under `camouflage.mode: origin` (validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, passive upstream `Server`/`X-Powered-By` fingerprinting, and realistic multi-section `phpinfo()` HTML), origin-route decoy credential
-propagation via `OriginCredentialReuse`, cross-IP session cookie tainting via
-`SequenceKind::SessionTaint`, iterative evasion-probing detection via
+modes, with opt-in cross-worker breadcrumbs defaulting off under `camouflage.mode: origin` so degraded responses mirror observed origin security headers, verified static custom headers, `ETag` style, static wildcard CORS on secret-free blocks, and 2xx JSON collection envelopes without synthetic `X-Request-Id`/`X-Ops-*` leaks, including `on_probing: true` for probing-confirmed sources and response-phase `BLOCK` coupling into `sequence`, Gravity with bounded stealth tarpit delays, `probing`, `under_fire`, and `oracle_degradation`), SPA `200 text/html` soft-404 ghost discovery for strictly non-HTML machine discovery and OpenAPI/SQL/SSH paths (`decoys.ghost.spa_soft_404`), stealth error pages and wire `Retry-After`
+obfuscation with capped `probe_extension`, origin-consistent camouflage under `camouflage.mode: origin` (validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, passive upstream `Server`/`X-Powered-By`/API-header/JSON-envelope fingerprinting, and realistic multi-section `phpinfo()` HTML), origin-route decoy credential
+propagation via `OriginCredentialReuse`, cross-IP session cookie and `Authorization: Bearer` token tainting via
+`SequenceKind::SessionTaint` with head-level cross-IP Tier-2 decoy coupling inheritance, iterative evasion-probing detection via
 `protection.behavior.probing`, and distributed route-level fuzzing mitigation
 via `protection.behavior.under_fire`). `lab/decoy_probe.py` with
 `lab/cases/decoys.json` compares disabled/LOG/BLOCK/MIRAGE and asserts per-case

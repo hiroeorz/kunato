@@ -2974,12 +2974,14 @@ fn dispatch_mcp_inner(
     }
 }
 
-/// Replace a 404 that would otherwise be served with a local lure, agentic
-/// discovery document, or root Mirage MCP response. Confident families and
-/// `<site.mcp>` are already owned before rule evaluation; this hook covers
-/// ambiguous shapes, discovery documents (`robots.txt`, `sitemap.xml`,
-/// `security.txt`, `/.well-known/mcp.json`, `agent-card.json`, `/llms.txt`),
-/// and root `/mcp` only when the real origin returned `404`.
+/// Replace a 404 (or an upstream SPA `200 text/html` soft-404 on strictly
+/// non-HTML machine discovery/specification routes) that would otherwise be
+/// served with a local lure, agentic discovery document, or root Mirage MCP
+/// response. Confident families and `<site.mcp>` are already owned before rule
+/// evaluation; this hook covers ambiguous shapes, discovery documents
+/// (`robots.txt`, `sitemap.xml`, `security.txt`, `/.well-known/mcp.json`,
+/// `agent-card.json`, `/llms.txt`), and root `/mcp` only when the real origin
+/// returned `404`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ghost(
     parts: &http::request::Parts,
@@ -2990,8 +2992,18 @@ pub(crate) fn ghost(
     protection: &ProtectionState,
     status: StatusCode,
     rule_generated: bool,
+    upstream_content_type: Option<&str>,
 ) -> Option<DispatchOutcome> {
-    if !active(config) || status != StatusCode::NOT_FOUND {
+    if !active(config) {
+        return None;
+    }
+    let is_404 = status == StatusCode::NOT_FOUND;
+    let is_spa_soft_404 = !is_404
+        && !rule_generated
+        && status == StatusCode::OK
+        && config.decoys.ghost.spa_soft_404
+        && upstream_content_type.is_some_and(is_html_media_type);
+    if !is_404 && !is_spa_soft_404 {
         return None;
     }
     let site_index = config.decoys.site_index(&parts.headers)?;
@@ -3003,9 +3015,10 @@ pub(crate) fn ghost(
     let path = parts.uri.path();
     let forms = crate::request_view::path_forms(path);
 
-    // Root `/mcp` ghost takeover activates only on upstream 404 (never overriding
-    // a real origin MCP server or a WAF rule block).
-    if !rule_generated
+    // Root `/mcp` ghost takeover activates only on a real upstream 404 (never
+    // overriding a real origin MCP server, an HTML SPA page, or a WAF block).
+    if is_404
+        && !rule_generated
         && forms
             .iter()
             .any(|form| mcp::is_ghost_root_path(&config.decoys, site, form.as_ref()))
@@ -3110,7 +3123,11 @@ pub(crate) fn ghost(
         if ambiguous {
             return None;
         }
-        selected
+        if is_spa_soft_404 {
+            selected.filter(|classified| is_spa_soft_404_template(classified.template))
+        } else {
+            selected
+        }
     };
     let template = discovery.or_else(|| family.map(|classified| classified.template))?;
     let head = parts.method == Method::HEAD;
@@ -3199,6 +3216,21 @@ pub(crate) fn ghost(
         response,
         engagement: None,
     })
+}
+
+fn is_html_media_type(content_type: &str) -> bool {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("text/html") || media.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Restrict SPA `200 text/html` soft-404 ghost replacement to strictly
+/// non-HTML machine-readable lure templates so real HTML pages (`/docs`,
+/// `/phpinfo.php`, `/server-status`, etc.) are never overridden.
+fn is_spa_soft_404_template(template: Template) -> bool {
+    matches!(
+        template,
+        Template::OpenApi | Template::SqlDump | Template::SshKey
+    )
 }
 
 pub(crate) fn active(config: &CompiledConfig) -> bool {

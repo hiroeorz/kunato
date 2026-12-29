@@ -264,6 +264,8 @@ protection:
       max_tracked: 10000
       taint_ttl: 15m
       taint_fast_ban_blocks: 3
+      track_bearer: true
+      propagate_decoy_coupling: true
     sequence:
       enabled: true
       action: BLOCK
@@ -382,7 +384,7 @@ decoys:
       # body: "<h1>Not Found</h1>"               # only with style: custom
   default_site: default
   families: [env, vcs, backup, cloud, ssh, ci, history, debug, api-docs]
-  ghost: { upstream_404: true, rule_404: true }
+  ghost: { upstream_404: true, rule_404: true, spa_soft_404: true }
   discovery: { robots: true, sitemap: true, security_txt: true }
   ladder: true
   trail: { enabled: true, landing: 40 }
@@ -404,6 +406,10 @@ decoys:
       mutation_cost: 2
       block_penalty: 2
       exempt_static: true
+      tarpit_min_delay: 250ms
+      tarpit_max_delay: 1200ms
+      tarpit_grace_requests: 0
+      tarpit_max_concurrent: 32
     sequence:
       enabled: true
       weight: 4
@@ -414,7 +420,7 @@ decoys:
       enabled: true
       min_blocks: 2
       mode: camouflage
-      breadcrumb_headers: true
+      breadcrumb_headers: false
       on_probing: true
   steering:
     enabled: true
@@ -647,8 +653,10 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.session.baseline_min_observations` | `2` | Request-side baseline observations. |
 | `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
 | `protection.behavior.session.max_tracked` | `10000` | Bounded session table. |
-| `protection.behavior.session.taint_ttl` | `15m` | Cross-IP session taint lifetime after a source using the session triggers Tier-2 decoy engagement or a probing/sequence/under-fire ban (`0s` disables). Contributes `SessionTaint` (`weight: 4`) sequence evidence to other IPs presenting that cookie without GeoIP. |
-| `protection.behavior.session.taint_fast_ban_blocks` | `3` | Total non-rate-limited WAF rule blocks across all IPs carrying an already-tainted session cookie before the offending IP is immediately fast-banned inside window 1 (`0` disables fast-ban while keeping `SessionTaint` scoring), 0..100. |
+| `protection.behavior.session.taint_ttl` | `15m` | Cross-IP session taint lifetime after a source using the session triggers Tier-2 decoy engagement, a probing/sequence/under-fire ban, a JWT forgery/array-claim policy rejection, or a response-DLP block (`0s` disables). Contributes `SessionTaint` (`weight: 4`) sequence evidence to other IPs presenting that cookie or bearer token without GeoIP. |
+| `protection.behavior.session.taint_fast_ban_blocks` | `3` | Total non-rate-limited WAF rule blocks across all IPs carrying an already-tainted session cookie or bearer token before the offending IP is immediately fast-banned inside window 1 (`0` disables fast-ban while keeping `SessionTaint` scoring), 0..100. |
+| `protection.behavior.session.track_bearer` | `true` | Also hash `Authorization: Bearer <token>` headers (domain-separated SHA-256, raw token never retained or logged) for cross-IP session tainting and fast-banning on token-authenticated APIs. |
+| `protection.behavior.session.propagate_decoy_coupling` | `true` | Inherit Tier-2 CORS-immune decoy coupling (Gravity, Oracle Degradation, and Shadow eligibility) at request head when a rotated IP presents a decoy-tainted cookie or bearer token. |
 | `protection.behavior.sequence.enabled` | `true` | Cross-window continuity scoring. |
 | `protection.behavior.sequence.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.sequence.short_window` | `10m` | Short evidence window. |
@@ -787,7 +795,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.token_ttl` | `2h` | Credential validity window, 1m..24h. |
 | `decoys.on_reuse` | `MIRAGE` | `LOG`, `BLOCK`, or `MIRAGE` for a valid token used outside the sink. |
 | `decoys.on_occurrence` | `LOG` | `LOG` or `BLOCK` for an ordinary token occurrence. |
-| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`, configured `site.origin`/`doc_root`) or `origin` (harmonized headers, validators, request-consistent validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, and passive upstream `Server`/`X-Powered-By` version fingerprinting). |
+| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`, configured `site.origin`/`doc_root`) or `origin` (harmonized headers, validators, request-consistent validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, and passive upstream `Server`/`X-Powered-By`/security/static-custom-header/`ETag`/JSON-envelope fingerprinting). |
 | `decoys.camouflage.not_found.style` | `html` with `origin`; `plain` with `strict` | `plain`, `html`, `json`, or `custom` fallback for trap/file routes. |
 | `decoys.camouflage.not_found.content_type` | none | Required with `style: custom`. |
 | `decoys.camouflage.not_found.body` | none | Required with `style: custom`; at most 4096 bytes. |
@@ -795,6 +803,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.families` | all nine | `env`, `vcs`, `backup`, `cloud`, `ssh`, `ci`, `history`, `debug`, `api-docs`. |
 | `decoys.ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document. |
 | `decoys.ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response. |
+| `decoys.ghost.spa_soft_404` | `true` | Treat an upstream `200 OK` with an HTML `Content-Type` (`text/html` or `application/xhtml+xml`) as a soft-404 strictly for non-HTML machine-readable discovery and specification routes (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, `openapi.json`/`swagger.json`/`openapi.yaml`/`swagger.yaml`, `/.well-known/openid-configuration`, `*.sql`, well-known SSH private keys); never overrides real JSON/XML/plain-text responses or HTML pages such as `/docs`. |
 | `decoys.discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404. |
 | `decoys.discovery.sitemap` | `true` | Synthesize `/sitemap.xml` when the upstream returns 404. |
 | `decoys.discovery.security_txt` | `true` | Synthesize `/.well-known/security.txt` when the upstream returns 404. |
@@ -816,6 +825,10 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.coupling.gravity.mutation_cost` | `2` | Extra Gravity token cost for mutating origin methods (`POST`, `PUT`, `PATCH`, `DELETE`), 1..10 (clamped to effective burst). |
 | `decoys.coupling.gravity.block_penalty` | `2` | Extra Gravity tokens deducted on real-origin `RuleBlock` or `StructuralReject` (clamped at `-burst`), 0..10. |
 | `decoys.coupling.gravity.exempt_static` | `true` | Exempt static `GET`/`HEAD` requests. |
+| `decoys.coupling.gravity.tarpit_min_delay` | `250ms` | Minimum bounded stealth tarpit delay applied to over-budget origin requests from engaged sources (`0s` disables delays), 0..`tarpit_max_delay`. |
+| `decoys.coupling.gravity.tarpit_max_delay` | `1200ms` | Maximum bounded stealth tarpit delay (jittered per request between min and max), 0..10s. |
+| `decoys.coupling.gravity.tarpit_grace_requests` | `0` | Consecutive over-budget origin requests absorbed with the bounded tarpit delay before falling back to `429` (`0` is fail-closed: applies the bounded delay before returning `429` without forwarding extra requests to upstream), 0..20. |
+| `decoys.coupling.gravity.tarpit_max_concurrent` | `32` | Global concurrency cap for active tarpit sleeps (per-source concurrency is also capped at 2); overflow falls back immediately to `429` to prevent connection exhaustion, 0..1024. |
 | `decoys.coupling.sequence.enabled` | `true` | Feed one deduplicated sequence dimension per short window. |
 | `decoys.coupling.sequence.weight` | `4` | Continuity weight, 0.5..12. |
 | `decoys.coupling.sequence.fast_ban` | `true` | Allow Tier-2 CORS-immune engaged sources to bypass `sequence.min_windows` once `fast_ban_blocks` real-origin rule/structural blocks occur in window 1. |
@@ -826,7 +839,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.coupling.oracle_degradation.enabled` | `true` | Replace repeated non-rate-limited real-origin `RuleBlock` `403`s (and response-phase rule blocks) for confirmed Tier-2 CORS-immune attackers — or probing-confirmed sources when `on_probing` is enabled — with zero-execution application-like responses. |
 | `decoys.coupling.oracle_degradation.min_blocks` | `2` | Minimum real-origin `RuleBlock`/`StructuralReject` hits before oracle degradation activates, 1..100. |
 | `decoys.coupling.oracle_degradation.mode` | `camouflage` | `camouflage` (deterministic `200`/`422` JSON/HTML) or `shadow` (`200` `elevation_required` Shadow/MCP handoff). |
-| `decoys.coupling.oracle_degradation.breadcrumb_headers` | `true` | Attach backstory-consistent `X-Ops-Gateway`, `X-Diagnostic-Console`, `X-Api-Schema`, and `X-Request-Id` headers and hints. |
+| `decoys.coupling.oracle_degradation.breadcrumb_headers` | `false` | Opt-in operational breadcrumb headers (`X-Ops-Gateway`, `X-Diagnostic-Console`, `X-Api-Schema`) and synthetic `X-Request-Id`/`request_id` markers on degraded responses. Defaults to `false` so degraded responses under `camouflage.mode: origin` mirror only observed origin headers and JSON envelopes; `X-Request-Id` is still mirrored automatically whenever the real origin emits it. |
 | `decoys.coupling.oracle_degradation.on_probing` | `true` | Also activate oracle degradation once a source is confirmed by `behavior.probing` or `behavior.under_fire` and reaches `min_blocks`, even before decoy credential reuse. |
 | `decoys.steering.enabled` | `true` | Enable Semantic Steering and polymorphic trails. |
 | `decoys.steering.world` | `auto` | `auto`, `restore-drill`, `ci-release`, `cms-sync`, or `billing-webhook`. |

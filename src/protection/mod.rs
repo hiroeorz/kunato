@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::decoding::{normalize_path, percent_decode_forms};
 use crate::geoip::CountryCode;
 
 mod session;
+pub(crate) use session::bearer_token;
 use session::{SessionEvidence, SessionTaintEvidence, SessionTracker};
 
 const SHARD_COUNT: usize = 16;
@@ -43,6 +44,9 @@ const MAX_UNDER_FIRE_ROUTES: usize = 256;
 /// Constant synthetic path passed to `SequenceEntry` for decoy engagement so
 /// varying trail cursors or query strings never add `SEQUENCE_VARIANT_WEIGHT`.
 const DECOY_SEQUENCE_PATH: &str = "/__decoy/engagement";
+/// Per-source concurrent tarpit sleep cap so one attacker cannot monopolize
+/// the global tarpit concurrency budget.
+const MAX_TARPIT_PER_SOURCE: u8 = 2;
 /// One rate-limit token covers this many inspected body bytes. A 1 MiB body
 /// therefore costs about four extra tokens on top of the admission token.
 const INSPECTION_BYTES_PER_TOKEN: f64 = 256.0 * 1024.0;
@@ -95,14 +99,38 @@ pub(crate) struct DecoyCouplingUpdate {
     pub log_admin_lock: bool,
 }
 
+/// RAII guard releasing both global and per-source Gravity tarpit concurrency
+/// slots on completion or task cancellation without taking any mutex in `Drop`.
+#[derive(Debug)]
+pub(crate) struct TarpitGuard {
+    global: Arc<AtomicUsize>,
+    per_source: Arc<AtomicU8>,
+}
+
+impl Drop for TarpitGuard {
+    fn drop(&mut self) {
+        self.per_source.fetch_sub(1, Ordering::AcqRel);
+        self.global.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Origin-only Asymmetric Gravity decision for an actively engaged source.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum GravityDecision {
     Allow,
+    /// Over-budget request absorbed by a bounded stealth delay (only when
+    /// `tarpit_grace_requests > 0` and concurrency capacity is available).
+    TarpitAllow {
+        delay: Duration,
+        guard: TarpitGuard,
+        limit_rps: f64,
+        grace_used: u8,
+    },
     Throttled {
         retry_after: Duration,
         limit_rps: f64,
         log: Option<ThrottleReport>,
+        tarpit: Option<(Duration, TarpitGuard)>,
     },
     Detected {
         retry_after: Duration,
@@ -260,6 +288,8 @@ pub struct ProtectionState {
     global_auth: Mutex<GlobalAuthWindow>,
     under_fire: Mutex<UnderFireTable>,
     sessions: SessionTracker,
+    tarpit_active: Arc<AtomicUsize>,
+    tarpit_seq: AtomicU64,
 }
 
 impl ProtectionState {
@@ -359,6 +389,8 @@ impl ProtectionState {
                     gravity_last_refill: now,
                     gravity_log_at: None,
                     gravity_log_suppressed: 0,
+                    tarpit_grace_used: 0,
+                    tarpit_active: Arc::new(AtomicU8::new(0)),
                     sequence_window_start: None,
                     last_admin_lock_log: None,
                     origin_blocks: 0,
@@ -385,6 +417,69 @@ impl ProtectionState {
             update.log_admin_lock = true;
         }
         update
+    }
+
+    /// Inherit Tier-2 CORS-immune decoy engagement onto `ip` from a tainted
+    /// session cookie or bearer token across IP rotation. Unlike direct decoy
+    /// engagement, this leaves `sequence_window_start` untouched so clean
+    /// requests only record `SequenceKind::SessionTaint` (avoiding double-
+    /// counting two dimensions from one taint signal), while still arming
+    /// Tier-2 Gravity, Shadow eligibility, Oracle Degradation, and fast-ban
+    /// tracking for subsequent attacks.
+    pub(crate) fn inherit_decoy_engagement(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+    ) -> bool {
+        if !config.enabled
+            || !coupling.enabled
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(key)]);
+        let Some(entry) = shard.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.last_seen = now;
+        let expires = now + coupling.engagement_ttl;
+        match entry.decoy_coupling.as_mut() {
+            Some(existing)
+                if existing.engaged_until > now
+                    && now.saturating_duration_since(existing.engaged_at)
+                        < coupling.engagement_ttl =>
+            {
+                existing.engaged_at = now;
+                existing.engaged_until = expires;
+                if !existing.cors_immune {
+                    existing.cors_immune = true;
+                    existing.gravity_tokens = existing
+                        .gravity_tokens
+                        .min(coupling.gravity.effective_confirmed_burst());
+                }
+                false
+            }
+            _ => {
+                entry.decoy_coupling = Some(DecoyCouplingEntry {
+                    engaged_at: now,
+                    engaged_until: expires,
+                    cors_immune: true,
+                    gravity_tokens: coupling.gravity.effective_confirmed_burst(),
+                    gravity_last_refill: now,
+                    gravity_log_at: None,
+                    gravity_log_suppressed: 0,
+                    tarpit_grace_used: 0,
+                    tarpit_active: Arc::new(AtomicU8::new(0)),
+                    sequence_window_start: None,
+                    last_admin_lock_log: None,
+                    origin_blocks: 0,
+                });
+                true
+            }
+        }
     }
 
     /// Return whether `ip` holds an active decoy engagement qualifying for
@@ -515,36 +610,117 @@ impl ProtectionState {
         };
         if state.gravity_tokens >= cost {
             state.gravity_tokens -= cost;
+            state.tarpit_grace_used = 0;
             return GravityDecision::Allow;
         }
         let deficit = (cost - state.gravity_tokens).max(0.001);
         let retry_after = Duration::try_from_secs_f64(deficit / rps)
             .unwrap_or(Duration::from_secs(1))
             .max(Duration::from_millis(1));
-        let log = if state
-            .gravity_log_at
-            .is_none_or(|last| now.saturating_duration_since(last) >= THROTTLE_LOG_INTERVAL)
-        {
-            let suppressed = std::mem::take(&mut state.gravity_log_suppressed);
-            state.gravity_log_at = Some(now);
-            Some(ThrottleReport { suppressed })
-        } else {
-            state.gravity_log_suppressed = state.gravity_log_suppressed.saturating_add(1);
-            None
-        };
         if config.mode.is_blocking() {
+            if coupling.gravity.tarpit_grace_requests > 0
+                && state.tarpit_grace_used < coupling.gravity.tarpit_grace_requests
+                && let Some((delay, guard)) =
+                    self.try_acquire_tarpit(&state.tarpit_active, &coupling.gravity)
+            {
+                state.tarpit_grace_used = state.tarpit_grace_used.saturating_add(1);
+                return GravityDecision::TarpitAllow {
+                    delay,
+                    guard,
+                    limit_rps: rps,
+                    grace_used: state.tarpit_grace_used,
+                };
+            }
+            let log = if state
+                .gravity_log_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= THROTTLE_LOG_INTERVAL)
+            {
+                let suppressed = std::mem::take(&mut state.gravity_log_suppressed);
+                state.gravity_log_at = Some(now);
+                Some(ThrottleReport { suppressed })
+            } else {
+                state.gravity_log_suppressed = state.gravity_log_suppressed.saturating_add(1);
+                None
+            };
+            let tarpit = self.try_acquire_tarpit(&state.tarpit_active, &coupling.gravity);
             GravityDecision::Throttled {
                 retry_after,
                 limit_rps: rps,
                 log,
+                tarpit,
             }
         } else {
+            let log = if state
+                .gravity_log_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= THROTTLE_LOG_INTERVAL)
+            {
+                let suppressed = std::mem::take(&mut state.gravity_log_suppressed);
+                state.gravity_log_at = Some(now);
+                Some(ThrottleReport { suppressed })
+            } else {
+                state.gravity_log_suppressed = state.gravity_log_suppressed.saturating_add(1);
+                None
+            };
             GravityDecision::Detected {
                 retry_after,
                 limit_rps: rps,
                 log,
             }
         }
+    }
+
+    fn try_acquire_tarpit(
+        &self,
+        per_source: &Arc<AtomicU8>,
+        gravity: &crate::decoy::config::Gravity,
+    ) -> Option<(Duration, TarpitGuard)> {
+        if gravity.tarpit_max_delay.is_zero() || gravity.tarpit_max_concurrent == 0 {
+            return None;
+        }
+        self.tarpit_active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < gravity.tarpit_max_concurrent).then_some(cur + 1)
+            })
+            .ok()?;
+        if per_source
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_TARPIT_PER_SOURCE).then_some(cur + 1)
+            })
+            .is_err()
+        {
+            self.tarpit_active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let delay = self.jitter_tarpit_delay(gravity.tarpit_min_delay, gravity.tarpit_max_delay);
+        Some((
+            delay,
+            TarpitGuard {
+                global: Arc::clone(&self.tarpit_active),
+                per_source: Arc::clone(per_source),
+            },
+        ))
+    }
+
+    fn jitter_tarpit_delay(&self, min: Duration, max: Duration) -> Duration {
+        let min_ms = u64::try_from(min.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+        if max_ms <= min_ms {
+            return min;
+        }
+        let span = max_ms - min_ms + 1;
+        let mut x = self
+            .tarpit_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        Duration::from_millis(min_ms + (x % span))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tarpit_active_count(&self) -> usize {
+        self.tarpit_active.load(Ordering::Acquire)
     }
 
     /// Deduct `block_penalty` Gravity tokens from an actively engaged source
@@ -661,6 +837,8 @@ impl ProtectionState {
             }),
             under_fire: Mutex::new(UnderFireTable::default()),
             sessions: SessionTracker::new(),
+            tarpit_active: Arc::new(AtomicUsize::new(0)),
+            tarpit_seq: AtomicU64::new(1),
         }
     }
 
@@ -698,14 +876,18 @@ impl ProtectionState {
         }
     }
 
-    /// Taint the request's tracked session cookie so sibling workers using the
-    /// same session from another IP inherit a low-weight continuity signal.
+    /// Taint the request's tracked session cookie and/or bearer token so
+    /// sibling workers using the same credential from another IP inherit
+    /// cross-IP continuity evidence (and, when `decoy_cors_immune` is true,
+    /// Tier-2 decoy coupling).
     pub(crate) fn taint_session(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         ip: IpAddr,
         config: &Protection,
+        decoy_cors_immune: bool,
     ) {
         if !config.enabled
             || !config.behavior.enabled
@@ -716,16 +898,23 @@ impl ProtectionState {
             return;
         }
         let key = tracking_key(ip, config);
-        self.sessions
-            .taint_session(host, cookies, key, &config.behavior.session);
+        self.sessions.taint_session(
+            host,
+            cookies,
+            bearer,
+            key,
+            &config.behavior.session,
+            decoy_cors_immune,
+        );
     }
 
-    /// Check whether `ip` is presenting a session cookie tainted by a
-    /// different source IP.
+    /// Check whether `ip` is presenting a session cookie or bearer token
+    /// tainted by a different source IP.
     pub(crate) fn observe_session_taint(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         ip: IpAddr,
         config: &Protection,
     ) -> Option<SessionTaintEvidence> {
@@ -739,19 +928,46 @@ impl ProtectionState {
         }
         let key = tracking_key(ip, config);
         self.sessions
-            .observe_taint(host, cookies, key, &config.behavior.session)
+            .observe_taint(host, cookies, bearer, key, &config.behavior.session)
     }
 
-    /// Observe a WAF rule block on a request carrying a tracked session cookie.
-    /// If the session is already tainted, increments its cross-IP block count,
-    /// extends its taint TTL, and immediately fast-bans the offending source IP
-    /// once `taint_fast_ban_blocks` is reached (honoring `sequence.action`,
-    /// `sequence.ban`, `mode: detection`, and `protection.allowlist`). Clean
-    /// requests never call this hook and never ban on their own.
+    /// Check whether `ip` is presenting a decoy-tainted session cookie or
+    /// bearer token from another IP so it should immediately inherit Tier-2
+    /// decoy coupling at request head.
+    pub(crate) fn propagate_decoy_session_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        ip: IpAddr,
+        config: &Protection,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.session.enabled
+            || !config.behavior.session.propagate_decoy_coupling
+            || config.behavior.session.taint_ttl.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return None;
+        }
+        let key = tracking_key(ip, config);
+        self.sessions
+            .propagate_decoy_taint(host, cookies, bearer, key, &config.behavior.session)
+    }
+
+    /// Observe a WAF rule block on a request carrying a tracked session cookie
+    /// or bearer token. If the credential is already tainted, increments its
+    /// cross-IP block count, extends its taint TTL, and immediately fast-bans
+    /// the offending source IP once `taint_fast_ban_blocks` is reached
+    /// (honoring `sequence.action`, `sequence.ban`, `mode: detection`, and
+    /// `protection.allowlist`). Clean requests never call this hook and never
+    /// ban on their own.
     pub(crate) fn observe_tainted_session_block(
         &self,
         host: &str,
         cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
         ip: IpAddr,
         config: &Protection,
     ) -> (u32, Option<TaintedSessionFlag>) {
@@ -764,10 +980,13 @@ impl ProtectionState {
             return (0, None);
         }
         let key = tracking_key(ip, config);
-        let Some(hit) =
-            self.sessions
-                .record_tainted_block(host, cookies, key, &config.behavior.session)
-        else {
+        let Some(hit) = self.sessions.record_tainted_block(
+            host,
+            cookies,
+            bearer,
+            key,
+            &config.behavior.session,
+        ) else {
             return (0, None);
         };
         let threshold = config.behavior.session.taint_fast_ban_blocks;
@@ -2028,6 +2247,8 @@ struct DecoyCouplingEntry {
     gravity_last_refill: Instant,
     gravity_log_at: Option<Instant>,
     gravity_log_suppressed: u32,
+    tarpit_grace_used: u8,
+    tarpit_active: Arc<AtomicU8>,
     sequence_window_start: Option<Instant>,
     last_admin_lock_log: Option<Instant>,
     origin_blocks: u16,
@@ -3629,6 +3850,8 @@ mod tests {
                 max_tracked: 100,
                 taint_ttl: Duration::from_secs(900),
                 taint_fast_ban_blocks: 3,
+                track_bearer: true,
+                propagate_decoy_coupling: true,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -4248,6 +4471,10 @@ mod tests {
                 mutation_cost: 2.0,
                 block_penalty: 2.0,
                 exempt_static: true,
+                tarpit_min_delay: Duration::ZERO,
+                tarpit_max_delay: Duration::ZERO,
+                tarpit_grace_requests: 0,
+                tarpit_max_concurrent: 32,
             },
             sequence: crate::decoy::config::CouplingSequence {
                 enabled: true,
@@ -4276,10 +4503,10 @@ mod tests {
 
         // Admission seeds the tracked entry; unengaged sources bypass Gravity.
         assert_eq!(state.check_request(source, &cfg), Decision::Allow);
-        assert_eq!(
+        assert!(matches!(
             state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
             GravityDecision::Allow
-        );
+        ));
 
         // Engage the source; initial burst = 2.0.
         let update = state.record_decoy_engagement(source, &cfg, &coupling, true);
@@ -4287,14 +4514,14 @@ mod tests {
         assert!(update.log_admin_lock);
 
         // Consume burst = 2 on dynamic origin requests.
-        assert_eq!(
+        assert!(matches!(
             state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
             GravityDecision::Allow
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
             GravityDecision::Allow
-        );
+        ));
 
         // Third dynamic request is throttled with 429, while static GET/HEAD assets stay exempt.
         assert!(matches!(
@@ -4307,16 +4534,18 @@ mod tests {
             "/images/logo.png",
             "/favicon.ico",
         ] {
-            assert_eq!(
-                state.check_decoy_gravity(
-                    source,
-                    &Method::GET,
-                    static_path,
-                    false,
-                    &cfg,
-                    &coupling
+            assert!(
+                matches!(
+                    state.check_decoy_gravity(
+                        source,
+                        &Method::GET,
+                        static_path,
+                        false,
+                        &cfg,
+                        &coupling
+                    ),
+                    GravityDecision::Allow
                 ),
-                GravityDecision::Allow,
                 "static GET should stay exempt: {static_path}"
             );
         }
@@ -4379,10 +4608,10 @@ mod tests {
 
         // Engagement expires cleanly after engagement_ttl.
         tokio::time::advance(Duration::from_secs(901)).await;
-        assert_eq!(
+        assert!(matches!(
             state.check_decoy_gravity(source, &Method::GET, "/api/posts", false, &cfg, &coupling),
             GravityDecision::Allow
-        );
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4553,7 +4782,7 @@ mod tests {
         // Tier-1 allows 4 GETs, then throttles at 2.0 rps.
         state.record_decoy_engagement(source, &cfg, &coupling, false);
         for _ in 0..4 {
-            assert_eq!(
+            assert!(matches!(
                 state.check_decoy_gravity(
                     source,
                     &Method::GET,
@@ -4563,7 +4792,7 @@ mod tests {
                     &coupling
                 ),
                 GravityDecision::Allow
-            );
+            ));
         }
         assert!(matches!(
             state.check_decoy_gravity(source, &Method::GET, "/api/items", false, &cfg, &coupling),
@@ -4574,10 +4803,10 @@ mod tests {
         let tier2 = ip("203.0.113.34");
         assert_eq!(state.check_request(tier2, &cfg), Decision::Allow);
         state.record_decoy_engagement(tier2, &cfg, &coupling, true);
-        assert_eq!(
+        assert!(matches!(
             state.check_decoy_gravity(tier2, &Method::POST, "/exec", false, &cfg, &coupling),
             GravityDecision::Allow
-        );
+        ));
         assert!(matches!(
             state.check_decoy_gravity(tier2, &Method::GET, "/exec", false, &cfg, &coupling),
             GravityDecision::Throttled { limit_rps, retry_after, .. }
@@ -4871,6 +5100,8 @@ mod tests {
             max_tracked: 100,
             taint_ttl: Duration::from_secs(900),
             taint_fast_ban_blocks: 3,
+            track_bearer: true,
+            propagate_decoy_coupling: true,
         };
         cfg.behavior.sequence.action = BehaviorAction::Block;
         cfg.behavior.sequence.ban = Duration::from_secs(180);
@@ -4887,23 +5118,24 @@ mod tests {
         let cookies = vec![(Cow::Borrowed("PHPSESSID"), Cow::Borrowed("shared-sess-1"))];
 
         // Untainted session returns (0, None) on blocks.
-        let (cnt, flag) = state.observe_tainted_session_block("app.test", &cookies, ip1, &cfg);
+        let (cnt, flag) =
+            state.observe_tainted_session_block("app.test", &cookies, None, ip1, &cfg);
         assert_eq!(cnt, 0);
         assert!(flag.is_none());
 
         // IP1 taints the session.
-        state.taint_session("app.test", &cookies, ip1, &cfg);
+        state.taint_session("app.test", &cookies, None, ip1, &cfg, false);
 
         // Rotating IPs (.11, .12) accumulate blocks 1 and 2 without banning yet.
-        let (c1, f1) = state.observe_tainted_session_block("app.test", &cookies, ip2, &cfg);
+        let (c1, f1) = state.observe_tainted_session_block("app.test", &cookies, None, ip2, &cfg);
         assert_eq!(c1, 1);
         assert!(f1.is_none());
-        let (c2, f2) = state.observe_tainted_session_block("app.test", &cookies, ip3, &cfg);
+        let (c2, f2) = state.observe_tainted_session_block("app.test", &cookies, None, ip3, &cfg);
         assert_eq!(c2, 2);
         assert!(f2.is_none());
 
         // 3rd block from a new IP (.13) crosses taint_fast_ban_blocks=3 -> immediate fast-ban!
-        let (c3, f3) = state.observe_tainted_session_block("app.test", &cookies, ip4, &cfg);
+        let (c3, f3) = state.observe_tainted_session_block("app.test", &cookies, None, ip4, &cfg);
         assert_eq!(c3, 3);
         let flag = f3.expect("tainted session fast-ban");
         assert!(flag.cross_ip);
@@ -4914,7 +5146,7 @@ mod tests {
         ));
 
         // Every subsequent rotated IP (.14) hitting a single RuleBlock is also immediately banned.
-        let (c4, f4) = state.observe_tainted_session_block("app.test", &cookies, ip5, &cfg);
+        let (c4, f4) = state.observe_tainted_session_block("app.test", &cookies, None, ip5, &cfg);
         assert_eq!(c4, 4);
         assert!(f4.and_then(|f| f.ban).is_some());
         assert!(matches!(
@@ -4927,7 +5159,8 @@ mod tests {
         detect.mode = crate::config::EnforcementMode::Detection;
         let ip6 = ip("203.0.113.15");
         assert_eq!(state.check_request(ip6, &detect), Decision::Allow);
-        let (c5, f5) = state.observe_tainted_session_block("app.test", &cookies, ip6, &detect);
+        let (c5, f5) =
+            state.observe_tainted_session_block("app.test", &cookies, None, ip6, &detect);
         assert_eq!(c5, 5);
         assert!(f5.is_some());
         assert!(f5.unwrap().ban.is_none());
@@ -5026,5 +5259,113 @@ mod tests {
         assert_eq!(second.decoy_origin_blocks, 2);
         assert!(!first.recorded);
         assert!(first.flag.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gravity_tarpit_bounds_concurrency_absorbs_grace_and_releases_on_drop() {
+        let mut cfg = config();
+        cfg.requests_per_second = 100.0;
+        cfg.burst = 100.0;
+        let mut coupling = coupling_config();
+        coupling.gravity.requests_per_second = 0.2;
+        coupling.gravity.burst = 1.0;
+        coupling.gravity.confirmed_requests_per_second = Some(0.2);
+        coupling.gravity.confirmed_burst = Some(1.0);
+        coupling.gravity.tarpit_min_delay = Duration::from_millis(250);
+        coupling.gravity.tarpit_max_delay = Duration::from_millis(1200);
+        coupling.gravity.tarpit_grace_requests = 0;
+        coupling.gravity.tarpit_max_concurrent = 2;
+
+        let state = ProtectionState::new();
+        let ip1 = ip("203.0.113.60");
+        let ip2 = ip("203.0.113.61");
+        let ip3 = ip("203.0.113.62");
+        for addr in [ip1, ip2, ip3] {
+            assert_eq!(state.check_request(addr, &cfg), Decision::Allow);
+            state.record_decoy_engagement(addr, &cfg, &coupling, true);
+            assert!(matches!(
+                state.check_decoy_gravity(addr, &Method::GET, "/api/data", false, &cfg, &coupling),
+                GravityDecision::Allow
+            ));
+        }
+
+        // Fail-closed mode (grace = 0): returns Throttled with bounded tarpit delay.
+        let g1 =
+            match state.check_decoy_gravity(ip1, &Method::GET, "/api/data", false, &cfg, &coupling)
+            {
+                GravityDecision::Throttled {
+                    tarpit: Some((delay, guard)),
+                    ..
+                } => {
+                    assert!(
+                        (Duration::from_millis(250)..=Duration::from_millis(1200)).contains(&delay),
+                        "delay out of bounds: {delay:?}"
+                    );
+                    guard
+                }
+                other => panic!("expected Throttled with tarpit, got {other:?}"),
+            };
+        let g2 =
+            match state.check_decoy_gravity(ip1, &Method::GET, "/api/data", false, &cfg, &coupling)
+            {
+                GravityDecision::Throttled {
+                    tarpit: Some((_, guard)),
+                    ..
+                } => guard,
+                other => panic!("expected 2nd Throttled with tarpit, got {other:?}"),
+            };
+        assert_eq!(state.tarpit_active_count(), 2);
+
+        // Saturated global cap (2) and per-source cap (2) both fall back immediately to tarpit: None.
+        assert!(matches!(
+            state.check_decoy_gravity(ip1, &Method::GET, "/api/data", false, &cfg, &coupling),
+            GravityDecision::Throttled { tarpit: None, .. }
+        ));
+        assert!(matches!(
+            state.check_decoy_gravity(ip2, &Method::GET, "/api/data", false, &cfg, &coupling),
+            GravityDecision::Throttled { tarpit: None, .. }
+        ));
+
+        // Dropping guards releases both global and per-source slots cleanly.
+        drop((g1, g2));
+        assert_eq!(state.tarpit_active_count(), 0);
+
+        // Soft-delay grace mode (grace = 2): absorbs first 2 over-budget requests, then 429.
+        coupling.gravity.tarpit_grace_requests = 2;
+        for expected_grace in 1u8..=2u8 {
+            match state.check_decoy_gravity(ip2, &Method::GET, "/api/data", false, &cfg, &coupling)
+            {
+                GravityDecision::TarpitAllow {
+                    delay,
+                    guard,
+                    grace_used,
+                    ..
+                } => {
+                    assert_eq!(grace_used, expected_grace);
+                    assert!(
+                        (Duration::from_millis(250)..=Duration::from_millis(1200)).contains(&delay)
+                    );
+                    drop(guard);
+                }
+                other => panic!("expected TarpitAllow #{expected_grace}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            state.check_decoy_gravity(ip2, &Method::GET, "/api/data", false, &cfg, &coupling),
+            GravityDecision::Throttled { .. }
+        ));
+        assert_eq!(state.tarpit_active_count(), 0);
+
+        // After tokens refill and a normal Allow succeeds, grace counter resets.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(
+            state.check_decoy_gravity(ip2, &Method::GET, "/api/data", false, &cfg, &coupling),
+            GravityDecision::Allow
+        ));
+        assert!(matches!(
+            state.check_decoy_gravity(ip2, &Method::GET, "/api/data", false, &cfg, &coupling),
+            GravityDecision::TarpitAllow { grace_used: 1, .. }
+        ));
+        assert_eq!(state.tarpit_active_count(), 0);
     }
 }

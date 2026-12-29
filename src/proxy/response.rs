@@ -284,6 +284,13 @@ pub(crate) async fn inspect(
             "upstream response charset cannot be inspected",
         ));
     }
+    if config.decoys.enabled && charset_checkable && !inspected_prefix.is_empty() {
+        config.decoys.runtime.observe_origin_json_body(
+            buffered.parts.status,
+            &buffered.parts.headers,
+            inspected_prefix.as_ref(),
+        );
+    }
 
     let body_rules_exempt = config.is_content_route(&request.method, &request.uri);
     let request_body_targets = config.response_targets_request_body() && !body_rules_exempt;
