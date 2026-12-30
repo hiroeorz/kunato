@@ -3003,7 +3003,19 @@ pub(crate) fn ghost(
         && status == StatusCode::OK
         && config.decoys.ghost.spa_soft_404
         && upstream_content_type.is_some_and(is_html_media_type);
-    if !is_404 && !is_spa_soft_404 {
+    let is_spa_mcp_post_takeover = !is_404
+        && !rule_generated
+        && config.decoys.ghost.spa_soft_404
+        && parts.method == Method::POST
+        && parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_json_media_type)
+        && ((status == StatusCode::OK && upstream_content_type.is_some_and(is_html_media_type))
+            || (status == StatusCode::METHOD_NOT_ALLOWED
+                && !upstream_content_type.is_some_and(is_json_or_sse_media_type)));
+    if !is_404 && !is_spa_soft_404 && !is_spa_mcp_post_takeover {
         return None;
     }
     let site_index = config.decoys.site_index(&parts.headers)?;
@@ -3015,9 +3027,11 @@ pub(crate) fn ghost(
     let path = parts.uri.path();
     let forms = crate::request_view::path_forms(path);
 
-    // Root `/mcp` ghost takeover activates only on a real upstream 404 (never
-    // overriding a real origin MCP server, an HTML SPA page, or a WAF block).
-    if is_404
+    // Root `/mcp` ghost takeover activates on a real upstream 404, or (when
+    // `spa_soft_404` is enabled) on `POST /mcp` JSON-RPC when an SPA origin
+    // answered with `200 text/html` catch-all HTML or a non-JSON `405`. Real
+    // JSON-RPC / SSE MCP servers stay completely untouched.
+    if (is_404 || is_spa_mcp_post_takeover)
         && !rule_generated
         && forms
             .iter()
@@ -3032,6 +3046,9 @@ pub(crate) fn ghost(
             metrics,
             protection,
         ));
+    }
+    if !is_404 && !is_spa_soft_404 {
+        return None;
     }
 
     if !matches!(parts.method, Method::GET | Method::HEAD) {
@@ -3125,6 +3142,13 @@ pub(crate) fn ghost(
         }
         if is_spa_soft_404 {
             selected.filter(|classified| is_spa_soft_404_template(classified.template))
+        } else if site.backstory.stack.is_js_stack() {
+            selected.filter(|classified| {
+                !matches!(
+                    classified.template,
+                    lure::Template::DebugPage | lure::Template::ServerStatus
+                )
+            })
         } else {
             selected
         }
@@ -3223,13 +3247,40 @@ fn is_html_media_type(content_type: &str) -> bool {
     media.eq_ignore_ascii_case("text/html") || media.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
+fn is_json_media_type(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json")
+}
+
+fn is_json_or_sse_media_type(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json") || media == "text/event-stream"
+}
+
 /// Restrict SPA `200 text/html` soft-404 ghost replacement to strictly
 /// non-HTML machine-readable lure templates so real HTML pages (`/docs`,
 /// `/phpinfo.php`, `/server-status`, etc.) are never overridden.
 fn is_spa_soft_404_template(template: Template) -> bool {
     matches!(
         template,
-        Template::OpenApi | Template::SqlDump | Template::SshKey
+        Template::OpenApi
+            | Template::OidcDiscovery
+            | Template::Jwks
+            | Template::SourceMap
+            | Template::ErrorLog
+            | Template::Npmrc
+            | Template::SqlDump
+            | Template::SshKey
     )
 }
 

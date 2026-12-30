@@ -43,8 +43,11 @@ impl ClientIp {
         }
     }
 
-    fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|net| net.contains(ip))
+    pub(crate) fn is_trusted(&self, ip: IpAddr) -> bool {
+        let normalized = normalize_ip(ip);
+        self.trusted_proxies
+            .iter()
+            .any(|net| net.contains(normalized))
     }
 
     /// Validate the bounded list, then walk trusted hops from the direct peer

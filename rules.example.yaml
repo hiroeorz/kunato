@@ -112,7 +112,7 @@ categories:
     rules:
       - name: login-attempts
         limit: { requests: 10, window: 60s }
-        match: { method: [POST, PUT, PATCH], path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$' }
+        match: { method: [POST, PUT, PATCH], path: '(?i)(^|/)(wp-login\.php|xmlrpc\.php|users/sign_in|admin/login|rest/(?:v[0-9]+/)?user/login|api/auth/(?:callback|sign-in|signin)(?:/[^/]+)?|auth/v[0-9]+/token|v[0-9]+/auth/(?:login|token|session)|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$' }
 
   # Parameter pollution on privilege and redirect fields: a duplicate scalar
   # value lets an upstream parser choose a different value than the WAF saw.
@@ -156,11 +156,24 @@ categories:
     rules:
       - name: privileged-field-assignment
         match: { regex: '(?i)(^|[?&"\s])(is[._\s]?admin|isadmin|role[._\[]id|user[._\s]?type|account[._\s]?type|permission|permissions|scope|authorities)[\]"\x27]?\s*[:=]\s*["\x27]?(admin|true|1|root|superuser|owner)["\x27]?', in: [query, body] }
+      # Standalone `role` / `user_role` / `userRole` / `roles` assigned a
+      # privileged role on creation (`POST`, e.g. signup mass assignment
+      # `{"email":"...","role":"admin"}`), while ordinary roles (`user`,
+      # `customer`, `editor`, `member`, `assistant`, `system`), read-only
+      # filters (`GET /api/users?role=admin`), and admin role updates
+      # (`PATCH /api/users/42 {"role":"admin"}`) pass.
+      - name: privileged-role-assignment
+        match: { method: POST, regex: '(?i)(^|[?&"{\s,])(user[._\s]?role|userrole|roles?)["\x27]?\s*[:=]\s*\[?\s*["\x27]?(admin|administrator|root|superuser|superadmin|owner)["\x27]?($|[&\s,}\]])', in: [query, body] }
+      - name: privileged-role-mutation
+        match: { method: [PUT, PATCH], regex: '(?i)(^|[?&"{\s,])(user[._\s]?role|userrole|roles)["\x27]?\s*[:=]\s*\[?\s*["\x27]?(admin|administrator|root|superuser|superadmin|owner)["\x27]?($|[&\s,}\]])', in: [query, body] }
+      - name: privileged-profile-role-mutation
+        match: { method: [PUT, PATCH], path: '(?i)(^|/)(register|signup|sign-up|profile|me|account)(/|$)', regex: '(?i)(^|[?&"{\s,])role["\x27]?\s*[:=]\s*["\x27]?(admin|administrator|root|superuser|superadmin|owner)["\x27]?($|[&\s,}\]])', in: [query, body] }
       # API user objects often carry a numeric privilege level; zero or an
-      # admin-shaped value is the mass-assignment escalation, while ordinary
-      # log levels (`level: 1`) keep passing.
+      # admin-shaped value on a mutating request is the mass-assignment
+      # escalation, while ordinary reads (`GET ?level=0`) and log levels
+      # (`level: 1`) keep passing.
       - name: privileged-level-assignment
-        match: { regex: '(?i)(^|[?&"\s])level[\]"\x27]?\s*[:=]\s*["\x27]?(0|admin|root|superuser)["\x27]?', in: [query, body] }
+        match: { method: [POST, PUT, PATCH], regex: '(?i)(^|[?&"\s])level[\]"\x27]?\s*[:=]\s*["\x27]?(0|admin|root|superuser)["\x27]?', in: [query, body] }
 
   # Common prompt-injection and chat-template control strings. This is a
   # coarse signature for obvious payloads, not a semantic guard for an LLM.
@@ -1014,25 +1027,46 @@ categories:
       - name: spring-uri-userinfo-fragment-bypass
         match: { regex: '(?i)(%5c|%23)@', in: [query] }
       - name: nextjs-image-optimizer-ssrf
-        match: { path: '(?i)^/_next/image$', regex: '(?i)url=https?://', in: [query] }
+        match: { path: '(?i)^/_next/image$', regex: '(?i)(^|&)url=(?:http://|https://(?:[0-9]{1,3}\.|0x[0-9a-f]+|[0-9]+(?::|/|$)|\[|localhost\b|metadata\b|[^&/]*@))', in: [query] }
       - name: gitlab-saml-callback
         match: { path: '(?i)^/users/auth/saml/callback$', regex: '(?i)samlresponse=', in: [body] }
       - name: magento-cosmicsting-xxe
         match: { regex: '(?i)(totalscollector|dataisurl)', in: [body] }
-  # Framework routing bypasses: internal route parameters, prefetch variants,
-  # RPC deserialization, and request-controlled trust flags (CVE-2026-44574,
-  # CVE-2026-44575, CVE-2026-27971, CVE-2026-67282).
+  # Framework routing bypasses: internal route parameters, forged internal
+  # routing headers, IPX/image SSRF, RPC deserialization, and request-controlled
+  # trust flags (CVE-2026-44574, CVE-2026-44575, CVE-2026-27971, CVE-2026-67282).
   - name: framework-routing-bypass
     action: BLOCK
     rules:
       - name: nextjs-internal-route-parameters
         match: { regex: '(?i)(^|[?&])(nxtp|nxti)[a-z0-9_]*=', in: [query] }
+      - name: nextjs-matched-path-header
+        match: { headers: { X-Matched-Path: '.+' } }
+      - name: nextjs-now-route-matches-header
+        match: { headers: { X-Now-Route-Matches: '.+' } }
+      - name: nextjs-invoke-path-header
+        match: { headers: { X-Invoke-Path: '.+' } }
+      - name: nextjs-invoke-query-header
+        match: { headers: { X-Invoke-Query: '.+' } }
+      - name: nextjs-middleware-invoke-header
+        match: { headers: { X-Middleware-Invoke: '.+' } }
+      # Disabled by default: Next.js App Router sends `RSC: 1` and static RSC
+      # `.rsc` fetches on normal client-side navigation and `<Link>` prefetches.
+      # Enable only for non-App-Router sites that must reject all RSC variants.
       - name: nextjs-rsc-route-variants
+        enabled: false
         match: { regex: '(?i)\.rsc($|/)', in: [path] }
       - name: nextjs-rsc-transport-header
+        enabled: false
         match: { method: GET, headers: { RSC: '^1$' } }
       - name: qwik-rpc-deserialization
-        match: { headers: { Content-Type: '(?i)application/qwik-json' } }
+        match:
+          headers:
+            Content-Type: '(?i)application/qwik-json'
+          regex: '(?i)(?:node_modules/|cross-spawn|child_process|\\u0002|\x02|process\.mainmodule|globalthis)'
+          in: [body]
+      - name: nuxt-ipx-ssrf
+        match: { path: '(?i)^/_ipx/', regex: '(?i)(?:(?:file|gopher|dict|ftp):/|https?://(?:[0-9]{1,3}\.|0x[0-9a-f]+|[0-9]+(?::|/|$)|\[|localhost\b|metadata\b|[^/\s]*@)|/http://)', in: [path, query] }
       - name: joomla-fabrik-eval-flag
         match: { regex: '(?i)\[eval\]\s*=', in: [query, body] }
 
@@ -1212,7 +1246,7 @@ categories:
       # omit the whitespace/comment separator expected by `boolean-taunts` while
       # remaining valid MySQL string predicates.
       - name: quote-adjacent-boolean-taunts
-        match: { regex: '(?i)[\x27"]\s*(?:or|and|xor)\s*[\x27"][a-z0-9_]{1,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{1,16}', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor)\s*[\x27"][a-z0-9_]{1,16}[\x27"]\s*(?:=|<=|>=|<>|!=|<|>)\s*[\x27"][a-z0-9_]{1,16}', in: [query, body, cookies, headers] }
       # MySQL treats `||` as logical OR and `&&` as logical AND in its default
       # SQL mode, so `1||1=1`, `1'&&1=1`, `1' && 2>1`, and `alice'||'1'='1`
       # form keyword-free boolean tautologies.
@@ -1224,10 +1258,10 @@ categories:
       - name: quote-arithmetic-predicate
         match: { regex: '(?i)(?:[\x27"]\s*[\*\+\-\/\^%]\s*\([^;&]{1,120}(?:<=|>=|<>|!=|<|>|=|\blike\b|\bregexp\b)[^;&]{0,120}\)\s*(?:[\*\+\-\/\^%]\s*[\x27"\d]|--|#|/\*|$|&)|\d+[\x27"]\s*[\*\+\-\/\^%]\s*\([^;&]{1,80}\)\s*[\*\+\-\/\^%]\s*[\x27"]\d*)', in: [query, body, cookies, headers] }
       # Quote-prefixed `ORDER BY <index>` probes terminated by a SQL comment
-      # (`1' ORDER BY 1--`) enumerate query column counts without triggering
-      # `comment-terminated-string`.
+      # (`1' ORDER BY 1--`, `apple%')) ORDER BY 10--`) enumerate query column
+      # counts without triggering `comment-terminated-string`.
       - name: order-by-column-probe
-        match: { regex: '(?i)[\x27"]\s*\border\s+by\s+\d{1,3}(?:,\s*\d{1,3})*(?:\s*(?:asc|desc)\b)?\s*(?:--|#|/\*)', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)[\x27"]\s*\)*\s*\border\s+by\s+\d{1,3}(?:,\s*\d{1,3})*(?:\s*(?:asc|desc)\b)?\s*(?:--|#|/\*)', in: [query, body, cookies, headers] }
       # Conditional `CASE WHEN ... THEN ... END` expressions build blind SQL
       # oracles without `OR`/`AND`/`SELECT`.
       - name: case-when-predicate
@@ -1265,21 +1299,21 @@ categories:
       # `current_user()`, `schema()`) used in boolean/comparison predicates or
       # right after a quote breakout (`1#' OR database()=0x64767761-- -`).
       - name: sql-info-function-predicate
-        match: { regex: '(?i)(?:[\x27"]\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)|\b(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)\s*(?:=|!=|<>|<=|>=|<|>|\blike\b|\bregexp\b|\brlike\b|\bin\b))', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)|\b(?:database|schema|version|current_user|session_user|system_user|user)\s*\(\s*\)\s*(?:=|!=|<>|<=|>=|<|>|\blike\b|\bregexp\b|\brlike\b|\bin\b))', in: [query, body, cookies, headers] }
       # MySQL `IF(condition, true_expr, false_expr)` conditional expressions
       # used as blind SQL oracles in a boolean or quote-breakout context.
       - name: sql-if-conditional-oracle
-        match: { regex: '(?i)(?:[\x27"]\s*(?:or|and|xor|\|\||&&)|\b(?:or|and|xor)\b)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+\bif\s*\([^;&]{1,120},[^;&]{1,60},[^;&]{1,60}\)', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)|\b(?:or|and|xor)\b)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+\bif\s*\([^;&]{1,120},[^;&]{1,60},[^;&]{1,60}\)', in: [query, body, cookies, headers] }
       # The same inference without a function call: a LIKE, REGEXP, or RLIKE
       # test in a boolean context (including quote-breakout `&&`/`||`/`XOR` and
       # literal left-hand operands such as `1' AND 'a' LIKE 'a'`).
       - name: blind-inference-like
-        match: { regex: '(?i)(?:\b(?:and|or|xor)\s+(?:[a-z_][a-z0-9_.]*|[\x27"][a-z0-9_]{0,16}[\x27"]|[a-z_][a-z0-9_]*\s*\(\s*\))\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"])|[\x27"]\s*(?:and|or|xor|&&|\|\|)\s*(?:[\x27"][a-z0-9_]{0,16}[\x27"]|\d+|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"]|\d+))', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:\b(?:and|or|xor)\s+(?:[a-z_][a-z0-9_.]*|[\x27"][a-z0-9_]{0,16}[\x27"]|[a-z_][a-z0-9_]*\s*\(\s*\))\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"])|[\x27"]\s*\)*\s*(?:and|or|xor|&&|\|\|)\s*(?:[\x27"][a-z0-9_]{0,16}[\x27"]|\d+|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"]|\d+))', in: [query, body, cookies, headers] }
       # Quote-breakout blind SQL predicates using BETWEEN, IN (...), DIV, or
       # bare XOR without `=` (`1' AND 1 BETWEEN 0 AND 2`, `1' OR 1 IN (1,2)`,
       # `1' AND 1 DIV 1=1`, `1' XOR 0`).
       - name: quote-between-in-predicate
-        match: { regex: '(?i)[\x27"]\s*(?:(?:and|or|xor|&&|\|\|)\s+(?:[\x27"\(]?\d+[\x27"\)]?|[\x27"][a-z0-9_]{1,16}[\x27"]|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:between\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])\s+and\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])|in\s*\(\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+)(?:\s*,\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+))*\s*\)|div\s+\d+\s*(?:=|!=|<>|<=|>=|<|>)|xor\s+(?:\d+|0x[0-9a-f]+|true|false))|div\s+\d+\s*(?:--|#|/\*|$|&)|xor\s+(?:0x[0-9a-f]+|\d+|true|false)(?:\s*(?:--|#|/\*|and\b|or\b|&&|\|\|)|$))', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:(?:and|or|xor|&&|\|\|)\s+(?:[\x27"\(]?\d+[\x27"\)]?|[\x27"][a-z0-9_]{1,16}[\x27"]|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:between\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])\s+and\s+(?:\d+|0x[0-9a-f]+|[\x27"][^\x27"\s]{1,16}[\x27"])|in\s*\(\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+)(?:\s*,\s*(?:\d+|[\x27"][^)\x27"]{0,32}[\x27"]|0x[0-9a-f]+))*\s*\)|div\s+\d+\s*(?:=|!=|<>|<=|>=|<|>)|xor\s+(?:\d+|0x[0-9a-f]+|true|false))|div\s+\d+\s*(?:--|#|/\*|$|&)|xor\s+(?:0x[0-9a-f]+|\d+|true|false)(?:\s*(?:--|#|/\*|and\b|or\b|&&|\|\|)|$))', in: [query, body, cookies, headers] }
       # Request matching expands MySQL executable comments so their contents
       # reach the ordinary SQL rules. This explicit rule remains a safety net
       # for hidden DDL and time keywords.
@@ -1289,12 +1323,13 @@ categories:
         match: { regex: '(?i)(information_schema|sysobjects|syscolumns|xp_cmdshell|load_file|into\s+(out|dump)file|@@version)', in: [query, body, cookies, headers] }
       - name: comment-obfuscation
         match: { regex: '(?i)(--|#)[^\n]{0,12}\b(select|union|insert|update|delete|drop|from|where)\b', in: [query, body, cookies, headers] }
-      # A quote that closes a string literal followed by a comment terminator
-      # hides the rest of the statement even without an SQL keyword, which is
-      # the classic `admin'--` login bypass. Require a delimiter after the
-      # marker so JSON command arguments such as `["--port"]` keep passing.
+      # A quote that closes a string literal (optionally closing parenthesized
+      # predicates such as `apple')) --`) followed by a comment terminator hides
+      # the rest of the statement even without an SQL keyword, which is the
+      # classic `admin'--` login bypass. Require a delimiter after the marker so
+      # JSON command arguments such as `["--port"]` keep passing.
       - name: comment-terminated-string
-        match: { regex: '(?i)[\x27"]\s*(?:--|#)(?:&|;|\s|$)|\x27\s*(?:--|#|/\*)\s*"(?:\s*[,}\]]|$)', in: [query, body, cookies] }
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:--|#)(?:&|;|\s|$)|\x27\s*\)*\s*(?:--|#|/\*)\s*"(?:\s*[,}\]]|$)', in: [query, body, cookies] }
       # Bare quote-breakout probes on explicit numeric ID parameters (`id=1'`,
       # `user_id=42"`, `{"id":"1'"}`) trigger differential blind-SQLi oracles
       # without using SQL keywords. Placed after the specific SQL predicate
@@ -1427,16 +1462,17 @@ categories:
       - name: dom-sinks
         match: { regex: '(?i)(document\s*(?:\.\s*(?:cookie|domain|write|location)|\[\s*[\x27"\x60](?:cookie|domain|write|location)[\x27"\x60]\s*\])|(?:window|self|top|parent|globalthis)\s*(?:\.\s*location|\[\s*[\x27"\x60](?:location|eval)[\x27"\x60]\s*\])|eval\s*\(|expression\s*\()', in: [query, body, cookies] }
 
-  # Web cache deception: an authenticated request addressed as a static asset
-  # can be stored by a cache that keys only on the URL. Static assets normally
-  # carry no session cookie; deployments that serve authenticated assets need
-  # an override.
+  # Web cache deception: an authenticated request targeting a dynamic route or
+  # semicolon-delimited static suffix can be stored by a cache that keys only
+  # on the URL. Genuine static build prefixes (`/_next/static/`, `/_nuxt/`,
+  # `/_app/`, `/assets/`, `/static/`) stay outside this rule; the engine-level
+  # `limits.hardening.cache_deception` guard enforces arbitrary unlisted paths.
   - name: cache-deception
     action: BLOCK
     rules:
       - name: authenticated-static-suffix
         match:
-          path: '(?i)\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|woff2?|ttf|eot)$'
+          path: '(?i)(?:^/(?:account|profile|user|users|me|settings|billing|admin|dashboard|api|rest|graphql|orders|checkout|wallet|cards|addresses|private|internal|member|portal)(?:/|$).*|;[^/]*)\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|woff2?|ttf|eot)$'
           headers:
             Cookie: '(?i)(^|;\s*)(session|sess|sid|auth|token|jwt|access_token|id_token)='
   # CSS injection: style-context breakout, scriptable CSS properties, and the
@@ -1681,7 +1717,7 @@ categories:
     action: BLOCK
     rules:
       - name: serialized-objects
-        match: { regex: '(?i)(^|[^a-z0-9])(O|C):\d+:"', in: [cookies, query, body] }
+        match: { regex: '(?-i)(^|[^A-Za-z0-9])(O|C):\d+:"', in: [cookies, query, body] }
 
   # Java deserialization payloads: the base64 `rO0AB` magic and the
   # percent-encoded stream header. Raw \xac\xed bytes are not matched because
@@ -1894,12 +1930,13 @@ categories:
 
   # Model management and notebook kernel endpoints of AI services (Ollama,
   # Jupyter). Deployments that drive these through Kunato intentionally need an
-  # override.
+  # override. Ollama routes have no subpaths, so REST routes like
+  # `/api/push/subscribe` and `/api/delete/42` keep passing.
   - name: ai-service-management
     action: BLOCK
     rules:
       - name: management-endpoints
-        match: { regex: '(?i)^/api/(pull|delete|create|push|copy|kernels|terminals)(/|$)', in: [path] }
+        match: { regex: '(?i)^/api/(?:(?:pull|delete|create|push|copy)/?$|(?:kernels|terminals)(?:/|$))', in: [path] }
 
   # Credentials, repository metadata, and backup files are hidden with a 404.
   - name: sensitive-files
@@ -1931,10 +1968,12 @@ categories:
       # Rails writes its default logs here; the directory must not be served.
       - name: log-files
         match: { regex: '(?i)^/log/[^/]*\.log$', in: [path] }
-      # Active Storage's DiskService root; files here are served through
-      # signed /rails/active_storage URLs, never directly.
+      # Active Storage's DiskService root and two-level key layout; files here
+      # are served through signed /rails/active_storage URLs, never directly.
+      # Narrowed to avoid colliding with Supabase Storage (`/storage/v1/...`)
+      # or SPA media prefixes (`/storage/avatars/...`).
       - name: active-storage-root
-        match: { regex: '(?i)^/storage(/|$)', in: [path] }
+        match: { regex: '(?i)^/storage(?:/?$|/[0-9a-z]{2}/[0-9a-z]{2}/[0-9a-z]{20,}(?:/|$))', in: [path] }
 
   # WordPress leaks login names through the numeric author archive query and
   # the public REST users endpoint. The returned `slug` is usually the login
@@ -3192,7 +3231,7 @@ limits:
     max_complexity: 4096
   # Maximum member keys in any JSON object; 0 disables the check.
   json:
-    max_keys: 256
+    max_keys: 1024
   graphql:
     enabled: true
     max_depth: 20
@@ -3234,6 +3273,9 @@ limits:
     cache_deception:
       enabled: true
       # Empty lists use the built-in static suffixes and authentication cookies.
+      # Omit exempt_prefixes to keep the built-in SPA/static build prefixes
+      # (`/_next/static/`, `/_nuxt/`, `/_app/`, `/assets/`, `/static/`, ...),
+      # or set `exempt_prefixes: []` to disable prefix exemptions.
       static_suffixes: []
       auth_cookies: []
     redirects:
@@ -3289,6 +3331,7 @@ protection:
       action: BLOCK
       not_found_ratio: 0.5
       distinct_paths: 40
+      detect_spa_soft_404: true
     auth:
       enabled: true
       action: BLOCK
@@ -3324,7 +3367,20 @@ protection:
     # needs baseline_min_observations same-country requests before it can score.
     session:
       enabled: true
-      cookies: [session, _session_id, JSESSIONID, PHPSESSID, connect.sid]
+      cookies:
+        - session
+        - _session_id
+        - JSESSIONID
+        - PHPSESSID
+        - connect.sid
+        - token
+        - __session
+        - nuxt-session
+        - next-auth.session-token
+        - __Secure-next-auth.session-token
+        - authjs.session-token
+        - __Secure-authjs.session-token
+        - better-auth.session_token
       baseline_min_observations: 2
       baseline_ttl: 720h
       max_tracked: 10000
@@ -3486,7 +3542,9 @@ admin:
 # `default: open`, which keeps normal access and lets `close` temporarily
 # restrict it. Uncomment this block to customize. `default: close` is
 # fail-closed and requires an `open` override to use admin pages. The presets cover WordPress,
-# Rails, Laravel, generic /admin panels, phpMyAdmin, Adminer, Tomcat/JBoss
+# Rails, Laravel, generic /admin and REST/meta-framework admin panels, Node.js
+# queues/GraphiQL, headless CMS panels (Strapi, Sanity, Hasura, PocketBase),
+# phpMyAdmin, Adminer, Tomcat/JBoss
 # consoles, Solr, Spring Actuator, Nextcloud, Ghost, and TYPO3; a `functions`
 # entry with the same name replaces a preset, and `presets: false` removes all
 # of them. Open or close from an administrative channel such as SSH:

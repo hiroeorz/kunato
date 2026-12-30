@@ -263,14 +263,27 @@ rule-set updates.
   cookies before body reads and response ALLOW. Neither mechanism replaces PHP
   security updates.
 - `limits.graphql.block_introspection` defaults to enabled.
+  `limits.json.max_keys` defaults to `1024`.
   `limits.hardening.duplicate_parameters` (sensitive names only until `strict:
-  true`) and `limits.hardening.cache_deception` are enabled by default;
+  true`) and `limits.hardening.cache_deception` (with fail-closed
+  `exempt_prefixes` defaulting to common SPA/static build directories plus clean
+  root static assets) are enabled by default;
   `duplicate_parameters.signing_parameters` (default `_hash`) marks signed
   queries whose aliases, duplicate scalars, empty names, or forms over 1000
-  pairs are rejected. SSRF
+  pairs are rejected. NDJSON (`application/x-ndjson`, `application/ndjson`,
+  `application/jsonl`, multi-line `text/plain`) and Next.js/SvelteKit Flight
+  `text/plain` bodies are accepted without relaxing strict fail-closed JSON
+  validation. SSRF
   and redirect policies stay opt-in because they need deployment-specific host
   lists. Truncated bodies skip body-shape hardening, so `max_body_bytes` does
   not become an upload limit.
+- Proxy response handling streams `text/event-stream` (exempt from fixed
+  `timeouts.response_body` while `connection_idle` remains active),
+  `text/x-component`, `text/vnd.turbo-stream.html`, and 2xx static JS/CSS/media
+  assets without buffering, permits uncompressed `206 Partial Content` for
+  `application/pdf`, and unconditionally strips internal Next.js/Vercel routing
+  headers (`X-Middleware-Subrequest`, `X-Matched-Path`, `X-Invoke-Path`, etc.)
+  before forwarding.
 - `limits.saml` defaults to `strict`: a `SAMLResponse`/`SAMLRequest` in a form or
   JSON body is base64-decoded (and DEFLATE-inflated for the redirect binding)
   and structurally checked before rules run. `strict` rejects malformed or
@@ -309,7 +322,9 @@ rule-set updates.
   XFF is walked from right to left to the first untrusted address. Other
   supported headers (`x-real-ip`, `cf-connecting-ip`, `true-client-ip`) require
   one address. Resolved IPs key request limits, rules, behavioral signals, bans,
-  and request allowlists; connection caps use the transport peer. Upstream XFF
+  and request allowlists; transport connection caps exempt configured
+  `trusted_proxies` peers from `max_connections_per_ip` while keeping the global
+  `max_connections` cap enforced. Upstream XFF
   contains only the resolved IP. The policy remains active without protection.
 - `content_routes` declares authoring endpoints (for example CMS article
   editors) whose request body is authored content rather than parameters. Body
@@ -331,7 +346,9 @@ rule-set updates.
   function, that expire automatically (`default_ttl` / `max_ttl`), are bounded
   by `max_overrides`, and follow the most recent matching command. `presets:
   true` (the default) loads built-in functions for WordPress, Rails, Laravel,
-  generic `/admin` panels, phpMyAdmin, Adminer, Tomcat/JBoss consoles, Solr,
+  generic `/admin` panels (including REST and meta-framework data routes),
+  Node.js admin (`nodejs-admin`), headless CMS (`headless-cms-admin`),
+  phpMyAdmin, Adminer, Tomcat/JBoss consoles, Solr,
   Spring Actuator, Nextcloud, Ghost, and TYPO3; a `functions` entry with the
   same name replaces a preset, and `presets: false` starts from only declared
   functions. A function's optional `exclude` patterns keep matching public
@@ -420,7 +437,13 @@ rule-set updates.
   headers, verified static custom headers, `ETag` style, static non-credentialed
   wildcard CORS on secret-free blocks, and 2xx JSON collection envelopes),
   SPA `200 text/html` soft-404 ghost discovery for strictly non-HTML machine
-  discovery/specification routes (`decoys.ghost.spa_soft_404`), stealth error
+  discovery/specification routes (`decoys.ghost.spa_soft_404`, including root
+  `POST /mcp` takeover over SPA `200 text/html` or non-JSON `405`, plus
+  `ErrorLog`, `OidcDiscovery`, `Jwks`, `SourceMap`, `Npmrc`, and
+  `Preset::NodeEnv`), passive upstream stack detection (`OriginStack`: PHP/Apache
+  vs Node/Next.js/Nuxt/SvelteKit/SPA) adapting decoys, Phantom Oracles, Shadow
+  Reality, Mirage MCP, and protocol-aware Oracle Degradation (`RscFlight`,
+  `SvelteKitData`, `Json`, `Html`), stealth error
   pages (`error_page.{mode,
   stealth_for_engaged}`) and anti-Planner wire `Retry-After` obfuscation /
   capped `probe_extension` (`protection.ban.{obfuscate_retry_after,
@@ -435,8 +458,9 @@ rule-set updates.
   distributed route-level under-fire protection
   (`protection.behavior.under_fire`, `kunato_behavior_under_fire_flags_total`).
 - `protection.behavior` enables per-source behavioral detection over upstream
-  responses: enumeration (`404` ratio and distinct paths), authentication
-  failures (`401`/`403` on login/token/session/MFA/SSO paths), scraping, and
+  responses: enumeration (`404` ratio, SPA `200 text/html` root-shell soft-404
+  via `detect_spa_soft_404`, and distinct paths), authentication
+  failures (`401`/`403` on classic and SPA/meta-framework login/token/session/MFA/SSO paths), scraping (exempting SPA static assets and framework prefetch data routes), and
   sequence continuity, plus a global authentication-failure log for distributed
   attempts. Enumeration, authentication, global authentication, and sequence
   default to `action: BLOCK`; scraping is enabled with `action: LOG` so

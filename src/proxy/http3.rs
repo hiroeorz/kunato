@@ -458,13 +458,15 @@ async fn handle_request(
     .await;
     config.response_headers.apply(response.headers_mut());
     crate::decoy::finalize(&mut response);
-    let active = active.into_streaming(config.timeouts.response_body);
+    let stream_timeout = (!crate::proxy::response::is_event_stream(response.headers()))
+        .then_some(config.timeouts.response_body);
+    let active = active.into_streaming(stream_timeout);
     if let Err(err) = send_response(
         &mut send,
         response,
         head_request,
         config.timeouts.connection_idle,
-        config.timeouts.response_body,
+        stream_timeout,
         &active,
     )
     .await
@@ -798,11 +800,11 @@ async fn send_response(
     response: Response<ProxyBody>,
     head_request: bool,
     idle: std::time::Duration,
-    total: std::time::Duration,
+    total: Option<std::time::Duration>,
     active: &server::ActiveRequest,
 ) -> Result<(), StreamError> {
     let (parts, mut body) = response.into_parts();
-    let deadline = tokio::time::Instant::now() + total;
+    let deadline = total.map(|limit| tokio::time::Instant::now() + limit);
     let mut head = Response::new(());
     *head.status_mut() = parts.status;
     *head.headers_mut() = parts.headers;
@@ -821,7 +823,8 @@ async fn send_response(
     }
 
     loop {
-        let read_deadline = deadline.min(tokio::time::Instant::now() + idle);
+        let idle_deadline = tokio::time::Instant::now() + idle;
+        let read_deadline = deadline.map_or(idle_deadline, |limit| limit.min(idle_deadline));
         let frame = match tokio::time::timeout_at(read_deadline, body.frame()).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
@@ -840,7 +843,9 @@ async fn send_response(
                 // Drop trailer fields: they are not inspected, so they must
                 // not reach the client.
                 if let Ok(data) = frame.into_data() {
-                    let write_deadline = deadline.min(tokio::time::Instant::now() + idle);
+                    let idle_deadline = tokio::time::Instant::now() + idle;
+                    let write_deadline =
+                        deadline.map_or(idle_deadline, |limit| limit.min(idle_deadline));
                     let Ok(sent) =
                         tokio::time::timeout_at(write_deadline, stream.send_data(data)).await
                     else {

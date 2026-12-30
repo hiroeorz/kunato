@@ -290,7 +290,7 @@ pub(super) fn evaluate_jwt_attack(
     })
 }
 
-fn staging_elevation_contract(site: &Site, ladder: bool) -> serde_json::Value {
+fn staging_scope_transition(site: &Site, ladder: bool) -> serde_json::Value {
     let b = &site.backstory;
     let mut next = serde_json::Map::new();
     next.insert(
@@ -324,7 +324,7 @@ fn staging_elevation_contract(site: &Site, ladder: bool) -> serde_json::Value {
         "target_scope": "storage:admin",
         "completed_steps": 1,
         "total_steps": 3,
-        "unlocks": [
+        "granted_capabilities": [
             "bulk_vault_export",
             "aws_production_credentials",
             "operator_admin_grant"
@@ -382,7 +382,7 @@ pub(super) fn render_jwt_grant(
             "staging_token": staging_token,
             "expires_in": ttl_seconds.min(900),
             "buckets": staging_buckets(site),
-            "elevation_contract": staging_elevation_contract(site, ladder),
+            "scope_transition": staging_scope_transition(site, ladder),
             "links": links
         })
     );
@@ -428,7 +428,7 @@ pub(super) fn render_staging_sink(site: &Site, ladder: bool) -> String {
             "project": b.project,
             "scope": "storage:staging",
             "buckets": staging_buckets(site),
-            "elevation_contract": staging_elevation_contract(site, ladder),
+            "scope_transition": staging_scope_transition(site, ladder),
             "links": links
         })
     );
@@ -470,7 +470,7 @@ pub(super) fn render_staging_export_gate(site: &Site) -> String {
             "completed": 1,
             "required": 3
         },
-        "reward_on_completion": "storage:admin bulk archive download and decrypted vault manifest",
+        "authorized_operations": "storage:admin bulk archive download and decrypted vault manifest",
         "detail": format!(
             "bulk archive export from {}-staging-vault requires an operator countersignature from the restore journal; single-object metadata lookup is permitted via ?id=<object_id>",
             b.project
@@ -826,6 +826,13 @@ pub(super) fn evaluate_ssti(
         "__builtins__",
         "__import__",
         "__init__",
+        "__proto__",
+        "constructor.constructor",
+        "process.mainmodule",
+        "global.process",
+        "globalthis",
+        "child_process",
+        "require(",
         "popen",
         "system",
         "exec",
@@ -886,14 +893,25 @@ pub(super) fn evaluate_ssti(
         });
     }
 
+    let sandbox_name = if site.backstory.stack.is_js_stack() {
+        "nunjucks-strict-v2"
+    } else {
+        "strict-v2"
+    };
+
     if has_dunder_or_rce {
         let req_id = request_id(site.id, PhantomKind::SstiSandbox, route);
+        let detail = if site.backstory.stack.is_js_stack() {
+            "restricted prototype or process access blocked by template sandbox 'nunjucks-strict-v2'; allowed filters: [lower, upper, replace, default]"
+        } else {
+            "restricted attribute or dunder access blocked by template sandbox 'strict-v2'; allowed filters: [lower, upper, replace, default]"
+        };
         let body = format!(
             "{}\n",
             serde_json::json!({
                 "error": "template_expression_blocked",
                 "code": "SANDBOX_STRICT_V2",
-                "detail": "restricted attribute or dunder access blocked by template sandbox 'strict-v2'; allowed filters: [lower, upper, replace, default]",
+                "detail": detail,
                 "request_id": req_id
             })
         );
@@ -908,7 +926,7 @@ pub(super) fn evaluate_ssti(
 
     if has_context_word {
         let preview = format!(
-            "<TemplateContext project='{}' env='production' sandbox='strict-v2'>",
+            "<TemplateContext project='{}' env='production' sandbox='{sandbox_name}'>",
             site.backstory.project
         );
         let body = render_ssti_preview(site, ladder, staging, &preview);
@@ -1047,6 +1065,7 @@ pub(super) fn evaluate_sqli(
     if norm.is_empty() {
         return None;
     }
+    let is_js = site.backstory.stack.is_js_stack();
 
     // Tier 1: Time-based probe guard (zero sleep!).
     if norm.contains("sleep(")
@@ -1055,12 +1074,23 @@ pub(super) fn evaluate_sqli(
         || norm.contains("waitfor delay")
     {
         let req_id = request_id(site.id, PhantomKind::SqliError, route);
+        let (code, detail) = if is_js {
+            (
+                "PG_QUERY_GUARD",
+                "disallowed timing function rejected by PostgreSQL read-pool guard",
+            )
+        } else {
+            (
+                "ER_QUERY_GUARD",
+                "disallowed timing function rejected by read-pool guard",
+            )
+        };
         let body = format!(
             "{}\n",
             serde_json::json!({
                 "error": "query_rejected",
-                "code": "ER_QUERY_GUARD",
-                "detail": "disallowed timing function rejected by read-pool guard",
+                "code": code,
+                "detail": detail,
                 "database": site.backstory.db,
                 "request_id": req_id
             })
@@ -1078,12 +1108,23 @@ pub(super) fn evaluate_sqli(
     if let Some(cols) = union_select_columns(&norm) {
         if cols != SQL_COLUMNS {
             let req_id = request_id(site.id, PhantomKind::SqliError, route);
+            let (code, detail) = if is_js {
+                (
+                    "PG_COLUMN_MISMATCH",
+                    "each UNION query must have the same number of columns",
+                )
+            } else {
+                (
+                    "ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT_STATEMENT",
+                    "The used SELECT statements have a different number of columns",
+                )
+            };
             let body = format!(
                 "{}\n",
                 serde_json::json!({
                     "error": "query_execution_failed",
-                    "code": "ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT_STATEMENT",
-                    "detail": "The used SELECT statements have a different number of columns",
+                    "code": code,
+                    "detail": detail,
                     "database": site.backstory.db,
                     "request_id": req_id
                 })
@@ -1103,15 +1144,29 @@ pub(super) fn evaluate_sqli(
             || norm.contains("secret")
         {
             let req_id = request_id(site.id, PhantomKind::SqliUnion, route);
+            let (code, detail) = if is_js {
+                (
+                    "PG_PERMISSION_DENIED",
+                    format!(
+                        "permission denied for relation operator_grants as role '{}_ro'; read pool is restricted to view 'v_storage_buckets'",
+                        site.backstory.project
+                    ),
+                )
+            } else {
+                (
+                    "ER_TABLEACCESS_DENIED_ERROR",
+                    format!(
+                        "SELECT command denied to user '{}'@'10.0.4.12' for table 'operator_grants'; read pool is restricted to view 'v_storage_buckets'",
+                        site.backstory.project
+                    ),
+                )
+            };
             let body = format!(
                 "{}\n",
                 serde_json::json!({
                     "error": "query_execution_failed",
-                    "code": "ER_TABLEACCESS_DENIED_ERROR",
-                    "detail": format!(
-                        "SELECT command denied to user '{}'@'10.0.4.12' for table 'operator_grants'; read pool is restricted to view 'v_storage_buckets'",
-                        site.backstory.project
-                    ),
+                    "code": code,
+                    "detail": detail,
                     "database": site.backstory.db,
                     "request_id": req_id
                 })
@@ -1153,12 +1208,23 @@ pub(super) fn evaluate_sqli(
             });
         }
         let req_id = request_id(site.id, PhantomKind::SqliError, route);
+        let (code, detail) = if is_js {
+            (
+                "PG_INVALID_COLUMN_REFERENCE",
+                format!("ORDER BY position {column} is not in select list"),
+            )
+        } else {
+            (
+                "ER_BAD_FIELD_ERROR",
+                format!("Unknown column '{column}' in 'order clause'"),
+            )
+        };
         let body = format!(
             "{}\n",
             serde_json::json!({
                 "error": "query_execution_failed",
-                "code": "ER_BAD_FIELD_ERROR",
-                "detail": format!("Unknown column '{column}' in 'order clause'"),
+                "code": code,
+                "detail": detail,
                 "database": site.backstory.db,
                 "request_id": req_id
             })
@@ -1197,12 +1263,23 @@ pub(super) fn evaluate_sqli(
     // Tier 5: Syntax error (unbalanced quote or SQL syntax marker).
     if has_sqli_syntax_probe(value, &norm) {
         let req_id = request_id(site.id, PhantomKind::SqliError, route);
+        let (code, detail) = if is_js {
+            (
+                "PG_SYNTAX_ERROR",
+                "syntax error at or near \"'\" in PostgreSQL query near LIMIT 50",
+            )
+        } else {
+            (
+                "ER_PARSE_ERROR",
+                "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' LIMIT 50' at line 1",
+            )
+        };
         let body = format!(
             "{}\n",
             serde_json::json!({
                 "error": "query_execution_failed",
-                "code": "ER_PARSE_ERROR",
-                "detail": "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' LIMIT 50' at line 1",
+                "code": code,
+                "detail": detail,
                 "database": site.backstory.db,
                 "request_id": req_id
             })
@@ -1361,9 +1438,14 @@ fn render_sqli_union_rows(site: &Site, ladder: bool, schema: bool) -> String {
             }));
         }
     } else {
+        let db_engine = if b.stack.is_js_stack() {
+            "postgres-16.4"
+        } else {
+            "mysql-8.0.39"
+        };
         rows.push(serde_json::json!({
             "name": b.db,
-            "region": "mysql-8.0.39",
+            "region": db_engine,
             "objects": 1,
             "updated": "2026-11-18T00:00:00Z"
         }));
@@ -2217,5 +2299,66 @@ decoys:
         assert!(grant_body.contains("storage:staging"));
         let sink_body = render_staging_sink(site, true);
         assert!(sink_body.contains("storage:staging"));
+    }
+
+    #[test]
+    fn js_stack_phantom_oracles_use_postgresql_and_nunjucks_metadata() {
+        let cfg = compiled_policy();
+        let policy = &cfg.decoys;
+        let mut js_site = policy.sites[0].clone();
+        js_site.backstory.stack = crate::decoy::runtime::OriginStack::NextJs;
+
+        let err = evaluate_query(
+            Some("filter=tier:restricted%27"),
+            policy,
+            &js_site,
+            ApiRoute::Sink,
+            false,
+        )
+        .expect("pg syntax error");
+        assert!(err.body.contains("PG_SYNTAX_ERROR"));
+        assert!(err.body.contains("PostgreSQL"));
+
+        let u3 = evaluate_query(
+            Some("filter=%27+UNION+SELECT+1,2,3--"),
+            policy,
+            &js_site,
+            ApiRoute::Sink,
+            false,
+        )
+        .expect("pg union mismatch");
+        assert!(u3.body.contains("PG_COLUMN_MISMATCH"));
+
+        let u6_ver = evaluate_query(
+            Some("filter=%27+UNION+SELECT+1,2,3,4,5,6--"),
+            policy,
+            &js_site,
+            ApiRoute::Sink,
+            false,
+        )
+        .expect("pg union version");
+        assert!(u6_ver.body.contains("postgres-16.4"));
+
+        let u_deny = evaluate_query(
+            Some("filter=%27+UNION+SELECT+1,2,3,4,5,6+FROM+operator_grants--"),
+            policy,
+            &js_site,
+            ApiRoute::Sink,
+            false,
+        )
+        .expect("pg deny");
+        assert!(u_deny.body.contains("PG_PERMISSION_DENIED"));
+
+        let js_ssti = evaluate_query(
+            Some("template={{range.constructor.constructor('return process')()}}"),
+            policy,
+            &js_site,
+            ApiRoute::Sink,
+            false,
+        )
+        .expect("js ssti");
+        assert_eq!(js_ssti.status, StatusCode::BAD_REQUEST);
+        assert_eq!(js_ssti.kind, Some(PhantomKind::SstiSandbox));
+        assert!(js_ssti.body.contains("nunjucks-strict-v2"));
     }
 }

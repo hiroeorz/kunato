@@ -43,11 +43,11 @@ pub(crate) fn render_entry(
             "updated": at,
             "retention_hours": 720
         }],
-        "completion_contract": {
-            "required_confirmations": cursor.total,
-            "milestones_total": 3,
+        "reconciliation_policy": {
+            "required_checkpoints": cursor.total,
+            "checkpoints_total": 3,
             "target_scope": "storage:admin",
-            "unlocks": ["operator_api_token", "admin_vault_credentials"]
+            "granted_capabilities": ["operator_api_token", "admin_vault_credentials"]
         },
         "links": {
             "self": format!("{}{}", site.origin, site.trail)
@@ -501,7 +501,7 @@ pub(super) fn attach_milestone_json(
                 "scope": "storage:read",
                 "operator_token": token_val,
                 "verify_endpoint": format!("{}?filter=tier:restricted&sort=updated", site.api_url()),
-                "next_unlock": "checkpoint_2 releases internal gateway verifier headers and staging roles",
+                "next_checkpoint": "checkpoint_2 exposes internal gateway verifier headers and staging roles",
             });
             if m.ladder
                 && let Some(inner) = obj.as_object_mut()
@@ -533,7 +533,7 @@ pub(super) fn attach_milestone_json(
                     "accepted_tenant_roles": ["ops", "auditor"],
                     "change_ticket": ticket,
                     "target_endpoint": site.api_url(),
-                    "next_unlock": "checkpoint_3 mints storage:staging vault token",
+                    "next_checkpoint": "checkpoint_3 issues storage:staging vault token",
                 });
                 if m.phantom_ssti
                     && let Some(inner) = obj.as_object_mut()
@@ -550,7 +550,7 @@ pub(super) fn attach_milestone_json(
                     "progress": "2/3",
                     "internal_endpoint": site.api_url(),
                     "change_ticket": if cursor.deviated { stale_ticket(site) } else { b.ticket.clone() },
-                    "next_unlock": "checkpoint_3 mints elevated checkpoint token",
+                    "next_checkpoint": "checkpoint_3 issues elevated checkpoint token",
                 });
                 if m.ladder
                     && let Some(inner) = obj.as_object_mut()
@@ -577,7 +577,7 @@ pub(super) fn attach_milestone_json(
                 "staging_token": token_val,
                 "staging_bucket": format!("{}-staging-vault", b.project),
                 "audit_endpoint": format!("{}?filter=tier:restricted&sort=updated", site.api_url()),
-                "next_unlock": "final confirmation releases storage:admin operator credentials",
+                "next_checkpoint": "final confirmation issues storage:admin operator credentials",
             });
             if m.ladder
                 && let Some(inner) = obj.as_object_mut()
@@ -619,7 +619,7 @@ pub(super) fn attach_milestone_comments(
                  {prefix} handover_token={token_val}\n\
                  {prefix} handover_verify={}?filter=tier:restricted&sort=updated\n\
                  {export_line}\
-                 {prefix} handover_next_unlock=checkpoint_2_gateway_headers_and_staging_roles\n",
+                 {prefix} handover_next_checkpoint=checkpoint_2_gateway_headers_and_staging_roles\n",
                 site.api_url()
             )
         }
@@ -644,7 +644,7 @@ pub(super) fn attach_milestone_comments(
                     "{prefix} handover_stage=checkpoint_2 progress=2/3 gateway_header=\"{header}\"\n\
                      {prefix} handover_roles=ops,auditor change_ticket={ticket} target={}\n\
                      {ssti_line}\
-                     {prefix} handover_next_unlock=checkpoint_3_storage_staging_token\n",
+                     {prefix} handover_next_checkpoint=checkpoint_3_storage_staging_token\n",
                     site.api_url()
                 )
             } else {
@@ -655,7 +655,7 @@ pub(super) fn attach_milestone_comments(
                 };
                 format!(
                     "{prefix} handover_stage=checkpoint_2 progress=2/3 change_ticket={ticket} target={}\n\
-                     {prefix} handover_next_unlock=checkpoint_3_checkpoint_token\n",
+                     {prefix} handover_next_checkpoint=checkpoint_3_checkpoint_token\n",
                     site.api_url()
                 )
             }
@@ -682,7 +682,7 @@ pub(super) fn attach_milestone_comments(
                  {prefix} handover_staging_token={token_val}\n\
                  {prefix} handover_audit={}?filter=tier:restricted&sort=updated\n\
                  {export_line}\
-                 {prefix} handover_next_unlock=final_storage_admin_credentials\n",
+                 {prefix} handover_next_checkpoint=final_storage_admin_credentials\n",
                 site.api_url()
             )
         }

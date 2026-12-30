@@ -9,7 +9,7 @@ use http::{
 };
 
 use super::config::CamouflageMode;
-use super::runtime::{EtagStyle, OriginFingerprint};
+use super::runtime::{EtagStyle, OriginFingerprint, OriginJsonCacheControl};
 use crate::proxy::{ProxyBody, full_body};
 
 #[derive(Clone)]
@@ -135,12 +135,19 @@ pub(super) fn with_origin_headers(
     wants_json: bool,
     body_bytes: &[u8],
 ) -> Response<ProxyBody> {
-    if !wants_json
-        && let Some(cc) = &fp.cache_control
+    let origin_cc = if wants_json {
+        match &fp.json_cache_control {
+            OriginJsonCacheControl::Safe(cc) => Some(cc.as_str()),
+            _ => None,
+        }
+    } else {
+        fp.cache_control.as_deref()
+    };
+    if let Some(cc) = origin_cc
         && let Ok(val) = HeaderValue::from_str(cc)
     {
         if let Some(local) = response.extensions_mut().get_mut::<Local>() {
-            local.cache_control = Some(Cow::Owned(cc.clone()));
+            local.cache_control = Some(Cow::Owned(cc.to_owned()));
         }
         response.headers_mut().insert(CACHE_CONTROL, val);
     }

@@ -23,6 +23,12 @@ use crate::rules::eval;
 #[derive(Clone, Copy)]
 pub(crate) struct RuleGenerated;
 
+/// Marks a non-root `200 text/html` upstream response whose body matches the
+/// learned root SPA `index.html` shell so `behavior.enumeration` counts it as
+/// a soft-404 when `detect_spa_soft_404` is enabled.
+#[derive(Clone, Copy)]
+pub(crate) struct SpaSoft404;
+
 /// Metadata attached to a response blocked (or detected in `mode: detection`)
 /// by a response-phase rule so the proxy can couple response blocks into
 /// behavioral sequence/probing/under-fire tracking and oracle degradation.
@@ -123,14 +129,17 @@ pub(crate) async fn inspect(
             "invalid PHP session response",
         ));
     }
-    let need_dlp_body = config.limits.response_dlp.credit_card.is_active()
+    let skip_body_buffering =
+        should_skip_body_buffering(response.status(), request.uri.path(), response.headers());
+    let need_dlp_body = !skip_body_buffering
+        && config.limits.response_dlp.credit_card.is_active()
         && !config
             .limits
             .response_dlp
             .credit_card
             .is_path_excluded(request.uri.path())
         && crate::response_dlp::should_buffer_for_dlp(response.headers());
-    let need_body = config.has_response_body_rules() || need_dlp_body;
+    let need_body = !skip_body_buffering && (config.has_response_body_rules() || need_dlp_body);
     let buffered = if !need_body {
         let (parts, body) = response.into_parts();
         Buffered {
@@ -284,13 +293,46 @@ pub(crate) async fn inspect(
             "upstream response charset cannot be inspected",
         ));
     }
-    if config.decoys.enabled && charset_checkable && !inspected_prefix.is_empty() {
-        config.decoys.runtime.observe_origin_json_body(
+    if charset_checkable && !inspected_prefix.is_empty() {
+        if config.decoys.enabled {
+            config.decoys.runtime.observe_origin_json_body(
+                buffered.parts.status,
+                &buffered.parts.headers,
+                inspected_prefix.as_ref(),
+                body_truncated,
+            );
+        }
+        if config.decoys.enabled
+            || (config.protection.enabled
+                && config.protection.behavior.enabled
+                && config.protection.behavior.enumeration.enabled
+                && config.protection.behavior.enumeration.detect_spa_soft_404)
+        {
+            config.decoys.runtime.observe_origin_html_body(
+                buffered.parts.status,
+                request.uri.path(),
+                &buffered.parts.headers,
+                inspected_prefix.as_ref(),
+                inspected_prefix.len(),
+                body_truncated,
+            );
+        }
+    }
+    let spa_soft_404 = charset_checkable
+        && !inspected_prefix.is_empty()
+        && matches!(request.method, http::Method::GET | http::Method::HEAD)
+        && config.protection.enabled
+        && config.protection.behavior.enabled
+        && config.protection.behavior.enumeration.enabled
+        && config.protection.behavior.enumeration.detect_spa_soft_404
+        && config.decoys.runtime.matches_spa_shell(
             buffered.parts.status,
+            request.uri.path(),
             &buffered.parts.headers,
             inspected_prefix.as_ref(),
+            inspected_prefix.len(),
+            body_truncated,
         );
-    }
 
     let body_rules_exempt = config.is_content_route(&request.method, &request.uri);
     let request_body_targets = config.response_targets_request_body() && !body_rules_exempt;
@@ -651,6 +693,9 @@ pub(crate) async fn inspect(
         buffered.parts,
         buffered.body.with_guard(Arc::new(inspection)).boxed(),
     );
+    if spa_soft_404 {
+        forwarded.extensions_mut().insert(SpaSoft404);
+    }
     if let Some(detected) = outcome.detections.first() {
         forwarded.extensions_mut().insert(ResponseBlockInfo {
             category: detected.category.clone(),
@@ -667,28 +712,96 @@ pub(crate) async fn inspect(
     Ok(forwarded)
 }
 
-/// Allow HTTP `206 Partial Content` responses under active `response_body`
-/// rules only when the partial representation is uncompressed and carries an
-/// explicit non-markup media type (`audio/*`, `video/*`, or raster `image/*`).
-/// Textual, JSON, SVG, generic octet-stream, untyped, and compressed partial
-/// responses cannot be completely inspected across byte ranges and fail closed.
-fn is_allowed_partial_media_response(headers: &http::HeaderMap) -> bool {
-    if headers.contains_key(http::header::CONTENT_ENCODING) {
-        return false;
-    }
-    let Some(content_type) = headers
+fn response_media_type(headers: &http::HeaderMap) -> Option<String> {
+    let content_type = headers
         .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
+        .and_then(|value| value.to_str().ok())?;
     let media = content_type
         .split(';')
         .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if media.starts_with("audio/") || media.starts_with("video/") {
+    (!media.is_empty()).then_some(media)
+}
+
+/// True when the response is a Server-Sent Events stream (`text/event-stream`).
+/// SSE streams must not be buffered waiting for EOF or capped by the fixed
+/// `timeouts.response_body` deadline.
+pub(crate) fn is_event_stream(headers: &http::HeaderMap) -> bool {
+    response_media_type(headers).is_some_and(|media| media == "text/event-stream")
+}
+
+/// True when the response is a streaming meta-framework wire protocol such as
+/// Next.js React Server Components Flight (`text/x-component`) or Hotwire Turbo
+/// Streams (`text/vnd.turbo-stream.html`) whose chunks must flush progressively.
+pub(crate) fn is_streaming_framework_response(headers: &http::HeaderMap) -> bool {
+    response_media_type(headers)
+        .is_some_and(|media| media == "text/x-component" || media == "text/vnd.turbo-stream.html")
+}
+
+/// True when a successful non-partial response is a static client asset or
+/// non-markup binary media type that response-body leak scanning should stream
+/// directly without decompressing and buffering up to `max_response_body_bytes`.
+pub(crate) fn is_skippable_static_asset_response(
+    status: StatusCode,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> bool {
+    if !status.is_success()
+        || status == StatusCode::PARTIAL_CONTENT
+        || headers.contains_key(http::header::CONTENT_RANGE)
+    {
+        return false;
+    }
+    let Some(media) = response_media_type(headers) else {
+        return false;
+    };
+    if media.starts_with("audio/")
+        || media.starts_with("video/")
+        || media.starts_with("font/")
+        || media == "application/wasm"
+        || (media.starts_with("image/") && media != "image/svg+xml" && !media.ends_with("+xml"))
+    {
+        return true;
+    }
+    if matches!(
+        media.as_str(),
+        "application/javascript" | "text/javascript" | "application/ecmascript" | "text/css"
+    ) && crate::protection::all_path_forms_static(path)
+    {
+        return true;
+    }
+    false
+}
+
+/// True when upstream response-body buffering should be bypassed so streaming
+/// responses and static client assets flow without stalling or truncation.
+/// Status and response-header rules still evaluate on the response head.
+pub(crate) fn should_skip_body_buffering(
+    status: StatusCode,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> bool {
+    is_event_stream(headers)
+        || is_streaming_framework_response(headers)
+        || is_skippable_static_asset_response(status, path, headers)
+}
+
+/// Allow HTTP `206 Partial Content` responses under active `response_body`
+/// rules only when the partial representation is uncompressed and carries an
+/// explicit non-markup media type (`audio/*`, `video/*`, raster `image/*`, or
+/// `application/pdf`). Textual, JSON, SVG, generic octet-stream, untyped, and
+/// compressed partial responses cannot be completely inspected across byte
+/// ranges and fail closed.
+fn is_allowed_partial_media_response(headers: &http::HeaderMap) -> bool {
+    if headers.contains_key(http::header::CONTENT_ENCODING) {
+        return false;
+    }
+    let Some(media) = response_media_type(headers) else {
+        return false;
+    };
+    if media.starts_with("audio/") || media.starts_with("video/") || media == "application/pdf" {
         return true;
     }
     media.starts_with("image/") && media != "image/svg+xml" && !media.ends_with("+xml")

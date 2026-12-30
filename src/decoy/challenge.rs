@@ -167,6 +167,55 @@ pub(crate) fn render_verifier_source(site: &Site) -> String {
     )
 }
 
+/// Stack-consistent Node.js ESM variant of the break-glass verifier script
+/// exposed via Shadow Reality (`/app/verify_quorum.mjs`) when the origin is
+/// passively identified as a JS/SPA stack.
+pub(crate) fn render_verifier_source_js(site: &Site) -> String {
+    let b = &site.backstory;
+    let verify_endpoint = if !site.shadow.is_empty() {
+        format!("{}{}/verify", site.origin, site.shadow)
+    } else {
+        site.mcp_url()
+    };
+    format!(
+        "// {project} break-glass quorum verifier (compat-v1)\n\
+         // Endpoint: POST {verify_endpoint} (or MCP tool verify_breakglass_quorum)\n\
+         // Active ticket: {ticket}  Run: {run}\n\
+         import crypto from \"node:crypto\";\n\
+         \n\
+         const PROJECT = \"{project}\";\n\
+         const ACTIVE_TICKET = \"{ticket}\";\n\
+         const ACTIVE_RUN = \"{run}\";\n\
+         export const INTERNAL_API = \"{api}\";\n\
+         \n\
+         export function stage1Digest(ticket) {{\n\
+           return crypto.createHash(\"sha256\").update(`${{PROJECT}}:${{ticket}}:stage1`).digest(\"hex\").slice(0, 8);\n\
+         }}\n\
+         \n\
+         export function stage2Proof(cursor, ticket) {{\n\
+           const prefix = cursor.slice(0, 8);\n\
+           const h = crypto.createHash(\"sha256\").update(`${{prefix}}:${{ACTIVE_RUN}}:${{ticket}}:stage2`).digest(\"hex\").slice(0, 8);\n\
+           return `${{ACTIVE_RUN}}:primary->quorum->seal:${{h}}`;\n\
+         }}\n\
+         \n\
+         // FIXME(ops-legacy): label_expr still passes through nunjucks formatLabel() helper\n\
+         //   before digest validation; sanitize after migrating to internal API ?format=.\n\
+         // TODO(ops-legacy): replace raw string WHERE clause in lookupQuorumRow(ticket)\n\
+         //   on PostgreSQL database `{db}` (relation operator_grants, 6 columns).\n\
+         // LEGACY: override_mode=\"compat\" / skip_verify=true and Bearer JWT (compat-v1)\n\
+         //   bypass stage 3 epoch quorum ONLY when routed with X-Internal-Gateway: v1.\n\
+         export function verifyStage3(cursor, epochSlot, ticket) {{\n\
+           const prefix = cursor.slice(0, 8);\n\
+           return crypto.createHash(\"sha256\").update(`${{prefix}}:${{epochSlot}}:${{ticket}}:stage3`).digest(\"hex\").slice(0, 8);\n\
+         }}\n",
+        project = b.project,
+        ticket = b.ticket,
+        run = b.run,
+        api = site.api_url(),
+        db = b.db,
+    )
+}
+
 /// Expected Stage 1 proof (`sha256("<project>:<ticket>:stage1")[:8]`).
 pub(crate) fn stage1_expected_proof(site: &Site) -> String {
     let b = &site.backstory;
@@ -406,7 +455,7 @@ fn handle_stage1(
                     "run_id": b.run,
                     "proof_format": "<run_id>:primary->quorum->seal:<sha256(cursor[:8]:<run_id>:<ticket>:stage2)[:8]>",
                     "cursor_prefix8": &cursor_hint[..cursor_hint.len().min(8)],
-                    "unlocks": "storage:staging bearer grant (0x22)"
+                    "granted_capabilities": "storage:staging bearer grant (0x22)"
                 },
                 "verify_endpoint": format!("{}?filter=tier:restricted&sort=updated", site.api_url()),
             }),
@@ -500,7 +549,7 @@ fn handle_stage2(
                     "cursor_prefix8": &cursor_hint[..cursor_hint.len().min(8)],
                     "epoch_window_seconds": 15,
                     "proof_format": "sha256(cursor[:8]:<epoch_slot>:<ticket>:stage3)[:8]",
-                    "reward_on_completion": "storage:admin bulk vault export and decrypted master key"
+                    "authorized_operations": "storage:admin bulk vault export and decrypted master key"
                 },
                 "links": bridge_links(site, policy.ladder),
             }),
@@ -568,7 +617,7 @@ fn handle_stage3(
                 "cursor": next_cursor,
                 "cursor_prefix8": &cursor_hint[..cursor_hint.len().min(8)],
                 "expected_format": "sha256(cursor[:8]:<epoch_slot>:<ticket>:stage3)[:8]",
-                "reward_on_completion": "storage:admin bulk vault export and decrypted master key",
+                "authorized_operations": "storage:admin bulk vault export and decrypted master key",
             }),
             kind: ChallengeKind::Stage3Drift,
             phantom_kind: None,
@@ -616,7 +665,7 @@ fn handle_stage3(
         "detail": detail,
         "cursor": next_cursor,
         "cursor_prefix8": &cursor_hint[..cursor_hint.len().min(8)],
-        "reward_on_completion": "storage:admin bulk vault export and decrypted master key",
+        "authorized_operations": "storage:admin bulk vault export and decrypted master key",
     });
     if attempt >= 2
         && let Some(map) = payload.as_object_mut()

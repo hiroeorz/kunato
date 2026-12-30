@@ -284,7 +284,7 @@ Deterrence must **never** appear on initial lures (`/.env`, `MIRAGE` sink), `hop
 
 `steering.posture` controls the balance between **budget drain (`retention`, default)** and **early operational deterrence (`deterrence`)**:
 
-- **`posture: retention` (default)**: Defers deviated-branch `branch_checksum_divergence` / `secops-triage` warnings until `landing` conclusion (attaching a natural `retry_hint` on archived conclusions) and defers active tamper-sealed audit envelopes until deep hops (`hop >= 24` or conclusion). Trail entry documents expose an explicit `completion_contract`, and M1/M2/M3 milestones carry `1/3`..`3/3` progress and `next_unlock` contracts to sustain engagement.
+- **`posture: retention` (default)**: Defers deviated-branch `branch_checksum_divergence` / `secops-triage` warnings until `landing` conclusion (attaching a natural `retry_hint` on archived conclusions) and defers active tamper-sealed audit envelopes until deep hops (`hop >= 24` or conclusion). Trail entry documents expose an explicit `reconciliation_policy`, and M1/M2/M3 checkpoints carry `1/3`..`3/3` progress and `next_checkpoint` metadata to sustain engagement.
 - **`posture: deterrence`**: Original Phase 4 timing, emitting realistic enterprise audit telemetry in two situations:
 
 1. **Deviated branches at `hop >= 4` and deviated (`archived`) conclusions**:

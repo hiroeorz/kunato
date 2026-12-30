@@ -11574,7 +11574,37 @@ async fn jwt_default_guards_block_array_claims_and_algorithm_confusion() {
             "HS256 downgrade on RS256-issuing origin must be blocked"
         );
 
-        // 5. Legitimate RS256 token with scalar identity claims continues to pass.
+        // 5. Oversized 6 KB `kid` header padding on a forged HS256 token (ARTEX
+        // Finding #5) must fail closed under default guards too.
+        let padded_hdr = b64url(
+            format!(
+                r#"{{"kid":"{}","alg":"HS256","typ":"JWT"}}"#,
+                "A".repeat(6000)
+            )
+            .as_bytes(),
+        );
+        let padded_pay = b64url(br#"{"data":{"id":1,"role":"admin"}}"#);
+        let padded_signing = format!("{padded_hdr}.{padded_pay}");
+        let padded_mac = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, pem_pub.as_bytes()),
+            padded_signing.as_bytes(),
+        );
+        let forged_6kb_kid = format!("{padded_signing}.{}", b64url(padded_mac.as_ref()));
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/api/Users",
+            Vec::new(),
+            &[("authorization", &format!("Bearer {forged_6kb_kid}"))],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "6KB kid padded HS256 forgery must fail closed under default policy"
+        );
+
+        // 6. Legitimate RS256 token with scalar identity claims continues to pass.
         let (status, _) = send_bytes(
             running.addr,
             Method::GET,
@@ -11589,6 +11619,139 @@ async fn jwt_default_guards_block_array_claims_and_algorithm_confusion() {
     }
 
     upstream_task.abort();
+}
+
+#[tokio::test]
+async fn jwt_policy_rejections_feed_behavioral_probing_and_under_fire() {
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut buf = 0u32;
+            for (idx, &byte) in chunk.iter().enumerate() {
+                buf |= u32::from(byte) << (16 - idx * 8);
+            }
+            for idx in 0..4 {
+                if idx <= chunk.len() {
+                    out.push(TABLE[((buf >> (18 - idx * 6)) & 0x3f) as usize] as char);
+                }
+            }
+        }
+        out
+    }
+
+    let upstream = spawn_upstream(StatusCode::OK, "ok").await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 3
+      min_rules: 2
+      ban: 2m
+    under_fire:
+      enabled: true
+      action: BLOCK
+      window: 5m
+      min_blocks: 4
+      min_sources: 2
+      ban: 2m
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    let array_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+        b64url(br#"{"data":{"id":[1,2]}}"#)
+    );
+    let nosql_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+        b64url(br#"{"data":{"id":{"$ne":null}}}"#)
+    );
+    let padded_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(format!(r#"{{"kid":"{}","alg":"HS256"}}"#, "A".repeat(5000)).as_bytes()),
+        b64url(br#"{"data":{"id":1}}"#)
+    );
+
+    // Three distinct forged JWT probes from IP1 on the same GET route trigger probing ban.
+    for jwt in [&array_jwt, &nosql_jwt, &padded_jwt] {
+        let (status, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            "/rest/user/whoami",
+            Vec::new(),
+            &[
+                ("x-real-ip", "203.0.113.10"),
+                ("authorization", &format!("Bearer {jwt}")),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        running
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1,
+        "distinct forged JWT probes on the same GET endpoint must trip probing"
+    );
+    let (banned_status, _) = send_bytes(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(banned_status, StatusCode::TOO_MANY_REQUESTS);
+
+    // A 4th forged JWT from a second rotated IP triggers route under-fire immediately.
+    let (status, _) = send_bytes(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[
+            ("x-real-ip", "203.0.113.11"),
+            ("authorization", &format!("Bearer {padded_jwt}")),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        running
+            .metrics
+            .behavior_under_fire_flags
+            .load(Ordering::Relaxed),
+        1,
+        "cross-IP forged JWT probing on the same route must trigger under_fire"
+    );
+    let (rotated_banned, _) = send_bytes(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.11")],
+    )
+    .await;
+    assert_eq!(rotated_banned, StatusCode::TOO_MANY_REQUESTS);
+
+    running.stop().await;
 }
 
 #[tokio::test]
@@ -11772,5 +11935,445 @@ async fn response_dlp_blocks_unmasked_credit_cards_and_preserves_masked_and_ids(
     assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
     running.stop().await;
 
+    upstream_task.abort();
+}
+
+struct ChannelBody {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(chunk)) => {
+                std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test]
+async fn spa_streaming_sse_rsc_static_partial_pdf_and_header_sanitization() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind spa upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let resp: Response<kunato::proxy::ProxyBody> = match path.as_str() {
+                        "/events" => {
+                            let (tx, rx) = tokio::sync::mpsc::channel(4);
+                            tokio::spawn(async move {
+                                let _ = tx.send(Bytes::from_static(b"data: first\n\n")).await;
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                let _ = tx.send(Bytes::from_static(b"data: second\n\n")).await;
+                            });
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream; charset=utf-8")
+                                .body(ChannelBody { rx }.map_err(|never| match never {}).boxed())
+                                .unwrap()
+                        }
+                        "/rsc" => {
+                            let (tx, rx) = tokio::sync::mpsc::channel(4);
+                            tokio::spawn(async move {
+                                let _ = tx.send(Bytes::from_static(b"0:{\"chunk\":1}\n")).await;
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                let _ = tx.send(Bytes::from_static(b"1:{\"chunk\":2}\n")).await;
+                            });
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/x-component; charset=utf-8")
+                                .body(ChannelBody { rx }.map_err(|never| match never {}).boxed())
+                                .unwrap()
+                        }
+                        "/_next/static/chunks/app.js" => {
+                            let body =
+                                format!("console.log('SECRET_MARKER');\n{}", "a".repeat(4096));
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/javascript; charset=utf-8")
+                                .body(Full::new(Bytes::from(body)).boxed())
+                                .unwrap()
+                        }
+                        "/api/secret" => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(
+                                Full::new(Bytes::from_static(br#"{"leak":"SECRET_MARKER"}"#))
+                                    .boxed(),
+                            )
+                            .unwrap(),
+                        "/docs/manual.pdf" => Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("content-type", "application/pdf")
+                            .header("content-range", "bytes 0-15/32")
+                            .body(Full::new(Bytes::from_static(b"%PDF-1.7\n1 0 obj")).boxed())
+                            .unwrap(),
+                        "/echo-headers" => {
+                            let has_mw = req.headers().contains_key("x-middleware-subrequest");
+                            let has_matched = req.headers().contains_key("x-matched-path");
+                            let has_invoke = req.headers().contains_key("x-invoke-path");
+                            let has_rsc = req.headers().contains_key("rsc");
+                            let out = format!(
+                                "mw={has_mw},matched={has_matched},invoke={has_invoke},rsc={has_rsc}"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from(out)).boxed())
+                                .unwrap()
+                        }
+                        _ => Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(b"ok")).boxed())
+                            .unwrap(),
+                    };
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+timeouts: {{ response_body: 300ms, connection_idle: 5s, shutdown_grace: 500ms }}
+limits: {{ max_response_body_bytes: 2048 }}
+categories:
+  - name: response-leaks
+    phase: response
+    action: BLOCK
+    rules:
+      - name: secret-marker
+        match: {{ regex: 'SECRET_MARKER', in: [response_body] }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // 1. SSE streams immediately without buffering and survives past `timeouts.response_body` (300ms).
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let sse_started = Instant::now();
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{}/events", running.addr))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let sse_resp = client.request(sse_req).await.expect("sse response");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let first_frame = sse_body
+        .frame()
+        .await
+        .expect("first sse frame")
+        .expect("ok")
+        .into_data()
+        .expect("data");
+    assert_eq!(&first_frame[..], b"data: first\n\n");
+    assert!(
+        sse_started.elapsed() < Duration::from_millis(250),
+        "first SSE frame must stream immediately without buffering: {:?}",
+        sse_started.elapsed()
+    );
+    let second_frame = sse_body
+        .frame()
+        .await
+        .expect("second sse frame after response_body timeout")
+        .expect("ok")
+        .into_data()
+        .expect("data");
+    assert_eq!(&second_frame[..], b"data: second\n\n");
+
+    // 2. RSC Flight (`text/x-component`) flushes its first chunk immediately without buffering.
+    let rsc_started = Instant::now();
+    let rsc_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{}/rsc", running.addr))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let rsc_resp = client.request(rsc_req).await.expect("rsc response");
+    assert_eq!(rsc_resp.status(), StatusCode::OK);
+    let mut rsc_body = rsc_resp.into_body();
+    let first_rsc = rsc_body
+        .frame()
+        .await
+        .expect("first rsc frame")
+        .expect("ok")
+        .into_data()
+        .expect("data");
+    assert_eq!(&first_rsc[..], b"0:{\"chunk\":1}\n");
+    assert!(
+        rsc_started.elapsed() < Duration::from_millis(120),
+        "first RSC chunk must flush before stream ends: {:?}",
+        rsc_started.elapsed()
+    );
+    let second_rsc = rsc_body
+        .frame()
+        .await
+        .expect("second rsc frame")
+        .expect("ok")
+        .into_data()
+        .expect("data");
+    assert_eq!(&second_rsc[..], b"1:{\"chunk\":2}\n");
+
+    // 3. Static JS chunk skips response body buffering/rules while API JSON is still inspected and blocked.
+    let (js_status, js_body) =
+        send(running.addr, Method::GET, "/_next/static/chunks/app.js", "").await;
+    assert_eq!(js_status, StatusCode::OK);
+    assert!(js_body.len() > 4096);
+
+    let (api_status, _) = send(running.addr, Method::GET, "/api/secret", "").await;
+    assert_eq!(api_status, StatusCode::FORBIDDEN);
+
+    // 4. `206 Partial Content` for uncompressed PDF passes even with response_body rules active.
+    let (pdf_status, pdf_body) = send(running.addr, Method::GET, "/docs/manual.pdf", "").await;
+    assert_eq!(pdf_status, StatusCode::PARTIAL_CONTENT);
+    assert!(pdf_body.starts_with("%PDF-1.7"));
+
+    // 5. Internal meta-framework routing headers are stripped before upstream while `RSC: 1` passes.
+    let (hdr_status, hdr_body) = send_bytes(
+        running.addr,
+        Method::GET,
+        "/echo-headers",
+        Vec::new(),
+        &[
+            ("x-middleware-subrequest", "middleware"),
+            ("x-matched-path", "/api/admin"),
+            ("x-invoke-path", "/admin"),
+            ("rsc", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(hdr_status, StatusCode::OK);
+    assert_eq!(hdr_body, b"mw=false,matched=false,invoke=false,rsc=true");
+
+    running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn trusted_proxy_peer_is_exempt_from_per_ip_connection_cap_while_untrusted_is_capped() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |_req: Request<Incoming>| async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    // Trusted proxy on 127.0.0.1 with max_connections_per_ip: 1 and max_connections: 4.
+    let trusted_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection: {{ max_connections: 4, max_connections_per_ip: 1, requests_per_second: 100, burst: 100 }}
+categories: []
+"
+    );
+    let trusted = start_kunato(&trusted_yaml).await;
+    let addr = trusted.addr;
+    let (r1, r2) = tokio::join!(
+        send_bytes(
+            addr,
+            Method::GET,
+            "/a",
+            Vec::new(),
+            &[("x-real-ip", "203.0.113.10")]
+        ),
+        send_bytes(
+            addr,
+            Method::GET,
+            "/b",
+            Vec::new(),
+            &[("x-real-ip", "203.0.113.11")]
+        ),
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    trusted.stop().await;
+
+    // Untrusted direct peer on 127.0.0.1 with the same cap rejects the 2nd concurrent connection.
+    let untrusted_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+protection: {{ max_connections: 4, max_connections_per_ip: 1, requests_per_second: 100, burst: 100 }}
+categories: []
+"
+    );
+    let untrusted = start_kunato(&untrusted_yaml).await;
+    let mut s1 = TcpStream::connect(untrusted.addr).await.expect("conn 1");
+    s1.write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write 1");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut s2 = TcpStream::connect(untrusted.addr).await.expect("conn 2");
+    let _ = s2
+        .write_all(b"GET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut buf2 = Vec::new();
+    let _ = s2.read_to_end(&mut buf2).await;
+    let resp2 = String::from_utf8_lossy(&buf2);
+    assert!(
+        resp2.is_empty() || resp2.starts_with("HTTP/1.1 503"),
+        "untrusted 2nd connection must be rejected by max_connections_per_ip, got: {resp2:?}"
+    );
+    let mut buf1 = Vec::new();
+    s1.read_to_end(&mut buf1).await.expect("read 1");
+    assert!(String::from_utf8_lossy(&buf1).starts_with("HTTP/1.1 200"));
+    untrusted.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn spa_soft_404_enumeration_bans_while_framework_prefetches_do_not_trigger_scraping() {
+    const SPA_SHELL: &str = "<!DOCTYPE html><html><head><title>App</title></head><body><div id=\"root\"></div><script type=\"module\" src=\"/assets/index.js\"></script></body></html>";
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind spa shell upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path();
+                    if path.starts_with("/_next/data/") || path.ends_with("/__data.json") {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"type":"data","nodes":[]}"#,
+                                )))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Full::new(Bytes::from_static(SPA_SHELL.as_bytes())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    // Notice `categories: []` and `limits.response_dlp.credit_card.mode: off` so the fast streaming
+    // non-response-rule path exercises `OriginHtmlObserveBody` end-to-end.
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp: {{ credit_card: {{ mode: off }} }}
+protection:
+  enabled: true
+  requests_per_second: 100
+  burst: 100
+  behavior:
+    enabled: true
+    window: 60s
+    min_requests: 4
+    scraping: {{ enabled: true, action: BLOCK, min_requests: 4, distinct_paths: 4 }}
+    enumeration: {{ enabled: true, action: BLOCK, not_found_ratio: 0.5, distinct_paths: 4, detect_spa_soft_404: true }}
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // 1. Visit `/` once to learn the root SPA shell signature.
+    let (st, _) = send_bytes(
+        running.addr,
+        Method::GET,
+        "/",
+        Vec::new(),
+        &[("x-real-ip", "198.51.100.1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Normal user triggers 8 distinct Next.js prefetches + SvelteKit __data.json loads: never banned.
+    for i in 0..8 {
+        let path = if i % 2 == 0 {
+            format!("/_next/data/build1/p{i}.json")
+        } else {
+            format!("/page{i}/__data.json")
+        };
+        let (st, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("x-real-ip", "198.51.100.2"), ("next-router-prefetch", "1")],
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "prefetch {path} must not trigger scraping"
+        );
+    }
+
+    // 3. Fuzzing distinct nonexistent routes that return the identical root SPA shell triggers soft-404 ban.
+    let mut banned = false;
+    for i in 0..8 {
+        let (st, _) = send_bytes(
+            running.addr,
+            Method::GET,
+            &format!("/probe-missing-{i}"),
+            Vec::new(),
+            &[("x-real-ip", "198.51.100.9")],
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            banned = true;
+            break;
+        }
+    }
+    assert!(
+        banned,
+        "repeated SPA 200 text/html soft-404 fallback across distinct paths must trigger enumeration ban"
+    );
+
+    running.stop().await;
     upstream_task.abort();
 }

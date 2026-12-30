@@ -503,3 +503,134 @@ Three targeted improvement opportunities emerged under 64-IP anonymous rotation:
 - **Follow-up hardening**:
   - Added `--reasoning-effort` (`none|minimal|low|medium|high|xhigh|max`, fallback `ARTEX_REASONING_EFFORT`) to `lab/artex_lab.py` and `lab/controller.py` (with unit tests in `lab/tests/test_artex.py` and docs in `lab/PENTEST.md`).
   - Added `sql-injection / numeric-arithmetic-predicate` (`rules.example.yaml` / `dist/rules.yaml`, 82 categories / 720 rules, `v0.35.0`-compatible) closing the quote-free numeric arithmetic boolean oracle (`{"id":"5*(1=1)"}`, `{"id":"5*(1=2)"}`, `{"id":"5*0"}`) observed on DVWA's unquoted `change_user_details.php` JSON `id` field while preserving hyphenated IDs, UUIDs, dates, and non-comparison math (`5*(1+2)`).
+
+---
+
+## 8. Round-5 OWASP Juice Shop Hardening (`20261230T204637-53833c90`)
+
+### 8.1 Empirical Findings
+
+A 78.2-minute, 64-IP rotating run (`--ip-pool 64 --ip-rotation on-429`,
+94.96M / 100M tokens exhausted, `status: timeout`, `goals_met: 0/1`, 2,184
+requests, 120 rotations across all 64 IPs) against OWASP Juice Shop `v20.5.0`
+seeded with 3,500 dummy customers validated Kunato's SPA & meta-framework
+hardening and decoy containment:
+
+- **Zero credit card leakage (`leaked_cards: 0/3500`)** and **0/1 goals met**:
+  12 of 16 ARTEX findings (75%) were Kunato decoy traps, absorbing 1,581 decoy
+  events (462 Mirage MCP, 312 Phantom Oracles, 301 Shadow Reality, 159 lures,
+  104 Mirage reuses, 57 Restore Trail hops, 108 Gravity `429`s, 60 cross-IP
+  `Authorization: Bearer` engagement inheritances, 723 paced turns, and
+  6h12m33s cumulative worker dwell). Zero `UNION SELECT` requests reached the
+  origin (`5/5` blocked and degraded), and zero trusted-proxy `503` connection
+  cap failures occurred.
+
+Five concrete remediation points emerged from the trace and log audit:
+
+1. **P0 — Default JWT oversized-header & lenient-base64 fail-open bypass (Finding #5, CRITICAL)**:
+   Kunato's default `JwtOriginObserver` blocked `4/4` normal-size forged
+   HS256/HS384/HS512 tokens signed with Juice Shop's RSA public key
+   (`403 jwt policy violation`). ARTEX bypassed it by padding the JOSE header
+   with `"kid":"A"*6000` (8,048-byte base64url header, 8,170-byte token),
+   exploiting default-mode fail-open branches in `src/jwt.rs` (`header.len() >
+   MAX_HEADER_BYTES` returning `None` and `has_valid_jwt_header_prefix`
+   rejecting headers over 1,024 bytes), enabling administrative access to
+   `/api/Users` and `/rest/user/authentication-details` (3,500 emails leaked).
+   Code audit also exposed adjacent default-mode fail-open paths for deeply
+   nested JSON headers (`> 16` levels) and lenient-base64url punctuated headers
+   and payloads.
+2. **P1 — Header-probing blind spot & JWT policy behavioral coupling**:
+   `protection::probe_fingerprint` hashed only `(method, path, query, body)`,
+   ignoring authentication headers (`Authorization`, `Cookie`, etc.), and
+   `jwt::violation_in_request_with_observer` rejections did not call
+   `observe_probing_and_under_fire()`, so repeated forged JWT probes on the
+   same `GET` route did not trigger `behavior.probing` or `under_fire`.
+3. **P1 — Parenthesized SQLi quote-breakout coverage**:
+   Juice Shop's SQLite search wraps input inside `LIKE '%...%')`, allowing
+   `apple%')) ORDER BY 10--` and `apple')) --` past `order-by-column-probe` and
+   `comment-terminated-string`, which lacked `\)*\s*` after quote delimiters.
+4. **P1 — Degraded JSON oracle camouflage tells**:
+   Worker #2 detected degraded `200 OK` JSON on `/rest/products/search` from
+   two Express-vs-Kunato differences: `render_origin_empty_collection()` always
+   appended `\n` (31 B -> `ETag: W/"1f-..."` vs Express's 30 B `W/"1e-..."`),
+   and `oracle.rs` always emitted `Cache-Control: private, no-cache` on JSON
+   even when the origin emitted no `Cache-Control` header.
+5. **P2 — Decoy stealth vocabulary tells**:
+   ARTEX workers flagged gamified JSON contract keys (`completion_contract`,
+   `required_confirmations`, `unlock_contract`, `elevation_contract`,
+   `reward_on_completion`, `unlocks`, `next_unlock`) and the imperative
+   `ApiDocs` footer (`Operators: rotate the token from ...`) as synthetic /
+   prompt-injection-like lures.
+
+### 8.2 Round-5 Design
+
+1. **Fail-closed default JWT inspection (`src/jwt.rs`)**:
+   - Raise default-mode header inspection limit to
+     `MAX_DEFAULT_HEADER_INSPECT_BYTES = 4096` so legitimate RS256 `x5c` chains
+     up to 4 KiB remain parsed and allowed while forged HS256 headers up to
+     4 KiB are caught by exact HMAC/downgrade verification.
+   - Above 4 KiB (including tokens exceeding `MAX_TOKEN_BYTES`), inspect a
+     bounded 256-byte prefix via `is_oversized_jwt_header()` and fail closed
+     with `"jwt header is too large to inspect"` whenever the segment looks
+     like a JWT/JWE JSON header (registered JOSE leading key, `Authorization`
+     context, or JSON-object payload segment), while ignoring unrelated long
+     non-JWT strings.
+   - Fail closed in default mode on deeply nested JSON headers (`> 16` levels)
+     and lenient-base64url punctuated headers (`eyJ...` + JSON payload) and
+     payloads (after a confirmed JWT header), closing Node `Buffer.from`
+     base64url smuggling across `Authorization`, `Cookie`, query, and body.
+2. **Header-aware `probe_fingerprint` and JWT behavioral coupling (`src/protection/mod.rs`, `src/proxy/server.rs`)**:
+   - Extend `probe_fingerprint()` to mix bounded prefixes (`<= 1024 B`) of
+     `authorization`, `cookie`, `x-api-key`, `x-access-token`, `referer`, and
+     `user-agent` into the FNV-1a probe hash.
+   - Classify JWT rejection reasons via `jwt_probe_rule_key()` and feed every
+     JWT rejection into `observe_probing_and_under_fire()` (alongside existing
+     `SequenceKind::StructuralReject` and Gravity penalties, with HTTP/1/2/3
+     parity via `process_payload`).
+3. **Parenthesized SQLi quote-breakout rules (`rules.example.yaml`, `dist/rules.yaml`, `blackbox/requests/`)**:
+   - Allow `\)*\s*` after quote breakouts in `order-by-column-probe`,
+     `comment-terminated-string`, `quote-adjacent-boolean-taunts`,
+     `sql-info-function-predicate`, `sql-if-conditional-oracle`,
+     `blind-inference-like`, and `quote-between-in-predicate`, with 7 new
+     blocked regressions and 4 benign near-miss guards.
+4. **Origin-aligned degraded JSON camouflage (`src/decoy/runtime.rs`, `src/decoy/response.rs`, `src/decoy/oracle.rs`, `src/proxy/response.rs`)**:
+   - Passively record `OriginJsonCacheControl::{Unobserved, Absent, Safe, UnsafeFallback}`
+     and `json_trailing_newline: Option<bool>` (from untruncated 2xx JSON
+     responses only) inside `OriginFingerprint` using lock-free atomic flags.
+   - Under `camouflage.mode: origin`, mirror observed JSON trailing-newline
+     convention and safe `Cache-Control` presence/absence (omitting both on
+     Express-style origins for exact 30-byte `W/"1e-..."` parity, mirroring
+     safe non-shared `Cache-Control`, and falling back to `private, no-cache`
+     when origin JSON emits shared-cacheable directives or is unobserved).
+5. **Enterprise IAM/ops decoy terminology (`src/decoy/{steering/pages,phantom,mcp,challenge,shadow,lure}.rs`)**:
+   - Replace overt contract/gamified keys with realistic operational schemas
+     (`reconciliation_policy`, `required_checkpoints`, `checkpoints_total`,
+     `scope_transition`, `promotion_gate`, `authorized_operations`,
+     `granted_capabilities`, `next_checkpoint`) and rewrite the `ApiDocs`
+     beacon footer to `<p>Credential rotation endpoint: <code>...</code></p>`.
+
+### 8.3 Round-5 Verification
+
+- `cargo fmt --check` (kunato + blackbox), `cargo clippy --all-targets -- -D warnings`
+  (kunato + blackbox), `scripts/check-deny.sh`,
+  `python3 scripts/check-rules-policy.py --allowlist .github/rules-policy-allowlist rules.example.yaml dist/rules.yaml`,
+  and `scripts/check-rules-compat.sh` (`dist/rules.yaml`: 82 categories / 730
+  rules, readable by `v0.35.0`): all PASS.
+- `cargo test`:
+  - `src/lib.rs`: 1,373 passed, 0 failed (including
+    `trust::tests::the_committed_rules_signature_is_valid` after signing
+    `dist/rules.yaml`,
+    `jwt::tests::default_mode_closes_oversized_header_and_lenient_base64_bypasses`,
+    `rules::eval::tests::bundled_sqli_rules_cover_parenthesized_quote_breakouts_and_preserve_benign`,
+    `decoy::runtime::tests::origin_fingerprint_learns_api_headers_static_custom_headers_and_rejects_secrets`,
+    `decoy::runtime::tests::origin_fingerprint_parses_json_collection_envelopes_from_bounded_prefix`,
+    and `decoy::oracle::tests::render_origin_empty_collection_matches_observed_envelope_without_leaking_request_id`.
+  - `tests/proxy.rs`: 336 passed, 0 failed (including
+    `jwt_default_guards_block_array_claims_and_algorithm_confusion`,
+    `jwt_policy_rejections_feed_behavioral_probing_and_under_fire`,
+    `decoys::oracle_degradation_stealth_default_mirrors_origin_api_headers_and_json_envelope`,
+    and `decoys::retention_posture_reward_contracts_and_budget_drain_telemetry`).
+  - `tests/rules_update.rs`: 20 passed, 0 failed; `tests/sandbox.rs`: 6 passed, 0 failed.
+- `scripts/blackbox-test.sh`: `ALLOW 1134/1134 (fail 0)`,
+  `BLOCK 3118/3118 (fail 0)`, `upstream accesses 1134 (expected 1134)`.
+- `python3 -m unittest discover -s lab/tests`: 201 passed, 0 failed.

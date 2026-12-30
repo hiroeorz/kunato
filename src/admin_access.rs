@@ -121,6 +121,10 @@ pub(crate) const DEFAULT_FUNCTIONS: &[AdminFunctionPreset] = &[
             r"(?i)^/administrator(?:/|$)",
             r"(?i)^/adm(?:/|$)",
             r"(?i)^/api/(?:v\d+/)?admin(?:/|$)",
+            r"(?i)^/rest/(?:v\d+/)?admin(?:/|$)",
+            r"(?i)^/_next/data/[^/]+/admin(?:\.json|/|$)",
+            r"(?i)^/admin/__data\.json$",
+            r"(?i)^/admin/_payload\.json$",
             r"(?i)^/-/admin(?:/|$)",
         ],
         exclude: &[],
@@ -171,6 +175,21 @@ pub(crate) const DEFAULT_FUNCTIONS: &[AdminFunctionPreset] = &[
     AdminFunctionPreset {
         name: "typo3-admin",
         paths: &[r"(?i)(?:^|/)typo3(?:/|$)"],
+        exclude: &[],
+    },
+    AdminFunctionPreset {
+        name: "nodejs-admin",
+        paths: &[r"(?i)^/(?:admin/)?queues(?:/|$)", r"(?i)^/graphiql(?:/|$)"],
+        exclude: &[],
+    },
+    AdminFunctionPreset {
+        name: "headless-cms-admin",
+        paths: &[
+            r"(?i)^/content-manager(?:/|$)",
+            r"(?i)^/studio(?:/|$)",
+            r"(?i)^/console(?:/|$)",
+            r"(?i)^/_(?:/|$)",
+        ],
         exclude: &[],
     },
 ];
@@ -1578,5 +1597,63 @@ mod tests {
             ),
             Decision::Allowed("wordpress-admin")
         );
+    }
+
+    #[test]
+    fn spa_and_meta_framework_admin_presets_match_expected_routes() {
+        let find = |name: &str| {
+            let preset = DEFAULT_FUNCTIONS
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing preset {name}"));
+            AdminFunction::new(
+                preset.name.to_owned(),
+                preset
+                    .paths
+                    .iter()
+                    .map(|p| Regex::new(p).expect("valid preset regex"))
+                    .collect(),
+                preset
+                    .exclude
+                    .iter()
+                    .map(|p| Regex::new(p).expect("valid exclude regex"))
+                    .collect(),
+            )
+        };
+        let generic = find("generic-admin");
+        for path in [
+            "/rest/admin/application-configuration",
+            "/rest/v2/admin/users",
+            "/_next/data/abc123/admin.json",
+            "/_next/data/abc123/admin/settings.json",
+            "/admin/__data.json",
+            "/admin/_payload.json",
+        ] {
+            assert!(
+                generic.matches(&path_forms(path)),
+                "generic-admin must gate {path}"
+            );
+        }
+        assert!(!generic.matches(&path_forms("/_next/data/abc123/products.json")));
+
+        let nodejs = find("nodejs-admin");
+        assert!(nodejs.matches(&path_forms("/queues")));
+        assert!(nodejs.matches(&path_forms("/admin/queues/api/jobs")));
+        assert!(nodejs.matches(&path_forms("/graphiql")));
+        assert!(!nodejs.matches(&path_forms("/api/queues")));
+
+        let cms = find("headless-cms-admin");
+        for path in [
+            "/content-manager/collection",
+            "/studio/desk",
+            "/console",
+            "/_/",
+        ] {
+            assert!(
+                cms.matches(&path_forms(path)),
+                "headless-cms-admin must gate {path}"
+            );
+        }
+        assert!(!cms.matches(&path_forms("/_next/static/app.js")));
     }
 }

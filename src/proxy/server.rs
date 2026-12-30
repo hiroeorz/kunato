@@ -424,6 +424,174 @@ impl Drop for JwtObserveBody {
     }
 }
 
+const ORIGIN_HTML_OBSERVE_PREFIX_BYTES: usize = 4096;
+const ORIGIN_HTML_OBSERVE_MAX_LEN: usize = 1024 * 1024;
+
+struct DeferredSpaBehavior {
+    context: Context,
+    config: Arc<CompiledConfig>,
+    source: ClientSource,
+    method: http::Method,
+    path: String,
+    req_headers: HeaderMap,
+}
+
+struct OriginHtmlObserveState {
+    runtime: Arc<crate::decoy::Runtime>,
+    status: StatusCode,
+    path: String,
+    headers: HeaderMap,
+    prefix: Vec<u8>,
+    total_len: usize,
+    overflowed: bool,
+    deferred_behavior: Option<DeferredSpaBehavior>,
+}
+
+/// Non-blocking streaming body tap for uncompressed `200 text/html` responses
+/// on the fast non-response-rule path. Learns the upstream stack and root SPA
+/// shell without buffering or delaying frames, and optionally completes
+/// `behavior.enumeration` soft-404 accounting once the body finishes.
+struct OriginHtmlObserveBody {
+    inner: ProxyBody,
+    done: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<Option<OriginHtmlObserveState>>,
+}
+
+impl OriginHtmlObserveBody {
+    fn new(
+        inner: ProxyBody,
+        runtime: Arc<crate::decoy::Runtime>,
+        status: StatusCode,
+        path: String,
+        headers: HeaderMap,
+        deferred_behavior: Option<DeferredSpaBehavior>,
+    ) -> Self {
+        Self {
+            inner,
+            done: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(Some(OriginHtmlObserveState {
+                runtime,
+                status,
+                path,
+                headers,
+                prefix: Vec::new(),
+                total_len: 0,
+                overflowed: false,
+                deferred_behavior,
+            })),
+        }
+    }
+
+    fn flush_observation(&self) {
+        if self.done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(state) = state else {
+            return;
+        };
+        if !state.prefix.is_empty() {
+            state.runtime.observe_origin_html_body(
+                state.status,
+                &state.path,
+                &state.headers,
+                &state.prefix,
+                state.total_len,
+                state.overflowed,
+            );
+        }
+        if let Some(behavior) = state.deferred_behavior {
+            let soft_404 = !state.prefix.is_empty()
+                && state.runtime.matches_spa_shell(
+                    state.status,
+                    &state.path,
+                    &state.headers,
+                    &state.prefix,
+                    state.total_len,
+                    state.overflowed,
+                );
+            record_behavior_fields(
+                &behavior.context,
+                behavior.source,
+                None,
+                &behavior.method,
+                &behavior.path,
+                &behavior.req_headers,
+                state.status,
+                &behavior.config,
+                soft_404,
+            );
+        }
+    }
+}
+
+impl Body for OriginHtmlObserveBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if !self.done.load(Ordering::Acquire) {
+            match &poll {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        let mut finished = false;
+                        if let Some(state) = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                        {
+                            let room =
+                                ORIGIN_HTML_OBSERVE_PREFIX_BYTES.saturating_sub(state.prefix.len());
+                            let take = room.min(data.len());
+                            if take > 0 {
+                                state.prefix.extend_from_slice(&data[..take]);
+                            }
+                            state.total_len = state.total_len.saturating_add(data.len());
+                            if state.total_len > ORIGIN_HTML_OBSERVE_MAX_LEN {
+                                state.overflowed = true;
+                                finished = true;
+                            } else if self.inner.is_end_stream() {
+                                finished = true;
+                            }
+                        }
+                        if finished {
+                            self.flush_observation();
+                        }
+                    }
+                }
+                Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                    self.flush_observation();
+                }
+                Poll::Pending => {}
+            }
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for OriginHtmlObserveBody {
+    fn drop(&mut self) {
+        self.flush_observation();
+    }
+}
+
 fn request_inspection_bytes(config: &CompiledConfig, raw_bytes: usize) -> usize {
     raw_bytes
         .min(config.limits.max_body_bytes)
@@ -456,7 +624,7 @@ pub(crate) fn grow_request_inspection_raw(
 /// stays active.
 struct StreamActivity {
     last_progress: tokio::time::Instant,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// Request activity for one multiplexed connection. The idle watchdog observes
@@ -506,7 +674,10 @@ impl ConnectionActivity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         streams
             .values()
-            .map(|entry| (entry.last_progress + idle).min(entry.deadline))
+            .map(|entry| match entry.deadline {
+                Some(deadline) => (entry.last_progress + idle).min(deadline),
+                None => entry.last_progress + idle,
+            })
             .min()
     }
 
@@ -528,9 +699,9 @@ pub(crate) struct ActiveRequest {
 impl ActiveRequest {
     /// Transition from an in-flight service call (bounded by `body_read` and
     /// `upstream_response`) to response-body streaming, where forward progress
-    /// depends on the client draining frames within the idle timeout and total
-    /// `response_body` deadline.
-    pub(crate) fn into_streaming(mut self, response_body_timeout: Duration) -> Self {
+    /// depends on the client draining frames within the idle timeout and, when
+    /// set, the total `response_body` deadline (`None` for long-lived SSE).
+    pub(crate) fn into_streaming(mut self, response_body_timeout: Option<Duration>) -> Self {
         if self.counted {
             let now = tokio::time::Instant::now();
             let id = self.activity.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -544,7 +715,7 @@ impl ActiveRequest {
                     id,
                     StreamActivity {
                         last_progress: now,
-                        deadline: now + response_body_timeout,
+                        deadline: response_body_timeout.map(|timeout| now + timeout),
                     },
                 );
             }
@@ -598,7 +769,11 @@ struct ActivityBody {
 }
 
 impl ActivityBody {
-    fn new(inner: ProxyBody, active: ActiveRequest, response_body_timeout: Duration) -> Self {
+    fn new(
+        inner: ProxyBody,
+        active: ActiveRequest,
+        response_body_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             inner,
             active: active.into_streaming(response_body_timeout),
@@ -787,8 +962,9 @@ impl Context {
 
     pub(crate) fn try_acquire_connection(&self, ip: IpAddr) -> Option<ConnectionGuard> {
         let config = self.config();
+        let trusted_proxy = config.client_ip.is_trusted(ip);
         self.protection
-            .try_acquire_connection(ip, &config.protection)
+            .try_acquire_connection_for_peer(ip, &config.protection, trusted_proxy)
     }
 
     /// Start a request inspection reservation at zero bytes. The raw prefix
@@ -801,13 +977,27 @@ impl Context {
     }
 
     /// Reserve the worst-case memory for inspecting one upstream response.
+    #[cfg(test)]
     pub(crate) fn reserve_response_inspection(
         &self,
         config: &CompiledConfig,
         source: IpAddr,
         buffer_body: bool,
     ) -> Option<InspectionGuard> {
-        let bytes = if buffer_body || config.has_response_body_rules() {
+        self.reserve_response_inspection_for(
+            config,
+            source,
+            buffer_body || config.has_response_body_rules(),
+        )
+    }
+
+    pub(crate) fn reserve_response_inspection_for(
+        &self,
+        config: &CompiledConfig,
+        source: IpAddr,
+        will_buffer_body: bool,
+    ) -> Option<InspectionGuard> {
+        let bytes = if will_buffer_body {
             config
                 .limits
                 .max_response_body_bytes
@@ -1828,8 +2018,10 @@ async fn handle_request_inner(
         response.headers_mut().insert("alt-svc", alt_svc.clone());
     }
     let (parts, body) = response.into_parts();
+    let stream_timeout = (!crate::proxy::response::is_event_stream(&parts.headers))
+        .then_some(config.timeouts.response_body);
     let body = match active {
-        Some(active) => ActivityBody::new(body, active, config.timeouts.response_body).boxed(),
+        Some(active) => ActivityBody::new(body, active, stream_timeout).boxed(),
         None => body,
     };
     Ok(Response::from_parts(parts, body))
@@ -3276,20 +3468,46 @@ fn record_behavior(
     parts: &http::request::Parts,
     status: StatusCode,
     config: &CompiledConfig,
+    soft_404: bool,
 ) {
-    let outcome = context.protection.observe_response(
-        source.client_ip,
-        parts.uri.path(),
-        status,
-        &config.protection,
-    );
-    if context.protection.auth_success(
-        source.client_ip,
+    record_behavior_fields(
+        context,
+        source,
+        Some(parts),
         &parts.method,
         parts.uri.path(),
+        &parts.headers,
+        status,
+        config,
+        soft_404,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_behavior_fields(
+    context: &Context,
+    source: ClientSource,
+    parts: Option<&http::request::Parts>,
+    method: &http::Method,
+    path: &str,
+    req_headers: &HeaderMap,
+    status: StatusCode,
+    config: &CompiledConfig,
+    soft_404: bool,
+) {
+    let framework_prefetch = crate::protection::is_framework_prefetch(method, path, req_headers);
+    let outcome = context.protection.observe_response_with_context(
+        source.client_ip,
+        path,
         status,
         &config.protection,
-    ) {
+        soft_404,
+        framework_prefetch,
+    );
+    if context
+        .protection
+        .auth_success(source.client_ip, method, path, status, &config.protection)
+    {
         crate::observations::auth_success();
     }
 
@@ -3330,7 +3548,7 @@ fn record_behavior(
                 warn!(
                     client = %source.client_ip, peer = %source.peer,
                     signal = flag.signal.as_str(),
-                    path = %crate::decoy::log_path(parts.uri.path()),
+                    path = %crate::decoy::log_path(path),
                     requests = flag.requests,
                     not_found = flag.not_found,
                     ratio,
@@ -3350,7 +3568,7 @@ fn record_behavior(
                 warn!(
                     client = %source.client_ip, peer = %source.peer,
                     signal = flag.signal.as_str(),
-                    path = %crate::decoy::log_path(parts.uri.path()),
+                    path = %crate::decoy::log_path(path),
                     auth_failures = flag.auth_failures,
                     threshold = config.protection.behavior.auth.min_failures,
                     action = flag.action.as_str(),
@@ -3367,7 +3585,7 @@ fn record_behavior(
                 warn!(
                     client = %source.client_ip, peer = %source.peer,
                     signal = flag.signal.as_str(),
-                    path = %crate::decoy::log_path(parts.uri.path()),
+                    path = %crate::decoy::log_path(path),
                     content = flag.content,
                     distinct_paths = flag.distinct_paths,
                     threshold = config.protection.behavior.scraping.distinct_paths,
@@ -3411,7 +3629,7 @@ fn record_behavior(
     }
 
     if let Some(flag) = outcome.sequence {
-        record_sequence_flag(context, source, config, Some(parts), parts.uri.path(), flag);
+        record_sequence_flag(context, source, config, parts, path, flag);
     }
 }
 
@@ -3454,6 +3672,30 @@ fn record_sequence_with_coupling(
         record_sequence_flag(context, source, config, parts, path, flag);
     }
     outcome
+}
+
+fn jwt_probe_rule_key(reason: &str) -> &'static str {
+    if reason.contains("origin public key") {
+        "public-key-confusion"
+    } else if reason.contains("asymmetric origin") {
+        "algorithm-downgrade"
+    } else if reason.contains("header is too large") {
+        "oversized-header"
+    } else if reason.contains("too large") {
+        "oversized-token"
+    } else if reason.contains("must be a scalar") {
+        "scalar-identity-claim"
+    } else if reason.contains("query operator") {
+        "query-operator-claim"
+    } else if reason.contains("duplicate keys") {
+        "duplicate-keys"
+    } else if reason.contains("not valid base64url") {
+        "malformed-base64"
+    } else if reason.contains("nested too deeply") {
+        "nested-json"
+    } else {
+        "policy-violation"
+    }
 }
 
 fn observe_probing_and_under_fire(
@@ -3528,6 +3770,7 @@ fn observe_probing_and_under_fire(
         &parts.method,
         parts.uri.path(),
         parts.uri.query(),
+        &parts.headers,
         inspected_body,
     );
     let rule_key = format!("{category}/{rule}");
@@ -4749,6 +4992,15 @@ async fn process_inner(
                 "jwt rejected by policy"
             );
             taint_session_from_parts(context, source, &parts, config, true);
+            observe_probing_and_under_fire(
+                context,
+                source,
+                config,
+                &parts,
+                inspected_body.as_ref(),
+                "jwt",
+                jwt_probe_rule_key(&reason),
+            );
             return Err(
                 HttpError::new(StatusCode::FORBIDDEN, "jwt policy violation")
                     .with_reason(crate::console::model::RejectionReason::Jwt),
@@ -5162,7 +5414,7 @@ async fn process_inner(
         return match result? {
             websocket::Handshake::Upgraded(response) => Ok(response),
             websocket::Handshake::Response(response) => {
-                record_behavior(context, source, &parts, response.status(), config);
+                record_behavior(context, source, &parts, response.status(), config, false);
                 record_session_response(context, source, &parts, response.headers(), config);
                 let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
                     && !config
@@ -5186,19 +5438,23 @@ async fn process_inner(
                         );
                     }
                     let (parts, body) = response.into_parts();
-                    return Ok(Response::from_parts(
-                        parts,
-                        crate::proxy::DeadlineBody::new(
-                            PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
-                            config.timeouts.response_body,
-                        )
-                        .boxed(),
-                    ));
+                    let body = PrefixBody::new(Bytes::new(), Vec::new(), body).boxed();
+                    let body = if crate::proxy::response::is_event_stream(&parts.headers) {
+                        body
+                    } else {
+                        crate::proxy::DeadlineBody::new(body, config.timeouts.response_body).boxed()
+                    };
+                    return Ok(Response::from_parts(parts, body));
                 }
-                let Some(response_inspection) = context.reserve_response_inspection(
+                let skip_response_body = crate::proxy::response::should_skip_body_buffering(
+                    response.status(),
+                    parts.uri.path(),
+                    response.headers(),
+                );
+                let Some(response_inspection) = context.reserve_response_inspection_for(
                     config,
                     source.client_ip,
-                    need_response_dlp,
+                    !skip_response_body && (need_response_dlp || config.has_response_body_rules()),
                 ) else {
                     context.record_overloaded();
                     return Err(inspection_capacity_error());
@@ -5228,11 +5484,13 @@ async fn process_inner(
                     inspected,
                 )
                 .into_parts();
-                Ok(Response::from_parts(
-                    resp_parts,
+                let resp_body = if crate::proxy::response::is_event_stream(&resp_parts.headers) {
+                    resp_body
+                } else {
                     crate::proxy::DeadlineBody::new(resp_body, config.timeouts.response_body)
-                        .boxed(),
-                ))
+                        .boxed()
+                };
+                Ok(Response::from_parts(resp_parts, resp_body))
             }
         };
     }
@@ -5278,7 +5536,12 @@ async fn process_inner(
         record_upstream_error(context, err);
     }
     let response = result?;
-    if config.decoys.enabled {
+    if config.decoys.enabled
+        || (config.protection.enabled
+            && config.protection.behavior.enabled
+            && config.protection.behavior.enumeration.enabled
+            && config.protection.behavior.enumeration.detect_spa_soft_404)
+    {
         config.decoys.runtime.observe_origin_response_headers(
             response.status(),
             parts.uri.path(),
@@ -5318,7 +5581,7 @@ async fn process_inner(
             // unused upstream 404 response headers (`Set-Cookie`).
             if !ghost_mcp {
                 crate::observations::upstream_status(upstream_status_code.as_u16());
-                record_behavior(context, source, &parts, upstream_status_code, config);
+                record_behavior(context, source, &parts, upstream_status_code, config, false);
             }
             if let Some(event) = ghost.engagement {
                 apply_decoy_coupling(context, config, source, Some(&parts), event);
@@ -5326,7 +5589,36 @@ async fn process_inner(
             return Ok(ghost.response);
         }
         crate::observations::upstream_status(upstream_status_code.as_u16());
-        record_behavior(context, source, &parts, upstream_status_code, config);
+        let is_uncompressed_html_200 = upstream_status_code == StatusCode::OK
+            && !crate::decoy::is_local(&response)
+            && !response.headers().contains_key(CONTENT_ENCODING)
+            && response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    let media = ct.split(';').next().unwrap_or("").trim();
+                    media.eq_ignore_ascii_case("text/html")
+                        || media.eq_ignore_ascii_case("application/xhtml+xml")
+                });
+        let observe_html_stack_or_shell = is_uncompressed_html_200
+            && (config.decoys.enabled
+                || (config.protection.enabled
+                    && config.protection.behavior.enabled
+                    && config.protection.behavior.enumeration.enabled
+                    && config.protection.behavior.enumeration.detect_spa_soft_404));
+        let defer_spa_behavior = observe_html_stack_or_shell
+            && config.protection.enabled
+            && config.protection.behavior.enabled
+            && config.protection.behavior.enumeration.enabled
+            && config.protection.behavior.enumeration.detect_spa_soft_404
+            && matches!(parts.method, http::Method::GET | http::Method::HEAD)
+            && config.decoys.runtime.has_spa_shell()
+            && parts.uri.path() != "/"
+            && !parts.uri.path().eq_ignore_ascii_case("/index.html");
+        if !defer_spa_behavior {
+            record_behavior(context, source, &parts, upstream_status_code, config, false);
+        }
         record_session_response(context, source, &parts, response.headers(), config);
         let tap_jwt = if config.limits.jwt.algorithm_confusion
             && !crate::decoy::is_local(&response)
@@ -5357,8 +5649,9 @@ async fn process_inner(
         } else {
             None
         };
-        let (parts, body) = response.into_parts();
-        let inner: ProxyBody = if let Some((observer, origin, reflected)) = tap_jwt {
+        let (resp_parts, body) = response.into_parts();
+        let is_sse = crate::proxy::response::is_event_stream(&resp_parts.headers);
+        let mut inner: ProxyBody = if let Some((observer, origin, reflected)) = tap_jwt {
             JwtObserveBody::new(
                 PrefixBody::new(Bytes::new(), Vec::new(), body).boxed(),
                 observer,
@@ -5369,15 +5662,43 @@ async fn process_inner(
         } else {
             PrefixBody::new(Bytes::new(), Vec::new(), body).boxed()
         };
-        return Ok(Response::from_parts(
-            parts,
-            crate::proxy::DeadlineBody::new(inner, config.timeouts.response_body).boxed(),
-        ));
+        if observe_html_stack_or_shell {
+            let deferred = defer_spa_behavior.then(|| DeferredSpaBehavior {
+                context: context.clone(),
+                config: Arc::clone(config),
+                source,
+                method: parts.method.clone(),
+                path: parts.uri.path().to_owned(),
+                req_headers: parts.headers.clone(),
+            });
+            inner = OriginHtmlObserveBody::new(
+                inner,
+                Arc::clone(&config.decoys.runtime),
+                resp_parts.status,
+                parts.uri.path().to_owned(),
+                resp_parts.headers.clone(),
+                deferred,
+            )
+            .boxed();
+        }
+        let body = if is_sse {
+            inner
+        } else {
+            crate::proxy::DeadlineBody::new(inner, config.timeouts.response_body).boxed()
+        };
+        return Ok(Response::from_parts(resp_parts, body));
     }
 
-    let Some(response_inspection) =
-        context.reserve_response_inspection(config, source.client_ip, need_response_dlp)
-    else {
+    let skip_response_body = crate::proxy::response::should_skip_body_buffering(
+        response.status(),
+        parts.uri.path(),
+        response.headers(),
+    );
+    let Some(response_inspection) = context.reserve_response_inspection_for(
+        config,
+        source.client_ip,
+        !skip_response_body && (need_response_dlp || config.has_response_body_rules()),
+    ) else {
         context.record_overloaded();
         return Err(inspection_capacity_error());
     };
@@ -5406,13 +5727,19 @@ async fn process_inner(
         response,
     );
     let (resp_parts, resp_body) = response.into_parts();
-    let response = Response::from_parts(
-        resp_parts,
-        crate::proxy::DeadlineBody::new(resp_body, config.timeouts.response_body).boxed(),
-    );
+    let resp_body = if crate::proxy::response::is_event_stream(&resp_parts.headers) {
+        resp_body
+    } else {
+        crate::proxy::DeadlineBody::new(resp_body, config.timeouts.response_body).boxed()
+    };
+    let response = Response::from_parts(resp_parts, resp_body);
     let rule_generated = response
         .extensions()
         .get::<crate::proxy::response::RuleGenerated>()
+        .is_some();
+    let spa_soft_404 = response
+        .extensions()
+        .get::<crate::proxy::response::SpaSoft404>()
         .is_some();
     let upstream_ct = response
         .headers()
@@ -5433,7 +5760,14 @@ async fn process_inner(
     {
         if !(ghost_mcp && !rule_generated) {
             crate::observations::upstream_status(upstream_status_code.as_u16());
-            record_behavior(context, source, &parts, upstream_status_code, config);
+            record_behavior(
+                context,
+                source,
+                &parts,
+                upstream_status_code,
+                config,
+                spa_soft_404,
+            );
         }
         if let Some(event) = ghost.engagement {
             apply_decoy_coupling(context, config, source, Some(&parts), event);
@@ -5441,7 +5775,14 @@ async fn process_inner(
         return Ok(ghost.response);
     }
     crate::observations::upstream_status(upstream_status_code.as_u16());
-    record_behavior(context, source, &parts, upstream_status_code, config);
+    record_behavior(
+        context,
+        source,
+        &parts,
+        upstream_status_code,
+        config,
+        spa_soft_404,
+    );
     record_session_response(context, source, &parts, response.headers(), config);
     Ok(response)
 }

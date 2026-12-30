@@ -203,6 +203,22 @@ const LEGACY_IDENTITY_HEADERS: [&str; 13] = [
     "x-method-override",
 ];
 
+/// Internal meta-framework routing headers (Next.js / Vercel edge-runtime
+/// internal invocation headers) that an external client has no legitimate
+/// reason to send and that can bypass middleware or rewrite route matching if
+/// forwarded to the origin.
+const INTERNAL_FRAMEWORK_HEADERS: [&str; 9] = [
+    "x-middleware-subrequest",
+    "x-middleware-invoke",
+    "x-middleware-next",
+    "x-matched-path",
+    "x-now-route-matches",
+    "x-invoke-path",
+    "x-invoke-query",
+    "x-invoke-status",
+    "x-invoke-output",
+];
+
 /// The only forwarded-prefixed headers Kunato writes itself. Every other
 /// `X-Forwarded-*` copy is client-controlled and is stripped, so a proxy or
 /// authentication service behind Kunato cannot be steered by a forged value
@@ -233,6 +249,7 @@ pub(crate) fn is_ambiguous_trusted_header_alias(name: &str) -> bool {
         .iter()
         .any(|prefix| folded.starts_with(prefix))
         || LEGACY_IDENTITY_HEADERS.contains(&folded.as_str())
+        || INTERNAL_FRAMEWORK_HEADERS.contains(&folded.as_str())
         || CANONICAL_FORWARDED_HEADERS.contains(&folded.as_str())
 }
 
@@ -258,6 +275,9 @@ pub(crate) fn set_forwarded_headers(
     scheme: &'static str,
 ) {
     for name in LEGACY_IDENTITY_HEADERS {
+        target.remove(name);
+    }
+    for name in INTERNAL_FRAMEWORK_HEADERS {
         target.remove(name);
     }
     strip_forged_forwarded_headers(target);
@@ -558,6 +578,57 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("203.0.113.7")
         );
+    }
+
+    #[test]
+    fn internal_meta_framework_headers_are_stripped_while_legitimate_ones_survive() {
+        let mut target = HeaderMap::new();
+        for name in INTERNAL_FRAMEWORK_HEADERS {
+            target.insert(name, HeaderValue::from_static("forged"));
+        }
+        for (name, value) in [
+            ("rsc", "1"),
+            ("next-action", "abc123"),
+            ("next-router-state-tree", "%5B%22%22%5D"),
+            ("next-router-prefetch", "1"),
+            ("next-url", "/dashboard"),
+            ("x-sveltekit-action", "true"),
+            ("x-xsrf-token", "csrf-tok"),
+        ] {
+            target.insert(name, HeaderValue::from_static(value));
+        }
+        let source = HeaderMap::new();
+        let uri: http::Uri = "/dashboard".parse().expect("valid URI");
+        let peer: SocketAddr = "203.0.113.9:4444".parse().expect("valid peer");
+
+        set_forwarded_headers(&mut target, &source, &uri, peer.ip(), "https");
+
+        for name in INTERNAL_FRAMEWORK_HEADERS {
+            assert!(
+                target.get(name).is_none(),
+                "{name} must be stripped before forwarding"
+            );
+            let underscored = name.replace('-', "_");
+            assert!(
+                is_ambiguous_trusted_header_alias(&underscored),
+                "{underscored} must be rejected as an ambiguous alias"
+            );
+        }
+        for (name, value) in [
+            ("rsc", "1"),
+            ("next-action", "abc123"),
+            ("next-router-state-tree", "%5B%22%22%5D"),
+            ("next-router-prefetch", "1"),
+            ("next-url", "/dashboard"),
+            ("x-sveltekit-action", "true"),
+            ("x-xsrf-token", "csrf-tok"),
+        ] {
+            assert_eq!(
+                target.get(name).and_then(|v| v.to_str().ok()),
+                Some(value),
+                "legitimate SPA/meta-framework header {name} must survive forwarding"
+            );
+        }
     }
 
     #[tokio::test]

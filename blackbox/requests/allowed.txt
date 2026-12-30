@@ -1530,3 +1530,35 @@ POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\
 POST /api/comments header="Content-Type: application/json" body="{\"note\":\"Alice's plan or 1 item -- confirmed\",\"status\":\"ok\"}"
 POST /api/comments header="Content-Type: application/json" body="{\"note\":\"We don't know if id is 15 yet\",\"status\":\"draft\"}"
 POST /api/comments header="Content-Type: application/json" body="{\"args\":[\"--port\",\"8080\"],\"role\":\"customer\"}"
+
+# --- SPA & meta-framework near-miss benign guards (2026-12-30) ---
+GET /_next/static/chunks/app-abc123.js header="Cookie: session=alice; token=eyJhbGciOiJIUzI1NiJ9"
+GET /_nuxt/entry.a1b2c3.js header="Cookie: session=alice"
+GET /_app/immutable/entry/start.js header="Cookie: session=alice"
+GET /assets/app.css header="Cookie: token=jwt123"
+GET /main.js header="Cookie: token=jwt123"
+GET /favicon.ico header="Cookie: session=alice"
+GET /dashboard header="RSC: 1" header="Next-Router-Prefetch: 1"
+GET /dashboard/overview.rsc
+GET /_next/image?w=640&q=75&url=https://cdn.example.com/photos/hero.jpg
+GET /_ipx/w_640/images/hero.jpg
+GET /_ipx/f_webp&w_800/https://cdn.example.com/photos/hero.jpg
+POST /?qfunc=counter header="Content-Type: application/qwik-json" body="{\"_objs\":[\"increment\",1],\"_entry\":\"0\"}"
+POST /api/push/subscribe header="Content-Type: application/json" body="{\"endpoint\":\"https://push.example.com/sub/123\"}"
+POST /api/create/order header="Content-Type: application/json" body="{\"sku\":\"widget-1\",\"qty\":2}"
+DELETE /api/delete/42
+GET /storage/v1/object/public/avatars/42.png
+GET /storage/avatars/42.png
+GET /api/categories?level=0
+GET /api/users?role=admin
+POST /api/chat header="Content-Type: application/json" body="{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"Hello\"}]}"
+POST /api/register header="Content-Type: application/json" body="{\"email\":\"alice@example.com\",\"role\":\"user\"}"
+POST /api/events header="Content-Type: application/x-ndjson" bodyhex=7b226576656e74223a22706167655f76696577227d0a7b226576656e74223a22636c69636b227d0a
+POST /dashboard header="Content-Type: text/plain;charset=UTF-8" header="Next-Action: deadbeef0123456789" bodyhex=5b222431225d0a313a7b227469746c65223a2248656c6c6f227d0a323a54342c6e6f74650a
+POST /api/notes header="Content-Type: application/json" body="{\"note\":\"o:1:\\\"lowercase\\\" is not php\"}"
+
+# --- Near-miss benign guards for parenthesized SQLi quote-breakout rules ---
+GET /rest/products/search?q=apple+(organic)+order+by+freshness
+GET /rest/products/search?q=o%27brien+apple+juice
+GET /api/notes?text=summary+(final)+--draft
+POST /api/comments header="Content-Type: application/json" body="{\"note\":\"See (item 'a') for order by date details\"}"

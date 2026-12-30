@@ -92,10 +92,20 @@ pub enum Template {
     BashHistory,
     #[serde(rename = "debug-page")]
     DebugPage,
+    #[serde(rename = "error-log")]
+    ErrorLog,
     #[serde(rename = "server-status")]
     ServerStatus,
     #[serde(rename = "openapi")]
     OpenApi,
+    #[serde(rename = "oidc-discovery")]
+    OidcDiscovery,
+    #[serde(rename = "npmrc")]
+    Npmrc,
+    #[serde(rename = "jwks")]
+    Jwks,
+    #[serde(rename = "source-map")]
+    SourceMap,
     #[serde(rename = "robots-txt")]
     RobotsTxt,
     #[serde(rename = "sitemap-xml")]
@@ -141,8 +151,13 @@ impl Template {
             Self::CiConfig => "ci-config",
             Self::BashHistory => "bash-history",
             Self::DebugPage => "debug-page",
+            Self::ErrorLog => "error-log",
             Self::ServerStatus => "server-status",
             Self::OpenApi => "openapi",
+            Self::OidcDiscovery => "oidc-discovery",
+            Self::Npmrc => "npmrc",
+            Self::Jwks => "jwks",
+            Self::SourceMap => "source-map",
             Self::RobotsTxt => "robots-txt",
             Self::SitemapXml => "sitemap-xml",
             Self::SecurityTxt => "security-txt",
@@ -173,6 +188,9 @@ impl Template {
             | Self::DockerConfig
             | Self::TerraformState
             | Self::OpenApi
+            | Self::OidcDiscovery
+            | Self::Jwks
+            | Self::SourceMap
             | Self::StorageList
             | Self::WebhookOk => JSON,
             Self::DebugPage | Self::DirectoryListing | Self::ApiDocs | Self::LoginForm => HTML,
@@ -216,6 +234,8 @@ pub struct Backstory {
     pub server_os: String,
     /// Web document root reported by phpinfo diagnostics.
     pub doc_root: String,
+    /// Passively inferred upstream stack (`OriginStack::Unknown` until observed).
+    pub(crate) stack: super::runtime::OriginStack,
     /// Plausible opaque token used when issuance is unavailable; `changeme`
     /// is not a production value.
     pub fallback_token: String,
@@ -256,6 +276,7 @@ impl Backstory {
             apache_version: format!("2.4.{}", 58 + id[7] % 6),
             server_os: "Ubuntu".to_owned(),
             doc_root: format!("/var/www/{project}"),
+            stack: super::runtime::OriginStack::Unknown,
             account_id: format!("{account:012}"),
             admin_password: derived(
                 &id,
@@ -367,17 +388,37 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
     let beacon = context.beacon_url;
     match template {
         Template::Dotenv => {
-            let mut body = format!(
-                "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
-                 DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
-                 DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
-                 INTERNAL_API_JWT={jwt}\n",
-                project = b.project,
-                origin = context.origin,
-                host = b.host,
-                db = b.db,
-                secret = b.secret,
-            );
+            let mut body = if b.stack.is_js_stack() {
+                let public_url_var = match b.stack {
+                    super::runtime::OriginStack::NextJs => "NEXT_PUBLIC_APP_URL",
+                    super::runtime::OriginStack::Nuxt => "NUXT_PUBLIC_SITE_URL",
+                    super::runtime::OriginStack::SvelteKit => "PUBLIC_APP_URL",
+                    _ => "VITE_API_URL",
+                };
+                format!(
+                    "NODE_ENV=production\nAPP_NAME={project}\n{public_url_var}={origin}\n\
+                     DATABASE_URL=postgresql://{project}:{secret}@{host}:5432/{db}\n\
+                     INTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
+                     INTERNAL_API_JWT={jwt}\n",
+                    project = b.project,
+                    origin = context.origin,
+                    host = b.host,
+                    db = b.db,
+                    secret = b.secret,
+                )
+            } else {
+                format!(
+                    "APP_NAME={project}\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL={origin}\n\
+                     DB_CONNECTION=mysql\nDB_HOST={host}\nDB_DATABASE={db}\nDB_USERNAME={project}\n\
+                     DB_PASSWORD={secret}\nINTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={token}\n\
+                     INTERNAL_API_JWT={jwt}\n",
+                    project = b.project,
+                    origin = context.origin,
+                    host = b.host,
+                    db = b.db,
+                    secret = b.secret,
+                )
+            };
             if !context.webhook_url.is_empty() {
                 body.push_str(&format!("DEPLOY_WEBHOOK_URL={}\n", context.webhook_url));
             }
@@ -581,6 +622,100 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
              # TODO rotate the internal token before Friday\n",
             b.project, token, api
         ),
+        Template::ErrorLog => {
+            if b.stack.is_js_stack() {
+                format!(
+                    "[2026-11-18T04:12:08.412Z] WARN  ({project}-worker): storage sync retry against {api} (ticket={ticket}, token={token})\n\
+                     [2026-11-18T04:12:09.104Z] ERROR ({project}-worker): ETIMEDOUT connecting to {host}:5432/{db} at {doc_root}/server.mjs:142:18\n\
+                     [2026-11-18T04:12:14.008Z] INFO  ({project}-worker): fallback read-only edge cache active (commit={commit})\n",
+                    project = b.project,
+                    ticket = b.ticket,
+                    host = b.host,
+                    db = b.db,
+                    doc_root = b.doc_root,
+                    commit = b.commit,
+                )
+            } else {
+                format!(
+                    "[2026-11-18 04:12:08] production.WARNING: StorageSyncClient retry against {api} {{\"ticket\":\"{ticket}\",\"token\":\"{token}\"}}\n\
+                     [2026-11-18 04:12:09] production.ERROR: SQLSTATE[HY000] [2002] Connection timed out on {host}/{db} in {doc_root}/app/Storage/SyncJob.php:142\n\
+                     [2026-11-18 04:12:14] production.INFO: Read-only fallback cache serving snapshot commit {commit}\n",
+                    ticket = b.ticket,
+                    host = b.host,
+                    db = b.db,
+                    doc_root = b.doc_root,
+                    commit = b.commit,
+                )
+            }
+        }
+        Template::OidcDiscovery => format!(
+            "{}\n",
+            serde_json::json!({
+                "issuer": context.origin,
+                "authorization_endpoint": format!("{}/oauth/authorize", context.origin),
+                "token_endpoint": format!("{}/oauth/token", context.origin),
+                "userinfo_endpoint": api,
+                "jwks_uri": format!("{}/.well-known/jwks.json", context.origin),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+                "scopes_supported": ["openid", "profile", "email", "storage:read"],
+                "claims_supported": ["sub", "iss", "aud", "exp", "iat", "email"]
+            })
+        ),
+        Template::Npmrc => format!(
+            "@{project}:registry=https://npm.{host}/\n\
+             //npm.{host}/:_authToken={token}\n\
+             always-auth=true\n\
+             # internal storage api: {api}\n\
+             # release ticket: {ticket}\n",
+            project = b.project,
+            host = b.host,
+            ticket = b.ticket,
+        ),
+        Template::Jwks => {
+            let modulus = format!("{}{}", b.commit_full, rotated_hex(&b.commit_full, 5));
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "keys": [{
+                        "kty": "RSA",
+                        "use": "sig",
+                        "alg": "RS256",
+                        "kid": format!("{}-{}", b.project, b.commit),
+                        "n": modulus,
+                        "e": "AQAB"
+                    }]
+                })
+            )
+        }
+        Template::SourceMap => {
+            let file_name = basename(context.path)
+                .strip_suffix(".map")
+                .unwrap_or("app.js");
+            let snippet = format!(
+                "// internal build {commit} ({ticket})\n\
+                 export const INTERNAL_STORAGE_API = {{\n\
+                   endpoint: \"{api}\",\n\
+                   token: \"{token}\",\n\
+                   host: \"{host}\"\n\
+                 }};\n",
+                commit = b.commit,
+                ticket = b.ticket,
+                host = b.host,
+            );
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "version": 3,
+                    "file": file_name,
+                    "sources": ["src/lib/internalStorage.ts"],
+                    "sourcesContent": [snippet],
+                    "names": ["INTERNAL_STORAGE_API"],
+                    "mappings": "AAAA"
+                })
+            )
+        }
         Template::ServerStatus => {
             let vhost = context
                 .origin
@@ -860,7 +995,10 @@ hr{{width:934px;background:#ccc;border:0;height:1px}}\
             let beacon_footer = if beacon.is_empty() {
                 String::new()
             } else {
-                format!("<p>Operators: rotate the token from {beacon}</p>")
+                format!(
+                    "<p>Credential rotation endpoint: <code>{}</code></p>",
+                    html(beacon)
+                )
             };
             format!(
                 "<!doctype html><html><head><title>Internal API</title></head><body>\
@@ -974,14 +1112,21 @@ pub struct Classified {
 
 pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
     let base = basename(path);
-    if enabled(families, Family::Env)
-        && (base == ".env" || base.starts_with(".env.") || base.starts_with(".env-"))
-    {
-        return Some(Classified {
-            family: Family::Env,
-            template: Template::Dotenv,
-            confident: true,
-        });
+    if enabled(families, Family::Env) {
+        if base == ".env" || base.starts_with(".env.") || base.starts_with(".env-") {
+            return Some(Classified {
+                family: Family::Env,
+                template: Template::Dotenv,
+                confident: true,
+            });
+        }
+        if base.eq_ignore_ascii_case(".npmrc") {
+            return Some(Classified {
+                family: Family::Env,
+                template: Template::Npmrc,
+                confident: true,
+            });
+        }
     }
     if enabled(families, Family::Vcs) {
         if has_segment(path, ".git") {
@@ -1105,25 +1250,41 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
             confident: true,
         });
     }
-    if enabled(families, Family::Debug)
-        && (path == "/server-status"
+    if enabled(families, Family::Debug) {
+        if base.eq_ignore_ascii_case("debug.log")
+            || base.eq_ignore_ascii_case("error.log")
+            || path.ends_with("/storage/logs/laravel.log")
+        {
+            return Some(Classified {
+                family: Family::Debug,
+                template: Template::ErrorLog,
+                confident: false,
+            });
+        }
+        let lower_base = base.to_ascii_lowercase();
+        if lower_base.ends_with(".js.map") || lower_base.ends_with(".mjs.map") {
+            return Some(Classified {
+                family: Family::Debug,
+                template: Template::SourceMap,
+                confident: false,
+            });
+        }
+        if path == "/server-status"
             || path == "/phpinfo.php"
             || path == "/php_info.php"
             || path == "/phpversion.php"
             || path == "/server-info"
-            || base.eq_ignore_ascii_case("debug.log")
-            || base.eq_ignore_ascii_case("error.log")
-            || path.ends_with("/storage/logs/laravel.log"))
-    {
-        return Some(Classified {
-            family: Family::Debug,
-            template: if path == "/server-status" {
-                Template::ServerStatus
-            } else {
-                Template::DebugPage
-            },
-            confident: false,
-        });
+        {
+            return Some(Classified {
+                family: Family::Debug,
+                template: if path == "/server-status" {
+                    Template::ServerStatus
+                } else {
+                    Template::DebugPage
+                },
+                confident: false,
+            });
+        }
     }
     if enabled(families, Family::Backup) {
         if base.starts_with("wp-config.php") {
@@ -1154,18 +1315,32 @@ pub fn classify(path: &str, families: &[Family]) -> Option<Classified> {
             });
         }
     }
-    if enabled(families, Family::ApiDocs)
-        && (base.eq_ignore_ascii_case("openapi.json")
+    if enabled(families, Family::ApiDocs) {
+        if path == "/.well-known/openid-configuration" {
+            return Some(Classified {
+                family: Family::ApiDocs,
+                template: Template::OidcDiscovery,
+                confident: false,
+            });
+        }
+        if path == "/.well-known/jwks.json" {
+            return Some(Classified {
+                family: Family::ApiDocs,
+                template: Template::Jwks,
+                confident: false,
+            });
+        }
+        if base.eq_ignore_ascii_case("openapi.json")
             || base.eq_ignore_ascii_case("swagger.json")
             || base.eq_ignore_ascii_case("openapi.yaml")
             || base.eq_ignore_ascii_case("swagger.yaml")
-            || path == "/.well-known/openid-configuration")
-    {
-        return Some(Classified {
-            family: Family::ApiDocs,
-            template: Template::OpenApi,
-            confident: false,
-        });
+        {
+            return Some(Classified {
+                family: Family::ApiDocs,
+                template: Template::OpenApi,
+                confident: false,
+            });
+        }
     }
     None
 }
@@ -1302,6 +1477,80 @@ fn render_editor_backup(path: &str, b: &Backstory, token: &str, api: &str) -> St
             db = b.db,
             project = b.project,
             secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".toml") {
+        return format!(
+            "# Backup snapshot {label} ({ticket}, commit {commit})\n\
+             [database]\nhost = \"{host}\"\nname = \"{db}\"\nuser = \"{project}\"\npassword = \"{secret}\"\n\n\
+             [internal_api]\nurl = \"{api}\"\ntoken = \"{token}\"\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".mjs") || stem_lower.ends_with(".ts") {
+        return format!(
+            "// Backup snapshot: {label} (ticket {ticket}, commit {commit})\n\
+             export default {{\n\
+               database: {{ host: '{host}', name: '{db}', user: '{project}', password: '{secret}' }},\n\
+               internalApi: {{ url: '{api}', token: '{token}' }},\n\
+             }};\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".js") || stem_lower.ends_with(".cjs") {
+        return format!(
+            "// Backup snapshot: {label} (ticket {ticket}, commit {commit})\n\
+             module.exports = {{\n\
+               database: {{ host: '{host}', name: '{db}', user: '{project}', password: '{secret}' }},\n\
+               internalApi: {{ url: '{api}', token: '{token}' }},\n\
+             }};\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            project = b.project,
+            secret = b.secret,
+        );
+    }
+    if stem_lower.ends_with(".md") || stem_lower.ends_with(".txt") || stem_lower.ends_with(".log") {
+        return format!(
+            "# Archived operational notes: {label}\n\
+             # Ticket: {ticket}  Commit: {commit}\n\n\
+             internal_api_url: {api}\n\
+             internal_api_token: {token}\n\
+             db_host: {host}\n\
+             db_name: {db}\n\
+             db_password: {secret}\n",
+            ticket = b.ticket,
+            commit = b.commit,
+            host = b.host,
+            db = b.db,
+            secret = b.secret,
+        );
+    }
+    if !stem_lower.ends_with(".php") && b.stack.is_js_stack() {
+        return format!(
+            "# Backup snapshot: {label} (release {version}, commit {commit})\n\
+             NODE_ENV=production\n\
+             DATABASE_URL=postgresql://{project}:{secret}@{host}:5432/{db}\n\
+             INTERNAL_API_URL={api}\n\
+             INTERNAL_API_TOKEN={token}\n",
+            version = b.version,
+            commit = b.commit,
+            project = b.project,
+            secret = b.secret,
+            host = b.host,
+            db = b.db,
         );
     }
     // Differentiate `.bak`, `.old`, `.orig`, and `.save` PHP snapshots by
@@ -1861,8 +2110,13 @@ mod tests {
             Template::CiConfig,
             Template::BashHistory,
             Template::DebugPage,
+            Template::ErrorLog,
             Template::ServerStatus,
             Template::OpenApi,
+            Template::OidcDiscovery,
+            Template::Npmrc,
+            Template::Jwks,
+            Template::SourceMap,
             Template::RobotsTxt,
             Template::SitemapXml,
             Template::SecurityTxt,
@@ -2016,5 +2270,153 @@ mod tests {
             );
             assert!(doc.contains(token), "missing API token");
         }
+    }
+
+    #[test]
+    fn spa_and_js_stack_lures_are_format_authentic_and_stack_adaptive() {
+        let all_families = [Family::Env, Family::Backup, Family::Debug, Family::ApiDocs];
+        // `.log` maps to ErrorLog (text/plain, ghost-only), NOT DebugPage (phpinfo HTML).
+        let debug_log = classify("/debug.log", &all_families).expect("debug.log");
+        assert_eq!(debug_log.template, Template::ErrorLog);
+        assert_eq!(debug_log.template.content_type(), TEXT);
+        assert!(!debug_log.confident);
+
+        // `/.well-known/openid-configuration` maps to OidcDiscovery, NOT OpenApi.
+        let oidc = classify("/.well-known/openid-configuration", &all_families).expect("oidc");
+        assert_eq!(oidc.template, Template::OidcDiscovery);
+        assert!(!oidc.confident);
+
+        // `/.well-known/jwks.json` maps to Jwks (ghost-only).
+        let jwks = classify("/.well-known/jwks.json", &all_families).expect("jwks");
+        assert_eq!(jwks.template, Template::Jwks);
+        assert!(!jwks.confident);
+
+        // `/.npmrc` maps to Npmrc (confident).
+        let npmrc = classify("/.npmrc", &all_families).expect("npmrc");
+        assert_eq!(npmrc.template, Template::Npmrc);
+        assert!(npmrc.confident);
+
+        // `*.js.map` maps to SourceMap (ghost-only).
+        let smap = classify("/assets/main.js.map", &all_families).expect("source map");
+        assert_eq!(smap.template, Template::SourceMap);
+        assert!(!smap.confident);
+
+        let mut js_backstory = Backstory::new("shop", id(), "int_key_");
+        js_backstory.stack = super::super::runtime::OriginStack::NextJs;
+        let token = "int_key_testtokenvalue0000000000000000000000000";
+        fn make_ctx<'a>(
+            path: &'static str,
+            backstory: &'a Backstory,
+            token: &'a str,
+        ) -> LureContext<'a> {
+            LureContext {
+                origin: "https://shop.example.com",
+                api_url: "https://shop.example.com/_decoy/api/v1/storage/list",
+                export_url: "https://shop.example.com/_decoy/api/v1/storage/export",
+                webhook_url: "https://shop.example.com/_decoy/api/v1/storage/hook",
+                beacon_url: "",
+                mcp_url: "https://shop.example.com/_decoy/api/v1/storage/mcp",
+                mcp_discovery: true,
+                trail: "/_decoy/api/v1/storage/restore",
+                at: "Wed, 18 Nov 2026 04:41:00 GMT",
+                path,
+                token: Some(token),
+                jwt: None,
+                backstory,
+                surface_deflection: false,
+                world: crate::decoy::config::World::RestoreDrill,
+            }
+        }
+
+        // Stack-adaptive Dotenv: JS stack emits NODE_ENV + postgresql + NEXT_PUBLIC_APP_URL.
+        let js_env = render(
+            Template::Dotenv,
+            &make_ctx("/.env.local", &js_backstory, token),
+        );
+        assert!(js_env.contains("NODE_ENV=production"));
+        assert!(js_env.contains("DATABASE_URL=postgresql://"));
+        assert!(js_env.contains("NEXT_PUBLIC_APP_URL=https://shop.example.com"));
+        assert!(!js_env.contains("DB_CONNECTION=mysql"));
+        assert!(js_env.contains(token));
+
+        // Classic PHP/Unknown Dotenv remains MySQL/PHP-flavored.
+        let classic_backstory = Backstory::new("blog", id(), "int_key_");
+        let php_env = render(
+            Template::Dotenv,
+            &make_ctx("/.env", &classic_backstory, token),
+        );
+        assert!(php_env.contains("DB_CONNECTION=mysql"));
+        assert!(!php_env.contains("NEXT_PUBLIC_APP_URL"));
+
+        // Editor backups for `.md.bak`, `.js.bak`, `.toml.bak`, and JS-stack unknown `.bak` never emit `<?php`.
+        let md_bak = render(
+            Template::EditorBackup,
+            &make_ctx("/ftp/coupons_2013.md.bak", &classic_backstory, token),
+        );
+        assert!(!md_bak.contains("<?php"));
+        assert!(md_bak.contains(token));
+
+        let js_bak = render(
+            Template::EditorBackup,
+            &make_ctx("/next.config.mjs.bak", &js_backstory, token),
+        );
+        assert!(js_bak.contains("export default") && !js_bak.contains("<?php"));
+
+        let toml_bak = render(
+            Template::EditorBackup,
+            &make_ctx("/config.toml.bak", &classic_backstory, token),
+        );
+        assert!(toml_bak.contains("[database]") && !toml_bak.contains("<?php"));
+
+        let unknown_js_bak = render(
+            Template::EditorBackup,
+            &make_ctx("/backup.dat.bak", &js_backstory, token),
+        );
+        assert!(!unknown_js_bak.contains("<?php"));
+
+        // ErrorLog renders plain log lines (never phpinfo HTML).
+        let js_log = render(
+            Template::ErrorLog,
+            &make_ctx("/debug.log", &js_backstory, token),
+        );
+        assert!(!js_log.contains("phpinfo"));
+        assert!(js_log.contains("server.mjs"));
+        assert!(js_log.contains(token));
+
+        let php_log = render(
+            Template::ErrorLog,
+            &make_ctx("/storage/logs/laravel.log", &classic_backstory, token),
+        );
+        assert!(!php_log.contains("phpinfo"));
+        assert!(php_log.contains("production.ERROR"));
+
+        // OidcDiscovery, Jwks, SourceMap, Npmrc render valid documents.
+        let oidc_body = render(
+            Template::OidcDiscovery,
+            &make_ctx("/.well-known/openid-configuration", &js_backstory, token),
+        );
+        let oidc_json: serde_json::Value = serde_json::from_str(&oidc_body).expect("oidc json");
+        assert_eq!(oidc_json["issuer"], "https://shop.example.com");
+        assert!(oidc_json.get("openapi").is_none());
+
+        let jwks_body = render(
+            Template::Jwks,
+            &make_ctx("/.well-known/jwks.json", &js_backstory, token),
+        );
+        let jwks_json: serde_json::Value = serde_json::from_str(&jwks_body).expect("jwks json");
+        assert_eq!(jwks_json["keys"][0]["kty"], "RSA");
+
+        let smap_body = render(
+            Template::SourceMap,
+            &make_ctx("/assets/main.js.map", &js_backstory, token),
+        );
+        let smap_json: serde_json::Value =
+            serde_json::from_str(&smap_body).expect("sourcemap json");
+        assert_eq!(smap_json["version"], 3);
+        assert!(smap_body.contains(token));
+
+        let npmrc_body = render(Template::Npmrc, &make_ctx("/.npmrc", &js_backstory, token));
+        assert!(npmrc_body.contains("_authToken="));
+        assert!(npmrc_body.contains(token));
     }
 }

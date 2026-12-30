@@ -54,7 +54,7 @@ const MAX_GRAPHQL_PATHS: usize = 16;
 const MAX_GRAPHQL_PATH_BYTES: usize = 1024;
 const DEFAULT_GRAPHQL_MAX_DEPTH: usize = 20;
 const DEFAULT_GRAPHQL_MAX_FIELDS: usize = 1000;
-const DEFAULT_JSON_MAX_KEYS: usize = 256;
+const DEFAULT_JSON_MAX_KEYS: usize = 1024;
 const MAX_JSON_KEYS_LIMIT: usize = 1_000_000;
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024;
 const MAX_RESPONSE_HEADER_ENTRIES: usize = 64;
@@ -76,7 +76,7 @@ const MAX_AUTH_SUCCESS_STATUSES: usize = 16;
 const MAX_HTTP_METHOD_BYTES: usize = 32;
 const DEFAULT_AUTH_PATHS: &[&str] = &[
     r"(?i)^/(wp-login\.php|xmlrpc\.php|login|logon|signin|sign_in|sign-in|j_security_check|session)(\.(php|do|jsp|aspx|html))?/?$",
-    r"(?i)^/(users/sign_in|admin/login|api(/v[0-9]+)?/(auth|login|token|session|oauth|mfa|otp)|oauth|saml|auth|realms|openid-connect)(/|$)",
+    r"(?i)^/(users/sign_in|admin/login|api(/v[0-9]+)?/(auth|login|token|session|oauth|mfa|otp)|rest(/v[0-9]+)?/(user|users|auth)/(login|signin|sign-in|token|session|mfa|otp|oauth)|v[0-9]+/auth|oauth|saml|auth|realms|openid-connect)(/|$)",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1676,6 +1676,8 @@ pub struct EnumerationSpec {
     pub not_found_ratio: f64,
     #[serde(default = "default_distinct_paths")]
     pub distinct_paths: u32,
+    #[serde(default = "default_true")]
+    pub detect_spa_soft_404: bool,
 }
 
 impl Default for EnumerationSpec {
@@ -1685,6 +1687,7 @@ impl Default for EnumerationSpec {
             action: BehaviorAction::Block,
             not_found_ratio: default_not_found_ratio(),
             distinct_paths: default_distinct_paths(),
+            detect_spa_soft_404: true,
         }
     }
 }
@@ -1859,6 +1862,14 @@ fn default_session_cookies() -> Vec<String> {
         "JSESSIONID",
         "PHPSESSID",
         "connect.sid",
+        "token",
+        "__session",
+        "nuxt-session",
+        "next-auth.session-token",
+        "__Secure-next-auth.session-token",
+        "authjs.session-token",
+        "__Secure-authjs.session-token",
+        "better-auth.session_token",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -2408,6 +2419,7 @@ pub struct CacheDeceptionSpec {
     pub enabled: bool,
     pub static_suffixes: Vec<String>,
     pub auth_cookies: Vec<String>,
+    pub exempt_prefixes: Option<Vec<String>>,
 }
 
 impl Default for CacheDeceptionSpec {
@@ -2416,6 +2428,7 @@ impl Default for CacheDeceptionSpec {
             enabled: true,
             static_suffixes: Vec::new(),
             auth_cookies: Vec::new(),
+            exempt_prefixes: None,
         }
     }
 }
@@ -2460,6 +2473,7 @@ pub struct CachePolicy {
     pub enabled: bool,
     pub static_suffixes: Vec<String>,
     pub auth_cookies: Vec<String>,
+    pub exempt_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2555,10 +2569,40 @@ impl From<&HardeningSpec> for Hardening {
                         .map(|name| name.to_ascii_lowercase())
                         .collect()
                 },
+                exempt_prefixes: match &spec.cache_deception.exempt_prefixes {
+                    None => DEFAULT_CACHE_EXEMPT_PREFIXES
+                        .iter()
+                        .map(|prefix| (*prefix).to_owned())
+                        .collect(),
+                    Some(prefixes) => prefixes
+                        .iter()
+                        .map(|prefix| prefix.to_ascii_lowercase())
+                        .collect(),
+                },
             },
         }
     }
 }
+
+const DEFAULT_CACHE_EXEMPT_PREFIXES: &[&str] = &[
+    "/static/",
+    "/assets/",
+    "/build/",
+    "/dist/",
+    "/_next/static/",
+    "/_nuxt/",
+    "/_app/",
+    "/_astro/",
+    "/_build/",
+    "/images/",
+    "/img/",
+    "/fonts/",
+    "/media/",
+    "/public/",
+    "/chunks/",
+    "/js/",
+    "/css/",
+];
 
 const DEFAULT_CACHE_SUFFIXES: &[&str] = &[
     ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff",
@@ -2852,6 +2896,7 @@ impl BehaviorConfig {
                 action: BehaviorAction::Log,
                 not_found_ratio: default_not_found_ratio(),
                 distinct_paths: default_distinct_paths(),
+                detect_spa_soft_404: false,
             },
             auth: AuthConfig {
                 enabled: false,
@@ -2927,6 +2972,7 @@ pub struct EnumerationConfig {
     pub action: BehaviorAction,
     pub not_found_ratio: f64,
     pub distinct_paths: u32,
+    pub detect_spa_soft_404: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -5122,6 +5168,29 @@ fn validate_hardening(spec: &HardeningSpec, issues: &mut Vec<String>) {
             ));
         }
     }
+    if let Some(prefixes) = &spec.cache_deception.exempt_prefixes {
+        if prefixes.len() > 64 {
+            issues.push(
+                "limits.hardening.cache_deception accepts at most 64 exempt_prefixes".to_owned(),
+            );
+        }
+        for prefix in prefixes {
+            let valid = prefix.len() >= 3
+                && prefix.len() <= 128
+                && prefix.starts_with('/')
+                && prefix.ends_with('/')
+                && !prefix.contains("..")
+                && !prefix.contains("//")
+                && prefix.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.')
+                });
+            if !valid {
+                issues.push(format!(
+                    "limits.hardening.cache_deception exempt_prefix `{prefix}` must start and end with `/` without traversal or special characters"
+                ));
+            }
+        }
+    }
     if redirects_enabled(&spec.redirects) && spec.redirects.allowed_hosts.is_empty() {
         issues.push("limits.hardening.redirects requires at least one allowed host".to_owned());
     }
@@ -6015,6 +6084,7 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             action: spec.enumeration.action,
             not_found_ratio: spec.enumeration.not_found_ratio,
             distinct_paths: spec.enumeration.distinct_paths,
+            detect_spa_soft_404: spec.enumeration.detect_spa_soft_404,
         },
         auth: AuthConfig {
             enabled: spec.auth.enabled,
@@ -7301,6 +7371,8 @@ console: { listen: 0.0.0.0:9091, allowed_clients: [127.0.0.1/32] }
             "nextcloud-admin",
             "ghost-admin",
             "typo3-admin",
+            "nodejs-admin",
+            "headless-cms-admin",
         ] {
             assert!(
                 config.admin_access.function(name).is_some(),
@@ -8341,7 +8413,7 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     #[test]
     fn parses_and_validates_json_key_limit() {
         let config = parse_with(BASE, "categories: []\n").expect("valid config");
-        assert_eq!(config.limits.json.max_keys, 256);
+        assert_eq!(config.limits.json.max_keys, 1024);
 
         let config =
             parse_with(BASE, "limits:\n  json:\n    max_keys: 100\n").expect("valid config");
@@ -8574,7 +8646,15 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
                 "_session_id",
                 "JSESSIONID",
                 "PHPSESSID",
-                "connect.sid"
+                "connect.sid",
+                "token",
+                "__session",
+                "nuxt-session",
+                "next-auth.session-token",
+                "__Secure-next-auth.session-token",
+                "authjs.session-token",
+                "__Secure-authjs.session-token",
+                "better-auth.session_token",
             ]
         );
     }
@@ -10604,10 +10684,42 @@ categories:
         assert!(hardening.cache.enabled);
         assert_eq!(hardening.cache.static_suffixes, vec![".avif".to_owned()]);
         assert_eq!(hardening.cache.auth_cookies, vec!["session".to_owned()]);
+        assert!(
+            hardening
+                .cache
+                .exempt_prefixes
+                .iter()
+                .any(|prefix| prefix == "/_next/static/"),
+            "default exempt_prefixes should include SPA build directories"
+        );
         assert!(hardening.redirects.enabled);
         assert_eq!(
             hardening.redirects.allowed_hosts,
             vec!["app.test".to_owned()]
+        );
+
+        let custom_cache = parse_with(
+            BASE,
+            "limits:\n  hardening:\n    cache_deception: { exempt_prefixes: [/CDN-Assets/] }\n",
+        )
+        .expect("valid custom exempt_prefixes");
+        assert_eq!(
+            custom_cache.limits.hardening.cache.exempt_prefixes,
+            vec!["/cdn-assets/".to_owned()]
+        );
+
+        let empty_cache = parse_with(
+            BASE,
+            "limits:\n  hardening:\n    cache_deception: { exempt_prefixes: [] }\n",
+        )
+        .expect("empty exempt_prefixes disables default prefix exemptions");
+        assert!(
+            empty_cache
+                .limits
+                .hardening
+                .cache
+                .exempt_prefixes
+                .is_empty()
         );
     }
 
@@ -10647,6 +10759,14 @@ categories:
             (
                 "limits: { hardening: { cache_deception: { enabled: true, static_suffixes: ['bad suffix'] } } }\n",
                 "not a valid suffix",
+            ),
+            (
+                "limits: { hardening: { cache_deception: { exempt_prefixes: ['/'] } } }\n",
+                "exempt_prefix",
+            ),
+            (
+                "limits: { hardening: { cache_deception: { exempt_prefixes: ['/_next/../admin/'] } } }\n",
+                "exempt_prefix",
             ),
             (
                 "limits: { hardening: { duplicate_parameters: { signing_parameters: ['bad name'] } } }\n",

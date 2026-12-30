@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -19,6 +19,49 @@ pub(crate) enum EtagStyle {
     Strong,
 }
 
+/// Passively inferred upstream application stack used to keep decoys,
+/// Phantom Oracles, Shadow Reality, and Mirage MCP consistent with the real
+/// origin (classic PHP/Apache vs Node.js/Express/Next.js/Nuxt/SvelteKit/SPA).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OriginStack {
+    #[default]
+    Unknown,
+    PhpApache,
+    NodeExpress,
+    NextJs,
+    Nuxt,
+    SvelteKit,
+    SpaGeneric,
+}
+
+impl OriginStack {
+    pub(crate) fn is_js_stack(self) -> bool {
+        matches!(
+            self,
+            Self::NodeExpress | Self::NextJs | Self::Nuxt | Self::SvelteKit | Self::SpaGeneric
+        )
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::SpaGeneric => 1,
+            Self::NodeExpress => 2,
+            Self::PhpApache => 3,
+            Self::NextJs | Self::Nuxt | Self::SvelteKit => 4,
+        }
+    }
+}
+
+/// Compact signature of a root SPA `index.html` fallback shell (`200 text/html`),
+/// used by `protection.behavior.enumeration.detect_spa_soft_404` to flag
+/// directory fuzzing against SPAs that answer nonexistent routes with `200 OK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaShellSignature {
+    prefix_hash: u64,
+    body_len: usize,
+}
+
 /// Passively observed 2xx JSON collection response envelope shape. Only
 /// structural key names and short fixed status literals (`ok`/`success`) are
 /// stored; upstream response values are never retained.
@@ -35,6 +78,20 @@ pub(crate) enum JsonCollectionShape {
     },
 }
 
+/// Passively observed `Cache-Control` behavior on 2xx upstream JSON
+/// responses. Used under `camouflage.mode: origin` so degraded JSON responses
+/// mirror origins that omit `Cache-Control` (such as Express `res.json()`) or
+/// emit a safe non-shared policy while never inheriting shared-cacheable
+/// headers (`public`, `s-maxage`, positive `max-age`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum OriginJsonCacheControl {
+    #[default]
+    Unobserved,
+    Absent,
+    Safe(String),
+    UnsafeFallback,
+}
+
 /// Passive server/runtime, structural response-header, and JSON envelope
 /// metadata observed from real upstream responses prior to
 /// `response_headers.remove`. Used under `camouflage.mode: origin` so
@@ -42,6 +99,7 @@ pub(crate) enum JsonCollectionShape {
 /// responses agree with the real stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OriginFingerprint {
+    pub stack: OriginStack,
     pub php_version: Option<String>,
     pub apache_version: Option<String>,
     pub server_os: Option<String>,
@@ -67,11 +125,14 @@ pub(crate) struct OriginFingerprint {
     pub static_custom_headers: Vec<(String, String)>,
     pub json_collection: Option<JsonCollectionShape>,
     pub json_has_request_id: bool,
+    pub json_cache_control: OriginJsonCacheControl,
+    pub json_trailing_newline: Option<bool>,
 }
 
 #[derive(Debug, Default)]
 struct OriginObserverState {
     fingerprint: OriginFingerprint,
+    spa_shell: Option<SpaShellSignature>,
     custom_paths: Vec<u64>,
     custom_candidates: Vec<CustomHeaderCandidate>,
     json_observations: u8,
@@ -91,19 +152,25 @@ const MAX_CUSTOM_CANDIDATES: usize = 16;
 const MAX_CUSTOM_PATHS: usize = 8;
 const MAX_JSON_OBSERVATIONS: u8 = 8;
 const JSON_PREFIX_SCAN_BYTES: usize = 4096;
+const HTML_PREFIX_SCAN_BYTES: usize = 4096;
 
-const FP_SERVER: u16 = 1 << 0;
-const FP_POWERED_BY: u16 = 1 << 1;
-const FP_HTML_META: u16 = 1 << 2;
-const FP_CSP: u16 = 1 << 3;
-const FP_REQUEST_ID: u16 = 1 << 4;
-const FP_API_SEC: u16 = 1 << 5;
-const FP_CORS_WILDCARD: u16 = 1 << 6;
-const FP_ETAG: u16 = 1 << 7;
-const FP_CUSTOM_DONE: u16 = 1 << 8;
-const FP_JSON_DONE: u16 = 1 << 9;
-const FP_HAS_DATA: u16 = 1 << 10;
-const FP_ALL_HEADERS: u16 = FP_SERVER
+const FP_SERVER: u32 = 1 << 0;
+const FP_POWERED_BY: u32 = 1 << 1;
+const FP_HTML_META: u32 = 1 << 2;
+const FP_CSP: u32 = 1 << 3;
+const FP_REQUEST_ID: u32 = 1 << 4;
+const FP_API_SEC: u32 = 1 << 5;
+const FP_CORS_WILDCARD: u32 = 1 << 6;
+const FP_ETAG: u32 = 1 << 7;
+const FP_CUSTOM_DONE: u32 = 1 << 8;
+const FP_JSON_DONE: u32 = 1 << 9;
+const FP_HAS_DATA: u32 = 1 << 10;
+const FP_STACK_LOCKED: u32 = 1 << 11;
+const FP_SPA_SHELL: u32 = 1 << 12;
+const FP_HTML_STACK_SEEN: u32 = 1 << 13;
+const FP_JSON_CACHE: u32 = 1 << 14;
+const FP_JSON_NL: u32 = 1 << 15;
+const FP_ALL_HEADERS: u32 = FP_SERVER
     | FP_POWERED_BY
     | FP_HTML_META
     | FP_CSP
@@ -111,7 +178,9 @@ const FP_ALL_HEADERS: u16 = FP_SERVER
     | FP_API_SEC
     | FP_CORS_WILDCARD
     | FP_ETAG
-    | FP_CUSTOM_DONE;
+    | FP_CUSTOM_DONE
+    | FP_STACK_LOCKED
+    | FP_JSON_CACHE;
 
 fn sanitize_banner(raw: &str, max_len: usize) -> Option<String> {
     let trimmed = raw.trim();
@@ -486,6 +555,112 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
                 .to_ascii_lowercase();
             media == "application/json" || media.ends_with("+json")
         })
+}
+
+fn is_html_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            media == "text/html" || media == "application/xhtml+xml"
+        })
+}
+
+fn detect_stack_from_headers(headers: &HeaderMap) -> OriginStack {
+    let mut best = OriginStack::Unknown;
+    let mut promote = |candidate: OriginStack| {
+        if candidate.priority() > best.priority() {
+            best = candidate;
+        }
+    };
+    for name in headers.keys() {
+        let key = name.as_str();
+        if key.starts_with("x-nextjs-") {
+            promote(OriginStack::NextJs);
+        } else if key.starts_with("x-nitro-") {
+            promote(OriginStack::Nuxt);
+        } else if key.starts_with("x-sveltekit-") {
+            promote(OriginStack::SvelteKit);
+        }
+    }
+    if let Some(raw) = headers.get("x-powered-by").and_then(|v| v.to_str().ok()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("next.js") {
+            promote(OriginStack::NextJs);
+        } else if lower.contains("nuxt") {
+            promote(OriginStack::Nuxt);
+        } else if lower.contains("express") {
+            promote(OriginStack::NodeExpress);
+        } else if lower.contains("php/") || lower == "php" {
+            promote(OriginStack::PhpApache);
+        }
+    }
+    if let Some(raw) = headers.get(SERVER).and_then(|v| v.to_str().ok()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("apache/") || lower == "apache" {
+            promote(OriginStack::PhpApache);
+        }
+    }
+    best
+}
+
+fn detect_stack_and_spa_from_html(prefix: &[u8]) -> (OriginStack, bool) {
+    let slice = &prefix[..prefix.len().min(HTML_PREFIX_SCAN_BYTES)];
+    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    if lower.contains("/_next/static/")
+        || lower.contains("__next_data__")
+        || lower.contains("id=\"__next\"")
+        || lower.contains("id='__next'")
+    {
+        return (OriginStack::NextJs, true);
+    }
+    if lower.contains("/_nuxt/")
+        || lower.contains("id=\"__nuxt\"")
+        || lower.contains("id='__nuxt'")
+        || lower.contains("__nuxt__")
+    {
+        return (OriginStack::Nuxt, true);
+    }
+    if lower.contains("/_app/immutable/") || lower.contains("data-sveltekit-") {
+        return (OriginStack::SvelteKit, true);
+    }
+    let has_spa_root = lower.contains("<app-root")
+        || lower.contains("id=\"root\"")
+        || lower.contains("id='root'")
+        || lower.contains("id=\"app\"")
+        || lower.contains("id='app'")
+        || lower.contains("ng-version=")
+        || lower.contains("data-reactroot");
+    let has_spa_bundle = lower.contains("<script type=\"module\"")
+        || lower.contains("<script type='module'")
+        || lower.contains("runtime.js")
+        || lower.contains("main.js")
+        || lower.contains("/assets/")
+        || lower.contains("polyfills.js");
+    if lower.contains("<app-root") || (has_spa_root && has_spa_bundle) {
+        return (OriginStack::SpaGeneric, true);
+    }
+    (OriginStack::Unknown, false)
+}
+
+fn html_prefix_hash(prefix: &[u8]) -> u64 {
+    let slice = &prefix[..prefix.len().min(HTML_PREFIX_SCAN_BYTES)];
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in slice {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    splitmix64(h)
+}
+
+fn is_root_shell_path(path: &str) -> bool {
+    path == "/" || path.eq_ignore_ascii_case("/index.html")
 }
 
 struct JsonPrefixObservation {
@@ -879,7 +1054,7 @@ pub struct Runtime {
     key: OnceLock<Key>,
     initialize: Mutex<()>,
     global: Mutex<Global>,
-    origin_flags: AtomicU16,
+    origin_flags: AtomicU32,
     origin_fingerprint: Mutex<OriginObserverState>,
     oracle_salt: u64,
     oracle_seq: AtomicU64,
@@ -909,7 +1084,7 @@ impl Runtime {
             started: now,
             key: OnceLock::new(),
             initialize: Mutex::new(()),
-            origin_flags: AtomicU16::new(0),
+            origin_flags: AtomicU32::new(0),
             origin_fingerprint: Mutex::new(OriginObserverState::default()),
             oracle_salt: splitmix64(salt_seed),
             oracle_seq: AtomicU64::new(1),
@@ -1211,12 +1386,33 @@ impl Runtime {
         } else {
             None
         };
+        let new_json_cache = if status.is_success() && flags & FP_JSON_CACHE == 0 && is_json {
+            Some(
+                match headers
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    None => OriginJsonCacheControl::Absent,
+                    Some(raw) => match sanitize_cache_control(raw) {
+                        Some(safe) => OriginJsonCacheControl::Safe(safe),
+                        None => OriginJsonCacheControl::UnsafeFallback,
+                    },
+                },
+            )
+        } else {
+            None
+        };
         let has_custom_candidates = status.is_success()
             && flags & FP_CUSTOM_DONE == 0
             && (is_json || is_html)
             && headers
                 .keys()
                 .any(|name| is_static_custom_header_allowed(name.as_str()));
+        let header_stack = if flags & FP_STACK_LOCKED == 0 {
+            detect_stack_from_headers(headers)
+        } else {
+            OriginStack::Unknown
+        };
 
         let has_html_meta = new_cache_control.is_some()
             || new_pragma.is_some()
@@ -1239,7 +1435,9 @@ impl Runtime {
             && !has_api_sec
             && !saw_cors_wildcard
             && new_etag_style.is_none()
+            && new_json_cache.is_none()
             && !has_custom_candidates
+            && header_stack == OriginStack::Unknown
         {
             return;
         }
@@ -1249,6 +1447,13 @@ impl Runtime {
             .unwrap_or_else(PoisonError::into_inner);
         let fp = &mut state.fingerprint;
         let mut updated_flags = flags;
+        if header_stack.priority() > fp.stack.priority() {
+            fp.stack = header_stack;
+            updated_flags |= FP_HAS_DATA;
+            if fp.stack.priority() >= 4 {
+                updated_flags |= FP_STACK_LOCKED;
+            }
+        }
         if new_php.is_some() || new_powered_by.is_some() {
             if let Some(php) = new_php
                 && fp.php_version.is_none()
@@ -1355,6 +1560,12 @@ impl Runtime {
             fp.etag_style = style;
             updated_flags |= FP_ETAG | FP_HAS_DATA;
         }
+        if let Some(json_cc) = new_json_cache {
+            if fp.json_cache_control == OriginJsonCacheControl::Unobserved {
+                fp.json_cache_control = json_cc;
+            }
+            updated_flags |= FP_JSON_CACHE | FP_HAS_DATA;
+        }
         if has_custom_candidates {
             let OriginObserverState {
                 fingerprint,
@@ -1419,22 +1630,26 @@ impl Runtime {
                 updated_flags |= FP_CUSTOM_DONE;
             }
         }
-        self.origin_flags.store(updated_flags, Ordering::Relaxed);
+        self.origin_flags.fetch_or(updated_flags, Ordering::Release);
     }
 
-    /// Passively observe the top-level JSON envelope structure of a 2xx
-    /// upstream JSON response (bounded prefix scan, zero data retention).
+    /// Passively observe the top-level JSON envelope structure and trailing
+    /// newline convention of a 2xx upstream JSON response (bounded prefix scan,
+    /// zero data retention).
     pub(crate) fn observe_origin_json_body(
         &self,
         status: StatusCode,
         headers: &HeaderMap,
         body: &[u8],
+        truncated: bool,
     ) {
         if !status.is_success() || body.is_empty() {
             return;
         }
         let flags = self.origin_flags.load(Ordering::Relaxed);
-        if flags & FP_JSON_DONE != 0 || !is_json_content_type(headers) {
+        let want_shape = flags & FP_JSON_DONE == 0;
+        let want_nl = !truncated && (flags & FP_JSON_NL == 0);
+        if (!want_shape && !want_nl) || !is_json_content_type(headers) {
             return;
         }
         let Some(obs) = parse_json_envelope_prefix(body) else {
@@ -1444,42 +1659,133 @@ impl Runtime {
             .origin_fingerprint
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.json_observations = state.json_observations.saturating_add(1);
         let mut updated_flags = flags;
-        if obs.has_request_id {
-            state.fingerprint.json_has_request_id = true;
-            updated_flags |= FP_HAS_DATA;
+        if want_nl && state.fingerprint.json_trailing_newline.is_none() {
+            state.fingerprint.json_trailing_newline = Some(body.ends_with(b"\n"));
+            updated_flags |= FP_JSON_NL | FP_HAS_DATA;
         }
-        if let Some(shape) = obs.collection {
-            let should_replace = matches!(
-                (&state.fingerprint.json_collection, &shape),
-                (None, _)
-                    | (
-                        Some(JsonCollectionShape::Wrapped {
-                            status_field: None,
-                            ..
-                        }),
-                        JsonCollectionShape::Wrapped {
-                            status_field: Some(_),
-                            ..
-                        },
-                    )
-            );
-            if should_replace {
-                state.fingerprint.json_collection = Some(shape);
+        if want_shape {
+            state.json_observations = state.json_observations.saturating_add(1);
+            if obs.has_request_id {
+                state.fingerprint.json_has_request_id = true;
                 updated_flags |= FP_HAS_DATA;
             }
+            if let Some(shape) = obs.collection {
+                let should_replace = matches!(
+                    (&state.fingerprint.json_collection, &shape),
+                    (None, _)
+                        | (
+                            Some(JsonCollectionShape::Wrapped {
+                                status_field: None,
+                                ..
+                            }),
+                            JsonCollectionShape::Wrapped {
+                                status_field: Some(_),
+                                ..
+                            },
+                        )
+                );
+                if should_replace {
+                    state.fingerprint.json_collection = Some(shape);
+                    updated_flags |= FP_HAS_DATA;
+                }
+            }
+            if state.json_observations >= MAX_JSON_OBSERVATIONS
+                || (state.fingerprint.json_collection.is_some() && state.json_observations >= 4)
+            {
+                updated_flags |= FP_JSON_DONE;
+            }
         }
-        if state.json_observations >= MAX_JSON_OBSERVATIONS
-            || (state.fingerprint.json_collection.is_some() && state.json_observations >= 4)
+        self.origin_flags.fetch_or(updated_flags, Ordering::Release);
+    }
+
+    /// Passively observe the first `<= 4 KiB` of a `200 OK` HTML response to
+    /// infer the upstream framework stack (`NextJs`, `Nuxt`, `SvelteKit`,
+    /// `SpaGeneric`) and, on `/` or `/index.html`, record the SPA root shell
+    /// signature used by `behavior.enumeration.detect_spa_soft_404`.
+    pub(crate) fn observe_origin_html_body(
+        &self,
+        status: StatusCode,
+        path: &str,
+        headers: &HeaderMap,
+        body_prefix: &[u8],
+        body_len: usize,
+        truncated: bool,
+    ) {
+        if status != StatusCode::OK || body_prefix.is_empty() || !is_html_content_type(headers) {
+            return;
+        }
+        let flags = self.origin_flags.load(Ordering::Relaxed);
+        let want_shell = !truncated && is_root_shell_path(path) && (flags & FP_SPA_SHELL == 0);
+        let want_stack = flags & (FP_STACK_LOCKED | FP_HTML_STACK_SEEN) == 0;
+        if !want_shell && !want_stack {
+            return;
+        }
+        let (detected_stack, is_spa) = detect_stack_and_spa_from_html(body_prefix);
+        if detected_stack == OriginStack::Unknown && !(want_shell && is_spa) {
+            return;
+        }
+        let mut state = self
+            .origin_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut updated_flags = flags;
+        if detected_stack.priority() > state.fingerprint.stack.priority() {
+            state.fingerprint.stack = detected_stack;
+            updated_flags |= FP_HAS_DATA | FP_HTML_STACK_SEEN;
+            if state.fingerprint.stack.priority() >= 4 {
+                updated_flags |= FP_STACK_LOCKED;
+            }
+        } else if detected_stack != OriginStack::Unknown {
+            updated_flags |= FP_HTML_STACK_SEEN;
+        }
+        if want_shell && is_spa && state.spa_shell.is_none() {
+            state.spa_shell = Some(SpaShellSignature {
+                prefix_hash: html_prefix_hash(body_prefix),
+                body_len,
+            });
+            updated_flags |= FP_SPA_SHELL;
+        }
+        self.origin_flags.fetch_or(updated_flags, Ordering::Release);
+    }
+
+    pub(crate) fn has_spa_shell(&self) -> bool {
+        self.origin_flags.load(Ordering::Acquire) & FP_SPA_SHELL != 0
+    }
+
+    /// True when a non-root `200 text/html` response matches the learned root
+    /// SPA `index.html` fallback shell (identical length and `<= 4 KiB` prefix
+    /// hash), indicating a client-side SPA soft-404 route fallback.
+    pub(crate) fn matches_spa_shell(
+        &self,
+        status: StatusCode,
+        path: &str,
+        headers: &HeaderMap,
+        body_prefix: &[u8],
+        body_len: usize,
+        truncated: bool,
+    ) -> bool {
+        if !self.has_spa_shell()
+            || status != StatusCode::OK
+            || truncated
+            || is_root_shell_path(path)
+            || body_prefix.is_empty()
+            || !is_html_content_type(headers)
         {
-            updated_flags |= FP_JSON_DONE;
+            return false;
         }
-        self.origin_flags.store(updated_flags, Ordering::Relaxed);
+        let prefix_hash = html_prefix_hash(body_prefix);
+        let state = self
+            .origin_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .spa_shell
+            .is_some_and(|shell| shell.body_len == body_len && shell.prefix_hash == prefix_hash)
     }
 
     pub(crate) fn origin_fingerprint(&self) -> Option<OriginFingerprint> {
-        if self.origin_flags.load(Ordering::Relaxed) & FP_HAS_DATA == 0 {
+        if self.origin_flags.load(Ordering::Acquire) & FP_HAS_DATA == 0 {
             return None;
         }
         Some(
@@ -1737,7 +2043,39 @@ mod tests {
         cred.insert("access-control-allow-origin", "*".parse().unwrap());
         cred.insert("access-control-allow-credentials", "true".parse().unwrap());
         rt_cred.observe_origin_response_headers(StatusCode::OK, "/api/me", &cred);
-        assert!(rt_cred.origin_fingerprint().is_none());
+        let fp_cred = rt_cred.origin_fingerprint().expect("json cache metadata");
+        assert!(!fp_cred.allow_origin_wildcard);
+        assert_eq!(fp_cred.json_cache_control, OriginJsonCacheControl::Absent);
+
+        // Safe JSON Cache-Control is preserved; shared-cacheable JSON Cache-Control falls back safely.
+        let rt_safe_cc = Runtime::new(Issuance::default(), Verification::default());
+        let mut safe_cc = HeaderMap::new();
+        safe_cc.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        safe_cc.insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+        rt_safe_cc.observe_origin_response_headers(StatusCode::OK, "/api/v1/items", &safe_cc);
+        assert_eq!(
+            rt_safe_cc.origin_fingerprint().unwrap().json_cache_control,
+            OriginJsonCacheControl::Safe("no-store".to_owned())
+        );
+
+        let rt_pub_cc = Runtime::new(Issuance::default(), Verification::default());
+        let mut pub_cc = HeaderMap::new();
+        pub_cc.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        pub_cc.insert(
+            http::header::CACHE_CONTROL,
+            "public, max-age=3600".parse().unwrap(),
+        );
+        rt_pub_cc.observe_origin_response_headers(StatusCode::OK, "/api/v1/items", &pub_cc);
+        assert_eq!(
+            rt_pub_cc.origin_fingerprint().unwrap().json_cache_control,
+            OriginJsonCacheControl::UnsafeFallback
+        );
     }
 
     #[test]
@@ -1749,14 +2087,28 @@ mod tests {
             "application/json; charset=utf-8".parse().unwrap(),
         );
 
-        // Non-collection object first does not prevent learning the real collection shape next.
-        runtime.observe_origin_json_body(StatusCode::OK, &json_hdrs, br#"{"version":"17.0.0"}"#);
-        assert!(runtime.origin_fingerprint().is_none());
-
-        // Large truncated 2xx JSON collection (Juice Shop envelope).
+        // Truncated large 2xx JSON collection learns envelope without locking trailing newline.
         let mut large = br#"{"status":"success","data":[{"id":1,"name":"Apple Juice"}"#.to_vec();
         large.extend(std::iter::repeat_n(b' ', 6000));
-        runtime.observe_origin_json_body(StatusCode::OK, &json_hdrs, &large);
+        runtime.observe_origin_json_body(StatusCode::OK, &json_hdrs, &large, true);
+        let fp_trunc = runtime.origin_fingerprint().expect("json envelope");
+        assert_eq!(
+            fp_trunc.json_collection,
+            Some(JsonCollectionShape::Wrapped {
+                status_field: Some(("status".to_owned(), "success".to_owned())),
+                collection_key: "data".to_owned(),
+                total_key: None,
+            })
+        );
+        assert_eq!(fp_trunc.json_trailing_newline, None);
+
+        // Subsequent complete non-collection object locks trailing newline without overwriting collection shape.
+        runtime.observe_origin_json_body(
+            StatusCode::OK,
+            &json_hdrs,
+            br#"{"version":"17.0.0"}"#,
+            false,
+        );
         let fp = runtime.origin_fingerprint().expect("json envelope");
         assert_eq!(
             fp.json_collection,
@@ -1766,14 +2118,16 @@ mod tests {
                 total_key: None,
             })
         );
+        assert_eq!(fp.json_trailing_newline, Some(false));
         assert!(!fp.json_has_request_id);
 
-        // Paginated shape with total and request_id.
+        // Paginated shape with total, request_id, and trailing newline.
         let rt_pag = Runtime::new(Issuance::default(), Verification::default());
         rt_pag.observe_origin_json_body(
             StatusCode::OK,
             &json_hdrs,
-            br#"{"items":[{"id":1}],"total":42,"request_id":"req_abc"}"#,
+            b"{\"items\":[{\"id\":1}],\"total\":42,\"request_id\":\"req_abc\"}\n",
+            false,
         );
         let fp_pag = rt_pag.origin_fingerprint().expect("paginated envelope");
         assert_eq!(
@@ -1785,12 +2139,109 @@ mod tests {
             })
         );
         assert!(fp_pag.json_has_request_id);
+        assert_eq!(fp_pag.json_trailing_newline, Some(true));
 
         // Bare top-level JSON array.
         let rt_arr = Runtime::new(Issuance::default(), Verification::default());
-        rt_arr.observe_origin_json_body(StatusCode::OK, &json_hdrs, br#"  [{"id":1}]"#);
+        rt_arr.observe_origin_json_body(StatusCode::OK, &json_hdrs, br#"  [{"id":1}]"#, false);
         let fp_arr = rt_arr.origin_fingerprint().expect("array envelope");
         assert_eq!(fp_arr.json_collection, Some(JsonCollectionShape::BareArray));
         assert!(!fp_arr.json_has_request_id);
+        assert_eq!(fp_arr.json_trailing_newline, Some(false));
+    }
+
+    #[test]
+    fn origin_fingerprint_detects_js_spa_stacks_and_root_shell_soft_404() {
+        let mut html_hdrs = HeaderMap::new();
+        html_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap(),
+        );
+
+        // Express + Angular SPA (Juice Shop shape)
+        let rt_spa = Runtime::new(Issuance::default(), Verification::default());
+        let mut express_hdrs = html_hdrs.clone();
+        express_hdrs.insert("x-powered-by", "Express".parse().unwrap());
+        rt_spa.observe_origin_response_headers(StatusCode::OK, "/", &express_hdrs);
+        let angular_shell = b"<!doctype html><html><body><app-root></app-root><script src=\"runtime.js\"></script><script src=\"main.js\"></script></body></html>";
+        rt_spa.observe_origin_html_body(
+            StatusCode::OK,
+            "/",
+            &express_hdrs,
+            angular_shell,
+            angular_shell.len(),
+            false,
+        );
+        let fp = rt_spa.origin_fingerprint().expect("express fingerprint");
+        assert_eq!(fp.stack, OriginStack::NodeExpress);
+        assert!(fp.stack.is_js_stack());
+        assert!(rt_spa.has_spa_shell());
+        assert!(!rt_spa.matches_spa_shell(
+            StatusCode::OK,
+            "/",
+            &express_hdrs,
+            angular_shell,
+            angular_shell.len(),
+            false,
+        ));
+        assert!(rt_spa.matches_spa_shell(
+            StatusCode::OK,
+            "/nonexistent-probe",
+            &express_hdrs,
+            angular_shell,
+            angular_shell.len(),
+            false,
+        ));
+        let real_page = b"<!doctype html><html><body><h1>Real About Page</h1></body></html>";
+        assert!(!rt_spa.matches_spa_shell(
+            StatusCode::OK,
+            "/about",
+            &express_hdrs,
+            real_page,
+            real_page.len(),
+            false,
+        ));
+
+        // Next.js detected via HTML prefix even behind an Apache reverse proxy
+        let rt_next = Runtime::new(Issuance::default(), Verification::default());
+        let mut apache_hdrs = html_hdrs.clone();
+        apache_hdrs.insert(SERVER, "Apache/2.4.62 (Ubuntu)".parse().unwrap());
+        rt_next.observe_origin_response_headers(StatusCode::OK, "/", &apache_hdrs);
+        assert_eq!(
+            rt_next.origin_fingerprint().expect("apache").stack,
+            OriginStack::PhpApache
+        );
+        let next_html = b"<!doctype html><html><body><div id=\"__next\"></div><script src=\"/_next/static/chunks/main.js\"></script></body></html>";
+        rt_next.observe_origin_html_body(
+            StatusCode::OK,
+            "/",
+            &apache_hdrs,
+            next_html,
+            next_html.len(),
+            false,
+        );
+        assert_eq!(
+            rt_next.origin_fingerprint().expect("next").stack,
+            OriginStack::NextJs
+        );
+
+        // Classic PHP/Apache page with a small React widget keeps PhpApache stack
+        let rt_php = Runtime::new(Issuance::default(), Verification::default());
+        let mut php_hdrs = apache_hdrs.clone();
+        php_hdrs.insert("x-powered-by", "PHP/8.4.1".parse().unwrap());
+        rt_php.observe_origin_response_headers(StatusCode::OK, "/", &php_hdrs);
+        let php_widget = b"<!doctype html><html><body><div id=\"root\"></div><script type=\"module\" src=\"/assets/widget.js\"></script></body></html>";
+        rt_php.observe_origin_html_body(
+            StatusCode::OK,
+            "/",
+            &php_hdrs,
+            php_widget,
+            php_widget.len(),
+            false,
+        );
+        assert_eq!(
+            rt_php.origin_fingerprint().expect("php").stack,
+            OriginStack::PhpApache
+        );
     }
 }

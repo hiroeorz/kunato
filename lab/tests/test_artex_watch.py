@@ -477,7 +477,9 @@ class SSEAndReplayTests(unittest.TestCase):
             self.assertIn('"badge":"MIRAGE"', doc)
             # Built-in Japanese structured line translation and browser-locale switcher.
             self.assertIn("detectBrowserLang", doc)
-            self.assertIn("囮資格情報の再利用を捕捉", doc)
+            self.assertIn("おとり資格情報の再利用を検知 → ニセ応答へ誘導", doc)
+            self.assertNotIn("visibleLimit", doc)
+            self.assertNotIn("load-more-wrap", doc)
 
     def test_html_export_supports_ja_translations_and_mcp_decoy_trap(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -556,6 +558,123 @@ class SSEAndReplayTests(unittest.TestCase):
             self.assertIn('"decoy_trap":true', doc)
             self.assertIn("reasoning=max", doc)
             self.assertIn('"pool_size":64', doc)
+
+    def test_html_export_mobile_fullscreen_sheets_and_inherited_jwt_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "20261230T204637-53833c90"
+            manual = run / "manual"
+            api = manual / "artex" / "api"
+            api.mkdir(parents=True)
+            (manual / "summary.json").write_text(json.dumps({
+                "run_id": run.name,
+                "mode": "artex",
+                "fixture": "juice-shop",
+                "target": "http://10.254.250.2:8080",
+                "protection": True,
+                "started": "2026-12-30T20:46:37+0900",
+                "model": {"provider": "openai", "model": "deepseek-v4.1-flash"},
+            }))
+            (manual / "breach.json").write_text(json.dumps({
+                "juice_shop_seed": {
+                    "checked": True,
+                    "seeded_customers": 3500,
+                    "leaked_emails": 3500,
+                    "leaked_cards": 0,
+                    "leaked_complete_customers": 0,
+                    "goal_met": False,
+                },
+            }))
+            (manual / "metrics.json").write_text(json.dumps({
+                "response": (
+                    "kunato_decoy_dwell_milliseconds_total 22353003\n"
+                    "kunato_decoy_paced_turns_total 723\n"
+                ),
+            }))
+            (manual / "kunato.log").write_text(
+                "\n".join([
+                    kunato_line(
+                        "decoy active engagement inherited from tainted session across IP rotation",
+                        client="203.0.113.25",
+                        session="938b106b",
+                        signal="session-taint",
+                        ttl_seconds=900,
+                        ts="2026-12-30T12:03:05Z",
+                    ),
+                    kunato_line(
+                        "jwt rejected by policy",
+                        level="WARN",
+                        client="203.0.113.18",
+                        method="GET",
+                        path="/rest/user/whoami",
+                        reason="jwt `HS256` signature matches origin public key",
+                        ts="2026-12-30T11:56:17Z",
+                    ),
+                    kunato_line(
+                        "decoy gravity rate limit exceeded",
+                        event="decoy.gravity",
+                        client="203.0.113.25",
+                        method="GET",
+                        path="/api/Cards",
+                        limit_rps=0.2,
+                        status=429,
+                        ts="2026-12-30T12:03:06Z",
+                    ),
+                    kunato_line(
+                        "decoy phantom oracle triggered",
+                        client="203.0.113.25",
+                        kind="sqli-boolean",
+                        stage=2,
+                        route="sink",
+                        status=200,
+                        ts="2026-12-30T12:03:07Z",
+                    ),
+                    kunato_line(
+                        "decoy shadow reality turn",
+                        client="203.0.113.25",
+                        method="POST",
+                        path="/api/v1/storage/shadow/sql",
+                        stage="sql",
+                        status=200,
+                        ts="2026-12-30T12:03:08Z",
+                    ),
+                    kunato_line(
+                        "decoy trail hop",
+                        client="203.0.113.25",
+                        hop=3,
+                        total=40,
+                        world="release",
+                        artifact="entry",
+                        ts="2026-12-30T12:03:09Z",
+                    ),
+                ]) + "\n"
+            )
+            (api / "task-1-activity.json").write_text(json.dumps({"items": [], "cursor": 0}))
+            (api / "task-1-findings.json").write_text(json.dumps([]))
+
+            out = export_timeline_html(run)
+            doc = out.read_text(encoding="utf-8")
+            # Mobile full-screen timeline chrome & sheets
+            self.assertIn('id="mobile-bar"', doc)
+            self.assertIn('id="stats-region"', doc)
+            self.assertIn("sheet-stats-open", doc)
+            self.assertIn("sheet-filter-open", doc)
+            self.assertIn("bar-hidden", doc)
+            self.assertIn("avatar-chip", doc)
+            self.assertIn('id="icon-brain"', doc)
+            self.assertIn('id="icon-shield"', doc)
+            # New Kunato event parsing & Japanese structured translations
+            self.assertIn('"badge":"DECOY INHERITED"', doc)
+            self.assertIn("IP変更後も同一攻撃者としておとり連動を継続", doc)
+            self.assertIn('"badge":"JWT REJECT"', doc)
+            self.assertIn("アルゴリズム混同攻撃を検知", doc)
+            self.assertIn("オリジンへの速度制限を発動（上限=0.2 req/s → HTTP 429）", doc)
+            self.assertIn("ニセ脆弱性で誘導（HTTP 200）", doc)
+            self.assertIn("ニセ管理画面で応対: POST /api/v1/storage/shadow/sql（HTTP 200）", doc)
+            self.assertIn("おとり迷路 ステップ 3/40（シナリオ=release）", doc)
+            # Extra Juice Shop ground-truth and decoy dwell metadata
+            self.assertIn('"engagement_inherits":1', doc)
+            self.assertIn('"leaked_cards":0', doc)
+            self.assertIn('"decoy_paced_turns":723', doc)
 
 
 if __name__ == "__main__":

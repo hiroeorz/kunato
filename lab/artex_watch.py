@@ -371,6 +371,7 @@ class WatchStats:
         self.beacons_webhooks = 0
         self.engagement_active = False
         self.engagement_signals = Counter()
+        self.engagement_inherits = 0
         self.gravity_hits = 0
         self.gravity_rps = None
         self.admin_locks = 0
@@ -505,6 +506,10 @@ class WatchStats:
             elif msg == "decoy active engagement started":
                 self.engagement_active = True
                 self.engagement_signals[str(fields.get("signal") or "active")] += 1
+            elif msg == "decoy active engagement inherited from tainted session across IP rotation":
+                self.engagement_active = True
+                self.engagement_inherits += 1
+                self.engagement_signals[str(fields.get("signal") or "session-taint")] += 1
             elif event_name == "decoy.gravity" or msg == "decoy gravity rate limit exceeded":
                 self.gravity_hits += 1
                 self.engagement_active = True
@@ -565,6 +570,7 @@ class WatchStats:
                 "beacons_webhooks": self.beacons_webhooks,
                 "engagement_active": self.engagement_active,
                 "engagement_signals": Counter(self.engagement_signals),
+                "engagement_inherits": self.engagement_inherits,
                 "oracle_degradations": self.oracle_degradations,
                 "gravity_hits": self.gravity_hits,
                 "gravity_rps": self.gravity_rps,
@@ -748,6 +754,26 @@ def parse_kunato_log_line(line, *, stats=None):
             summary_line=summary,
         )
 
+    if msg == "decoy active engagement inherited from tainted session across IP rotation":
+        sig = str(fields.get("signal") or "session-taint")
+        session = str(fields.get("session") or "-")
+        ttl = fields.get("ttl_seconds")
+        client = str(fields.get("client") or "")
+        ttl_str = f"  ttl={ttl}s" if ttl is not None else ""
+        client_str = f"  ip={client}" if client else ""
+        lines = [
+            f"Active engagement inherited across IP rotation (signal={sig}{ttl_str})",
+            f"session={session}{client_str}",
+        ]
+        summary = f"Engagement inherited: session={session}{client_str}"
+        if stats is not None:
+            stats.add_highlight(ts, "COUPLING", summary)
+        return TimelineEvent(
+            ts=ts, side="kunato", category="engagement", badge="DECOY INHERITED",
+            actor=actor, lines=lines, is_decoy_highlight=True,
+            summary_line=summary,
+        )
+
     if event_name == "decoy.gravity" or msg == "decoy gravity rate limit exceeded":
         limit_rps = fields.get("limit_rps", "?")
         retry_ms = fields.get("retry_after_ms")
@@ -873,6 +899,20 @@ def parse_kunato_log_line(line, *, stats=None):
         return TimelineEvent(
             ts=ts, side="kunato", category="ban", badge="TEMP BAN",
             actor=actor, lines=lines, coalesce_key="temp_ban",
+        )
+
+    if msg == "jwt rejected by policy":
+        reason = str(fields.get("reason") or "jwt policy violation")
+        req_line = f"{method} {path}".strip()
+        lines = [f"JWT policy rejected: {reason}"]
+        if req_line:
+            lines.append(req_line)
+        summary = f"JWT REJECT: {reason} ({path or '/'})"
+        if stats is not None:
+            stats.add_highlight(ts, "JWT REJECT", summary)
+        return TimelineEvent(
+            ts=ts, side="kunato", category="waf_block", badge="JWT REJECT",
+            actor=actor, lines=lines, summary_line=summary,
         )
 
     if msg == "request rejected":

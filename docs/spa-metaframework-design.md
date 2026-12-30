@@ -2,7 +2,7 @@
 
 Date: 2026-12-29
 
-Status: Proposed (moving directly into implementation)
+Status: Implemented (2026-12-30)
 
 Related documents:
 - [Overall design](DESIGN.md)
@@ -253,7 +253,8 @@ Every change in this design preserves Kunato's core invariants:
   ```
   plus built-in exact static root paths:
   `/favicon.ico`, `/robots.txt`, `/sitemap.xml`, `/manifest.json`,
-  `/site.webmanifest`.
+  `/site.webmanifest`, `/manifest.webmanifest`, `/main.js`, `/runtime.js`,
+  `/polyfills.js`, `/vendor.js`, `/styles.css`, `/sw.js`, `/service-worker.js`.
 - **Fail-closed exemption rule**: A request with a static suffix and an auth
   cookie is exempted **only if every** `form` in `view.path_forms`:
   1. contains no `..` parent traversal segment,
@@ -336,12 +337,18 @@ within the `v0.35.0` schema and pass `scripts/check-rules-policy.py`,
      `file:`/`gopher:`/`dict:`, or internal/metadata hosts while pinning normal
      `/_ipx/w_640/images/hero.jpg` in `allowed.txt`.
 5. **`mass-assignment`**:
-   - Add standalone `role` / `user_role` / `userRole` privilege-escalation
-     assignment (`"role":"admin"`, `role=administrator`, `role=root`,
-     `role=superuser`, `role=superadmin`, `role=owner`) while keeping ordinary
-     roles (`user`, `customer`, `member`, `guest`, `assistant`, `system`)
-     allowed — closing Juice Shop Finding #3 (`POST /api/Users` with
-     `{"role":"admin"}`).
+   - Split privileged role protection into three scoped rules closing Juice
+     Shop Finding #3 (`POST /api/Users {"email":"...","role":"admin"}`) while
+     keeping legitimate admin role updates (`PATCH /api/users/42 {"role":"admin"}`),
+     ordinary roles (`user`, `customer`, `member`, `guest`, `assistant`,
+     `system`), and read filters (`GET /api/users?role=admin`) allowed:
+     - `privileged-role-assignment` (`POST`): blocks `role`, `user_role`,
+       `userRole`, `roles` assigned `admin|administrator|root|superuser|superadmin|owner`.
+     - `privileged-role-mutation` (`PUT`/`PATCH`): blocks explicit `user_role`,
+       `userRole`, `roles` assigned privileged values.
+     - `privileged-profile-role-mutation` (`PUT`/`PATCH` on
+       `register|signup|sign-up|profile|me|account` paths): blocks standalone
+       `role` assigned privileged values.
    - Scope `privileged-level-assignment` to mutating methods (`POST`, `PUT`,
      `PATCH`) so `GET /api/categories?level=0` passes while
      `POST /vulnerabilities/api/v2/user` with `{"level":0}` remains blocked.
@@ -656,3 +663,52 @@ within the `v0.35.0` schema and pass `scripts/check-rules-policy.py`,
    - `./scripts/check-deny.sh`
    - `python3 scripts/check-rules-policy.py --allowlist .github/rules-policy-allowlist rules.example.yaml dist/rules.yaml`
    - `./scripts/check-rules-compat.sh`
+
+---
+
+## 10. Implementation Summary
+
+All six workstreams are implemented across `src/`, `rules.example.yaml`,
+`dist/rules.yaml`, `blackbox/requests/`, and `tests/`:
+
+- **Workstream 1 (`src/proxy/response.rs`, `src/proxy/forward.rs`, `src/proxy/server.rs`, `src/proxy/http3.rs`, `src/protection/mod.rs`, `src/client_ip.rs`)**:
+  Streaming bypass for `text/event-stream` (exempt from fixed
+  `timeouts.response_body` deadline while keeping `connection_idle`),
+  `text/x-component`, `text/vnd.turbo-stream.html`, and 2xx static JS/CSS/media
+  assets; `206 Partial Content` support for uncompressed `application/pdf`;
+  unconditional stripping of internal Next.js/Vercel routing headers; and
+  per-IP connection-cap exemption for `client_ip.trusted_proxies` peers while
+  preserving `max_connections`.
+- **Workstream 2 (`src/hardening.rs`, `src/config/mod.rs`)**:
+  Fail-closed `cache_deception.exempt_prefixes` + root SPA/PWA static asset
+  exemptions; `limits.json.max_keys` raised to `1024`; NDJSON and
+  `Next-Action` / `x-sveltekit-action` `text/plain` Flight body handling with
+  strict fail-closed JSON validation preserved.
+- **Workstream 3 (`rules.example.yaml`, `dist/rules.yaml`, `blackbox/requests/`)**:
+  Disabled bare Next.js RSC transport/route false-positive rules, added
+  individual forged Next.js internal header rules and `nuxt-ipx-ssrf`, narrowed
+  `nextjs-image-optimizer-ssrf`, `qwik-rpc-deserialization`,
+  `ai-service-management`, `active-storage-root`, `cache-deception`, and
+  `php-deserialization`, expanded `login-throttle`, and closed standalone
+  `role: admin` mass assignment with full blackbox corpus coverage.
+- **Workstream 4 (`src/decoy/runtime.rs`, `src/protection/mod.rs`, `src/admin_access.rs`, `src/config/mod.rs`, `src/proxy/{response,server}.rs`)**:
+  Passive `OriginStack` and root SPA HTML shell detection, `detect_spa_soft_404`
+  enumeration tracking (on both response-rule and fast streaming paths),
+  expanded SPA static asset and framework prefetch exemptions for scraping,
+  expanded `DEFAULT_AUTH_PATHS` and `default_session_cookies()`, and expanded
+  `admin_access` presets (`generic-admin`, `nodejs-admin`,
+  `headless-cms-admin`).
+- **Workstream 5 (`src/decoy/{lure,config,mod}.rs`)**:
+  Stack-adaptive `Dotenv`, format-authentic `EditorBackup`, new `ErrorLog`,
+  `OidcDiscovery`, `Npmrc`, `Jwks`, and `SourceMap` templates, `Preset::NodeEnv`,
+  and root `POST /mcp` SPA soft-404 / non-JSON `405` ghost takeover.
+- **Workstream 6 (`src/decoy/{oracle,phantom,shadow,mcp,runtime,response}.rs`)**:
+  Protocol-aware Oracle Degradation (`RscFlight`, `SvelteKitData`, `Json`,
+  `Html`) with expanded auth-endpoint classification plus passive origin JSON
+  trailing-newline and safe `Cache-Control` alignment (matching Express
+  30-byte `W/"1e-..."` responses without synthetic `Cache-Control`), neutral
+  enterprise IAM/operations decoy schemas across steering, Phantom, Shadow,
+  challenge, and MCP payloads, and JS/SPA stack adaptation across Phantom
+  Oracles (PostgreSQL/Nunjucks), Shadow Reality (`/app`, `node`, PostgreSQL),
+  and Mirage MCP (`admin-gateway.md`, `nunjucks-sandbox`), while preserving
+  classic PHP/Apache behavior unchanged.

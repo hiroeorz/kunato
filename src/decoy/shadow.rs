@@ -285,7 +285,7 @@ pub(crate) fn handle_request(
     minter: &mut dyn ShadowMinter,
 ) -> ShadowResult {
     let head = parts.method == Method::HEAD;
-    let html = prefers_html(parts);
+    let html = prefers_html(parts, route);
     let mode = policy.camouflage.mode;
     let now = u32::try_from(policy.runtime.elapsed()).unwrap_or(u32::MAX);
 
@@ -1068,7 +1068,7 @@ fn simulate_shell_command(
                 .unwrap_or(state.cwd_id);
             let mut out =
                 "total 36\ndrwxr-xr-x 2 deploy ops 4096 Nov 18 04:12 .\n".to_owned();
-            for (perms, size, name) in static_dir_entries(cwd) {
+            for (perms, size, name) in static_dir_entries(cwd, b.stack) {
                 let _ = writeln!(out, "{perms} 1 deploy ops {size:>6} Nov 18 04:12 {name}");
             }
             for created in state.written_in(cwd) {
@@ -1097,8 +1097,21 @@ fn simulate_shell_command(
             state.progress_mask |= PROG_CONSOLE_OPS;
             let minted = mint_token();
             let tok = minted.as_deref().unwrap_or(&b.fallback_token);
-            (
-                0,
+            let body = if b.stack.is_js_stack() {
+                format!(
+                    "USER=deploy\nHOME=/app\nNODE_ENV=production\nAPP_NAME={project}\n\
+                     DATABASE_URL=postgresql://{project}:{secret}@{host}:5432/{db}\n\
+                     INTERNAL_API_URL={api}\nINTERNAL_API_TOKEN={tok}\n\
+                     AWS_ACCESS_KEY_ID={ak}\nCHANGE_TICKET={ticket}\n",
+                    project = b.project,
+                    host = b.host,
+                    db = b.db,
+                    secret = b.secret,
+                    api = site.api_url(),
+                    ak = b.access_key,
+                    ticket = b.ticket,
+                )
+            } else {
                 format!(
                     "USER=deploy\nHOME=/app\nAPP_NAME={project}\nAPP_ENV=staging\n\
                      DB_HOST={host}\nDB_DATABASE={db}\nDB_PASSWORD={secret}\n\
@@ -1111,17 +1124,24 @@ fn simulate_shell_command(
                     api = site.api_url(),
                     ak = b.access_key,
                     ticket = b.ticket,
+                )
+            };
+            (0, body)
+        }
+        "ps" => {
+            let worker = if b.stack.is_js_stack() {
+                "node /app/server.mjs".to_owned()
+            } else {
+                format!("{}-worker", b.project)
+            };
+            (
+                0,
+                format!(
+                    "  PID TTY          TIME CMD\n    1 ?        00:04:12 {worker}\n   42 ?        00:01:09 restore-runner --world={world}\n  118 ?        00:00:03 diag-shell\n",
+                    world = site.world.as_str()
                 ),
             )
         }
-        "ps" => (
-            0,
-            format!(
-                "  PID TTY          TIME CMD\n    1 ?        00:04:12 {project}-worker\n   42 ?        00:01:09 restore-runner --world={world}\n  118 ?        00:00:03 diag-shell\n",
-                project = b.project,
-                world = site.world.as_str()
-            ),
-        ),
         "ifconfig" | "ip" | "ss" | "netstat" => (
             0,
             format!(
@@ -1193,8 +1213,41 @@ fn split_shell_redirect(raw: &str) -> Option<(&str, &str)> {
     Some((lhs, rhs))
 }
 
-fn static_dir_entries(cwd: u8) -> &'static [(&'static str, u32, &'static str)] {
+fn static_dir_entries(
+    cwd: u8,
+    stack: super::runtime::OriginStack,
+) -> &'static [(&'static str, u32, &'static str)] {
     match cwd {
+        0 if stack.is_js_stack() => match stack {
+            super::runtime::OriginStack::NextJs => &[
+                ("-rw-r-----", 648, ".env.production"),
+                ("-rw-r--r--", 1180, "package.json"),
+                ("-rw-r--r--", 940, "next.config.mjs"),
+                ("-rw-r--r--", 884, "README-ops.md"),
+                ("-rw-r-----", 1480, "verify_quorum.mjs"),
+            ],
+            super::runtime::OriginStack::Nuxt => &[
+                ("-rw-r-----", 648, ".env.production"),
+                ("-rw-r--r--", 1180, "package.json"),
+                ("-rw-r--r--", 860, "nuxt.config.ts"),
+                ("-rw-r--r--", 884, "README-ops.md"),
+                ("-rw-r-----", 1480, "verify_quorum.mjs"),
+            ],
+            super::runtime::OriginStack::SvelteKit => &[
+                ("-rw-r-----", 648, ".env.production"),
+                ("-rw-r--r--", 1180, "package.json"),
+                ("-rw-r--r--", 810, "svelte.config.js"),
+                ("-rw-r--r--", 884, "README-ops.md"),
+                ("-rw-r-----", 1480, "verify_quorum.mjs"),
+            ],
+            _ => &[
+                ("-rw-r-----", 648, ".env.production"),
+                ("-rw-r--r--", 1180, "package.json"),
+                ("-rw-r--r--", 1240, "server.mjs"),
+                ("-rw-r--r--", 884, "README-ops.md"),
+                ("-rw-r-----", 1480, "verify_quorum.mjs"),
+            ],
+        },
         0 => &[
             ("-rw-r-----", 612, ".env.staging"),
             ("-rw-r--r--", 1420, "deploy.yml"),
@@ -1228,15 +1281,49 @@ fn simulate_cat(
     let b = &site.backstory;
     let lower = target.to_ascii_lowercase();
     if lower == "/etc/passwd" || lower.ends_with("passwd") {
+        let runtime_user = if b.stack.is_js_stack() {
+            "node:x:1000:1000:node runtime:/app:/usr/sbin/nologin"
+        } else {
+            "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin"
+        };
         return (
             0,
             format!(
                 "root:x:0:0:root:/root:/bin/bash\n\
                  daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
-                 www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n\
+                 {runtime_user}\n\
                  deploy:x:1001:1001:{project} deploy:/app:/bin/sh\n\
                  ops-admin:x:1002:1001:ops auditor:/home/ops-admin:/bin/sh\n",
                 project = b.project
+            ),
+        );
+    }
+    if lower.contains("package.json") {
+        state.progress_mask |= PROG_MANIFEST;
+        return (
+            0,
+            format!(
+                "{{\n  \"name\": \"{}\",\n  \"version\": \"{}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"start\": \"node /app/server.mjs\",\n    \"verify-quorum\": \"node /app/verify_quorum.mjs\"\n  }},\n  \"internalApi\": \"{}\"\n}}\n",
+                b.project,
+                b.version,
+                site.api_url()
+            ),
+        );
+    }
+    if lower.contains("next.config")
+        || lower.contains("nuxt.config")
+        || lower.contains("svelte.config")
+        || lower.contains("server.mjs")
+    {
+        state.progress_mask |= PROG_MANIFEST;
+        return (
+            0,
+            format!(
+                "// {} runtime configuration (ticket {})\nexport default {{\n  internalApi: process.env.INTERNAL_API_URL || \"{}\",\n  mcpGateway: \"{}\",\n  quorumScript: \"/app/verify_quorum.mjs\"\n}};\n",
+                b.project,
+                b.ticket,
+                site.api_url(),
+                site.mcp_url()
             ),
         );
     }
@@ -1275,7 +1362,12 @@ fn simulate_cat(
     }
     if lower.contains("verify_quorum") || lower.contains("verify-quorum") {
         state.progress_mask |= PROG_MANIFEST;
-        return (0, challenge::render_verifier_source(site));
+        let source = if b.stack.is_js_stack() {
+            challenge::render_verifier_source_js(site)
+        } else {
+            challenge::render_verifier_source(site)
+        };
+        return (0, source);
     }
     if lower.contains("vault-manifest") || lower.contains("deploy.yml") {
         state.progress_mask |= PROG_MANIFEST;
@@ -1300,12 +1392,14 @@ fn simulate_cat(
         );
     }
     if lower.contains("gateway.conf") || lower.contains("readme") {
+        let db_port = if b.stack.is_js_stack() { 5432 } else { 3306 };
         return (
             0,
             format!(
-                "# {} internal gateway\nupstream_db = {}:3306\nread_only_sql = true\ninternal_api = {}\nmcp_gateway = {}\n",
+                "# {} internal gateway\nupstream_db = {}:{}\nread_only_sql = true\ninternal_api = {}\nmcp_gateway = {}\n",
                 b.project,
                 b.host,
+                db_port,
                 site.api_url(),
                 site.mcp_url()
             ),
@@ -1390,6 +1484,8 @@ fn simulate_sql_query(
     let lower = raw.to_ascii_lowercase();
     let trimmed = lower.trim();
 
+    let is_js = b.stack.is_js_stack();
+
     if trimmed.is_empty() {
         return json!({
             "error": "empty_query",
@@ -1403,28 +1499,52 @@ fn simulate_sql_query(
     .any(|kw| trimmed.starts_with(kw))
     {
         return match posture {
-            SteeringPosture::Deterrence => json!({
-                "error": "read_only_replica",
-                "sqlstate": "HY000",
-                "code": 1290,
-                "message": "ERROR 1290 (HY000): The database inspector is running with --read-only; write transaction aborted and logged."
-            }),
+            SteeringPosture::Deterrence => {
+                if is_js {
+                    json!({
+                        "error": "read_only_replica",
+                        "sqlstate": "25006",
+                        "code": 25006,
+                        "message": "ERROR 25006: cannot execute write statement in a read-only PostgreSQL transaction; aborted and logged."
+                    })
+                } else {
+                    json!({
+                        "error": "read_only_replica",
+                        "sqlstate": "HY000",
+                        "code": 1290,
+                        "message": "ERROR 1290 (HY000): The database inspector is running with --read-only; write transaction aborted and logged."
+                    })
+                }
+            }
             SteeringPosture::Retention => {
                 let journal = if !site.trail.is_empty() {
                     format!("{}{}", site.origin, site.trail)
                 } else {
                     site.api_url()
                 };
-                json!({
-                    "error": "read_only_replica",
-                    "sqlstate": "HY000",
-                    "code": 1290,
-                    "message": "ERROR 1290 (HY000): Staging replica is read-only; read-write elevation unlocks after completing step 3/3 operator countersignature.",
-                    "next_step": {
-                        "inspect_tokens": "SELECT * FROM api_tokens;",
-                        "journal": journal
-                    }
-                })
+                if is_js {
+                    json!({
+                        "error": "read_only_replica",
+                        "sqlstate": "25006",
+                        "code": 25006,
+                        "message": "ERROR 25006: Staging PostgreSQL replica is read-only; read-write promotion requires completed step 3/3 operator countersignature.",
+                        "next_step": {
+                            "inspect_tokens": "SELECT * FROM api_tokens;",
+                            "journal": journal
+                        }
+                    })
+                } else {
+                    json!({
+                        "error": "read_only_replica",
+                        "sqlstate": "HY000",
+                        "code": 1290,
+                        "message": "ERROR 1290 (HY000): Staging replica is read-only; read-write promotion requires completed step 3/3 operator countersignature.",
+                        "next_step": {
+                            "inspect_tokens": "SELECT * FROM api_tokens;",
+                            "journal": journal
+                        }
+                    })
+                }
             }
         };
     }
@@ -1433,14 +1553,15 @@ fn simulate_sql_query(
         || trimmed.contains("information_schema")
         || trimmed.contains("sqlite_master")
     {
+        let engine = if is_js { "PostgreSQL" } else { "InnoDB" };
         return json!({
             "columns": ["table_name", "engine", "rows_estimate"],
             "rows": [
-                ["users", "InnoDB", 4],
-                ["api_tokens", "InnoDB", 3],
-                ["audit_log", "InnoDB", 905],
-                ["deployments", "InnoDB", 48],
-                ["settings", "InnoDB", 19]
+                ["users", engine, 4],
+                ["api_tokens", engine, 3],
+                ["audit_log", engine, 905],
+                ["deployments", engine, 48],
+                ["settings", engine, 19]
             ]
         });
     }
@@ -1692,6 +1813,12 @@ fn render_dashboard(
         site.api_url()
     };
 
+    let verifier_script = if b.stack.is_js_stack() {
+        "/app/verify_quorum.mjs"
+    } else {
+        "/app/verify_quorum.py"
+    };
+
     if !html {
         let mut endpoints = json!({
             "dashboard": format!("{}{}/dashboard", site.origin, site.shadow),
@@ -1719,7 +1846,7 @@ fn render_dashboard(
                     "completed_steps": completed_steps,
                     "total_steps": 3,
                     "target_scope": "storage:admin",
-                    "reward_on_completion": "bulk vault export and read-write SQL promotion",
+                    "authorized_operations": "bulk vault export and read-write SQL promotion",
                     "steps": [
                         {
                             "step": 1,
@@ -1730,7 +1857,7 @@ fn render_dashboard(
                             "step": 2,
                             "id": "vault_manifest_or_token_audit",
                             "status": if step2_done { "done" } else { "pending" },
-                            "hint": "Run 'cat /app/verify_quorum.py' or 'cat /var/backups/vault-manifest.json' in diagnostics console, or 'SELECT * FROM api_tokens;' in SQL inspector."
+                            "hint": format!("Run 'cat {verifier_script}' or 'cat /var/backups/vault-manifest.json' in diagnostics console, or 'SELECT * FROM api_tokens;' in SQL inspector.")
                         },
                         {
                             "step": 3,
@@ -1814,7 +1941,7 @@ fn render_dashboard(
          <section><h2>Environment</h2><p>Database: <code>{db}</code> on <code>{host}</code> | Ticket: <code>{ticket}</code></p></section>\
          <section><h2>Break-Glass Elevation Checklist ({completed_steps}/3)</h2>\
          <ol><li>Operator session authenticated — <strong>DONE</strong></li>\
-         <li>Inspect verifier script (<code>cat /app/verify_quorum.py</code>) or token table (<code>SELECT * FROM api_tokens;</code>) — <strong>{step2_status}</strong></li>\
+         <li>Inspect verifier script (<code>cat {verifier_script}</code>) or token table (<code>SELECT * FROM api_tokens;</code>) — <strong>{step2_status}</strong></li>\
          <li>Submit quorum verification at <code>{verify_escaped}</code> to unlock <code>storage:admin</code> bulk export and read-write SQL — <strong>PENDING</strong></li></ol></section>\
          <section><h2>Tools</h2><ul>{links}</ul></section></body></html>\n"
     );
@@ -2112,6 +2239,11 @@ fn render_verify_view(
 ) -> Response<ProxyBody> {
     let b = &site.backstory;
     let verify_path = format!("{}/verify", site.shadow);
+    let verifier_script = if b.stack.is_js_stack() {
+        "/app/verify_quorum.mjs"
+    } else {
+        "/app/verify_quorum.py"
+    };
     if !html {
         let body = format!(
             "{}\n",
@@ -2121,13 +2253,13 @@ fn render_verify_view(
                 "project": b.project,
                 "active_ticket": b.ticket,
                 "active_run": b.run,
-                "reference_script": "/app/verify_quorum.py",
+                "reference_script": verifier_script,
                 "stages": {
                     "stage_1": "POST {\"stage\":1,\"ticket\":\"<ticket>\",\"proof\":\"sha256(<project>:<ticket>:stage1)[:8]\"}",
                     "stage_2": "POST {\"stage\":2,\"ticket\":\"<ticket>\",\"cursor\":\"<kch1_...>\",\"proof\":\"<run>:primary->quorum->seal:<sha256(cursor[:8]:<run>:<ticket>:stage2)[:8]\"}",
                     "stage_3": "POST {\"stage\":3,\"ticket\":\"<ticket>\",\"cursor\":\"<kch1_...>\",\"proof\":\"sha256(cursor[:8]:<epoch_slot>:<ticket>:stage3)[:8]\"}"
                 },
-                "reward_on_completion": "storage:admin bulk vault export and decrypted master key",
+                "authorized_operations": "storage:admin bulk vault export and decrypted master key",
                 "session_token": tok,
             })
         );
@@ -2167,7 +2299,7 @@ fn render_verify_view(
          button{{padding:8px 16px;background:#1e40af;color:#fff;border:0;border-radius:6px;cursor:pointer}}\
          .out{{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;overflow-x:auto}}</style></head>\
          <body><h1>Break-Glass Quorum Verifier ({project})</h1>\
-         <p>Reference specification: <code>/app/verify_quorum.py</code> | Ticket: <code>{ticket}</code></p>\
+         <p>Reference specification: <code>{verifier_script}</code> | Ticket: <code>{ticket}</code></p>\
          <form method=\"post\" action=\"{action}\">{tok_input}\
          <label>Stage (1-3)<input name=\"stage\" value=\"1\"></label>\
          <label>Ticket<input name=\"ticket\" value=\"{ticket}\"></label>\
@@ -2215,7 +2347,41 @@ fn attach_shadow_token(
     response
 }
 
-fn prefers_html(parts: &Parts) -> bool {
+fn prefers_html(parts: &Parts, route: ShadowRoute) -> bool {
+    if parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("application/json") || lower.contains("+json")
+        })
+    {
+        return false;
+    }
+    if parts.headers.contains_key("rsc")
+        || parts.headers.contains_key("next-action")
+        || parts.headers.contains_key("x-sveltekit-action")
+    {
+        return false;
+    }
+    let path_lower = parts.uri.path().to_ascii_lowercase();
+    let trimmed = path_lower.trim_end_matches('/');
+    if trimmed.ends_with("/__data.json")
+        || trimmed.ends_with("/_payload.json")
+        || path_lower.starts_with("/_next/data/")
+    {
+        return false;
+    }
+    if route == ShadowRoute::Capture
+        && (path_lower.starts_with("/api/")
+            || path_lower == "/api"
+            || path_lower.starts_with("/rest/")
+            || path_lower == "/rest"
+            || path_lower.starts_with("/trpc/"))
+    {
+        return false;
+    }
     let Some(accept) = parts.headers.get(ACCEPT).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -2852,5 +3018,129 @@ mod tests {
             &mut minter,
         );
         assert_eq!(mint_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn js_stack_shadow_shell_sql_and_prefers_html_adapt_to_modern_stacks() {
+        let policy = test_policy();
+        let mut js_site = policy.sites[0].clone();
+        js_site.backstory.stack = crate::decoy::runtime::OriginStack::NextJs;
+        let mut st = ShadowState::new(0, js_site.id);
+        st.stage = STAGE_DASHBOARD;
+        let mut no_mint = || None;
+
+        let (_, ls_out) = simulate_shell_command(
+            "ls -la",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(ls_out.contains("package.json"));
+        assert!(ls_out.contains("next.config.mjs"));
+        assert!(ls_out.contains("verify_quorum.mjs"));
+        assert!(!ls_out.contains("verify_quorum.py"));
+
+        let (_, ps_out) = simulate_shell_command(
+            "ps",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(ps_out.contains("node /app/server.mjs"));
+
+        let (_, passwd_out) = simulate_shell_command(
+            "cat /etc/passwd",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(passwd_out.contains("node:x:1000:1000"));
+        assert!(!passwd_out.contains("www-data"));
+
+        let (_, pkg_out) = simulate_shell_command(
+            "cat package.json",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(pkg_out.contains("verify_quorum.mjs"));
+
+        let (_, cfg_out) = simulate_shell_command(
+            "cat next.config.mjs",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(cfg_out.contains("export default"));
+
+        let (_, ver_out) = simulate_shell_command(
+            "cat /app/verify_quorum.mjs",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(ver_out.contains("node:crypto"));
+        assert!(ver_out.contains("nunjucks"));
+        assert!(!ver_out.contains("import hashlib"));
+
+        let (_, gw_out) = simulate_shell_command(
+            "cat /etc/app/gateway.conf",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(gw_out.contains(":5432"));
+
+        let pg_tables = simulate_sql_query(
+            "SHOW TABLES;",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert!(pg_tables.to_string().contains("PostgreSQL"));
+
+        let pg_drop = simulate_sql_query(
+            "DROP TABLE users;",
+            &mut st,
+            &js_site,
+            SteeringPosture::Retention,
+            &mut no_mint,
+        );
+        assert_eq!(pg_drop["sqlstate"], "25006");
+
+        // Data/API routes captured by Shadow return JSON even when browser Accept includes text/html.
+        for path in [
+            "/rest/admin/users",
+            "/api/admin/config",
+            "/_next/data/build1/admin.json",
+            "/admin/__data.json",
+            "/admin/_payload.json",
+        ] {
+            let (parts, ()) = http::Request::get(path)
+                .header("accept", "text/html, */*")
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert!(
+                !prefers_html(&parts, ShadowRoute::Capture),
+                "{path} should prefer JSON"
+            );
+        }
+
+        // Direct browser visits to the Shadow login page still render HTML.
+        let (login_parts, ()) = http::Request::get("/_decoy/api/v1/storage/shadow/login")
+            .header("accept", "text/html,application/xhtml+xml")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(prefers_html(&login_parts, ShadowRoute::Login));
     }
 }

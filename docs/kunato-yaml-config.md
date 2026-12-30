@@ -181,6 +181,7 @@ limits:
       enabled: true
       static_suffixes: [.css, .js, .png]
       auth_cookies: [session, auth]
+      exempt_prefixes: [/_next/static/, /_nuxt/, /_app/, /assets/, /static/]
     redirects:
       allowed_hosts: [example.com]
       parameters: [next, return_to]
@@ -195,7 +196,7 @@ limits:
     max_empty_files: 16
     max_complexity: 4096
   json:
-    max_keys: 256
+    max_keys: 1024
   saml:
     mode: strict
     max_decoded_bytes: 1048576
@@ -236,6 +237,7 @@ protection:
       action: BLOCK
       not_found_ratio: 0.5
       distinct_paths: 40
+      detect_spa_soft_404: true
     auth:
       enabled: true
       action: BLOCK
@@ -258,7 +260,7 @@ protection:
       distinct_paths: 40
     session:
       enabled: true
-      cookies: [session, _session_id, JSESSIONID, PHPSESSID, connect.sid]
+      cookies: [session, _session_id, JSESSIONID, PHPSESSID, connect.sid, token, __session, nuxt-session, next-auth.session-token, __Secure-next-auth.session-token, authjs.session-token, __Secure-authjs.session-token, better-auth.session_token]
       baseline_min_observations: 2
       baseline_ttl: 720h
       max_tracked: 10000
@@ -535,7 +537,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `timeouts.body_read` | `30s` | Time allowed to read a request body. |
 | `timeouts.upstream_connect` | `5s` | TCP/TLS connection timeout to the upstream. |
 | `timeouts.upstream_response` | `30s` | Time allowed for the upstream response head. |
-| `timeouts.response_body` | `5m` | Total time allowed for the response body across HTTP/1.1, HTTP/2, and HTTP/3 streams. |
+| `timeouts.response_body` | `5m` | Total time allowed for the response body across HTTP/1.1, HTTP/2, and HTTP/3 streams. Server-Sent Events (`text/event-stream`) are exempt from this fixed total duration while `timeouts.connection_idle` remains active. |
 | `timeouts.shutdown_grace` | `10s` | Grace period for in-flight work during shutdown. |
 | `timeouts.connection_idle` | `60s` | Idle keep-alive connection lifetime. |
 | `timeouts.websocket_idle` | `10m` | Idle WebSocket tunnel lifetime. |
@@ -584,6 +586,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.hardening.cache_deception.enabled` | `true` | Reject cache-deception path/cookie shapes. |
 | `limits.hardening.cache_deception.static_suffixes` | `[]` | Static suffixes; empty uses the built-in list. |
 | `limits.hardening.cache_deception.auth_cookies` | `[]` | Authentication cookies; empty uses the built-in list. |
+| `limits.hardening.cache_deception.exempt_prefixes` | built-in SPA/static prefixes | Path prefixes (up to 64, starting and ending with `/`) exempted from cache-deception checks when every decoded and normalized path form has no `..`, `;`, or encoded separators. Omit to use built-in prefixes (`/_next/static/`, `/_nuxt/`, `/_app/`, `/_astro/`, `/_build/`, `/assets/`, `/static/`, `/build/`, `/dist/`, `/public/`, `/chunks/`, `/js/`, `/css/`, `/images/`, `/img/`, `/fonts/`, `/media/`); set `[]` to disable prefix exemptions. Exact clean root static files (`/favicon.ico`, `/robots.txt`, `/sitemap.xml`, `/manifest.json`, `/main.js`, `/sw.js`, etc.) remain exempt. |
 | `limits.hardening.redirects.enabled` | enabled when an allowed host is listed | Validate redirect targets; explicit `false` disables it. |
 | `limits.hardening.redirects.allowed_hosts` | `[]` | Hosts accepted as redirect targets. |
 | `limits.hardening.redirects.parameters` | `[]` | Redirect parameter names; empty uses the built-in list. |
@@ -596,7 +599,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.form.max_fields` | `1000` | Maximum decoded fields. |
 | `limits.form.max_empty_files` | `16` | Maximum empty file parts. |
 | `limits.form.max_complexity` | `4096` | Maximum aggregate form complexity. |
-| `limits.json.max_keys` | `256` | Maximum member keys in any JSON object; `0` disables the check. |
+| `limits.json.max_keys` | `1024` | Maximum member keys in any JSON object; `0` disables the check. |
 | `limits.saml.mode` | `strict` | `off`, `log`, or `strict` SAML structural inspection. |
 | `limits.saml.max_decoded_bytes` | `1048576` (1 MiB) | Request-wide decoded SAML budget. |
 | `limits.saml.multi_assertion` | `block` | `log` or `block` for multiple assertions with different subjects. |
@@ -612,7 +615,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | --- | --- | --- |
 | `protection.enabled` | `true` | Enable rate limits, connection caps, bans, and behavioral detection. |
 | `protection.allowlist` | `[]` | Source CIDRs exempt from protection. This is not a rule `ALLOW`. |
-| `protection.max_connections_per_ip` | `32` | Concurrent connections per source. |
+| `protection.max_connections_per_ip` | `32` | Concurrent connections per direct transport peer; peers matched by `client_ip.trusted_proxies` are exempt from the per-IP cap while `protection.max_connections` still applies globally. |
 | `protection.max_connections` | `1024` | Concurrent connections overall. |
 | `protection.requests_per_second` | `20` | Per-source token refill rate. |
 | `protection.burst` | `60` | Per-source token bucket capacity. |
@@ -634,6 +637,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.enumeration.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.enumeration.not_found_ratio` | `0.5` | 404 ratio threshold. |
 | `protection.behavior.enumeration.distinct_paths` | `40` | Distinct 404 path threshold. |
+| `protection.behavior.enumeration.detect_spa_soft_404` | `true` | Count repeated `200 text/html` responses matching the passively observed root `/` SPA shell across distinct non-root paths as soft-404 enumeration. |
 | `protection.behavior.auth.enabled` | `true` | Enable authentication-failure detection. |
 | `protection.behavior.auth.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.auth.min_failures` | `20` | Failure threshold. |
@@ -649,7 +653,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.scraping.min_requests` | `40` | Minimum 200 responses. |
 | `protection.behavior.scraping.distinct_paths` | `40` | Distinct 200 paths. |
 | `protection.behavior.session.enabled` | `true` | Bounded session country tracking; contributes sequence evidence only. |
-| `protection.behavior.session.cookies` | `[session, _session_id, JSESSIONID, PHPSESSID, connect.sid]` | Cookies hashed for the session baseline. |
+| `protection.behavior.session.cookies` | 13 built-in cookies (`session`, `_session_id`, `JSESSIONID`, `PHPSESSID`, `connect.sid`, `token`, `__session`, `nuxt-session`, NextAuth/Auth.js, BetterAuth) | Cookies hashed for the session baseline and cross-IP tainting. |
 | `protection.behavior.session.baseline_min_observations` | `2` | Request-side baseline observations. |
 | `protection.behavior.session.baseline_ttl` | `30d` (`720h`) | Baseline lifetime. |
 | `protection.behavior.session.max_tracked` | `10000` | Bounded session table. |
@@ -714,7 +718,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `admin.listen` | `127.0.0.1:9090` | Admin listener address; must be loopback. |
 | `admin_access.enabled` | `true` | Enable the administrative-function gate; `default: open` keeps normal access. |
 | `admin_access.default` | `open` | `open` or `close` when no override matches. |
-| `admin_access.presets` | `true` | Load built-in presets for common admin panels. |
+| `admin_access.presets` | `true` | Load built-in presets for common admin panels (WordPress, Rails, Laravel, generic/REST/meta-framework `/admin` routes, `nodejs-admin`, `headless-cms-admin`, phpMyAdmin, Adminer, Tomcat/JBoss, Solr, Spring Actuator, Nextcloud, Ghost, TYPO3). |
 | `admin_access.default_ttl` | `10m` | Default override lifetime. |
 | `admin_access.max_ttl` | `1h` | Maximum override lifetime. |
 | `admin_access.max_overrides` | `64` | Bounded override table. |
@@ -795,7 +799,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.token_ttl` | `2h` | Credential validity window, 1m..24h. |
 | `decoys.on_reuse` | `MIRAGE` | `LOG`, `BLOCK`, or `MIRAGE` for a valid token used outside the sink. |
 | `decoys.on_occurrence` | `LOG` | `LOG` or `BLOCK` for an ordinary token occurrence. |
-| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`, configured `site.origin`/`doc_root`) or `origin` (harmonized headers, validators, request-consistent validated `Host`/scheme on `default_site`/alias lures, `/var/www/html` fallback doc root, and passive upstream `Server`/`X-Powered-By`/security/static-custom-header/`ETag`/JSON-envelope fingerprinting). |
+| `decoys.camouflage.mode` | `origin` | `strict` (forced proxy headers, `no-store`, configured `site.origin`/`doc_root`) or `origin` (harmonized headers, validators, request-consistent validated `Host`/scheme on `default_site`/alias lures, passive upstream `Server`/`X-Powered-By`/HTML stack detection for PHP/Apache and Node/Next.js/Nuxt/SvelteKit/SPA origins, stack-consistent `/app` vs `/var/www/html` doc root, security/static-custom-header/`ETag`/JSON-envelope fingerprinting). |
 | `decoys.camouflage.not_found.style` | `html` with `origin`; `plain` with `strict` | `plain`, `html`, `json`, or `custom` fallback for trap/file routes. |
 | `decoys.camouflage.not_found.content_type` | none | Required with `style: custom`. |
 | `decoys.camouflage.not_found.body` | none | Required with `style: custom`; at most 4096 bytes. |
@@ -803,7 +807,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.families` | all nine | `env`, `vcs`, `backup`, `cloud`, `ssh`, `ci`, `history`, `debug`, `api-docs`. |
 | `decoys.ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document. |
 | `decoys.ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response. |
-| `decoys.ghost.spa_soft_404` | `true` | Treat an upstream `200 OK` with an HTML `Content-Type` (`text/html` or `application/xhtml+xml`) as a soft-404 strictly for non-HTML machine-readable discovery and specification routes (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, `openapi.json`/`swagger.json`/`openapi.yaml`/`swagger.yaml`, `/.well-known/openid-configuration`, `*.sql`, well-known SSH private keys); never overrides real JSON/XML/plain-text responses or HTML pages such as `/docs`. |
+| `decoys.ghost.spa_soft_404` | `true` | Treat an upstream `200 OK` with an HTML `Content-Type` (`text/html` or `application/xhtml+xml`) as a soft-404 strictly for non-HTML machine-readable discovery and specification routes (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, `openapi.json`/`swagger.json`/`openapi.yaml`/`swagger.yaml`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`, `*.js.map`/`*.mjs.map`, `debug.log`/`error.log`/`laravel.log`, `.npmrc`, `*.sql`, well-known SSH private keys), and allow root `POST /mcp` (`Content-Type: application/json`) Mirage MCP takeover over SPA `200 text/html` or non-JSON `405` fallbacks; never overrides real JSON/XML/plain-text responses or HTML pages such as `/docs`. |
 | `decoys.discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404. |
 | `decoys.discovery.sitemap` | `true` | Synthesize `/sitemap.xml` when the upstream returns 404. |
 | `decoys.discovery.security_txt` | `true` | Synthesize `/.well-known/security.txt` when the upstream returns 404. |
@@ -871,11 +875,11 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.sites[].sink` | required | Exact non-root local fake-API path. |
 | `decoys.sites[].aliases` | `[]` | Up to 16 additional authorities routed to the site (same port-matching semantics as `origin`). |
 | `decoys.sites[].token_prefix` | derived | Optional 4..16 character credential prefix. |
-| `decoys.sites[].presets` | `[]`; generated site uses three | `dotenv`, `git-config`, `wordpress-backup`, `spring-env`. |
+| `decoys.sites[].presets` | `[]`; generated site uses three | `dotenv`, `node-env`, `git-config`, `wordpress-backup`, `spring-env`. |
 | `decoys.sites[].disabled_paths` | `[]` | Preset paths to remove. |
 | `decoys.sites[].paths` | `[]` | Local entries that replace a preset at the same path. |
 | `decoys.sites[].paths[].path` | required | Exact non-root absolute trap path. |
-| `decoys.sites[].paths[].template` | required | Built-in lure template name (for example `dotenv`, `git-config`, `wp-config`, `spring-env`, or `notes`). |
+| `decoys.sites[].paths[].template` | required | Built-in lure template name (for example `dotenv`, `git-config`, `wp-config`, `spring-env`, `error-log`, `oidc-discovery`, `npmrc`, `jwks`, `source-map`, or `notes`). |
 
 ## Categories and rules
 

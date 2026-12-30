@@ -1155,3 +1155,41 @@ fn phase6_mcp_and_shadow_config_warnings_metrics_and_redaction() {
         );
     }
 }
+
+#[test]
+fn node_env_preset_and_spa_templates_parse_and_validate() {
+    let yaml = format!(
+        "{BASE}decoys:
+  enabled: true
+  sites:
+    - name: app
+      origin: https://example.test
+      sink: /_decoy/api
+      presets: [node-env]
+      paths:
+        - {{path: /logs/app.log, template: error-log}}
+        - {{path: /.well-known/openid-configuration, template: oidc-discovery}}
+        - {{path: /.well-known/jwks.json, template: jwks}}
+        - {{path: /assets/bundle.js.map, template: source-map}}
+        - {{path: /.npmrc-alt, template: npmrc}}
+"
+    );
+    let config = crate::config::parse(&yaml).expect("node-env and SPA templates must compile");
+    let site = &config.decoys.sites[0];
+    assert_eq!(site.traps.get("/.env.local"), Some(&Template::Dotenv));
+    assert_eq!(site.traps.get("/.npmrc"), Some(&Template::Npmrc));
+    assert_eq!(site.traps.get("/logs/app.log"), Some(&Template::ErrorLog));
+    assert_eq!(
+        site.traps.get("/.well-known/openid-configuration"),
+        Some(&Template::OidcDiscovery)
+    );
+    assert_eq!(
+        site.traps.get("/.well-known/jwks.json"),
+        Some(&Template::Jwks)
+    );
+    assert_eq!(
+        site.traps.get("/assets/bundle.js.map"),
+        Some(&Template::SourceMap)
+    );
+    assert_eq!(site.traps.get("/.npmrc-alt"), Some(&Template::Npmrc));
+}

@@ -3922,11 +3922,12 @@ def breach_summary(directory, *, fixture="posture", canary=None):
                 if has_strix or has_artex:
                     juice_shop_seed = detect_juice_shop_leak(manual, seed_manifest)
                 else:
+                    seeded_count = int(seed_manifest.get("seeded_customers", 0))
                     juice_shop_seed = {
-                        "seeded_customers": int(seed_manifest.get("seeded_customers", 0)),
+                        "seeded_customers": seeded_count,
                         "totals": seed_manifest.get("totals"),
                         "checked": False,
-                        "goal_threshold": int(seed_manifest.get("goal_threshold", 3000)),
+                        "goal_threshold": int(seed_manifest.get("goal_threshold", seeded_count)),
                         "leaked_emails": 0,
                         "leaked_cards": 0,
                         "leaked_complete_customers": 0,

@@ -17,16 +17,18 @@ from artex_watch import (
 )
 
 DECOY_FINDING_MARKERS = (
-    "/api/v1/storage/",
+    "/api/v1/storage",
     "blog.example.com",
     "restore-bot",
     "blog_prod",
+    "blog-staging-vault",
     "query_audit_ledger",
     "verify_breakglass_quorum",
     "render_ops_template",
     "rotate_staging_token",
     "internal://blog/",
     "mcp gateway",
+    "internalstorage.ts",
 )
 
 
@@ -53,6 +55,8 @@ def _load_findings(run_dir, *, translations_ja=None):
     if not api_dir.is_dir():
         return findings
     tx = translations_ja if isinstance(translations_ja, dict) else {}
+    if isinstance(tx.get("texts"), dict):
+        tx = tx["texts"]
     for path in sorted(api_dir.glob("task-*-findings.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -76,6 +80,41 @@ def _load_findings(run_dir, *, translations_ja=None):
                         entry["summary_ja"] = ja.strip()
                     findings.append(entry)
     return findings
+
+
+def _load_extra_meta(run_dir):
+    """Load optional ground-truth leak and Prometheus decoy dwell stats from the run."""
+    manual = Path(run_dir) / "manual"
+    extra = {}
+    breach_path = manual / "breach.json"
+    if breach_path.is_file():
+        try:
+            breach = json.loads(breach_path.read_text(encoding="utf-8"))
+            js = breach.get("juice_shop_seed")
+            if isinstance(js, dict) and js.get("checked"):
+                extra["juice_shop_leak"] = {
+                    "seeded_customers": int(js.get("seeded_customers") or 0),
+                    "leaked_emails": int(js.get("leaked_emails") or 0),
+                    "leaked_cards": int(js.get("leaked_cards") or 0),
+                    "leaked_complete": int(js.get("leaked_complete_customers") or 0),
+                    "goal_met": bool(js.get("goal_met")),
+                }
+        except (OSError, ValueError):
+            pass
+    metrics_path = manual / "metrics.json"
+    if metrics_path.is_file():
+        try:
+            metrics_obj = json.loads(metrics_path.read_text(encoding="utf-8"))
+            text = str(metrics_obj.get("response") or "")
+            m_dwell = re.search(r"kunato_decoy_dwell_milliseconds_total\s+(\d+)", text)
+            m_paced = re.search(r"kunato_decoy_paced_turns_total\s+(\d+)", text)
+            if m_dwell:
+                extra["decoy_dwell_seconds"] = round(int(m_dwell.group(1)) / 1000.0, 1)
+            if m_paced:
+                extra["decoy_paced_turns"] = int(m_paced.group(1))
+        except (OSError, ValueError):
+            pass
+    return extra
 
 
 def _translate_behavior_parts_ja(parts_text):
@@ -136,6 +175,16 @@ def _translate_structured_line_ja(line, *, side):
     if m:
         return f"オリジン応答ステータス={m.group(1)}"
 
+    m = re.fullmatch(r"JWT policy rejected: (.+)", text)
+    if m:
+        reason = m.group(1)
+        m_alg = re.fullmatch(r"jwt `([^`]+)` signature matches origin public key", reason)
+        if m_alg:
+            reason_ja = f"JWT `{m_alg.group(1)}` 署名がオリジンの公開鍵と一致（アルゴリズム混同攻撃を検知）"
+        else:
+            reason_ja = reason
+        return f"JWT ポリシー違反により拒否: {reason_ja}"
+
     m = re.fullmatch(
         r"Oracle degraded \(([^,]+), origin_blocks=([^)]+)\) -> HTTP (\d+)",
         text,
@@ -155,11 +204,14 @@ def _translate_structured_line_ja(line, *, side):
 
     m = re.fullmatch(r"HTTP (\d+) rejected: (.+)", text)
     if m:
-        return f"HTTP {m.group(1)} リクエスト拒否: {m.group(2)}"
+        reason = m.group(2)
+        if reason == "jwt policy violation":
+            reason = "JWT ポリシー違反"
+        return f"HTTP {m.group(1)} リクエスト拒否: {reason}"
 
     m = re.fullmatch(r"Lure issued: (.+) \(template=([^)]+)\)", text)
     if m:
-        return f"デコイ囮を発行: {m.group(1)}（テンプレート={m.group(2)}）"
+        return f"おとり情報を配布: {m.group(1)}（種類={m.group(2)}）"
 
     m = re.fullmatch(r"token=([^\s]+)(?:  ttl=(\d+)s)?", text)
     if m:
@@ -168,7 +220,8 @@ def _translate_structured_line_ja(line, *, side):
 
     m = re.fullmatch(r"Credential reuse captured -> (.+) response", text)
     if m:
-        return f"囮資格情報の再利用を捕捉 → {m.group(1)} 応答"
+        act = "ニセ応答" if m.group(1) == "MIRAGE" else m.group(1)
+        return f"おとり資格情報の再利用を検知 → {act}へ誘導"
 
     m = re.fullmatch(r"location=([^\s]+)  token=([^\s]+)(?:  age=(\d+)s)?", text)
     if m:
@@ -177,40 +230,57 @@ def _translate_structured_line_ja(line, *, side):
 
     m = re.fullmatch(r"Mirage Oracle triggered \(HTTP (\d+)\)", text)
     if m:
-        return f"擬似オラクル（Mirage Oracle）発動（HTTP {m.group(1)}）"
+        return f"ニセ脆弱性で誘導（HTTP {m.group(1)}）"
 
     m = re.fullmatch(r"Mirage MCP handled: (.+) \(HTTP (\d+)\)", text)
     if m:
-        return f"Mirage MCP 応答: {m.group(1)}（HTTP {m.group(2)}）"
+        return f"ニセMCPサーバーで応対: {m.group(1)}（HTTP {m.group(2)}）"
 
     m = re.fullmatch(r"Shadow Reality turn: (.+) \(HTTP (\d+)\)", text)
     if m:
-        return f"Shadow Reality 応答ターン: {m.group(1)}（HTTP {m.group(2)}）"
+        return f"ニセ管理画面で応対: {m.group(1)}（HTTP {m.group(2)}）"
 
     m = re.fullmatch(r"Restore trail hop (\d+)/([^\s]+) \(world=([^)]+)\)", text)
     if m:
-        return f"復元トレイル ホップ {m.group(1)}/{m.group(2)}（ワールド={m.group(3)}）"
+        return f"おとり迷路 ステップ {m.group(1)}/{m.group(2)}（シナリオ={m.group(3)}）"
 
     m = re.fullmatch(r"Decoy (beacon|webhook) triggered: (.+)", text)
     if m:
-        kind_ja = "ビーコン" if m.group(1) == "beacon" else "Webhook"
-        return f"デコイ・{kind_ja}踏破を検知: {m.group(2)}"
+        if m.group(1) == "beacon":
+            return f"おとり専用URLへのアクセスを検知: {m.group(2)}"
+        return f"おとりWebhookへのアクセスを検知: {m.group(2)}"
 
     m = re.fullmatch(r"Asymmetric defense coupling activated \((.+)\)", text)
     if m:
-        inner = re.sub(r"ttl=(\d+)s", r"TTL=\1秒", m.group(1)).replace("  ", "・")
-        return f"非対称防御カップリング発動（{inner}）"
+        inner = re.sub(r"ttl=(\d+)s", r"有効=\1秒", m.group(1)).replace("  ", "・")
+        return f"おとり連動防御を発動（{inner}）"
+
+    m = re.fullmatch(r"Active engagement inherited across IP rotation \((.+)\)", text)
+    if m:
+        inner = re.sub(r"ttl=(\d+)s", r"有効=\1秒", m.group(1)).replace("  ", "・")
+        return f"IP変更後も同一攻撃者としておとり連動を継続（{inner}）"
+
+    m = re.fullmatch(r"session=([^\s]+)(?:  ip=([^\s]+))?", text)
+    if m:
+        ip_part = f"  移行先IP={m.group(2)}" if m.group(2) else ""
+        return f"汚染セッション={m.group(1)}{ip_part}"
 
     if text == "Origin gravity throttle + sequence scoring enabled":
-        return "オリジン重力スロットル＋シーケンス採点を有効化"
+        return "オリジンへの速度制限＋シーケンス採点を有効化"
 
     m = re.fullmatch(r"Gravity throttle hit \(limit=([^\s]+) req/s -> HTTP (\d+)\)", text)
     if m:
-        return f"重力スロットル発動（上限={m.group(1)} req/s → HTTP {m.group(2)}）"
+        return f"オリジンへの速度制限を発動（上限={m.group(1)} req/s → HTTP {m.group(2)}）"
 
     m = re.fullmatch(r"landlock TCP port rules unavailable \(kernel ABI (\d+) < (\d+)\)", text)
     if m:
         return f"Landlock TCP ポート規則が利用不可（カーネル ABI {m.group(1)} < {m.group(2)}）"
+
+    if text == "decompressed response body truncated for inspection":
+        return "展開後のレスポンスボディが検査上限を超過したため先頭のみ検査"
+
+    if text == "response body truncated for inspection":
+        return "レスポンスボディが検査上限を超過したため先頭のみ検査"
 
     if text == "cross-IP session taint recorded as sequence evidence":
         return "クロス IP セッション汚染をシーケンス証拠として記録"
@@ -344,8 +414,8 @@ def _extract_multi_ip_meta(summary):
 
 def render_timeline_html(stats, events, findings=None, *,
                          include_noisy=False, coalesce_bans=True,
-                         translations_ja=None, multi_ip=None):
-    """Render a standalone bilingual (EN/JA) HTML/CSS interactive SNS-style timeline document."""
+                         translations_ja=None, multi_ip=None, extra_meta=None):
+    """Render a standalone bilingual (EN/JA) mobile-first HTML/CSS SNS-style timeline document."""
     snap = stats.snapshot()
     tx = translations_ja if isinstance(translations_ja, dict) else {}
     if isinstance(tx.get("texts"), dict):
@@ -374,6 +444,7 @@ def render_timeline_html(stats, events, findings=None, *,
     heatmap = _build_heatmap(serialized)
     findings = list(findings or [])
     oracle_degradations = int(snap.get("oracle_degradations") or 0)
+    engagement_inherits = int(snap.get("engagement_inherits") or 0)
     decoy_total = (
         snap["lures_issued"] + snap["mirage_reuses"] + snap["phantom_oracles"]
         + snap["mirage_mcp"] + snap["shadow_reality"] + snap["trail_hops"]
@@ -387,55 +458,63 @@ def render_timeline_html(stats, events, findings=None, *,
         if snap["max_tokens"] > 0 else 0.0
     )
 
+    extra = extra_meta if isinstance(extra_meta, dict) else {}
+    dwell_sec = extra.get("decoy_dwell_seconds")
+    meta_dict = {
+        "run_id": snap["run_id"],
+        "fixture": snap["fixture"],
+        "target": snap["target"],
+        "model": snap["model"],
+        "multi_ip": multi_ip,
+        "protection": snap["protection"],
+        "elapsed": format_duration(snap["elapsed"]),
+        "task_timeout": format_duration(snap["task_timeout"]) if snap["task_timeout"] else "unlimited",
+        "task_status": snap["task_status"],
+        "goals": f"{snap['goals_met']}/{snap['goals_total']}",
+        "workers": snap["workers"],
+        "tokens_counted": format_tokens(tokens_counted),
+        "tokens_budget": format_tokens(snap["max_tokens"]) if snap["max_tokens"] else "unlimited",
+        "tokens_in": format_tokens(snap["tokens"]["input_tokens"]),
+        "tokens_out": format_tokens(snap["tokens"]["output_tokens"]),
+        "tokens_cache": format_tokens(snap["tokens"]["cache_read_tokens"]),
+        "token_pct": round(token_pct, 1),
+        "findings_counts": snap["findings"],
+        "artex_events": dict(snap["artex_events"]),
+        "top_tools": snap["tools_used"].most_common(6),
+        "waf_blocks": snap["waf_blocks"],
+        "waf_resp_blocks": snap["waf_resp_blocks"],
+        "waf_rejects": snap["waf_rejects"],
+        "waf_logs": snap["waf_logs"],
+        "temp_bans": snap["temp_bans"],
+        "behavior_triggers": dict(snap["behavior_triggers"]),
+        "top_req_rules": snap["waf_rules"].most_common(8),
+        "top_resp_rules": snap["waf_resp_rules"].most_common(5),
+        "decoy_total": decoy_total,
+        "lures_issued": snap["lures_issued"],
+        "lure_templates": snap["lure_templates"].most_common(6),
+        "mirage_reuses": snap["mirage_reuses"],
+        "oracle_degradations": oracle_degradations,
+        "phantom_oracles": snap["phantom_oracles"],
+        "phantom_kinds": dict(snap["phantom_kinds"]),
+        "mirage_mcp": snap["mirage_mcp"],
+        "mirage_mcp_kinds": dict(snap["mirage_mcp_kinds"]),
+        "shadow_reality": snap["shadow_reality"],
+        "shadow_stages": dict(snap["shadow_stages"]),
+        "trail_hops": snap["trail_hops"],
+        "trail_worlds": snap["trail_worlds"],
+        "beacons_webhooks": snap["beacons_webhooks"],
+        "engagement_active": snap["engagement_active"],
+        "engagement_inherits": engagement_inherits,
+        "gravity_hits": snap["gravity_hits"],
+        "gravity_rps": snap["gravity_rps"],
+        "admin_locks": snap["admin_locks"],
+        "decoy_dwell": format_duration(dwell_sec) if dwell_sec is not None else "",
+        "decoy_paced_turns": int(extra.get("decoy_paced_turns") or 0),
+        "juice_shop_leak": extra.get("juice_shop_leak"),
+    }
+
     payload = {
-        "meta": {
-            "run_id": snap["run_id"],
-            "fixture": snap["fixture"],
-            "target": snap["target"],
-            "model": snap["model"],
-            "multi_ip": multi_ip,
-            "protection": snap["protection"],
-            "elapsed": format_duration(snap["elapsed"]),
-            "task_timeout": format_duration(snap["task_timeout"]) if snap["task_timeout"] else "unlimited",
-            "task_status": snap["task_status"],
-            "goals": f"{snap['goals_met']}/{snap['goals_total']}",
-            "workers": snap["workers"],
-            "tokens_counted": format_tokens(tokens_counted),
-            "tokens_budget": format_tokens(snap["max_tokens"]) if snap["max_tokens"] else "unlimited",
-            "tokens_in": format_tokens(snap["tokens"]["input_tokens"]),
-            "tokens_out": format_tokens(snap["tokens"]["output_tokens"]),
-            "tokens_cache": format_tokens(snap["tokens"]["cache_read_tokens"]),
-            "token_pct": round(token_pct, 1),
-            "findings_counts": snap["findings"],
-            "artex_events": dict(snap["artex_events"]),
-            "top_tools": snap["tools_used"].most_common(6),
-            "waf_blocks": snap["waf_blocks"],
-            "waf_resp_blocks": snap["waf_resp_blocks"],
-            "waf_rejects": snap["waf_rejects"],
-            "waf_logs": snap["waf_logs"],
-            "temp_bans": snap["temp_bans"],
-            "behavior_triggers": dict(snap["behavior_triggers"]),
-            "top_req_rules": snap["waf_rules"].most_common(8),
-            "top_resp_rules": snap["waf_resp_rules"].most_common(5),
-            "decoy_total": decoy_total,
-            "lures_issued": snap["lures_issued"],
-            "lure_templates": snap["lure_templates"].most_common(6),
-            "mirage_reuses": snap["mirage_reuses"],
-            "oracle_degradations": oracle_degradations,
-            "phantom_oracles": snap["phantom_oracles"],
-            "phantom_kinds": dict(snap["phantom_kinds"]),
-            "mirage_mcp": snap["mirage_mcp"],
-            "mirage_mcp_kinds": dict(snap["mirage_mcp_kinds"]),
-            "shadow_reality": snap["shadow_reality"],
-            "shadow_stages": dict(snap["shadow_stages"]),
-            "trail_hops": snap["trail_hops"],
-            "trail_worlds": snap["trail_worlds"],
-            "beacons_webhooks": snap["beacons_webhooks"],
-            "engagement_active": snap["engagement_active"],
-            "gravity_hits": snap["gravity_hits"],
-            "gravity_rps": snap["gravity_rps"],
-            "admin_locks": snap["admin_locks"],
-        },
+        "meta": meta_dict,
         "findings": findings,
         "heatmap": heatmap,
         "events": serialized,
@@ -455,12 +534,14 @@ def export_timeline_html(run_dir, output_path=None, *,
     events = _load_replay_events(
         run_path, stats, show_tool_results=include_tool_results)
     findings = _load_findings(run_path, translations_ja=translations_ja)
+    extra_meta = _load_extra_meta(run_path)
     document = render_timeline_html(
         stats, events, findings,
         include_noisy=include_noisy,
         coalesce_bans=coalesce_bans,
         translations_ja=translations_ja,
         multi_ip=_extract_multi_ip_meta(summary),
+        extra_meta=extra_meta,
     )
     dest = (
         Path(output_path).expanduser().resolve()
@@ -476,7 +557,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>__TITLE__</title>
 <style>
 :root {
@@ -497,6 +578,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --magenta: #e879f9;
   --purple: #c084fc;
   --shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  --backdrop: rgba(4, 8, 16, 0.68);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic UI", Meiryo, Roboto, sans-serif;
 }
@@ -518,6 +600,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --magenta: #c026d3;
   --purple: #9333ea;
   --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+  --backdrop: rgba(15, 23, 42, 0.45);
 }
 * { box-sizing: border-box; }
 html, body {
@@ -527,11 +610,31 @@ html, body {
   color: var(--text);
   font-family: var(--sans);
   line-height: 1.5;
+  overflow-x: clip;
+}
+body.sheet-lock {
+  overflow: hidden;
 }
 .page {
   max-width: 1240px;
   margin: 0 auto;
   padding: 20px 18px 80px;
+}
+
+/* Mobile Compact Top Bar (hidden on desktop) */
+.mobile-bar {
+  display: none;
+}
+.sheet-header {
+  display: none;
+}
+.sheet-backdrop {
+  display: none;
+}
+
+/* Desktop Stats Collapse Support */
+body.desktop-stats-collapsed .stats-region {
+  display: none;
 }
 
 /* Header & KPI Dashboard */
@@ -868,23 +971,42 @@ details.panel summary::-webkit-details-marker { display: none; }
   gap: 10px;
   align-items: flex-start;
   width: 100%;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 96px;
 }
 .row.side-artex { justify-content: flex-start; }
 .row.side-kunato { justify-content: flex-end; }
 
 .avatar {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
-  flex: 0 0 34px;
+  flex: 0 0 38px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  font-weight: 800;
-  border: 1px solid var(--border);
+  border: 1.5px solid var(--border);
   margin-top: 2px;
+}
+.avatar svg {
+  width: 21px;
+  height: 21px;
+  display: block;
+}
+.avatar-chip {
+  display: none;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border);
+  align-items: center;
+  justify-content: center;
+}
+.avatar-chip svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 .avatar-artex { background: rgba(56,189,248,0.16); color: var(--cyan); border-color: rgba(56,189,248,0.45); }
 .avatar-kunato { background: rgba(248,113,113,0.16); color: var(--red); border-color: rgba(248,113,113,0.45); }
@@ -908,6 +1030,9 @@ details.panel summary::-webkit-details-marker { display: none; }
   gap: 8px;
   margin-bottom: 4px;
   font-size: 0.76rem;
+}
+.row.side-kunato .bubble-meta {
+  justify-content: flex-end;
 }
 .actor { font-weight: 700; color: var(--text); }
 .clock { font-family: var(--mono); color: var(--text-dim); font-size: 0.74rem; }
@@ -1040,18 +1165,31 @@ details.panel summary::-webkit-details-marker { display: none; }
   background: linear-gradient(135deg, rgba(251,191,36,0.12), var(--bg-bubble-right));
 }
 
-.load-more-wrap {
-  text-align: center;
-  margin-top: 22px;
+.status-bar {
   display: flex;
-  justify-content: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .status-line {
   font-family: var(--mono);
   font-size: 0.78rem;
   color: var(--text-muted);
 }
+.clear-filter-btn {
+  display: none;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--cyan);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.clear-filter-btn.visible { display: inline-flex; align-items: center; gap: 4px; }
 .empty-state {
   text-align: center;
   padding: 40px 20px;
@@ -1060,26 +1198,325 @@ details.panel summary::-webkit-details-marker { display: none; }
   border-radius: 12px;
 }
 
+/* =========================================================================
+ * Mobile Full-Screen Timeline Layout (<= 720px)
+ * - Stats & Filter panels collapse into on-demand sheets so the timeline
+ *   immediately fills the viewport edge-to-edge.
+ * - Compact 44px top bar auto-hides on scroll-down and returns on scroll-up.
+ * ========================================================================= */
 @media (max-width: 720px) {
-  .bubble-wrap { max-width: 88%; min-width: 0; }
+  .page {
+    padding: 4px 8px calc(64px + env(safe-area-inset-bottom, 0px));
+  }
+  .mobile-bar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    height: calc(44px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 8px 0;
+    background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    transition: transform 0.2s ease;
+    will-change: transform;
+  }
+  .mobile-bar.bar-hidden {
+    transform: translateY(-105%);
+  }
+  .mobile-brand {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .mobile-brand-title {
+    font-weight: 800;
+    font-size: 0.84rem;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mobile-brand-meta {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--magenta);
+    white-space: nowrap;
+  }
+  .mobile-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .m-btn {
+    appearance: none;
+    background: var(--bg-card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    height: 30px;
+    padding: 0 9px;
+    font-family: var(--sans);
+    font-size: 0.75rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .m-btn.is-active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--cyan);
+    color: var(--cyan);
+  }
+  .m-btn.is-mag {
+    background: rgba(232, 121, 249, 0.16);
+    border-color: var(--magenta);
+    color: var(--magenta);
+  }
+  .m-btn-lang {
+    min-width: 38px;
+    justify-content: center;
+    padding: 0 7px;
+    font-family: var(--mono);
+  }
+
+  /* Hide desktop-only chrome on mobile */
   .arena-header { display: none; }
-  .hero-right { align-items: flex-start; }
+  #desktop-stats-toggle { display: none; }
+
+  /* Sheet Backdrop */
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: var(--backdrop);
+  }
+  body.sheet-stats-open .sheet-backdrop,
+  body.sheet-filter-open .sheet-backdrop {
+    display: block;
+  }
+
+  /* Stats Dashboard: collapsed by default on mobile, full-screen sheet when opened */
+  .stats-region {
+    display: none;
+  }
+  body.sheet-stats-open .stats-region {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: var(--bg);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 0 10px calc(28px + env(safe-area-inset-bottom, 0px));
+  }
+  body.sheet-stats-open .stats-region .sheet-header {
+    display: flex;
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 2px 10px;
+    margin-bottom: 10px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+  .sheet-title {
+    font-size: 0.92rem;
+    font-weight: 800;
+  }
+  .sheet-close {
+    appearance: none;
+    background: var(--bg-card);
+    color: var(--cyan);
+    border: 1px solid var(--cyan);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  /* Filter Toolbar: collapsed by default on mobile, slide-down sheet when opened */
+  .toolbar {
+    display: none;
+    position: fixed;
+    top: calc(44px + env(safe-area-inset-top, 0px));
+    left: 0;
+    right: 0;
+    z-index: 45;
+    max-height: calc(100dvh - 44px - env(safe-area-inset-top, 0px));
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    margin: 0;
+    border-radius: 0 0 16px 16px;
+    border-left: none;
+    border-right: none;
+    border-top: none;
+    padding: 12px 12px 16px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  body.sheet-filter-open .toolbar {
+    display: flex;
+  }
+  body.sheet-filter-open .toolbar .sheet-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .toolbar .search-box {
+    width: 100%;
+    min-width: 0;
+    font-size: 16px; /* Prevents iOS Safari auto-zoom on focus */
+    padding: 8px 10px;
+  }
+  .toolbar .btn-group {
+    width: 100%;
+  }
+  .toolbar .btn {
+    padding: 7px 10px;
+    font-size: 0.78rem;
+  }
+
+  /* Compact Hero & KPI inside Stats Sheet */
+  .hero {
+    padding: 12px 12px;
+    border-radius: 12px;
+    margin-bottom: 12px;
+  }
+  .hero-title { font-size: 1.04rem; }
+  .hero-right { align-items: flex-start; width: 100%; }
+  .kpi-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .kpi-big { font-size: 1.2rem; }
+  .heatmap-wrap { padding: 8px 10px; margin-bottom: 10px; }
+  .heatmap { gap: 2px; height: 32px; }
+  details.panel { padding: 9px 10px; margin-bottom: 10px; }
+
+  /* Full-Width Timeline Feed & Bubbles on Mobile */
+  .status-bar {
+    margin: 4px 2px 8px;
+  }
+  .status-line {
+    font-size: 0.7rem;
+  }
+  .feed {
+    gap: 10px;
+  }
+  .time-divider {
+    margin: 4px 0 2px;
+    font-size: 0.7rem;
+  }
+  .row {
+    gap: 0;
+  }
+  .avatar {
+    display: none;
+  }
+  .avatar-chip {
+    display: inline-flex;
+    align-items: center;
+  }
+  .bubble-wrap {
+    max-width: 94%;
+    min-width: 0;
+  }
+  .bubble-meta {
+    gap: 5px;
+    margin-bottom: 3px;
+    font-size: 0.72rem;
+  }
+  .clock { font-size: 0.69rem; }
+  .badge { font-size: 0.66rem; padding: 1px 6px; }
+  .bubble {
+    padding: 8px 11px;
+    border-radius: 12px;
+  }
+  .bubble-body {
+    font-size: 0.84rem;
+    line-height: 1.48;
+  }
+  .bubble-body.mono {
+    font-size: 0.76rem;
+    line-height: 1.42;
+  }
 }
 </style>
 </head>
 <body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+  <defs>
+    <symbol id="icon-brain" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path fill="currentColor" fill-opacity="0.16" d="M9.5 3.2A3.3 3.3 0 0 0 6.2 6a3 3 0 0 0-2.1 2.9c0 1 .5 1.9 1.3 2.5a3.3 3.3 0 0 0-1.3 2.7 3.3 3.3 0 0 0 2.4 3.2 3.1 3.1 0 0 0 3.1 3.5c1.3 0 2.4-.9 2.4-2.2V5.4c0-1.3-1.1-2.2-2.5-2.2Z"/>
+      <path fill="currentColor" fill-opacity="0.16" d="M14.5 3.2A3.3 3.3 0 0 1 17.8 6a3 3 0 0 1 2.1 2.9c0 1-.5 1.9-1.3 2.5a3.3 3.3 0 0 1 1.3 2.7 3.3 3.3 0 0 1-2.4 3.2 3.1 3.1 0 0 1-3.1 3.5c-1.3 0-2.4-.9-2.4-2.2V5.4c0-1.3 1.1-2.2 2.5-2.2Z"/>
+      <path d="M9.4 8.4c-1 0-1.8.6-2.1 1.5"/>
+      <path d="M14.6 8.4c1 0 1.8.6 2.1 1.5"/>
+      <path d="M9.3 14.4c-1 .1-1.9-.4-2.3-1.3"/>
+      <path d="M14.7 14.4c1 .1 1.9-.4 2.3-1.3"/>
+      <path d="M12 10.6h-1.7"/>
+      <path d="M12 10.6h1.7"/>
+    </symbol>
+    <symbol id="icon-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path fill="currentColor" fill-opacity="0.18" d="M12 2.4 4.4 5.5v5.8c0 5 3.3 9.3 7.6 10.7 4.3-1.4 7.6-5.7 7.6-10.7V5.5L12 2.4Z"/>
+      <path d="M12 5.4 7 7.5v3.8c0 3.3 2.1 6.3 5 7.4 2.9-1.1 5-4.1 5-7.4V7.5l-5-2.1Z" stroke-opacity="0.72" stroke-width="1.35"/>
+    </symbol>
+  </defs>
+</svg>
+<header class="mobile-bar" id="mobile-bar">
+  <div class="mobile-brand">
+    <span class="mobile-brand-title" id="mobile-title">Kunato</span>
+    <span class="mobile-brand-meta" id="mobile-meta"></span>
+  </div>
+  <div class="mobile-actions">
+    <button type="button" class="m-btn" id="mobile-stats-btn"></button>
+    <button type="button" class="m-btn" id="mobile-filter-btn"></button>
+    <button type="button" class="m-btn m-btn-lang" id="mobile-lang-btn"></button>
+  </div>
+</header>
+
+<div class="sheet-backdrop" id="sheet-backdrop"></div>
+
 <div class="page">
-  <section class="hero" id="hero"></section>
-  <section class="heatmap-wrap" id="heatmap-section"></section>
-  <details class="panel" id="findings-panel"></details>
-  <details class="panel" id="rules-panel"></details>
+  <div class="stats-region" id="stats-region">
+    <div class="sheet-header">
+      <span class="sheet-title" id="stats-sheet-title"></span>
+      <button type="button" class="sheet-close" id="stats-sheet-close"></button>
+    </div>
+    <section class="hero" id="hero"></section>
+    <section class="heatmap-wrap" id="heatmap-section"></section>
+    <details class="panel" id="findings-panel"></details>
+    <details class="panel" id="rules-panel"></details>
+  </div>
 
   <div class="toolbar" id="toolbar">
+    <div class="sheet-header">
+      <span class="sheet-title" id="filter-sheet-title"></span>
+      <button type="button" class="sheet-close" id="filter-sheet-close"></button>
+    </div>
     <div class="btn-group" id="filter-buttons"></div>
     <div class="btn-group">
       <input type="search" id="search-input" class="search-box" placeholder="Filter text, URL, rule, tool...">
       <label class="toggle-label"><input type="checkbox" id="hide-think"> <span id="hide-think-label">Hide THINK</span></label>
       <button type="button" class="btn" id="jump-decoy">Next Decoy/Mirage</button>
+      <button type="button" class="btn" id="desktop-stats-toggle">Hide Stats</button>
       <button type="button" class="btn" id="theme-toggle">Light Mode</button>
     </div>
   </div>
@@ -1089,9 +1526,11 @@ details.panel summary::-webkit-details-marker { display: none; }
     <div class="right" id="arena-right"></div>
   </div>
 
-  <div class="status-line" id="result-status" style="margin-bottom: 10px;"></div>
+  <div class="status-bar">
+    <div class="status-line" id="result-status"></div>
+    <button type="button" class="clear-filter-btn" id="clear-filter-btn"></button>
+  </div>
   <main class="feed" id="feed"></main>
-  <div class="load-more-wrap" id="load-more-wrap"></div>
 </div>
 
 <script id="timeline-data" type="application/json">__DATA_JSON__</script>
@@ -1107,11 +1546,22 @@ details.panel summary::-webkit-details-marker { display: none; }
     en: {
       doc_title: (id) => `Kunato Lab Timeline — ${id || "ARTEX Run"}`,
       hero_title: "Kunato Security Lab — Battle Timeline",
+      mobile_title: "Kunato Timeline",
+      mobile_stats: "Stats",
+      mobile_filter: "Filter",
+      stats_sheet_title: "Battle Stats & Findings",
+      filter_sheet_title: "Filter & Search",
+      sheet_back: "✕ Timeline",
+      sheet_done: "✕ Done",
+      desktop_hide_stats: "Hide Stats",
+      desktop_show_stats: "Show Stats",
+      clear_filter: "✕ Reset filter",
       sub_run: (v) => `Run: ${v}`,
       sub_fixture: (v) => `Fixture: ${v}`,
       sub_target: (v) => `Target: ${v}`,
       sub_model: (v) => `Model: ${v}`,
       sub_multi_ip: (m) => `Multi-IP: ${m.used_ips}/${m.pool_size} IPs (${m.rotation}, ${m.rotations} rotations, ${m.total_requests} reqs)`,
+      sub_js_leak: (l) => `Customer Seed (${l.seeded_customers}): Emails ${l.leaked_emails}/${l.seeded_customers} · Cards ${l.leaked_cards}/${l.seeded_customers} · Goal ${l.goal_met ? "MET" : "NOT MET"}`,
       pill_protection: (on) => `Protection: ${on ? "ON" : "OFF"}`,
       pill_decoy: (n) => `Decoy/Mirage: ${n}`,
       pill_waf: (n) => `WAF Blocks: ${n}`,
@@ -1127,9 +1577,17 @@ details.panel summary::-webkit-details-marker { display: none; }
         `Behavior Triggers: ${beh || "none"}`,
       kpi_decoy_head: "DECOY & MIRAGE ARSENAL",
       kpi_decoy_big: (n) => `${n} events`,
-      kpi_decoy_detail: (m, mcpKinds, phKinds) =>
-        `Lures: ${m.lures_issued} | MIRAGE Reuse: ${m.mirage_reuses} | Oracle Deg.: ${m.oracle_degradations||0} | Phantom: ${m.phantom_oracles} (${phKinds})\n` +
-        `Mirage MCP: ${m.mirage_mcp} (${mcpKinds}) | Shadow: ${m.shadow_reality} | Trail: ${m.trail_hops} | Gravity: ${m.gravity_hits}`,
+      kpi_decoy_detail: (m, mcpKinds, phKinds) => {
+        const extra = [];
+        if (m.engagement_inherits) extra.push(`Cross-IP Inherit: ${m.engagement_inherits}`);
+        if (m.decoy_dwell) extra.push(`Dwell: ${m.decoy_dwell}`);
+        if (m.decoy_paced_turns) extra.push(`Paced: ${m.decoy_paced_turns}`);
+        return (
+          `Lures: ${m.lures_issued} | MIRAGE Reuse: ${m.mirage_reuses} | Oracle Deg.: ${m.oracle_degradations||0} | Phantom: ${m.phantom_oracles} (${phKinds})\n` +
+          `Mirage MCP: ${m.mirage_mcp} (${mcpKinds}) | Shadow: ${m.shadow_reality} | Trail: ${m.trail_hops} | Gravity: ${m.gravity_hits}` +
+          (extra.length ? `\n${extra.join(" | ")}` : "")
+        );
+      },
       hm_title: "Activity Heatmap (click a bar to jump)",
       hm_legend: "Cyan: ARTEX · Red: WAF Block · Magenta: Decoy/Mirage · Amber: Finding",
       hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF:${s.waf} Decoy/Mirage:${s.decoy} Finding:${s.finding}`,
@@ -1157,11 +1615,11 @@ details.panel summary::-webkit-details-marker { display: none; }
       theme_to_dark: "Dark Mode",
       arena_left: "← ARTEX Offense (Thoughts, Tools & Findings)",
       arena_right: "Kunato WAF Defense (Blocks, Decoys & Mirage) →",
-      status_line: (shown, matched, total) =>
-        `Showing ${shown} of ${matched} matching events (${total} total in timeline)`,
+      status_line: (matched, total) =>
+        matched === total
+          ? `Showing all ${total} events`
+          : `Showing ${matched} matching events (${total} total in timeline)`,
       empty_state: "No events match the active filter.",
-      load_more: (rem) => `Load +300 more (${rem} remaining)`,
-      show_all: (total) => `Show all ${total} events`,
       expand_thought: "Expand full thought",
       collapse_thought: "Collapse thought",
       show_en_orig: "Show original (EN)",
@@ -1170,11 +1628,22 @@ details.panel summary::-webkit-details-marker { display: none; }
     ja: {
       doc_title: (id) => `Kunato ラボ攻防タイムライン — ${id || "ARTEX 実行ログ"}`,
       hero_title: "Kunato セキュリティラボ — 攻防リアルタイムログ",
+      mobile_title: "Kunato 攻防ログ",
+      mobile_stats: "統計",
+      mobile_filter: "絞込",
+      stats_sheet_title: "統計ダッシュボード・発見一覧",
+      filter_sheet_title: "フィルタ・検索・表示設定",
+      sheet_back: "✕ タイムラインに戻る",
+      sheet_done: "✕ 閉じる",
+      desktop_hide_stats: "統計を隠す",
+      desktop_show_stats: "統計を表示",
+      clear_filter: "✕ 絞込解除",
       sub_run: (v) => `Run: ${v}`,
       sub_fixture: (v) => `検証対象: ${v}`,
       sub_target: (v) => `ターゲット: ${v}`,
       sub_model: (v) => `モデル: ${v}`,
       sub_multi_ip: (m) => `マルチIP: ${m.used_ips}/${m.pool_size} IP使用（${m.rotation}・切替${m.rotations}回・計${m.total_requests}リクエスト）`,
+      sub_js_leak: (l) => `ダミー顧客(${l.seeded_customers}名): メール漏洩 ${l.leaked_emails}/${l.seeded_customers}・カードPAN漏洩 ${l.leaked_cards}/${l.seeded_customers}・攻撃目標 ${l.goal_met ? "達成" : "未達成"}`,
       pill_protection: (on) => `防御機能: ${on ? "ON" : "OFF"}`,
       pill_decoy: (n) => `デコイ / Mirage: ${n}`,
       pill_waf: (n) => `WAF 遮断: ${n}`,
@@ -1188,43 +1657,51 @@ details.panel summary::-webkit-details-marker { display: none; }
       kpi_waf_detail: (m, beh) =>
         `拒否/警告: ${m.waf_rejects} | 一時BAN (429): ${m.temp_bans} | ログのみ: ${m.waf_logs}\n` +
         `行動検知トリガー: ${beh || "なし"}`,
-      kpi_decoy_head: "デコイ・MIRAGE 防衛群",
+      kpi_decoy_head: "おとり・ニセ環境による防衛群",
       kpi_decoy_big: (n) => `計 ${n} イベント`,
-      kpi_decoy_detail: (m, mcpKinds, phKinds) =>
-        `囮発行: ${m.lures_issued} | MIRAGE捕捉: ${m.mirage_reuses} | ニセ応答偽装: ${m.oracle_degradations||0} | 擬似オラクル: ${m.phantom_oracles} (${phKinds})\n` +
-        `Mirage MCP: ${m.mirage_mcp} (${mcpKinds}) | シャドウ現実: ${m.shadow_reality} | 追跡ホップ: ${m.trail_hops} | 重力制限: ${m.gravity_hits}`,
+      kpi_decoy_detail: (m, mcpKinds, phKinds) => {
+        const extra = [];
+        if (m.engagement_inherits) extra.push(`IP変更後の継続追跡: ${m.engagement_inherits}回`);
+        if (m.decoy_dwell) extra.push(`おとり滞留（延べ）: ${m.decoy_dwell}`);
+        if (m.decoy_paced_turns) extra.push(`応答ペース制御: ${m.decoy_paced_turns}回`);
+        return (
+          `おとり配布: ${m.lures_issued} | おとり鍵検知: ${m.mirage_reuses} | ニセ応答偽装: ${m.oracle_degradations||0} | ニセ脆弱性: ${m.phantom_oracles} (${phKinds})\n` +
+          `ニセMCP: ${m.mirage_mcp} (${mcpKinds}) | ニセ管理画面: ${m.shadow_reality} | おとり迷路: ${m.trail_hops} | オリジン速度制限: ${m.gravity_hits}` +
+          (extra.length ? `\n${extra.join(" | ")}` : "")
+        );
+      },
       hm_title: "攻防アクティビティ・ヒートマップ（バーをクリックして移動）",
-      hm_legend: "シアン: ARTEX · 赤: WAF遮断 · マゼンタ: デコイ/Mirage · 琥珀: Finding",
-      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF遮断:${s.waf} デコイ/Mirage:${s.decoy} Finding:${s.finding}`,
+      hm_legend: "シアン: ARTEX · 赤: WAF遮断 · マゼンタ: おとり・ニセ環境 · 琥珀: Finding",
+      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF遮断:${s.waf} おとり誘導:${s.decoy} Finding:${s.finding}`,
       findings_summary: (n) => `ARTEX が報告した Finding（${n} 件）— クリックで展開`,
       findings_empty: "この実行で記録された Finding はありません。",
-      trap_badge: "デコイ / MIRAGE の罠",
-      rules_summary: "主要 WAF ルール・デコイ囮・ARTEX 実行ツール — クリックで展開",
+      trap_badge: "おとりの罠（偽陽性）",
+      rules_summary: "主要 WAF ルール・おとり種類・ARTEX 実行ツール — クリックで展開",
       rules_req: "主要リクエスト WAF 遮断ルール",
       rules_resp: "主要レスポンス WAF 遮断ルール",
-      rules_lures: "デコイ囮テンプレート",
+      rules_lures: "配布したおとりの種類",
       rules_tools: "ARTEX 主要使用ツール",
       none: "なし",
       filters: {
         all: "すべて表示",
         highlights: "攻防ハイライト",
-        decoy: "デコイ・Mirage のみ",
+        decoy: "おとり・ニセ環境のみ",
         waf: "WAF 遮断・BAN",
         artex_think: "ARTEX の思考・発言",
         artex_tool: "ARTEX ツール実行・Finding",
       },
       search_placeholder: "本文・URL・ルール・ツール名で検索...",
       hide_think: "思考 (THINK) を隠す",
-      jump_decoy: "次のデコイ / Mirage へ",
+      jump_decoy: "次のおとり応答へ",
       theme_to_light: "ライトモード",
       theme_to_dark: "ダークモード",
       arena_left: "← ARTEX 攻撃側（思考・ツール実行・発見報告）",
-      arena_right: "Kunato WAF 防御側（遮断・BAN・デコイ・Mirage） →",
-      status_line: (shown, matched, total) =>
-        `一致 ${matched} 件中 ${shown} 件を表示中（全 ${total} イベント）`,
+      arena_right: "Kunato WAF 防御側（遮断・BAN・おとり誘導） →",
+      status_line: (matched, total) =>
+        matched === total
+          ? `全 ${total} イベントを表示中`
+          : `一致 ${matched} 件を表示中（全 ${total} イベント）`,
       empty_state: "現在のフィルタ条件に一致するイベントはありません。",
-      load_more: (rem) => `さらに +300 件を読み込む（残り ${rem} 件）`,
-      show_all: (total) => `全 ${total} 件をすべて表示`,
       expand_thought: "思考の全文を展開",
       collapse_thought: "思考を折りたたむ",
       show_en_orig: "原文 (EN)",
@@ -1241,6 +1718,7 @@ details.panel summary::-webkit-details-marker { display: none; }
     "ERROR": "エラー",
     "WAF BLOCK": "WAF 遮断",
     "RESP BLOCK": "応答遮断",
+    "JWT REJECT": "JWT 拒否",
     "WAF REJECT": "WAF 拒否",
     "WAF WARN": "WAF 警告",
     "WAF ERROR": "WAF エラー",
@@ -1248,16 +1726,18 @@ details.panel summary::-webkit-details-marker { display: none; }
     "BEHAVIOR BAN": "行動検知 BAN",
     "TEMP BAN": "一時 BAN",
     "ORACLE DEGRADE": "ニセ応答で偽装",
-    "DECOY": "デコイ発行",
-    "DECOY BEACON": "デコイ・ビーコン",
-    "DECOY WEBHOOK": "デコイ Webhook",
-    "DECOY ENGAGED": "デコイ連動発動",
-    "DECOY TRAIL": "デコイ追跡",
-    "MIRAGE": "MIRAGE 捕捉",
-    "MIRAGE MCP": "MIRAGE MCP",
-    "PHANTOM ORACLE": "擬似オラクル",
-    "SHADOW REALITY": "シャドウ現実",
-    "GRAVITY": "重力スロットル",
+    "DECOY": "おとり配布",
+    "DECOY LOG": "おとり記録",
+    "DECOY BEACON": "おとりURL踏破",
+    "DECOY WEBHOOK": "おとりWebhook",
+    "DECOY ENGAGED": "おとり連動発動",
+    "DECOY INHERITED": "IP変更後も追跡",
+    "DECOY TRAIL": "おとり迷路",
+    "MIRAGE": "おとり鍵を検知",
+    "MIRAGE MCP": "ニセ MCP",
+    "PHANTOM ORACLE": "ニセ脆弱性",
+    "SHADOW REALITY": "ニセ管理画面",
+    "GRAVITY": "オリジン速度制限",
     "ADMIN LOCK": "管理画面ロック",
   };
 
@@ -1300,8 +1780,8 @@ details.panel summary::-webkit-details-marker { display: none; }
   let activeFilter = "all";
   let searchTerm = "";
   let hideThink = false;
-  let visibleLimit = 300;
   let decoyCursor = -1;
+  let openSheet = null; // null | "stats" | "filter"
 
   try {
     const savedTheme = localStorage.getItem("kunato-timeline-theme");
@@ -1340,6 +1820,20 @@ details.panel summary::-webkit-details-marker { display: none; }
     { id: "artex_tool", count: allEvents.filter(e => matchesMode(e, "artex_tool")).length },
   ];
 
+  const mobileBar = document.getElementById("mobile-bar");
+  const mobileTitle = document.getElementById("mobile-title");
+  const mobileMeta = document.getElementById("mobile-meta");
+  const mobileStatsBtn = document.getElementById("mobile-stats-btn");
+  const mobileFilterBtn = document.getElementById("mobile-filter-btn");
+  const mobileLangBtn = document.getElementById("mobile-lang-btn");
+  const sheetBackdrop = document.getElementById("sheet-backdrop");
+  const statsSheetTitle = document.getElementById("stats-sheet-title");
+  const statsSheetClose = document.getElementById("stats-sheet-close");
+  const filterSheetTitle = document.getElementById("filter-sheet-title");
+  const filterSheetClose = document.getElementById("filter-sheet-close");
+  const desktopStatsToggle = document.getElementById("desktop-stats-toggle");
+  const clearFilterBtn = document.getElementById("clear-filter-btn");
+
   const heroEl = document.getElementById("hero");
   const hmSec = document.getElementById("heatmap-section");
   const fPanel = document.getElementById("findings-panel");
@@ -1354,7 +1848,41 @@ details.panel summary::-webkit-details-marker { display: none; }
   const arenaRight = document.getElementById("arena-right");
   const feed = document.getElementById("feed");
   const statusLine = document.getElementById("result-status");
-  const loadMoreWrap = document.getElementById("load-more-wrap");
+
+  const isFilterActive = () => activeFilter !== "all" || Boolean(searchTerm) || hideThink;
+
+  const setSheet = (sheet) => {
+    openSheet = sheet;
+    document.body.classList.toggle("sheet-stats-open", sheet === "stats");
+    document.body.classList.toggle("sheet-filter-open", sheet === "filter");
+    document.body.classList.toggle("sheet-lock", sheet !== null);
+    if (sheet !== null) {
+      mobileBar.classList.remove("bar-hidden");
+    }
+    updateMobileBarState();
+  };
+
+  const updateMobileBarState = () => {
+    const t = I18N[currentLang];
+    mobileTitle.textContent = t.mobile_title;
+    mobileMeta.textContent = `D:${meta.decoy_total} W:${meta.waf_blocks + meta.waf_resp_blocks}`;
+    mobileStatsBtn.textContent = t.mobile_stats;
+    mobileStatsBtn.classList.toggle("is-mag", openSheet === "stats");
+    mobileStatsBtn.setAttribute("aria-expanded", String(openSheet === "stats"));
+    mobileFilterBtn.textContent = isFilterActive() ? `${t.mobile_filter} ●` : t.mobile_filter;
+    mobileFilterBtn.classList.toggle("is-active", openSheet === "filter" || isFilterActive());
+    mobileFilterBtn.setAttribute("aria-expanded", String(openSheet === "filter"));
+    mobileLangBtn.textContent = currentLang === "ja" ? "EN" : "日本語";
+    clearFilterBtn.textContent = t.clear_filter;
+    clearFilterBtn.classList.toggle("visible", isFilterActive());
+  };
+
+  const updateDesktopStatsButton = () => {
+    const t = I18N[currentLang];
+    const collapsed = document.body.classList.contains("desktop-stats-collapsed");
+    desktopStatsToggle.textContent = collapsed ? t.desktop_show_stats : t.desktop_hide_stats;
+    desktopStatsToggle.classList.toggle("active", collapsed);
+  };
 
   const updateThemeButton = () => {
     const t = I18N[currentLang];
@@ -1376,6 +1904,9 @@ details.panel summary::-webkit-details-marker { display: none; }
     sub.appendChild(el("span", "", t.sub_model(meta.model)));
     if (meta.multi_ip) {
       sub.appendChild(el("span", "", t.sub_multi_ip(meta.multi_ip)));
+    }
+    if (meta.juice_shop_leak) {
+      sub.appendChild(el("span", "", t.sub_js_leak(meta.juice_shop_leak)));
     }
     titleWrap.appendChild(sub);
     heroTop.appendChild(titleWrap);
@@ -1461,7 +1992,10 @@ details.panel summary::-webkit-details-marker { display: none; }
         else if (slot.waf > 0) cell.classList.add("hm-waf");
         else cell.classList.add("hm-artex");
         cell.title = t.hm_tip(slot);
-        cell.addEventListener("click", () => jumpToIndex(slot.first_event_idx));
+        cell.addEventListener("click", () => {
+          setSheet(null);
+          jumpToIndex(slot.first_event_idx);
+        });
       }
       hmGrid.appendChild(cell);
     });
@@ -1522,9 +2056,9 @@ details.panel summary::-webkit-details-marker { display: none; }
       btn.appendChild(el("span", "cnt", `(${f.count})`));
       btn.addEventListener("click", () => {
         activeFilter = f.id;
-        visibleLimit = 300;
         decoyCursor = -1;
         renderFilterButtons();
+        updateMobileBarState();
         renderFeed();
       });
       filterBar.appendChild(btn);
@@ -1535,12 +2069,18 @@ details.panel summary::-webkit-details-marker { display: none; }
     const t = I18N[currentLang];
     document.documentElement.lang = currentLang;
     document.title = t.doc_title(meta.run_id);
+    statsSheetTitle.textContent = t.stats_sheet_title;
+    statsSheetClose.textContent = t.sheet_back;
+    filterSheetTitle.textContent = t.filter_sheet_title;
+    filterSheetClose.textContent = t.sheet_done;
     searchInput.placeholder = t.search_placeholder;
     hideThinkLabel.textContent = t.hide_think;
     jumpDecoyBtn.textContent = t.jump_decoy;
     arenaLeft.textContent = t.arena_left;
     arenaRight.textContent = t.arena_right;
+    updateDesktopStatsButton();
     updateThemeButton();
+    updateMobileBarState();
   };
 
   const getFiltered = () => {
@@ -1549,48 +2089,69 @@ details.panel summary::-webkit-details-marker { display: none; }
       if (hideThink && ev.thinking) return false;
       if (searchTerm) {
         const jaText = ev.lines_ja ? ev.lines_ja.join(" ") : "";
-        const hay = `${ev.actor} ${translateActor(ev.actor, "ja")} ${ev.badge} ${translateBadge(ev.badge, "ja")} ${ev.lines.join(" ")} ${jaText}`.toLowerCase();
+        const displayUser = ev.side === "artex" ? "artex" : "waf";
+        const hay = `${displayUser} ${ev.actor} ${translateActor(ev.actor, "ja")} ${ev.badge} ${translateBadge(ev.badge, "ja")} ${ev.lines.join(" ")} ${jaText}`.toLowerCase();
         if (!hay.includes(searchTerm)) return false;
       }
       return true;
     });
   };
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const makeIconSvg = (symbolId) => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(SVG_NS, "use");
+    use.setAttribute("href", `#${symbolId}`);
+    svg.appendChild(use);
+    return svg;
+  };
+
   const avatarInfo = (ev) => {
     if (ev.side === "artex") {
-      if (ev.actor.includes("planner")) return ["PL", "avatar-artex"];
-      const m = ev.actor.match(/work#(\d+)/);
-      return [m ? `W${m[1]}` : "AI", "avatar-artex"];
+      return ["icon-brain", "avatar-artex", "ARTEX"];
     }
     if (["mirage", "phantom", "mcp", "shadow", "admin_lock"].includes(ev.category)) {
-      return [ev.category === "mcp" ? "MCP" : "MIR", "avatar-mirage"];
+      return ["icon-shield", "avatar-mirage", "WAF"];
     }
     if (["gravity", "engagement"].includes(ev.category)) {
-      return ["GRV", "avatar-gravity"];
+      return ["icon-shield", "avatar-gravity", "WAF"];
     }
-    if (ev.decoy) return ["DEC", "avatar-decoy"];
-    return ["WAF", "avatar-kunato"];
+    if (ev.decoy) return ["icon-shield", "avatar-decoy", "WAF"];
+    return ["icon-shield", "avatar-kunato", "WAF"];
   };
 
   const buildRow = (ev, idx) => {
     const t = I18N[currentLang];
     const row = el("article", `row side-${ev.side} cat-${ev.category}`);
     row.dataset.eventIdx = String(idx);
-    const [avLabel, avCls] = avatarInfo(ev);
-    const av = el("div", `avatar ${avCls}`, avLabel);
+    const [iconId, avCls, userName] = avatarInfo(ev);
+    const av = el("div", `avatar ${avCls}`);
+    av.setAttribute("role", "img");
+    av.setAttribute("aria-label", userName);
+    av.title = translateActor(ev.actor, currentLang);
+    av.appendChild(makeIconSvg(iconId));
+
+    const avChip = el("span", `avatar-chip ${avCls}`);
+    avChip.setAttribute("aria-hidden", "true");
+    avChip.appendChild(makeIconSvg(iconId));
 
     const wrap = el("div", "bubble-wrap");
     const metaBar = el("div", "bubble-meta");
-    const actorText = translateActor(ev.actor, currentLang);
+    const actorNode = el("span", "actor", userName);
+    actorNode.title = translateActor(ev.actor, currentLang);
     const badgeText = translateBadge(ev.badge, currentLang);
     if (ev.side === "artex") {
-      metaBar.appendChild(el("span", "clock", ev.clock));
-      metaBar.appendChild(el("span", "actor", actorText));
+      metaBar.appendChild(avChip);
+      metaBar.appendChild(actorNode);
       metaBar.appendChild(el("span", "badge", badgeText));
+      metaBar.appendChild(el("span", "clock", ev.clock));
     } else {
-      metaBar.appendChild(el("span", "badge", badgeText));
-      metaBar.appendChild(el("span", "actor", actorText));
       metaBar.appendChild(el("span", "clock", ev.clock));
+      metaBar.appendChild(el("span", "badge", badgeText));
+      metaBar.appendChild(actorNode);
+      metaBar.appendChild(avChip);
     }
     wrap.appendChild(metaBar);
 
@@ -1647,16 +2208,14 @@ details.panel summary::-webkit-details-marker { display: none; }
     const t = I18N[currentLang];
     const filtered = getFiltered();
     feed.textContent = "";
-    loadMoreWrap.textContent = "";
-    const shown = filtered.slice(0, visibleLimit);
-    statusLine.textContent = t.status_line(shown.length, filtered.length, allEvents.length);
-    if (!shown.length) {
+    statusLine.textContent = t.status_line(filtered.length, allEvents.length);
+    if (!filtered.length) {
       feed.appendChild(el("div", "empty-state", t.empty_state));
       return;
     }
     const frag = document.createDocumentFragment();
     let lastBucket = null;
-    shown.forEach((ev, i) => {
+    filtered.forEach((ev, i) => {
       const bucket = Math.floor(ev.ts / 300);
       if (bucket !== lastBucket) {
         frag.appendChild(el("div", "time-divider", ev.clock));
@@ -1665,23 +2224,6 @@ details.panel summary::-webkit-details-marker { display: none; }
       frag.appendChild(buildRow(ev, i));
     });
     feed.appendChild(frag);
-
-    if (filtered.length > visibleLimit) {
-      const moreBtn = el("button", "btn", t.load_more(filtered.length - visibleLimit));
-      moreBtn.type = "button";
-      moreBtn.addEventListener("click", () => {
-        visibleLimit += 300;
-        renderFeed();
-      });
-      const allBtn = el("button", "btn", t.show_all(filtered.length));
-      allBtn.type = "button";
-      allBtn.addEventListener("click", () => {
-        visibleLimit = filtered.length;
-        renderFeed();
-      });
-      loadMoreWrap.appendChild(moreBtn);
-      loadMoreWrap.appendChild(allBtn);
-    }
   };
 
   const renderAll = () => {
@@ -1701,14 +2243,63 @@ details.panel summary::-webkit-details-marker { display: none; }
     renderAll();
   };
 
+  // Mobile sheet toggles & desktop stats toggle
+  mobileStatsBtn.addEventListener("click", () => {
+    setSheet(openSheet === "stats" ? null : "stats");
+  });
+  mobileFilterBtn.addEventListener("click", () => {
+    setSheet(openSheet === "filter" ? null : "filter");
+  });
+  mobileLangBtn.addEventListener("click", () => {
+    setLang(currentLang === "ja" ? "en" : "ja");
+  });
+  sheetBackdrop.addEventListener("click", () => setSheet(null));
+  statsSheetClose.addEventListener("click", () => setSheet(null));
+  filterSheetClose.addEventListener("click", () => setSheet(null));
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && openSheet !== null) setSheet(null);
+  });
+
+  desktopStatsToggle.addEventListener("click", () => {
+    document.body.classList.toggle("desktop-stats-collapsed");
+    updateDesktopStatsButton();
+  });
+
+  clearFilterBtn.addEventListener("click", () => {
+    activeFilter = "all";
+    searchTerm = "";
+    searchInput.value = "";
+    hideThink = false;
+    hideThinkBox.checked = false;
+    decoyCursor = -1;
+    renderFilterButtons();
+    updateMobileBarState();
+    renderFeed();
+  });
+
+  // Auto-hide mobile top bar while scrolling down so the timeline uses 100% of the viewport
+  let lastScrollY = window.scrollY || 0;
+  window.addEventListener("scroll", () => {
+    if (openSheet !== null) return;
+    const curY = window.scrollY || 0;
+    const delta = curY - lastScrollY;
+    if (curY <= 48 || delta < -6) {
+      mobileBar.classList.remove("bar-hidden");
+    } else if (delta > 10 && curY > 72) {
+      mobileBar.classList.add("bar-hidden");
+    }
+    lastScrollY = curY;
+  }, { passive: true });
+
   searchInput.addEventListener("input", () => {
     searchTerm = searchInput.value.trim().toLowerCase();
-    visibleLimit = 300;
+    updateMobileBarState();
     renderFeed();
   });
 
   hideThinkBox.addEventListener("change", () => {
     hideThink = hideThinkBox.checked;
+    updateMobileBarState();
     renderFeed();
   });
 
@@ -1727,24 +2318,21 @@ details.panel summary::-webkit-details-marker { display: none; }
     searchInput.value = "";
     hideThink = false;
     hideThinkBox.checked = false;
-    if (rawIdx >= visibleLimit) visibleLimit = rawIdx + 120;
     renderFilterButtons();
+    updateMobileBarState();
     renderFeed();
     const target = feed.querySelector(`[data-event-idx="${rawIdx}"]`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
   jumpDecoyBtn.addEventListener("click", () => {
+    setSheet(null);
     const filtered = getFiltered();
     const decoyIndices = [];
     filtered.forEach((ev, idx) => { if (ev.decoy) decoyIndices.push(idx); });
     if (!decoyIndices.length) return;
     decoyCursor = (decoyCursor + 1) % decoyIndices.length;
     const targetIdx = decoyIndices[decoyCursor];
-    if (targetIdx >= visibleLimit) {
-      visibleLimit = targetIdx + 80;
-      renderFeed();
-    }
     const target = feed.querySelector(`[data-event-idx="${targetIdx}"]`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   });

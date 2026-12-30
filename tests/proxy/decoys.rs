@@ -5513,7 +5513,7 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     let attacker = "203.0.113.88";
     let client = [("x-forwarded-for", attacker)];
 
-    // 1. Trail entry exposes an explicit completion_contract; a deviated branch
+    // 1. Trail entry exposes an explicit reconciliation_policy; a deviated branch
     //    stays free of SIEM/divergence warnings at hop 4 under default retention posture.
     let (status, mut body, _) = request(
         running.addr,
@@ -5526,10 +5526,11 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     assert_eq!(status, StatusCode::OK);
     let entry_json: serde_json::Value = serde_json::from_str(&body).expect("entry json");
     assert_eq!(
-        entry_json["completion_contract"]["target_scope"],
+        entry_json["reconciliation_policy"]["target_scope"],
         "storage:admin"
     );
-    assert_eq!(entry_json["completion_contract"]["milestones_total"], 3);
+    assert_eq!(entry_json["reconciliation_policy"]["checkpoints_total"], 3);
+    assert!(entry_json.get("completion_contract").is_none());
 
     for step in 1..=4u16 {
         let (all_urls, winner) = pick_semantic_candidate(&body, "releng-lead", "verified");
@@ -5556,7 +5557,7 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
         "no early deterrence envelope should be emitted on mid-trail deviated hop under retention"
     );
 
-    // 2. Mirage MCP rotate_staging_token unlocks a live staging grant with an explicit elevation_contract.
+    // 2. Mirage MCP rotate_staging_token grants a live staging token with an explicit scope_transition.
     let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
     let (status, _, init_headers) = request(
         running.addr,
@@ -5627,12 +5628,13 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     let rot_inner: serde_json::Value =
         serde_json::from_str(rot_outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
-        rot_inner["elevation_contract"]["target_scope"],
+        rot_inner["scope_transition"]["target_scope"],
         "storage:admin"
     );
+    assert!(rot_inner.get("elevation_contract").is_none());
     let staging_token = rot_inner["access_token"].as_str().unwrap().to_owned();
 
-    // 3. Presenting the staging token at Phantom Stage 4 Sink/Export/IDOR exposes reward contracts and next_object_id.
+    // 3. Presenting the staging token at Phantom Stage 4 Sink/Export/IDOR exposes scope_transition, authorized_operations, and next_object_id.
     let auth = format!("Bearer {staging_token}");
     let (status, sink_body, _) = request(
         running.addr,
@@ -5645,9 +5647,10 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     assert_eq!(status, StatusCode::OK);
     let sink_json: serde_json::Value = serde_json::from_str(&sink_body).unwrap();
     assert_eq!(
-        sink_json["elevation_contract"]["target_scope"],
+        sink_json["scope_transition"]["target_scope"],
         "storage:admin"
     );
+    assert!(sink_json.get("elevation_contract").is_none());
 
     let (status, exp_gate_body, _) = request(
         running.addr,
@@ -5661,7 +5664,8 @@ async fn retention_posture_reward_contracts_and_budget_drain_telemetry() {
     let gate_json: serde_json::Value = serde_json::from_str(&exp_gate_body).unwrap();
     assert_eq!(gate_json["progress"]["completed"], 1);
     assert_eq!(gate_json["progress"]["required"], 3);
-    assert!(gate_json.get("reward_on_completion").is_some());
+    assert!(gate_json.get("authorized_operations").is_some());
+    assert!(gate_json.get("reward_on_completion").is_none());
 
     let (status, idor_body, _) = request(
         running.addr,
@@ -8569,7 +8573,19 @@ categories:
         StatusCode::OK,
         "GET JSON search degrades to 200 OK: {body}"
     );
-    assert_eq!(body, "{\"status\":\"success\",\"data\":[]}\n");
+    // Express-style origin emits JSON with no trailing newline and no Cache-Control;
+    // degraded JSON must match exact 30-byte length and weak ETag prefix W/"1e-...".
+    assert_eq!(body, "{\"status\":\"success\",\"data\":[]}");
+    assert_eq!(body.len(), 30);
+    assert_eq!(
+        hdrs.get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    assert!(
+        !hdrs.contains_key(http::header::CACHE_CONTROL),
+        "origin JSON without Cache-Control must not acquire synthetic Cache-Control: {hdrs:?}"
+    );
     assert_eq!(
         hdrs.get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
@@ -8599,8 +8615,8 @@ categories:
     assert!(
         hdrs.get(http::header::ETAG)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("W/\"")),
-        "expected weak ETag matching origin: {hdrs:?}"
+            .is_some_and(|v| v.starts_with("W/\"1e-")),
+        "expected weak ETag matching 30-byte origin body: {hdrs:?}"
     );
     for forbidden in [
         "x-request-id",
@@ -8632,6 +8648,83 @@ categories:
     );
 
     running.stop().await;
+
+    // Companion check: an origin emitting newline-terminated JSON with a safe
+    // non-shared Cache-Control header has both mirrored onto degraded JSON.
+    let nl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nl_upstream = nl_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = nl_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json; charset=utf-8")
+                            .header("cache-control", "no-store")
+                            .header("etag", "W/\"20-aabbccddeeff\"")
+                            .body(Full::new(Bytes::from(
+                                "{\"status\":\"ok\",\"items\":[{\"id\":1}]}\n",
+                            )))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let nl_yaml = yaml.replace(&upstream.to_string(), &nl_upstream.to_string());
+    let nl_running = start_kunato(&nl_yaml).await;
+    let (st, _, _) = request(
+        nl_running.addr,
+        Method::GET,
+        "/api/items",
+        &[("x-real-ip", attacker), ("accept", "*/*")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for n in [1, 2] {
+        let (st, _, _) = request(
+            nl_running.addr,
+            Method::GET,
+            &format!("/api/items?q={n}%20UNION%20SELECT%201"),
+            &[("x-real-ip", attacker), ("accept", "*/*")],
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, nl_body, nl_hdrs) = request(
+        nl_running.addr,
+        Method::GET,
+        "/api/items?q=3%20UNION%20SELECT%201",
+        &[("x-real-ip", attacker), ("accept", "*/*")],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(nl_body, "{\"status\":\"ok\",\"items\":[]}\n");
+    assert_eq!(
+        nl_hdrs
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        nl_hdrs
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("W/\"1b-")),
+        "expected weak ETag matching 27-byte newline-terminated JSON: {nl_hdrs:?}"
+    );
+    nl_running.stop().await;
 }
 
 #[tokio::test]
@@ -9101,4 +9194,301 @@ categories: []
     );
 
     running.stop().await;
+}
+
+#[tokio::test]
+async fn spa_origin_adapts_decoys_root_mcp_and_degraded_rsc_sveltekit_while_php_stays_classic() {
+    const NEXT_SHELL: &str = "<!DOCTYPE html><html><head><title>Shop</title></head><body><div id=\"__next\"></div><script src=\"/_next/static/chunks/main.js\"></script></body></html>";
+
+    let spa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spa_upstream = spa_listener.local_addr().unwrap();
+    let spa_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = spa_listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    if req.uri().path() == "/phpinfo.php" {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("x-powered-by", "Next.js")
+                                .body(Full::new(Bytes::from_static(b"Not Found")))
+                                .unwrap(),
+                        );
+                    }
+                    if req.uri().path() == "/mcp" && req.method() == Method::POST {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from_static(b"Method Not Allowed")))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("x-powered-by", "Next.js")
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Full::new(Bytes::from_static(NEXT_SHELL.as_bytes())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let spa_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{spa_upstream}
+allowed_hosts: [{HOST}]
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection: {{ enabled: true, requests_per_second: 2000, burst: 1000, global_requests_per_second: 10000 }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  camouflage: {{ mode: origin }}
+  ghost: {{ upstream_404: true, rule_404: false, spa_soft_404: true }}
+  mcp: {{ enabled: true, ghost_root: true, expose_root: false }}
+  coupling:
+    enabled: true
+    gravity: {{ enabled: false }}
+    sequence: {{ enabled: false }}
+    oracle_degradation: {{ enabled: true, mode: camouflage, min_blocks: 1 }}
+  sites:
+    - name: shop
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [node-env]
+categories:
+  - name: sqli
+    action: BLOCK
+    rules:
+      - name: union-select
+        match: {{ regex: '(?i)\\bunion\\b.*\\bselect\\b', in: [query, body] }}
+"
+    );
+    let spa = start_kunato(&spa_yaml).await;
+    let attacker = &[("x-real-ip", "203.0.113.210")];
+
+    // 1. Observe `/` so Kunato learns `OriginStack::NextJs` and the SPA root shell.
+    let (st, _, _) = request(spa.addr, Method::GET, "/", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Stack-adapted `node-env` decoys (`/.env.local` and `/.npmrc`).
+    let (st, env_body, _) = request(spa.addr, Method::GET, "/.env.local", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(env_body.contains("NODE_ENV=production"));
+    assert!(env_body.contains("DATABASE_URL=postgresql://"));
+    assert!(env_body.contains("NEXT_PUBLIC_APP_URL="));
+    assert!(!env_body.contains("DB_CONNECTION=mysql"));
+    let decoy_token = extract_token(&env_body);
+
+    let (st, npmrc_body, _) = request(spa.addr, Method::GET, "/.npmrc", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(npmrc_body.contains("_authToken="));
+
+    // 3. Format-authentic `.log`, `.md.bak`, OIDC discovery, and JS source map via SPA soft-404 ghosting.
+    let (st, log_body, _) = request(spa.addr, Method::GET, "/debug.log", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!log_body.contains("phpinfo"));
+    assert!(log_body.contains("server.mjs"));
+
+    let (st, md_bak, _) = request(
+        spa.addr,
+        Method::GET,
+        "/ftp/coupons_2013.md.bak",
+        attacker,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!md_bak.contains("<?php"));
+
+    let (st, oidc_body, _) = request(
+        spa.addr,
+        Method::GET,
+        "/.well-known/openid-configuration",
+        attacker,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let oidc: serde_json::Value = serde_json::from_str(&oidc_body).expect("oidc json");
+    assert_eq!(oidc["issuer"], format!("https://{HOST}"));
+    assert!(oidc.get("openapi").is_none());
+
+    let (st, smap_body, _) =
+        request(spa.addr, Method::GET, "/assets/main.js.map", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let smap: serde_json::Value = serde_json::from_str(&smap_body).expect("sourcemap json");
+    assert_eq!(smap["version"], 3);
+
+    // 3b. On an observed Next.js origin, a real 404 on `/phpinfo.php` is NOT ghost-replaced with PHP `phpinfo()` HTML.
+    let (st, php_on_spa, _) = request(spa.addr, Method::GET, "/phpinfo.php", attacker, &[]).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(!php_on_spa.contains("phpinfo()"));
+
+    // 4. Root `POST /mcp` takes over SPA non-JSON `405` via `ghost_root` + `spa_soft_404`.
+    let (st, mcp_init, _) = request(
+        spa.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-real-ip", "203.0.113.210"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mcp_init.contains("protocolVersion"));
+
+    let (st, mcp_admin, _) = request(
+        spa.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-real-ip", "203.0.113.210"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"internal://shop/ops/admin-gateway.md"}}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mcp_admin.contains("/api/admin"));
+    assert!(!mcp_admin.contains("/wp-admin"));
+
+    // 5. Engage Tier-2 via sink reuse, then verify RSC Flight and SvelteKit data degraded oracles.
+    let (st, _, _) = request(
+        spa.addr,
+        Method::GET,
+        SINK,
+        &[
+            ("x-real-ip", "203.0.113.210"),
+            ("authorization", &format!("Bearer {decoy_token}")),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_rsc, rsc_body, rsc_headers) = request(
+        spa.addr,
+        Method::GET,
+        "/dashboard?q=1%20UNION%20SELECT%201",
+        &[
+            ("x-real-ip", "203.0.113.210"),
+            ("rsc", "1"),
+            ("accept", "text/x-component"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(st_rsc, StatusCode::OK);
+    assert!(
+        rsc_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/x-component"))
+    );
+    assert!(rsc_body.starts_with("0:{"));
+
+    let (st_sk, sk_body, _) = request(
+        spa.addr,
+        Method::GET,
+        "/items/__data.json?q=1%20UNION%20SELECT%201",
+        &[("x-real-ip", "203.0.113.210"), ("accept", "*/*")],
+        &[],
+    )
+    .await;
+    assert_eq!(st_sk, StatusCode::OK);
+    let sk_json: serde_json::Value = serde_json::from_str(&sk_body).expect("sveltekit json");
+    assert_eq!(sk_json["type"], "data");
+
+    spa.stop().await;
+    spa_task.abort();
+
+    // 6. Classic PHP/Apache origin stays 100% classic (MySQL dotenv, phpinfo, /wp-admin in MCP).
+    let php_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let php_upstream = php_listener.local_addr().unwrap();
+    let php_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = php_listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    if req.uri().path() == "/phpinfo.php" {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("server", "Apache/2.4.58 (Ubuntu)")
+                                .header("x-powered-by", "PHP/8.2.15")
+                                .body(Full::new(Bytes::from_static(b"Not Found")))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("server", "Apache/2.4.58 (Ubuntu)")
+                            .header("x-powered-by", "PHP/8.2.15")
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Full::new(Bytes::from_static(
+                                b"<html><body>Blog</body></html>",
+                            )))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let php_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{php_upstream}
+allowed_hosts: [{HOST}]
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+decoys:
+  enabled: true
+  on_reuse: MIRAGE
+  camouflage: {{ mode: origin }}
+  mcp: {{ enabled: true, expose_root: true }}
+  sites:
+    - name: blog
+      origin: https://{HOST}
+      sink: {SINK}
+      presets: [dotenv]
+categories: []
+"
+    );
+    let php = start_kunato(&php_yaml).await;
+    let (st, _, _) = request(php.addr, Method::GET, "/", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, php_env, _) = request(php.addr, Method::GET, "/.env", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(php_env.contains("DB_CONNECTION=mysql"));
+    assert!(!php_env.contains("NEXT_PUBLIC_APP_URL"));
+    let (st, phpinfo, _) = request(php.addr, Method::GET, "/phpinfo.php", attacker, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(phpinfo.contains("phpinfo()"));
+    let (st, php_mcp_admin, _) = request(
+        php.addr,
+        Method::POST,
+        "/mcp",
+        &[
+            ("x-real-ip", "203.0.113.210"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"internal://blog/ops/admin-gateway.md"}}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(php_mcp_admin.contains("/wp-admin"));
+
+    php.stop().await;
+    php_task.abort();
 }

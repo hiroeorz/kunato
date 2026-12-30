@@ -16,10 +16,28 @@ use http::{Method, Response, StatusCode, request::Parts};
 
 use super::config::{CamouflageMode, OracleDegradation, OracleDegradationMode, Policy, Site};
 use super::response;
-use super::runtime::{JsonCollectionShape, OriginFingerprint};
+use super::runtime::{JsonCollectionShape, OriginFingerprint, OriginJsonCacheControl};
 use crate::proxy::ProxyBody;
 
 const SHADOW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseFormat {
+    Json,
+    RscFlight,
+    SvelteKitData,
+    Html,
+}
+
+impl ResponseFormat {
+    fn is_json_like(self) -> bool {
+        matches!(self, Self::Json | Self::SvelteKitData)
+    }
+
+    fn is_html(self) -> bool {
+        matches!(self, Self::Html)
+    }
+}
 
 /// Build a degraded replacement response for a request that has ALREADY
 /// matched a blocking WAF rule from a confirmed Tier-2 CORS-immune attacker.
@@ -43,7 +61,9 @@ pub(super) fn degraded_block_response(
         nonce,
     );
     let trace_id = format!("req_{:012x}", seed & 0xffff_ffff_ffff);
-    let wants_json = prefers_json(parts);
+    let format = classify_response_format(parts);
+    let is_json_like = format.is_json_like();
+    let is_html = format.is_html();
 
     let mcp_path = if policy.mcp.enabled && !site.mcp.is_empty() {
         site.mcp.as_str()
@@ -64,6 +84,13 @@ pub(super) fn degraded_block_response(
     let include_json_request_id = policy.camouflage.mode == CamouflageMode::Strict
         || origin_fp.as_ref().is_some_and(|fp| fp.json_has_request_id)
         || cfg.breadcrumb_headers;
+    let json_trailing_newline = match policy.camouflage.mode {
+        CamouflageMode::Strict => true,
+        CamouflageMode::Origin => origin_fp
+            .as_ref()
+            .and_then(|fp| fp.json_trailing_newline)
+            .unwrap_or(true),
+    };
 
     let (status, content_type, body, is_html_shadow) = match cfg.mode {
         OracleDegradationMode::Camouflage => camouflage_body(
@@ -74,8 +101,9 @@ pub(super) fn degraded_block_response(
             origin_fp.as_ref(),
             seed,
             &trace_id,
-            wants_json,
+            format,
             include_json_request_id,
+            json_trailing_newline,
             mcp_path,
             &shadow_login,
             shadow_enabled,
@@ -83,9 +111,11 @@ pub(super) fn degraded_block_response(
         OracleDegradationMode::Shadow => shadow_handoff_body(
             site,
             cfg,
+            policy.camouflage.mode,
             &trace_id,
-            wants_json,
+            format,
             include_json_request_id,
+            json_trailing_newline,
             mcp_path,
             &shadow_login,
         ),
@@ -93,11 +123,22 @@ pub(super) fn degraded_block_response(
 
     let include_request_id = policy.camouflage.mode == CamouflageMode::Strict
         || origin_fp.as_ref().is_some_and(|fp| fp.has_request_id)
-        || (cfg.breadcrumb_headers && (wants_json || is_html_shadow));
+        || (cfg.breadcrumb_headers && (!is_html || is_html_shadow));
 
     let default_cache = match policy.camouflage.mode {
         CamouflageMode::Strict => Some("no-store"),
-        CamouflageMode::Origin => Some("private, no-cache"),
+        CamouflageMode::Origin => {
+            if is_json_like
+                && matches!(
+                    origin_fp.as_ref().map(|fp| &fp.json_cache_control),
+                    Some(OriginJsonCacheControl::Absent)
+                )
+            {
+                None
+            } else {
+                Some("private, no-cache")
+            }
+        }
     };
     let body_len_hash_input = body.clone();
     let mut resp = response::response(
@@ -110,9 +151,10 @@ pub(super) fn degraded_block_response(
         default_cache,
     );
     if let Some(fp) = &origin_fp {
-        resp = response::with_origin_headers(resp, fp, wants_json, body_len_hash_input.as_bytes());
+        resp =
+            response::with_origin_headers(resp, fp, is_json_like, body_len_hash_input.as_bytes());
     }
-    let apply_csp = !wants_json
+    let apply_csp = is_html
         && (is_html_shadow
             || policy.camouflage.mode == CamouflageMode::Strict
             || origin_fp.as_ref().is_some_and(|fp| fp.has_csp));
@@ -138,20 +180,22 @@ fn camouflage_body(
     origin_fp: Option<&OriginFingerprint>,
     seed: u64,
     trace_id: &str,
-    wants_json: bool,
+    format: ResponseFormat,
     include_json_request_id: bool,
+    json_trailing_newline: bool,
     mcp_path: &str,
     shadow_login: &str,
     shadow_enabled: bool,
 ) -> (StatusCode, &'static str, String, bool) {
     // Alternate deterministically between plausible application responses across
     // retries so differential probes cannot infer whether a payload passed or
-    // matched a WAF rule. On read-only GET/HEAD JSON endpoints in `origin` mode,
+    // matched a WAF rule. On read-only GET/HEAD data endpoints in `origin` mode,
     // prefer 200 empty results so search/list endpoints never emit unnatural
     // 422 validation codes.
     let read_only = matches!(parts.method, Method::GET | Method::HEAD);
     let return_primary =
-        (wants_json && read_only && camouflage_mode == CamouflageMode::Origin) || (seed & 1) == 0;
+        (!format.is_html() && read_only && camouflage_mode == CamouflageMode::Origin)
+            || (seed & 1) == 0;
     let project = json_escape(&site.backstory.project);
     let mcp_esc = json_escape(mcp_path);
     let shadow_esc = json_escape(shadow_login);
@@ -164,99 +208,138 @@ fn camouflage_body(
     } else {
         String::new()
     };
+    let nl = if json_trailing_newline { "\n" } else { "" };
 
-    if wants_json {
-        if is_auth_endpoint(parts) {
+    match format {
+        ResponseFormat::RscFlight => {
             if return_primary {
+                (
+                    StatusCode::OK,
+                    "text/x-component; charset=utf-8",
+                    "0:{\"status\":\"ok\",\"items\":[]}\n".to_owned(),
+                    false,
+                )
+            } else {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "text/x-component; charset=utf-8",
+                    "0:{\"error\":\"invalid_input\"}\n".to_owned(),
+                    false,
+                )
+            }
+        }
+        ResponseFormat::SvelteKitData => {
+            if return_primary {
+                (
+                    StatusCode::OK,
+                    "application/json; charset=utf-8",
+                    format!("{{\"type\":\"data\",\"nodes\":[]}}{nl}"),
+                    false,
+                )
+            } else {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "application/json; charset=utf-8",
+                    format!("{{\"type\":\"failure\",\"status\":422,\"data\":\"[]\"}}{nl}"),
+                    false,
+                )
+            }
+        }
+        ResponseFormat::Json => {
+            if is_auth_endpoint(parts) {
+                if return_primary {
+                    let body = format!(
+                        "{{\"error\":\"invalid_credentials\",\"message\":\"Invalid email or password.\"{req_id_suffix}}}{nl}"
+                    );
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "application/json; charset=utf-8",
+                        body,
+                        false,
+                    );
+                }
                 let body = format!(
-                    "{{\"error\":\"invalid_credentials\",\"message\":\"Invalid email or password.\"{req_id_suffix}}}\n"
+                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"message\":\"Invalid credential format.\"{req_id_suffix}}}{nl}"
                 );
                 return (
-                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNPROCESSABLE_ENTITY,
                     "application/json; charset=utf-8",
                     body,
                     false,
                 );
             }
+            if return_primary {
+                let body = if embed_json_breadcrumbs {
+                    format!(
+                        "{{\"status\":\"ok\",\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\",\"diagnostics\":{{\"service\":\"{project}\",\"gateway\":\"{mcp_esc}\",\"storage\":\"{sink_esc}\"}}}}{nl}"
+                    )
+                } else {
+                    render_origin_empty_collection(
+                        origin_fp.and_then(|fp| fp.json_collection.as_ref()),
+                        include_json_request_id.then_some(trace_id),
+                        json_trailing_newline,
+                    )
+                };
+                (
+                    StatusCode::OK,
+                    "application/json; charset=utf-8",
+                    body,
+                    false,
+                )
+            } else {
+                let body = if embed_json_breadcrumbs {
+                    format!(
+                        "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\",\"schema\":\"{docs_esc}\",\"diagnostics\":\"{shadow_esc}\",\"gateway\":\"{mcp_esc}\"}}{nl}"
+                    )
+                } else {
+                    format!(
+                        "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\"{req_id_suffix}}}{nl}"
+                    )
+                };
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "application/json; charset=utf-8",
+                    body,
+                    false,
+                )
+            }
+        }
+        ResponseFormat::Html => {
+            let brand = display_brand(site, camouflage_mode);
+            let project_html = html_escape(brand);
+            let path_html = html_escape(parts.uri.path());
+            let docs_html = html_escape(&site.docs);
+            let sign_in = sign_in_link(shadow_enabled, shadow_login);
+            let head_links = if cfg.breadcrumb_headers && !site.docs.is_empty() {
+                format!(
+                    "<meta name=\"app-schema\" content=\"{docs_html}\"><link rel=\"describedby\" href=\"{docs_html}\">"
+                )
+            } else {
+                String::new()
+            };
+            let (status, title, heading, message, state_label) = if return_primary {
+                (
+                    StatusCode::OK,
+                    format!("{project_html} — Search Results"),
+                    "Query Results",
+                    format!(
+                        "No matching records were returned for <code>{path_html}</code>. Refine your query parameters and try again."
+                    ),
+                    "0 records",
+                )
+            } else {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{project_html} — Validation Error"),
+                    "Invalid Request Parameters",
+                    format!(
+                        "One or more submitted parameters for <code>{path_html}</code> did not satisfy the expected input format."
+                    ),
+                    "Validation failed",
+                )
+            };
             let body = format!(
-                "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"message\":\"Invalid credential format.\"{req_id_suffix}}}\n"
-            );
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "application/json; charset=utf-8",
-                body,
-                false,
-            );
-        }
-        if return_primary {
-            let body = if embed_json_breadcrumbs {
-                format!(
-                    "{{\"status\":\"ok\",\"items\":[],\"total\":0,\"request_id\":\"{trace_id}\",\"diagnostics\":{{\"service\":\"{project}\",\"gateway\":\"{mcp_esc}\",\"storage\":\"{sink_esc}\"}}}}\n"
-                )
-            } else {
-                render_origin_empty_collection(
-                    origin_fp.and_then(|fp| fp.json_collection.as_ref()),
-                    include_json_request_id.then_some(trace_id),
-                )
-            };
-            (
-                StatusCode::OK,
-                "application/json; charset=utf-8",
-                body,
-                false,
-            )
-        } else {
-            let body = if embed_json_breadcrumbs {
-                format!(
-                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\",\"request_id\":\"{trace_id}\",\"schema\":\"{docs_esc}\",\"diagnostics\":\"{shadow_esc}\",\"gateway\":\"{mcp_esc}\"}}\n"
-                )
-            } else {
-                format!(
-                    "{{\"error\":\"validation_failed\",\"code\":\"INPUT_FORMAT\"{req_id_suffix}}}\n"
-                )
-            };
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "application/json; charset=utf-8",
-                body,
-                false,
-            )
-        }
-    } else {
-        let project_html = html_escape(&site.backstory.project);
-        let path_html = html_escape(parts.uri.path());
-        let docs_html = html_escape(&site.docs);
-        let sign_in = sign_in_link(shadow_enabled, shadow_login);
-        let head_links = if cfg.breadcrumb_headers && !site.docs.is_empty() {
-            format!(
-                "<meta name=\"app-schema\" content=\"{docs_html}\"><link rel=\"describedby\" href=\"{docs_html}\">"
-            )
-        } else {
-            String::new()
-        };
-        let (status, title, heading, message, state_label) = if return_primary {
-            (
-                StatusCode::OK,
-                format!("{project_html} — Search Results"),
-                "Query Results",
-                format!(
-                    "No matching records were returned for <code>{path_html}</code>. Refine your query parameters and try again."
-                ),
-                "0 records",
-            )
-        } else {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("{project_html} — Validation Error"),
-                "Invalid Request Parameters",
-                format!(
-                    "One or more submitted parameters for <code>{path_html}</code> did not satisfy the expected input format."
-                ),
-                "Validation failed",
-            )
-        };
-        let body = format!(
-            "<!DOCTYPE html>\n\
+                "<!DOCTYPE html>\n\
 <html lang=\"en\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
@@ -288,17 +371,32 @@ footer{{max-width:860px;margin:18px auto 32px;padding:0 16px;color:#9ca3af;font-
 <footer><p>{project_html} application portal</p></footer>\n\
 </body>\n\
 </html>\n"
-        );
-        (status, "text/html; charset=utf-8", body, false)
+            );
+            (status, "text/html; charset=utf-8", body, false)
+        }
+    }
+}
+
+fn display_brand(site: &Site, camouflage_mode: CamouflageMode) -> &str {
+    if camouflage_mode == CamouflageMode::Origin
+        && site.backstory.stack.is_js_stack()
+        && site.name == "blog"
+        && site.backstory.project == "blog"
+    {
+        "Portal"
+    } else {
+        &site.backstory.project
     }
 }
 
 fn render_origin_empty_collection(
     shape: Option<&JsonCollectionShape>,
     request_id: Option<&str>,
+    trailing_newline: bool,
 ) -> String {
+    let nl = if trailing_newline { "\n" } else { "" };
     match shape {
-        Some(JsonCollectionShape::BareArray) => "[]\n".to_owned(),
+        Some(JsonCollectionShape::BareArray) => format!("[]{nl}"),
         Some(JsonCollectionShape::Wrapped {
             status_field,
             collection_key,
@@ -330,14 +428,15 @@ fn render_origin_empty_collection(
                 out.push_str(trace_id);
                 out.push('"');
             }
-            out.push_str("}\n");
+            out.push('}');
+            out.push_str(nl);
             out
         }
         None => {
             if let Some(trace_id) = request_id {
-                format!("{{\"data\":[],\"request_id\":\"{trace_id}\"}}\n")
+                format!("{{\"data\":[],\"request_id\":\"{trace_id}\"}}{nl}")
             } else {
-                "{\"data\":[]}\n".to_owned()
+                format!("{{\"data\":[]}}{nl}")
             }
         }
     }
@@ -351,12 +450,15 @@ fn sign_in_link(shadow_enabled: bool, shadow_login: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shadow_handoff_body(
     site: &Site,
     cfg: &OracleDegradation,
+    camouflage_mode: CamouflageMode,
     trace_id: &str,
-    wants_json: bool,
+    format: ResponseFormat,
     include_json_request_id: bool,
+    json_trailing_newline: bool,
     mcp_path: &str,
     shadow_login: &str,
 ) -> (StatusCode, &'static str, String, bool) {
@@ -369,38 +471,59 @@ fn shadow_handoff_body(
     } else {
         String::new()
     };
+    let nl = if json_trailing_newline { "\n" } else { "" };
 
-    if wants_json {
-        let body = if cfg.breadcrumb_headers {
-            format!(
-                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix},\"console\":\"{shadow_json}\",\"mcp_gateway\":\"{mcp_json}\",\"api_docs\":\"{docs_json}\"}}\n"
+    match format {
+        ResponseFormat::RscFlight => {
+            let body = if cfg.breadcrumb_headers {
+                format!(
+                    "0:{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix},\"console\":\"{shadow_json}\",\"mcp_gateway\":\"{mcp_json}\"}}\n"
+                )
+            } else {
+                format!(
+                    "0:{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix}}}\n"
+                )
+            };
+            (
+                StatusCode::OK,
+                "text/x-component; charset=utf-8",
+                body,
+                false,
             )
-        } else {
-            format!(
-                "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix}}}\n"
+        }
+        ResponseFormat::Json | ResponseFormat::SvelteKitData => {
+            let body = if cfg.breadcrumb_headers {
+                format!(
+                    "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix},\"console\":\"{shadow_json}\",\"mcp_gateway\":\"{mcp_json}\",\"api_docs\":\"{docs_json}\"}}{nl}"
+                )
+            } else {
+                format!(
+                    "{{\"status\":\"elevation_required\",\"service\":\"{project_json}\"{req_id_suffix}}}{nl}"
+                )
+            };
+            (
+                StatusCode::OK,
+                "application/json; charset=utf-8",
+                body,
+                false,
             )
-        };
-        (
-            StatusCode::OK,
-            "application/json; charset=utf-8",
-            body,
-            false,
-        )
-    } else {
-        let project_html = html_escape(&site.backstory.project);
-        let shadow_html = html_escape(shadow_login);
-        let mcp_html = html_escape(mcp_path);
-        let extra = if cfg.breadcrumb_headers {
-            format!(
-                "<p>Automated clients should authenticate via <code>{mcp_html}</code> or sign in at <a href=\"{shadow_html}\">{shadow_html}</a>.</p>"
-            )
-        } else {
-            String::new()
-        };
-        let body = format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{project_html} — Operator Elevation</title></head><body><main><h1>Operator session required</h1><p>This diagnostic action requires an elevated operator session (trace {trace_id}).</p>{extra}</main></body></html>\n"
-        );
-        (StatusCode::OK, "text/html; charset=utf-8", body, true)
+        }
+        ResponseFormat::Html => {
+            let project_html = html_escape(display_brand(site, camouflage_mode));
+            let shadow_html = html_escape(shadow_login);
+            let mcp_html = html_escape(mcp_path);
+            let extra = if cfg.breadcrumb_headers {
+                format!(
+                    "<p>Automated clients should authenticate via <code>{mcp_html}</code> or sign in at <a href=\"{shadow_html}\">{shadow_html}</a>.</p>"
+                )
+            } else {
+                String::new()
+            };
+            let body = format!(
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{project_html} — Operator Elevation</title></head><body><main><h1>Operator session required</h1><p>This diagnostic action requires an elevated operator session (trace {trace_id}).</p>{extra}</main></body></html>\n"
+            );
+            (StatusCode::OK, "text/html; charset=utf-8", body, true)
+        }
     }
 }
 
@@ -425,6 +548,13 @@ fn insert_breadcrumbs(
     }
 }
 
+fn header_mentions_media(headers: &http::HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains(token))
+    })
+}
+
 fn header_mentions_json(headers: &http::HeaderMap, name: HeaderName) -> bool {
     headers.get_all(name).iter().any(|v| {
         v.to_str().is_ok_and(|s| {
@@ -434,17 +564,44 @@ fn header_mentions_json(headers: &http::HeaderMap, name: HeaderName) -> bool {
     })
 }
 
-fn prefers_json(parts: &Parts) -> bool {
+fn classify_response_format(parts: &Parts) -> ResponseFormat {
+    let is_rsc = parts
+        .headers
+        .get("rsc")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+        || parts.headers.contains_key("next-action")
+        || header_mentions_media(&parts.headers, ACCEPT, "text/x-component");
+    if is_rsc {
+        return ResponseFormat::RscFlight;
+    }
+
+    let lower = parts.uri.path().to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    let is_sveltekit_data = trimmed.ends_with("/__data.json")
+        || parts
+            .headers
+            .get("x-sveltekit-action")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    if is_sveltekit_data {
+        return ResponseFormat::SvelteKitData;
+    }
+
     if header_mentions_json(&parts.headers, ACCEPT)
         || header_mentions_json(&parts.headers, CONTENT_TYPE)
+        || lower.starts_with("/_next/data/")
+        || trimmed.ends_with("/_payload.json")
+        || lower.starts_with("/trpc/")
+        || lower == "/trpc"
+        || lower.starts_with("/_server")
     {
-        return true;
+        return ResponseFormat::Json;
     }
     if crate::error_page::accepts_html(&parts.headers) {
-        return false;
+        return ResponseFormat::Html;
     }
-    let lower = parts.uri.path().to_ascii_lowercase();
-    lower.starts_with("/api/")
+    if lower.starts_with("/api/")
         || lower == "/api"
         || lower.starts_with("/rest/")
         || lower == "/rest"
@@ -456,6 +613,11 @@ fn prefers_json(parts: &Parts) -> bool {
         || lower.contains("/v3/")
         || lower.contains("/graphql")
         || lower.contains("/json")
+    {
+        ResponseFormat::Json
+    } else {
+        ResponseFormat::Html
+    }
 }
 
 fn is_auth_endpoint(parts: &Parts) -> bool {
@@ -472,9 +634,28 @@ fn is_auth_endpoint(parts: &Parts) -> bool {
             break;
         }
     }
+    if path.starts_with("/api/auth/callback/") || path.starts_with("/api/auth/sign-in/") {
+        return true;
+    }
     matches!(
         path.rsplit('/').next().unwrap_or_default(),
-        "login" | "signin" | "sign-in" | "sign_in" | "logon" | "authenticate" | "token" | "session"
+        "login"
+            | "signin"
+            | "sign-in"
+            | "sign_in"
+            | "logon"
+            | "authenticate"
+            | "token"
+            | "session"
+            | "register"
+            | "signup"
+            | "sign-up"
+            | "sign_up"
+            | "refresh"
+            | "verify"
+            | "mfa"
+            | "2fa"
+            | "otp"
     )
 }
 
@@ -544,7 +725,10 @@ mod tests {
     use http::Request;
 
     use super::super::runtime::JsonCollectionShape;
-    use super::{is_auth_endpoint, prefers_json, render_origin_empty_collection, sign_in_link};
+    use super::{
+        ResponseFormat, classify_response_format, is_auth_endpoint, render_origin_empty_collection,
+        sign_in_link,
+    };
 
     #[test]
     fn render_origin_empty_collection_matches_observed_envelope_without_leaking_request_id() {
@@ -554,29 +738,37 @@ mod tests {
             total_key: None,
         };
         assert_eq!(
-            render_origin_empty_collection(Some(&wrapped), None),
+            render_origin_empty_collection(Some(&wrapped), None, true),
             "{\"status\":\"success\",\"data\":[]}\n"
         );
+        // Express res.json() omits trailing newline (exact 30 bytes -> ETag W/"1e-...").
+        let express = render_origin_empty_collection(Some(&wrapped), None, false);
+        assert_eq!(express, "{\"status\":\"success\",\"data\":[]}");
+        assert_eq!(express.len(), 30);
         let paginated = JsonCollectionShape::Wrapped {
             status_field: None,
             collection_key: "items".to_owned(),
             total_key: Some("total".to_owned()),
         };
         assert_eq!(
-            render_origin_empty_collection(Some(&paginated), Some("req_1234")),
+            render_origin_empty_collection(Some(&paginated), Some("req_1234"), true),
             "{\"items\":[],\"total\":0,\"request_id\":\"req_1234\"}\n"
         );
         assert_eq!(
-            render_origin_empty_collection(Some(&JsonCollectionShape::BareArray), None),
+            render_origin_empty_collection(Some(&JsonCollectionShape::BareArray), None, true),
             "[]\n"
         );
         assert_eq!(
-            render_origin_empty_collection(None, None),
+            render_origin_empty_collection(Some(&JsonCollectionShape::BareArray), None, false),
+            "[]"
+        );
+        assert_eq!(
+            render_origin_empty_collection(None, None, true),
             "{\"data\":[]}\n"
         );
         assert_eq!(
-            render_origin_empty_collection(None, Some("req_9999")),
-            "{\"data\":[],\"request_id\":\"req_9999\"}\n"
+            render_origin_empty_collection(None, Some("req_9999"), false),
+            "{\"data\":[],\"request_id\":\"req_9999\"}"
         );
     }
 
@@ -595,14 +787,14 @@ mod tests {
     }
 
     #[test]
-    fn prefers_json_honors_content_type_and_rest_routes_over_wildcard_accept() {
+    fn classify_response_format_honors_rsc_sveltekit_json_and_html_routes() {
         let (json_login, _) = Request::post("/rest/user/login")
             .header("accept", "*/*")
             .header("content-type", "application/json")
             .body(())
             .unwrap()
             .into_parts();
-        assert!(prefers_json(&json_login));
+        assert_eq!(classify_response_format(&json_login), ResponseFormat::Json);
         assert!(is_auth_endpoint(&json_login));
 
         let (rest_search, _) = Request::get("/rest/products/search?q=apple")
@@ -610,7 +802,7 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(prefers_json(&rest_search));
+        assert_eq!(classify_response_format(&rest_search), ResponseFormat::Json);
         assert!(!is_auth_endpoint(&rest_search));
 
         let (json_custom_path, _) = Request::post("/custom-endpoint")
@@ -618,7 +810,10 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(prefers_json(&json_custom_path));
+        assert_eq!(
+            classify_response_format(&json_custom_path),
+            ResponseFormat::Json
+        );
         assert!(!is_auth_endpoint(&json_custom_path));
 
         let (html_form, _) = Request::post("/login.php")
@@ -627,7 +822,84 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(!prefers_json(&html_form));
+        assert_eq!(classify_response_format(&html_form), ResponseFormat::Html);
         assert!(is_auth_endpoint(&html_form));
+
+        let (rsc_req, _) = Request::get("/dashboard?_rsc=abc")
+            .header("rsc", "1")
+            .header("accept", "text/x-component")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            classify_response_format(&rsc_req),
+            ResponseFormat::RscFlight
+        );
+
+        let (next_action, _) = Request::post("/settings")
+            .header("next-action", "a1b2c3d4")
+            .header("content-type", "text/plain;charset=UTF-8")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            classify_response_format(&next_action),
+            ResponseFormat::RscFlight
+        );
+
+        let (sk_data, _) = Request::get("/admin/__data.json")
+            .header("accept", "*/*")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            classify_response_format(&sk_data),
+            ResponseFormat::SvelteKitData
+        );
+
+        let (sk_action, _) = Request::post("/login?/default")
+            .header("x-sveltekit-action", "true")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            classify_response_format(&sk_action),
+            ResponseFormat::SvelteKitData
+        );
+
+        let (trpc, _) = Request::get("/trpc/users.list")
+            .header("accept", "text/html, */*")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(classify_response_format(&trpc), ResponseFormat::Json);
+
+        let (nextauth_cb, _) = Request::post("/api/auth/callback/credentials")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(is_auth_endpoint(&nextauth_cb));
+
+        let (better_auth, _) = Request::post("/api/auth/sign-in/email")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(is_auth_endpoint(&better_auth));
+
+        let (supabase_token, _) = Request::post("/auth/v1/token?grant_type=password")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(is_auth_endpoint(&supabase_token));
+
+        let (signup, _) = Request::post("/api/users/register")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(is_auth_endpoint(&signup));
     }
 }

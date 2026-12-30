@@ -136,6 +136,7 @@ pub enum Preset {
     GitConfig,
     WordpressBackup,
     SpringEnv,
+    NodeEnv,
 }
 
 impl Preset {
@@ -148,6 +149,10 @@ impl Preset {
                 ("/wp-config.php.old", Template::WpConfig),
             ],
             Self::SpringEnv => &[("/actuator/env", Template::SpringEnv)],
+            Self::NodeEnv => &[
+                ("/.env.local", Template::Dotenv),
+                ("/.npmrc", Template::Npmrc),
+            ],
         }
     }
 }
@@ -1261,7 +1266,7 @@ impl Policy {
                     traps.insert((*path).to_owned(), *template);
                 }
             }
-            if site.presets.len() > 4 || site.paths.len() > 32 || site.disabled_paths.len() > 32 {
+            if site.presets.len() > 8 || site.paths.len() > 32 || site.disabled_paths.len() > 32 {
                 error("too many preset or path entries");
             }
             let mut removed: BTreeSet<String> = BTreeSet::new();
@@ -1559,7 +1564,10 @@ impl Policy {
         }
 
         let has_fp_changes = fingerprint.as_ref().is_some_and(|fp| {
-            fp.php_version.is_some() || fp.apache_version.is_some() || fp.server_os.is_some()
+            fp.stack != super::runtime::OriginStack::Unknown
+                || fp.php_version.is_some()
+                || fp.apache_version.is_some()
+                || fp.server_os.is_some()
         });
         if override_origin.is_none() && !fallback_doc_root && !has_fp_changes {
             return Cow::Borrowed(site);
@@ -1573,6 +1581,10 @@ impl Policy {
             adapted.backstory.doc_root = "/var/www/html".to_owned();
         }
         if let Some(fp) = fingerprint {
+            adapted.backstory.stack = fp.stack;
+            if fp.stack.is_js_stack() {
+                adapted.backstory.doc_root = "/app".to_owned();
+            }
             if let Some(php) = fp.php_version {
                 adapted.backstory.php_version = php;
             }
@@ -1720,15 +1732,19 @@ fn valid_token_prefix(prefix: &str) -> bool {
 
 fn representative_paths(family: Family) -> &'static [&'static str] {
     match family {
-        Family::Env => &["/.env.production.bak"],
+        Family::Env => &["/.env.production.bak", "/.npmrc"],
         Family::Vcs => &["/.git/HEAD"],
         Family::Backup => &["/wp-config.php.bak", "/backup.sql"],
         Family::Cloud => &["/.aws/credentials", "/.docker/config.json"],
         Family::Ssh => &["/.ssh/id_ed25519"],
         Family::Ci => &["/.github/workflows/deploy.yml"],
         Family::History => &["/.bash_history"],
-        Family::Debug => &["/phpinfo.php"],
-        Family::ApiDocs => &["/openapi.json"],
+        Family::Debug => &["/phpinfo.php", "/error.log", "/app.js.map"],
+        Family::ApiDocs => &[
+            "/openapi.json",
+            "/.well-known/openid-configuration",
+            "/.well-known/jwks.json",
+        ],
     }
 }
 

@@ -400,6 +400,91 @@ fn authority_host(rest: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+fn media_type_lowercase(headers: &HeaderMap) -> String {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_ndjson_media_type(media: &str) -> bool {
+    matches!(
+        media,
+        "application/x-ndjson" | "application/ndjson" | "application/jsonl"
+    )
+}
+
+fn is_valid_ndjson(body: &[u8]) -> bool {
+    let mut saw_line = false;
+    for line in body.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if serde_json::from_slice::<JsonReadableValidator>(trimmed).is_err() {
+            return false;
+        }
+    }
+    saw_line
+}
+
+/// Validate a multi-line React Flight / meta-framework action text payload
+/// sent with `Content-Type: text/plain` and `Next-Action` or
+/// `X-Sveltekit-Action`. Every line must be either a valid JSON value or a
+/// Flight chunk row (`<hex>:<payload>`) whose JSON payload (if container-led)
+/// passes `JsonReadableValidator`, preventing numeric-overflow JSON smuggling.
+fn is_valid_framework_flight_text(body: &[u8]) -> bool {
+    let mut saw_line = false;
+    for line in body.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if serde_json::from_slice::<JsonReadableValidator>(trimmed).is_ok() {
+            continue;
+        }
+        let Some(colon) = trimmed.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        if colon == 0 || colon > 16 || !trimmed[..colon].iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+        let rest = &trimmed[colon + 1..];
+        if rest.is_empty() {
+            return false;
+        }
+        if starts_like_json_container(rest) {
+            if serde_json::from_slice::<JsonReadableValidator>(rest).is_err() {
+                return false;
+            }
+        } else if !matches!(
+            rest[0],
+            b'I' | b'T'
+                | b'E'
+                | b'S'
+                | b'D'
+                | b'H'
+                | b'C'
+                | b'B'
+                | b'M'
+                | b'W'
+                | b'A'
+                | b'$'
+                | b'"'
+        ) {
+            return false;
+        }
+    }
+    saw_line
+}
+
 /// A JSON-looking body that serde_json cannot read (including its recursion
 /// limit) must fail closed when duplicate-key or redirect inspection depends
 /// on parsing it. The origin's parser may have no such limit.
@@ -412,16 +497,37 @@ fn json_body_is_uninspectable(view: &RequestView<'_>) -> bool {
     if json_body.is_empty() {
         return false;
     }
-    let content_type = view
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let looks_like_json = content_type.contains("json") || starts_like_json_container(json_body);
-    looks_like_json
-        && (crate::decoding::structured_body_depth_error(view.headers, view.body).is_some()
-            || serde_json::from_slice::<JsonReadableValidator>(json_body).is_err())
+    let media = media_type_lowercase(view.headers);
+    if is_ndjson_media_type(&media) {
+        return crate::decoding::structured_body_depth_error(view.headers, view.body).is_some()
+            || !is_valid_ndjson(json_body);
+    }
+    let explicit_json = media.contains("json");
+    let looks_like_json = explicit_json || starts_like_json_container(json_body);
+    if !looks_like_json {
+        return false;
+    }
+    if crate::decoding::structured_body_depth_error(view.headers, view.body).is_some() {
+        return true;
+    }
+    if serde_json::from_slice::<JsonReadableValidator>(json_body).is_ok() {
+        return false;
+    }
+    // Non-JSON `text/plain` bodies (such as `navigator.sendBeacon` NDJSON
+    // telemetry batches or Next.js/SvelteKit multi-line Flight payloads) are
+    // validated line-by-line rather than rejected as malformed single-doc JSON.
+    if !explicit_json && media == "text/plain" && json_body.contains(&b'\n') {
+        if is_valid_ndjson(json_body) {
+            return false;
+        }
+        if (view.headers.contains_key("next-action")
+            || view.headers.contains_key("x-sveltekit-action"))
+            && is_valid_framework_flight_text(json_body)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validates that `serde_json`'s full `deserialize_any` path (including number
@@ -572,7 +678,7 @@ fn duplicate_parameter(
         && (content_type.contains("json")
             || json_body.starts_with(b"{")
             || json_body.starts_with(b"["))
-        && has_duplicate_json_key(json_body)
+        && has_duplicate_json_key_in_body(json_body)
     {
         return Some("json".to_owned());
     }
@@ -868,11 +974,24 @@ fn redirect_target(
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(view.body)
         .trim_ascii_start();
-    if (content_type.contains("json") || json_body.starts_with(b"{") || json_body.starts_with(b"["))
-        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(json_body)
-        && let Some(host) = redirect_in_json(&value, policy, 0)
-    {
-        return Some(host);
+    if content_type.contains("json") || json_body.starts_with(b"{") || json_body.starts_with(b"[") {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(json_body) {
+            if let Some(host) = redirect_in_json(&value, policy, 0) {
+                return Some(host);
+            }
+        } else if json_body.contains(&b'\n') {
+            for line in json_body.split(|&b| b == b'\n') {
+                let trimmed = line.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed)
+                    && let Some(host) = redirect_in_json(&value, policy, 0)
+                {
+                    return Some(host);
+                }
+            }
+        }
     }
     None
 }
@@ -967,6 +1086,32 @@ pub(crate) fn has_duplicate_json_key(body: &[u8]) -> bool {
         .is_some_and(|error| error.to_string().contains("duplicate object key"))
 }
 
+fn has_duplicate_json_key_in_body(body: &[u8]) -> bool {
+    if has_duplicate_json_key(body) {
+        return true;
+    }
+    if body.contains(&b'\n') {
+        for line in body.split(|&b| b == b'\n') {
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if has_duplicate_json_key(trimmed) {
+                return true;
+            }
+            if let Some(colon) = trimmed.iter().position(|&b| b == b':')
+                && colon > 0
+                && colon <= 16
+                && trimmed[..colon].iter().all(u8::is_ascii_hexdigit)
+                && has_duplicate_json_key(&trimmed[colon + 1..])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct DuplicateChecker;
 
 impl<'de> Deserialize<'de> for DuplicateChecker {
@@ -1041,6 +1186,45 @@ impl<'de> Visitor<'de> for DuplicateVisitor {
     }
 }
 
+const DEFAULT_CACHE_EXEMPT_EXACT_PATHS: &[&str] = &[
+    "/favicon.ico",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/manifest.json",
+    "/site.webmanifest",
+    "/manifest.webmanifest",
+    "/main.js",
+    "/runtime.js",
+    "/polyfills.js",
+    "/vendor.js",
+    "/styles.css",
+    "/sw.js",
+    "/service-worker.js",
+];
+
+fn is_cache_deception_exempt(view: &RequestView<'_>, policy: &Hardening) -> bool {
+    if view.path_forms.is_empty() {
+        return false;
+    }
+    view.path_forms.iter().all(|form| {
+        let lower = form.to_ascii_lowercase();
+        if lower.contains("..")
+            || lower.contains(';')
+            || lower.contains('\\')
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
+            return false;
+        }
+        DEFAULT_CACHE_EXEMPT_EXACT_PATHS.contains(&lower.as_str())
+            || policy
+                .cache
+                .exempt_prefixes
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+    })
+}
+
 fn cache_deception(view: &RequestView<'_>, policy: &Hardening) -> bool {
     // Every decoded and normalized form is a path the origin might route on,
     // so a static-looking suffix in any of them is enough to apply the policy.
@@ -1052,7 +1236,7 @@ fn cache_deception(view: &RequestView<'_>, policy: &Hardening) -> bool {
             .iter()
             .any(|suffix| path.ends_with(suffix))
     });
-    if !wants_static {
+    if !wants_static || is_cache_deception_exempt(view, policy) {
         return false;
     }
     cookie_pairs(view.headers).iter().any(|(name, _)| {
@@ -1097,8 +1281,15 @@ mod tests {
             },
             cache: CachePolicy {
                 enabled: true,
-                static_suffixes: vec![".avif".to_owned()],
-                auth_cookies: vec!["session".to_owned()],
+                static_suffixes: vec![".avif".to_owned(), ".js".to_owned(), ".css".to_owned()],
+                auth_cookies: vec!["session".to_owned(), "token".to_owned()],
+                exempt_prefixes: vec![
+                    "/static/".to_owned(),
+                    "/assets/".to_owned(),
+                    "/_next/static/".to_owned(),
+                    "/_nuxt/".to_owned(),
+                    "/_app/".to_owned(),
+                ],
             },
             redirects: crate::config::RedirectPolicy {
                 enabled: true,
@@ -1777,6 +1968,151 @@ mod tests {
         assert_eq!(
             inspect(
                 &view(&uri, &json_headers, b"{defaults: &d 1, retry: *d}"),
+                &policy()
+            ),
+            Some(Violation::Uninspectable)
+        );
+    }
+
+    #[test]
+    fn cache_deception_exempts_clean_spa_static_prefixes_and_blocks_traversal_and_delimiters() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("session=alice; token=jwt123"),
+        );
+
+        for allowed in [
+            "/_next/static/chunks/app-abc123.js",
+            "/_nuxt/entry.a1b2c3.js",
+            "/_app/immutable/entry/start.js",
+            "/assets/app.css",
+            "/static/hero.avif",
+            "/favicon.ico",
+            "/main.js",
+            "/styles.css",
+        ] {
+            let uri: Uri = allowed.parse().unwrap();
+            assert_eq!(
+                inspect(&view(&uri, &headers, b""), &policy()),
+                None,
+                "authenticated SPA static asset {allowed} must be allowed"
+            );
+        }
+
+        for blocked in [
+            "/account/profile.css",
+            "/api/me/x.js",
+            "/_next/static/../account/profile.css",
+            "/_next/static/..%2f..%2faccount%2fprofile.css",
+            "/assets/logo.js;x.css",
+            "/assets%2f..%2faccount%2fprofile.css",
+            "/main.js;x.css",
+        ] {
+            let uri: Uri = blocked.parse().unwrap();
+            assert_eq!(
+                inspect(&view(&uri, &headers, b""), &policy()),
+                Some(Violation::CacheDeception),
+                "cache deception probe {blocked} must stay blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn ndjson_and_nextjs_flight_text_bodies_pass_while_smuggling_fails_closed() {
+        let uri: Uri = "/api/events".parse().unwrap();
+        let mut ndjson_headers = HeaderMap::new();
+        ndjson_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-ndjson"),
+        );
+        assert_eq!(
+            inspect(
+                &view(
+                    &uri,
+                    &ndjson_headers,
+                    b"{\"event\":\"view\"}\n{\"event\":\"click\"}\n"
+                ),
+                &policy()
+            ),
+            None
+        );
+        assert!(matches!(
+            inspect(
+                &view(
+                    &uri,
+                    &ndjson_headers,
+                    b"{\"event\":\"view\"}\n{\"role\":\"user\",\"role\":\"admin\"}\n"
+                ),
+                &policy()
+            ),
+            Some(Violation::DuplicateParameter(_))
+        ));
+        assert_eq!(
+            inspect(
+                &view(
+                    &uri,
+                    &ndjson_headers,
+                    b"{\"event\":\"view\"}\n{\"redirect_uri\":\"https://evil.example/cb\"}\n"
+                ),
+                &policy()
+            ),
+            Some(Violation::Redirect("evil.example".to_owned()))
+        );
+        assert_eq!(
+            inspect(
+                &view(&uri, &ndjson_headers, b"{\"ok\":1}\n{bad json}\n"),
+                &policy()
+            ),
+            Some(Violation::Uninspectable)
+        );
+
+        let mut text_headers = HeaderMap::new();
+        text_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain;charset=UTF-8"),
+        );
+        // navigator.sendBeacon NDJSON over text/plain
+        assert_eq!(
+            inspect(
+                &view(&uri, &text_headers, b"{\"a\":1}\n{\"b\":2}\n"),
+                &policy()
+            ),
+            None
+        );
+        // Next.js Server Action Flight payload over text/plain
+        text_headers.insert("next-action", HeaderValue::from_static("deadbeef1234"));
+        assert_eq!(
+            inspect(
+                &view(
+                    &uri,
+                    &text_headers,
+                    b"[\"$1\"]\n1:{\"email\":\"alice@example.test\"}\n2:T4,note\n"
+                ),
+                &policy()
+            ),
+            None
+        );
+        // Duplicate key inside a Flight chunk still caught
+        assert!(matches!(
+            inspect(
+                &view(
+                    &uri,
+                    &text_headers,
+                    b"[\"$1\"]\n1:{\"role\":\"user\",\"role\":\"admin\"}\n"
+                ),
+                &policy()
+            ),
+            Some(Violation::DuplicateParameter(_))
+        ));
+        // Numeric overflow JSON smuggling inside Flight still fails closed
+        assert_eq!(
+            inspect(
+                &view(
+                    &uri,
+                    &text_headers,
+                    b"[\"$1\"]\n1:{\"a\":1e400,\"role\":\"user\",\"role\":\"admin\"}\n"
+                ),
                 &policy()
             ),
             Some(Violation::Uninspectable)

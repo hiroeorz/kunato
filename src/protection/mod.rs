@@ -1227,6 +1227,21 @@ impl ProtectionState {
         status: StatusCode,
         config: &Protection,
     ) -> BehaviorOutcome {
+        self.observe_response_with_context(ip, path, status, config, false, false)
+    }
+
+    /// Context-aware behavioral observation supporting SPA `200 text/html`
+    /// soft-404 enumeration (`soft_404`) and meta-framework prefetch exemption
+    /// from `behavior.scraping` (`framework_prefetch`).
+    pub fn observe_response_with_context(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        status: StatusCode,
+        config: &Protection,
+        soft_404: bool,
+        framework_prefetch: bool,
+    ) -> BehaviorOutcome {
         let behavior = &config.behavior;
         if !config.enabled
             || !behavior.enabled
@@ -1243,6 +1258,8 @@ impl ProtectionState {
             && (auth_enabled || global_enabled)
             && auth_path_matches(&behavior.auth.paths, path);
         let sequence_enabled = behavior.sequence.enabled;
+        let effective_not_found = status == StatusCode::NOT_FOUND
+            || (soft_404 && behavior.enumeration.detect_spa_soft_404);
 
         if !enumeration_enabled && !auth_failure && !scraping_enabled && !sequence_enabled {
             return BehaviorOutcome::default();
@@ -1272,7 +1289,7 @@ impl ProtectionState {
                 let normalized = normalize_path(path);
                 let normalized = normalized.as_deref().unwrap_or(path);
                 if !all_path_forms_static(path) {
-                    if status == StatusCode::NOT_FOUND {
+                    if effective_not_found {
                         entry.behavior.not_found = entry.behavior.not_found.saturating_add(1);
                         entry.behavior.add_path(normalized);
                         outcome.observed_not_found = true;
@@ -1282,7 +1299,12 @@ impl ProtectionState {
                 }
             }
 
-            if scraping_enabled && status == StatusCode::OK && !all_path_forms_static(path) {
+            if scraping_enabled
+                && status == StatusCode::OK
+                && !effective_not_found
+                && !framework_prefetch
+                && !all_path_forms_static(path)
+            {
                 let normalized = normalize_path(path);
                 let normalized = normalized.as_deref().unwrap_or(path);
                 entry.behavior.content = entry.behavior.content.saturating_add(1);
@@ -1371,7 +1393,7 @@ impl ProtectionState {
             }
 
             if sequence_enabled && entry.banned_until.is_none_or(|until| until <= now) {
-                let kind = if status == StatusCode::NOT_FOUND && !all_path_forms_static(path) {
+                let kind = if effective_not_found && !all_path_forms_static(path) {
                     Some(SequenceKind::UpstreamNotFound)
                 } else if auth_failure {
                     Some(SequenceKind::UpstreamAuthFailure)
@@ -1737,6 +1759,19 @@ impl ProtectionState {
         ip: IpAddr,
         config: &Protection,
     ) -> Option<ConnectionGuard> {
+        self.try_acquire_connection_for_peer(ip, config, false)
+    }
+
+    /// Acquire a connection slot for a transport peer. When `trusted_proxy` is
+    /// true (the peer matches `client_ip.trusted_proxies`), the peer multiplexes
+    /// downstream clients and is exempt from the per-IP connection cap while
+    /// still bounded by the global `max_connections` cap.
+    pub fn try_acquire_connection_for_peer(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        config: &Protection,
+        trusted_proxy: bool,
+    ) -> Option<ConnectionGuard> {
         let key = tracking_key(ip, config);
 
         if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
@@ -1751,6 +1786,10 @@ impl ProtectionState {
             .is_err()
         {
             return None;
+        }
+
+        if trusted_proxy {
+            return Some(self.connection_guard(key, false, true));
         }
 
         let now = Instant::now();
@@ -2827,9 +2866,16 @@ pub(crate) fn probe_fingerprint(
     method: &Method,
     path: &str,
     query: Option<&str>,
+    headers: &http::HeaderMap,
     body_prefix: &[u8],
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix_slice = |slice: &[u8]| {
+        for &byte in slice {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
     for slice in [
         method.as_str().as_bytes(),
         b"\0",
@@ -2839,9 +2885,25 @@ pub(crate) fn probe_fingerprint(
         b"\0",
         &body_prefix[..body_prefix.len().min(4096)],
     ] {
-        for &byte in slice {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        mix_slice(slice);
+    }
+    // Include bounded prefixes of attack-bearing headers so iterative header
+    // and cookie probing (such as JWT algorithm-confusion variants on the same
+    // GET endpoint) registers distinct probe fingerprints.
+    for name in [
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "x-access-token",
+        "referer",
+        "user-agent",
+    ] {
+        for value in headers.get_all(name) {
+            let bytes = value.as_bytes();
+            mix_slice(b"\0");
+            mix_slice(name.as_bytes());
+            mix_slice(b":");
+            mix_slice(&bytes[..bytes.len().min(1024)]);
         }
     }
     mix64(hash)
@@ -2914,6 +2976,11 @@ fn is_static_asset(path: &str) -> bool {
         "/build/",
         "/dist/",
         "/_next/static/",
+        "/_nuxt/",
+        "/_ipx/",
+        "/_app/",
+        "/_astro/",
+        "/_build/",
         "/images/",
         "/img/",
         "/fonts/",
@@ -2926,10 +2993,36 @@ fn is_static_asset(path: &str) -> bool {
         "/sitemap.xml.gz",
         "/manifest.json",
         "/site.webmanifest",
+        "/manifest.webmanifest",
+        "/_next/image",
     ];
     const EXTENSIONS: &[&str] = &[
-        "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico",
-        "woff", "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "wav", "ogg", "flac", "m4a",
+        "css",
+        "js",
+        "mjs",
+        "map",
+        "wasm",
+        "webmanifest",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "avif",
+        "svg",
+        "ico",
+        "woff",
+        "woff2",
+        "ttf",
+        "otf",
+        "eot",
+        "mp4",
+        "webm",
+        "mp3",
+        "wav",
+        "ogg",
+        "flac",
+        "m4a",
     ];
 
     if PREFIXES.iter().any(|prefix| path.starts_with(prefix)) {
@@ -2949,10 +3042,41 @@ fn is_static_asset(path: &str) -> bool {
     EXTENSIONS.contains(&extension.as_str())
 }
 
+/// True when a `GET`/`HEAD` request is a browser or meta-framework viewport
+/// prefetch (Next.js `<Link>` prefetch, browser `Sec-Purpose: prefetch`, or
+/// static-prop data endpoints `/_next/data/*`, `/*/__data.json`,
+/// `/*/_payload.json`). Exempted from `behavior.scraping` so normal SPA
+/// navigation never triggers false scraping bans.
+pub(crate) fn is_framework_prefetch(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    if headers
+        .get("next-router-prefetch")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+    {
+        return true;
+    }
+    for name in ["sec-purpose", "purpose"] {
+        if headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("prefetch"))
+        {
+            return true;
+        }
+    }
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("/_next/data/")
+        || lower.ends_with("/__data.json")
+        || lower.ends_with("/_payload.json")
+}
+
 /// Fail-closed static-asset check for Asymmetric Gravity: exempt a `GET`/`HEAD`
 /// path only when every decoded, normalized, and matrix-stripped form is a
 /// static asset and contains no parent-segment traversal (`..`).
-fn all_path_forms_static(path: &str) -> bool {
+pub(crate) fn all_path_forms_static(path: &str) -> bool {
     let forms = crate::request_view::path_forms(path);
     !forms.is_empty()
         && forms.iter().all(|form| {
@@ -3821,6 +3945,7 @@ mod tests {
                 action: BehaviorAction::Log,
                 not_found_ratio: 0.5,
                 distinct_paths: 2,
+                detect_spa_soft_404: true,
             },
             auth: AuthConfig {
                 enabled: false,
@@ -5367,5 +5492,159 @@ mod tests {
             GravityDecision::TarpitAllow { grace_used: 1, .. }
         ));
         assert_eq!(state.tarpit_active_count(), 0);
+    }
+
+    #[test]
+    fn trusted_proxy_peer_is_exempt_from_per_ip_connection_cap_but_not_global() {
+        let state = Arc::new(ProtectionState::new());
+        let mut cfg = config();
+        cfg.max_connections_per_ip = 2;
+        cfg.max_connections = 4;
+        let proxy_ip: IpAddr = "172.21.0.1".parse().unwrap();
+        let direct_ip: IpAddr = "203.0.113.5".parse().unwrap();
+
+        let g1 = state
+            .try_acquire_connection_for_peer(proxy_ip, &cfg, true)
+            .expect("slot 1");
+        let g2 = state
+            .try_acquire_connection_for_peer(proxy_ip, &cfg, true)
+            .expect("slot 2");
+        let g3 = state
+            .try_acquire_connection_for_peer(proxy_ip, &cfg, true)
+            .expect("trusted proxy exceeds per-ip cap");
+        let g4 = state
+            .try_acquire_connection_for_peer(proxy_ip, &cfg, true)
+            .expect("slot 4 (global cap)");
+        assert!(
+            state
+                .try_acquire_connection_for_peer(proxy_ip, &cfg, true)
+                .is_none(),
+            "global max_connections must still cap trusted proxy"
+        );
+        drop((g1, g2, g3, g4));
+
+        let d1 = state
+            .try_acquire_connection_for_peer(direct_ip, &cfg, false)
+            .expect("direct 1");
+        let d2 = state
+            .try_acquire_connection_for_peer(direct_ip, &cfg, false)
+            .expect("direct 2");
+        assert!(
+            state
+                .try_acquire_connection_for_peer(direct_ip, &cfg, false)
+                .is_none(),
+            "untrusted direct peer must remain capped at max_connections_per_ip"
+        );
+        drop((d1, d2));
+    }
+
+    #[test]
+    fn spa_assets_and_framework_prefetches_do_not_trigger_scraping_while_soft_404_triggers_enumeration()
+     {
+        for static_path in [
+            "/_nuxt/entry.abc123.js",
+            "/_ipx/w_640/images/hero.jpg",
+            "/_app/immutable/entry/start.js",
+            "/_astro/index.1234.css",
+            "/_build/app.js",
+            "/_next/image",
+            "/assets/core.wasm",
+            "/assets/app.js.gz",
+            "/site.webmanifest",
+        ] {
+            assert!(
+                all_path_forms_static(static_path),
+                "expected {static_path} to be classified as static asset"
+            );
+        }
+        for archive_path in ["/backup.tar.gz", "/db.sql.gz", "/export.br"] {
+            assert!(
+                !all_path_forms_static(archive_path),
+                "archive discovery path {archive_path} must NOT be exempted as a static asset"
+            );
+        }
+
+        let mut prefetch_hdrs = HeaderMap::new();
+        prefetch_hdrs.insert("next-router-prefetch", "1".parse().unwrap());
+        assert!(is_framework_prefetch(
+            &Method::GET,
+            "/products/42",
+            &prefetch_hdrs
+        ));
+        assert!(!is_framework_prefetch(
+            &Method::POST,
+            "/products/42",
+            &prefetch_hdrs
+        ));
+        assert!(is_framework_prefetch(
+            &Method::GET,
+            "/_next/data/build-1/about.json",
+            &HeaderMap::new()
+        ));
+        assert!(is_framework_prefetch(
+            &Method::GET,
+            "/blog/post-1/__data.json",
+            &HeaderMap::new()
+        ));
+        assert!(is_framework_prefetch(
+            &Method::GET,
+            "/blog/post-1/_payload.json",
+            &HeaderMap::new()
+        ));
+
+        let state = ProtectionState::new();
+        let mut cfg = config();
+        cfg.behavior.enabled = true;
+        cfg.behavior.min_requests = 5;
+        cfg.behavior.scraping.enabled = true;
+        cfg.behavior.scraping.min_requests = 5;
+        cfg.behavior.scraping.distinct_paths = 5;
+        cfg.behavior.scraping.action = BehaviorAction::Block;
+        cfg.behavior.enumeration.enabled = true;
+        cfg.behavior.enumeration.distinct_paths = 5;
+        cfg.behavior.enumeration.not_found_ratio = 0.5;
+        cfg.behavior.enumeration.detect_spa_soft_404 = true;
+        cfg.behavior.enumeration.action = BehaviorAction::Block;
+
+        let browser_ip: IpAddr = "203.0.113.21".parse().unwrap();
+        assert_eq!(state.check_request(browser_ip, &cfg), Decision::Allow);
+        for i in 0..10 {
+            let outcome = state.observe_response_with_context(
+                browser_ip,
+                &format!("/products/{i}"),
+                StatusCode::OK,
+                &cfg,
+                false,
+                true,
+            );
+            assert!(
+                outcome.source.is_none(),
+                "framework prefetch must not flag scraping"
+            );
+        }
+
+        let scanner_ip: IpAddr = "203.0.113.22".parse().unwrap();
+        assert_eq!(state.check_request(scanner_ip, &cfg), Decision::Allow);
+        let mut flagged = false;
+        for i in 0..8 {
+            let outcome = state.observe_response_with_context(
+                scanner_ip,
+                &format!("/nonexistent-{i}"),
+                StatusCode::OK,
+                &cfg,
+                true,
+                false,
+            );
+            if let Some(flag) = outcome.source {
+                assert_eq!(flag.signal, BehaviorSignal::Enumeration);
+                assert!(flag.ban.is_some());
+                flagged = true;
+                break;
+            }
+        }
+        assert!(
+            flagged,
+            "SPA 200 text/html soft-404 sweep must trigger behavior.enumeration"
+        );
     }
 }

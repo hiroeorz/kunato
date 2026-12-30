@@ -3270,4 +3270,53 @@ categories:
         );
         assert!(benign_docs.blocked.is_none(), "error guide prose must pass");
     }
+
+    #[test]
+    fn bundled_sqli_rules_cover_parenthesized_quote_breakouts_and_preserve_benign() {
+        for (uri, expected_rule) in [
+            (
+                "/rest/products/search?q=apple%25%27))%20ORDER%20BY%2010--",
+                "order-by-column-probe",
+            ),
+            (
+                "/rest/products/search?q=apple%27))%20ORDER%20BY%201--",
+                "order-by-column-probe",
+            ),
+            (
+                "/rest/products/search?q=apple%27))%20--",
+                "comment-terminated-string",
+            ),
+            (
+                "/rest/products/search?q=apple%25%27))%20--",
+                "comment-terminated-string",
+            ),
+            (
+                "/rest/products/search?q=apple%27))%20AND%201%20BETWEEN%200%20AND%202--",
+                "quote-between-in-predicate",
+            ),
+            (
+                "/rest/products/search?q=apple%27))%20AND%20%27a%27%20LIKE%20%27a%27--",
+                "blind-inference-like",
+            ),
+            (
+                "/rest/products/search?q=apple%27))%20OR%271%27=%271",
+                "quote-adjacent-boolean-taunts",
+            ),
+        ] {
+            assert_eq!(
+                bundled_rule(uri).as_deref(),
+                Some(expected_rule),
+                "{uri} must be blocked by {expected_rule}"
+            );
+        }
+
+        for benign in [
+            "/rest/products/search?q=apple",
+            "/rest/products/search?q=apple%20(organic)",
+            "/rest/products/search?q=chef%27s%20special%20(order%20by%20price)",
+            "/rest/products/search?q=notes%20(see%20item%20--%20draft)",
+        ] {
+            assert!(bundled_rule(benign).is_none(), "{benign} must stay allowed");
+        }
+    }
 }

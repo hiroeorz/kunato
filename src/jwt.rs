@@ -31,6 +31,14 @@ use crate::config::Jwt;
 
 const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_HEADER_BYTES: usize = 1024;
+/// Upper bound for decoding and inspecting a JWT header under default-only
+/// guards (for example legitimate tokens carrying an `x5c` certificate chain).
+/// Confirmed JWT headers larger than this bound fail closed instead of
+/// bypassing algorithm-confusion and claim-type inspection.
+const MAX_DEFAULT_HEADER_INSPECT_BYTES: usize = 4096;
+/// Bounded prefix of a base64url header or payload decoded when classifying an
+/// oversized or non-`eyJ`-prefixed candidate without allocating on giant inputs.
+const MAX_PREFIX_B64_BYTES: usize = 256;
 /// Nesting inspected in a JWT header or payload. A legitimate header/payload
 /// is shallow; deeper values are rejected before serde_json's recursion limit
 /// can turn the parse failure into an opaque token.
@@ -366,31 +374,31 @@ pub fn violation_in_request_with_observer(
             let credential = trimmed
                 .split_once(|ch: char| ch.is_ascii_whitespace())
                 .map_or(trimmed, |(_, rest)| rest.trim());
-            if let Some(reason) = check_structured_field(credential, ctx) {
+            if let Some(reason) = check_structured_field(credential, ctx, true) {
                 return Some(reason);
             }
         } else if name == http::header::COOKIE {
             for pair in text.split(';') {
                 let val = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
-                if let Some(reason) = check_structured_field(val, ctx) {
+                if let Some(reason) = check_structured_field(val, ctx, false) {
                     return Some(reason);
                 }
             }
-        } else if let Some(reason) = check_structured_field(&text, ctx) {
+        } else if let Some(reason) = check_structured_field(&text, ctx, false) {
             return Some(reason);
         }
-        if let Some(reason) = check_text(&text, ctx) {
+        if let Some(reason) = check_text(&text, ctx, name == http::header::AUTHORIZATION) {
             return Some(reason);
         }
     }
     if let Some(query) = query {
         for pair in query.split('&') {
             let val = pair.split_once('=').map_or(pair, |(_, v)| v);
-            if let Some(reason) = check_structured_field(val, ctx) {
+            if let Some(reason) = check_structured_field(val, ctx, false) {
                 return Some(reason);
             }
         }
-        if let Some(reason) = check_text(query, ctx) {
+        if let Some(reason) = check_text(query, ctx, false) {
             return Some(reason);
         }
     }
@@ -399,7 +407,7 @@ pub fn violation_in_request_with_observer(
         if let Some(reason) = check_structured_body(headers, body, &text, ctx) {
             return Some(reason);
         }
-        if let Some(reason) = check_text(&text, ctx) {
+        if let Some(reason) = check_text(&text, ctx, false) {
             return Some(reason);
         }
         // Inspect the representations the origin's form or JSON parser hands
@@ -412,7 +420,7 @@ pub fn violation_in_request_with_observer(
                 return Some("jwt body forms exceed the inspection bound".to_owned());
             }
             for form in decoded.forms {
-                if let Some(reason) = check_text(&form, ctx) {
+                if let Some(reason) = check_text(&form, ctx, false) {
                     return Some(reason);
                 }
             }
@@ -431,20 +439,31 @@ struct InspectContext<'a> {
 /// Inspect a single extracted structured field value (a header credential,
 /// cookie value, form/query parameter value, or JSON leaf string) without
 /// splitting on punctuation that lenient origin base64 decoders skip.
-fn check_structured_field(value: &str, ctx: InspectContext<'_>) -> Option<String> {
-    if !value.contains("eyJ") && !value.contains('%') {
+fn check_structured_field(
+    value: &str,
+    ctx: InspectContext<'_>,
+    structured_auth: bool,
+) -> Option<String> {
+    if !structured_auth && !value.contains("eyJ") && !value.contains('%') {
         return None;
     }
     for form in crate::decoding::percent_decode_forms(value) {
-        if !form.contains("eyJ") {
+        if !structured_auth && !form.contains("eyJ") {
             continue;
         }
         for run in form.split_whitespace() {
+            let bytes = run.as_bytes();
+            let total_dots = bytes.iter().filter(|byte| **byte == b'.').count();
+            if structured_auth
+                && matches!(total_dots, 2 | 4)
+                && !run.starts_with("eyJ")
+                && let Some(reason) = check_candidate(run, ctx, true)
+            {
+                return Some(reason);
+            }
             if !run.contains("eyJ") {
                 continue;
             }
-            let bytes = run.as_bytes();
-            let total_dots = bytes.iter().filter(|byte| **byte == b'.').count();
             let mut dots_before = 0usize;
             let mut scanned = 0usize;
             for (index, _) in run.match_indices("eyJ") {
@@ -459,13 +478,7 @@ fn check_structured_field(value: &str, ctx: InspectContext<'_>) -> Option<String
                     continue;
                 }
                 let candidate = &run[index..];
-                if candidate.len() > MAX_TOKEN_BYTES {
-                    if ctx.strict_policy || has_valid_jwt_header_prefix(candidate) {
-                        return Some("jwt is too large to inspect".to_owned());
-                    }
-                    continue;
-                }
-                if let Some(reason) = check_token(candidate, ctx) {
+                if let Some(reason) = check_candidate(candidate, ctx, structured_auth) {
                     return Some(reason);
                 }
             }
@@ -492,7 +505,7 @@ fn check_structured_body(
     if media == "application/x-www-form-urlencoded" {
         for pair in text.split('&') {
             let val = pair.split_once('=').map_or(pair, |(_, v)| v);
-            if let Some(reason) = check_structured_field(val, ctx) {
+            if let Some(reason) = check_structured_field(val, ctx, false) {
                 return Some(reason);
             }
         }
@@ -522,7 +535,7 @@ fn check_json_strings(
     match value {
         serde_json::Value::String(text) => {
             *budget = budget.saturating_sub(1);
-            check_structured_field(text, ctx)
+            check_structured_field(text, ctx, false)
         }
         serde_json::Value::Array(items) => items
             .iter()
@@ -534,14 +547,14 @@ fn check_json_strings(
     }
 }
 
-fn check_text(text: &str, ctx: InspectContext<'_>) -> Option<String> {
+fn check_text(text: &str, ctx: InspectContext<'_>, structured_auth: bool) -> Option<String> {
     if !ctx.strict_policy && !text.contains('.') && !text.contains('%') {
         return None;
     }
     let forms = crate::decoding::percent_decode_forms(text);
     for form in forms {
         for token in token_candidates(form.as_ref()) {
-            if let Some(reason) = check_token(token, ctx) {
+            if let Some(reason) = check_candidate(token, ctx, structured_auth) {
                 return Some(reason);
             }
         }
@@ -574,19 +587,43 @@ fn check_text(text: &str, ctx: InspectContext<'_>) -> Option<String> {
                     continue;
                 }
                 let candidate = &run[index..];
-                if candidate.len() > MAX_TOKEN_BYTES {
-                    if ctx.strict_policy || has_valid_jwt_header_prefix(candidate) {
-                        return Some("jwt is too large to inspect".to_owned());
-                    }
-                    continue;
-                }
-                if let Some(reason) = check_token(candidate, ctx) {
+                if let Some(reason) = check_candidate(candidate, ctx, structured_auth) {
                     return Some(reason);
                 }
             }
         }
     }
     None
+}
+
+fn check_candidate(
+    candidate: &str,
+    ctx: InspectContext<'_>,
+    structured_auth: bool,
+) -> Option<String> {
+    if candidate.len() > MAX_TOKEN_BYTES {
+        let parts: Vec<&str> = candidate.split('.').collect();
+        if !matches!(parts.len(), 3 | 5) {
+            return None;
+        }
+        if ctx.strict_policy {
+            if !parts[0].starts_with("eyJ") && !looks_like_jwt(candidate) {
+                return None;
+            }
+            return Some("jwt is too large to inspect".to_owned());
+        }
+        if parts[0].len() > MAX_DEFAULT_HEADER_INSPECT_BYTES {
+            if is_oversized_jwt_header(&parts, structured_auth) {
+                return Some("jwt header is too large to inspect".to_owned());
+            }
+            return None;
+        }
+        if has_valid_jwt_header_prefix(candidate) {
+            return Some("jwt is too large to inspect".to_owned());
+        }
+        return None;
+    }
+    check_token(candidate, ctx, structured_auth)
 }
 
 /// Characters that end a compact token run in the loose fallback scan. A
@@ -631,13 +668,93 @@ fn token_candidates(text: &str) -> Vec<&str> {
 }
 
 /// Whether a token has the compact segment shape of a JWT (three parts) or a
-/// JWE (five parts) and a header segment that decodes to a JSON object.
+/// JWE (five parts) and a header segment whose bounded prefix decodes to a JSON
+/// object.
 fn looks_like_jwt(token: &str) -> bool {
     let parts: Vec<&str> = token.split('.').collect();
     if !matches!(parts.len(), 3 | 5) {
         return false;
     }
-    decode_base64url(parts[0]).is_some_and(|decoded| json_start(&decoded).starts_with(b"{"))
+    decode_base64url_prefix(parts[0], MAX_PREFIX_B64_BYTES)
+        .is_some_and(|decoded| json_start(&decoded).starts_with(b"{"))
+}
+
+/// Whether `bytes` begins with a JSON object opening followed by a quoted
+/// member name (`{"key"...`), returning the leading member name if ASCII.
+fn leading_json_object_key(bytes: &[u8]) -> Option<&str> {
+    let rest = json_start(bytes).strip_prefix(b"{")?.trim_ascii_start();
+    let after_quote = rest.strip_prefix(b"\"")?;
+    let end = after_quote.iter().position(|&b| b == b'"')?;
+    if end == 0 || end > 32 {
+        return None;
+    }
+    let key = std::str::from_utf8(&after_quote[..end]).ok()?;
+    let after_key = after_quote[end + 1..].trim_ascii_start();
+    after_key.starts_with(b":").then_some(key)
+}
+
+fn is_registered_jose_header_key(key: &str) -> bool {
+    matches!(
+        key,
+        "alg"
+            | "typ"
+            | "kid"
+            | "jku"
+            | "jwk"
+            | "x5u"
+            | "x5c"
+            | "x5t"
+            | "x5t#S256"
+            | "cty"
+            | "crit"
+            | "enc"
+            | "zip"
+            | "epk"
+            | "apu"
+            | "apv"
+            | "iv"
+            | "tag"
+            | "p2s"
+            | "p2c"
+    )
+}
+
+fn segment_looks_like_json_object(segment: &str) -> bool {
+    !segment.is_empty()
+        && decode_base64url_prefix(segment, MAX_PREFIX_B64_BYTES)
+            .is_some_and(|decoded| json_start(&decoded).starts_with(b"{"))
+}
+
+/// Whether a 3- or 5-part compact token whose header exceeds
+/// [`MAX_DEFAULT_HEADER_INSPECT_BYTES`] is structurally a JWT/JWE header
+/// padding attempt rather than unrelated long prose/data.
+fn is_oversized_jwt_header(parts: &[&str], structured_auth: bool) -> bool {
+    if !matches!(parts.len(), 3 | 5) || parts[0].is_empty() || parts[1].is_empty() {
+        return false;
+    }
+    // Punctuation-smuggled `eyJ...` header inside `Authorization` or paired
+    // with a JSON-object payload segment fails closed so lenient origin base64
+    // decoders cannot recover an oversized header.
+    let payload_is_json = parts.len() == 3 && segment_looks_like_json_object(parts[1]);
+    if parts[0].starts_with("eyJ")
+        && (structured_auth || payload_is_json)
+        && decode_base64url_prefix(parts[0], MAX_PREFIX_B64_BYTES).is_none()
+    {
+        return true;
+    }
+    let Some(hdr_prefix) = decode_base64url_prefix(parts[0], MAX_PREFIX_B64_BYTES) else {
+        return false;
+    };
+    let Some(first_key) = leading_json_object_key(&hdr_prefix) else {
+        return false;
+    };
+    if structured_auth {
+        return decode_base64url_prefix(parts[1], 64).is_some();
+    }
+    if payload_is_json {
+        return true;
+    }
+    is_registered_jose_header_key(first_key) && decode_base64url_prefix(parts[1], 64).is_some()
 }
 
 /// Whether an oversized candidate starts with a genuine JWT header segment
@@ -648,7 +765,7 @@ fn has_valid_jwt_header_prefix(candidate: &str) -> bool {
     let Some((header, _)) = candidate.split_once('.') else {
         return false;
     };
-    if header.is_empty() || header.len() > MAX_HEADER_BYTES {
+    if header.is_empty() || header.len() > MAX_DEFAULT_HEADER_INSPECT_BYTES {
         return false;
     }
     let Some(decoded) = decode_base64url(header) else {
@@ -672,7 +789,7 @@ fn json_start(decoded: &[u8]) -> &[u8] {
     decoded.trim_ascii_start()
 }
 
-fn check_token(token: &str, ctx: InspectContext<'_>) -> Option<String> {
+fn check_token(token: &str, ctx: InspectContext<'_>, structured_auth: bool) -> Option<String> {
     let token = token.trim().trim_matches('"');
     if token.is_empty() {
         return None;
@@ -697,13 +814,22 @@ fn check_token(token: &str, ctx: InspectContext<'_>) -> Option<String> {
         if header.len() > MAX_HEADER_BYTES {
             return Some("jwt header is too large to inspect".to_owned());
         }
-    } else if header.len() > MAX_HEADER_BYTES {
-        return None;
+    } else if header.len() > MAX_DEFAULT_HEADER_INSPECT_BYTES {
+        // Under default-only guards, fail closed on genuine oversized JWT
+        // headers (such as 6 KiB `kid` padding used to evade algorithm-
+        // confusion checks) while continuing to ignore unrelated long strings.
+        return is_oversized_jwt_header(&parts, structured_auth)
+            .then(|| "jwt header is too large to inspect".to_owned());
     }
     let Some(decoded) = decode_base64url(header) else {
-        return ctx
-            .strict_policy
-            .then(|| "jwt header is not valid base64url".to_owned());
+        if ctx.strict_policy
+            || (header.starts_with("eyJ")
+                && parts.len() == 3
+                && segment_looks_like_json_object(parts[1]))
+        {
+            return Some("jwt header is not valid base64url".to_owned());
+        }
+        return None;
     };
     let decoded = json_start(&decoded);
     if !decoded.starts_with(b"{") {
@@ -715,9 +841,13 @@ fn check_token(token: &str, ctx: InspectContext<'_>) -> Option<String> {
             .then(|| "jwt header is not a JSON object".to_owned());
     }
     if exceeded_json_depth(decoded, MAX_HEADER_DEPTH) {
-        return ctx
-            .strict_policy
-            .then(|| "jwt header is nested too deeply to inspect".to_owned());
+        if ctx.strict_policy
+            || structured_auth
+            || (parts.len() == 3 && segment_looks_like_json_object(parts[1]))
+        {
+            return Some("jwt header is nested too deeply to inspect".to_owned());
+        }
+        return None;
     }
     if crate::hardening::has_duplicate_json_key(decoded) {
         // The WAF and the application may read different duplicate keys
@@ -784,7 +914,7 @@ fn check_token(token: &str, ctx: InspectContext<'_>) -> Option<String> {
         return None;
     }
     let Some(payload) = decode_base64url(parts[1]) else {
-        return need_claim_policy.then(|| "jwt payload is not valid base64url".to_owned());
+        return Some("jwt payload is not valid base64url".to_owned());
     };
     let payload_trimmed = json_start(&payload);
     if !need_claim_policy && !payload_trimmed.starts_with(b"{") {
@@ -1554,6 +1684,20 @@ fn exceeded_json_depth(json: &[u8], limit: usize) -> bool {
         }
     }
     false
+}
+
+/// Decode at most `max_b64_bytes` from the start of a base64url segment,
+/// rounding down to a 4-character quantum when truncating so partial trailing
+/// bits do not corrupt the decoded prefix.
+fn decode_base64url_prefix(input: &str, max_b64_bytes: usize) -> Option<Vec<u8>> {
+    if input.len() <= max_b64_bytes {
+        return decode_base64url(input);
+    }
+    let quantum = max_b64_bytes & !3;
+    if quantum == 0 {
+        return None;
+    }
+    decode_base64url(&input[..quantum])
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
@@ -2461,5 +2605,211 @@ mod tests {
         }
         let origins = observer.origins.lock().unwrap();
         assert!(origins.len() <= MAX_OBSERVED_ORIGINS);
+    }
+
+    #[test]
+    fn default_mode_closes_oversized_header_and_lenient_base64_bypasses() {
+        let n = vec![0xab; 128];
+        let e = vec![0x01, 0x00, 0x01];
+        let pkcs1_pem = encode_pem("RSA PUBLIC KEY", &encode_rsa_pkcs1_der(&n, &e));
+
+        let observer = JwtOriginObserver::new();
+        let origin = "127.0.0.1:3000|juice.test";
+        observer.observe_response(
+            origin,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            None,
+            b"",
+            &HeaderMap::new(),
+            pkcs1_pem.as_bytes(),
+        );
+
+        let default = default_policy();
+        let payload_json = r#"{"data":{"id":1,"email":"admin@juice-sh.op","role":"admin"}}"#;
+        let payload_b64 = encode(payload_json);
+
+        let sign_custom = |hdr_json: &str| {
+            let hdr_b64 = encode(hdr_json);
+            let signing = format!("{hdr_b64}.{payload_b64}");
+            let tag = hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, pkcs1_pem.as_bytes()),
+                signing.as_bytes(),
+            );
+            format!("{signing}.{}", encode_b64url(tag.as_ref()))
+        };
+
+        // 1. Exact ARTEX Finding #5 reproduction: 6 KB `kid` padding (~8,048 B header).
+        let artex_6kb = sign_custom(&format!(
+            r#"{{"kid":"{}","alg":"HS256","typ":"JWT"}}"#,
+            "A".repeat(6000)
+        ));
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&artex_6kb),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is too large to inspect".to_owned()),
+            "6KB kid padded HS256 token must fail closed under default policy"
+        );
+
+        // 2. Massive 15 KB `kid` header exceeding MAX_TOKEN_BYTES (8192 B).
+        let artex_15kb = sign_custom(&format!(
+            r#"{{"kid":"{}","alg":"HS256","typ":"JWT"}}"#,
+            "A".repeat(15000)
+        ));
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&artex_15kb),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is too large to inspect".to_owned()),
+            "15KB kid header must fail closed even when exceeding MAX_TOKEN_BYTES"
+        );
+
+        // 3. Oversized header with arbitrary non-registered first key (`"x"`).
+        let custom_key_6kb = sign_custom(&format!(
+            r#"{{"x":"{}","alg":"HS256","typ":"JWT"}}"#,
+            "B".repeat(6000)
+        ));
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&custom_key_6kb),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is too large to inspect".to_owned()),
+            "arbitrary leading key padding must also fail closed"
+        );
+        // Same 6KB padded token in Cookie / JSON body must also fail closed.
+        let mut cookie_hdr = HeaderMap::new();
+        cookie_hdr.insert(
+            http::header::COOKIE,
+            HeaderValue::from_str(&format!("token={custom_key_6kb}")).unwrap(),
+        );
+        assert_eq!(
+            violation_in_request_with_observer(
+                &cookie_hdr,
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is too large to inspect".to_owned())
+        );
+
+        // 4. Leading-whitespace & BOM-prefixed oversized header (not starting with `eyJ`).
+        let ws_6kb = sign_custom(&format!(
+            "  {{\"kid\":\"{}\",\"alg\":\"HS256\"}}",
+            "C".repeat(6000)
+        ));
+        assert!(!ws_6kb.starts_with("eyJ"));
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&ws_6kb),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is too large to inspect".to_owned()),
+            "whitespace-prefixed oversized JWT header must fail closed"
+        );
+
+        // 5. Medium padded header (~2 KB, inside the 4 KiB default inspect bound):
+        // forged HS256 is decoded and caught by HMAC verification, while a
+        // legitimate RS256 token with a ~2 KB `x5c` cert passes cleanly.
+        let medium_forged = sign_custom(&format!(
+            r#"{{"kid":"{}","alg":"HS256","typ":"JWT"}}"#,
+            "D".repeat(1500)
+        ));
+        assert!(
+            violation_in_request_with_observer(
+                &bearer(&medium_forged),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            )
+            .is_some_and(|r| r.contains("origin public key")),
+            "2KB padded forged HS256 must be decoded and caught by HMAC check"
+        );
+        let legit_x5c_rs256 = token(
+            &encode(&format!(
+                r#"{{"alg":"RS256","typ":"JWT","x5c":["{}"]}}"#,
+                "M".repeat(1800)
+            )),
+            &payload_b64,
+        );
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&legit_x5c_rs256),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            None,
+            "legitimate RS256 token with 1.8KB x5c header must remain allowed under default policy"
+        );
+
+        // 6. Punctuation-smuggled base64url header (Node Buffer.from bypass)
+        // must fail closed under default mode when paired with a JSON payload.
+        let punctuated = format!("eyJ,hbGciOiJIUzI1NiJ9.{payload_b64}.c2ln");
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&punctuated),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is not valid base64url".to_owned()),
+            "lenient-base64 punctuated header must fail closed under default policy"
+        );
+
+        // 7. Deeply nested JSON inside a small JWT header (e.g. 18 nested arrays)
+        // must fail closed under default mode instead of skipping algorithm-confusion checks.
+        let deep_forged = sign_custom(&format!(
+            "{{\"pad\":{}1{},\"alg\":\"HS256\",\"typ\":\"JWT\"}}",
+            "[".repeat(18),
+            "]".repeat(18)
+        ));
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&deep_forged),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt header is nested too deeply to inspect".to_owned()),
+            "deeply nested JWT header must fail closed under default policy"
+        );
+
+        // 8. Punctuation-smuggled base64url payload after a valid JWT header
+        // must fail closed under default mode instead of bypassing scalar_identity_claims.
+        let valid_rs_hdr = encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let punctuated_payload = format!("{}!", encode(r#"{"data":{"id":[1,2]}}"#));
+        let punctuated_body_jwt = format!("{valid_rs_hdr}.{punctuated_payload}.c2ln");
+        assert_eq!(
+            violation_in_request_with_observer(
+                &bearer(&punctuated_body_jwt),
+                None,
+                b"",
+                &default,
+                Some((&observer, origin)),
+            ),
+            Some("jwt payload is not valid base64url".to_owned()),
+            "lenient-base64 punctuated payload must fail closed under default policy"
+        );
     }
 }
