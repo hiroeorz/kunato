@@ -3908,12 +3908,26 @@ fn apply_response_block_coupling(
         &info.category,
         &info.rule,
     );
+    // An already Tier-2 decoy-engaged attacker hitting response-phase DLP
+    // immediately qualifies for oracle degradation so even the first blocked
+    // bulk PII/PAN exfiltration returns a camouflaged empty response rather
+    // than exposing a 403 WAF oracle.
+    let degrade_decoy_blocks = if info.enforced
+        && info.category == "response-dlp"
+        && seq_outcome.decoy_origin_blocks > 0
+    {
+        seq_outcome
+            .decoy_origin_blocks
+            .max(config.decoys.coupling.oracle_degradation.min_blocks)
+    } else {
+        seq_outcome.decoy_origin_blocks
+    };
     if info.enforced
         && let Some(mut degraded) = crate::decoy::degraded_block_response(
             parts,
             config,
             source,
-            seq_outcome.decoy_origin_blocks,
+            degrade_decoy_blocks,
             probing_blocks,
         )
     {
@@ -3926,7 +3940,7 @@ fn apply_response_block_coupling(
             client = %source.client_ip, peer = %source.peer,
             method = %parts.method,
             path = %crate::decoy::log_path(parts.uri.path()),
-            origin_blocks = seq_outcome.decoy_origin_blocks.max(probing_blocks),
+            origin_blocks = degrade_decoy_blocks.max(probing_blocks),
             mode = config.decoys.coupling.oracle_degradation.mode.as_str(),
             status = degraded.status().as_u16(),
             "replaced WAF block with degraded decoy oracle response"
@@ -3961,6 +3975,30 @@ pub(crate) fn propagate_session_decoy_coupling(
         return;
     }
     let host = session_host(parts);
+    if context.protection.is_shadow_qualified(
+        source.client_ip,
+        &config.protection,
+        &config.decoys.coupling,
+        true,
+    ) {
+        if let Some(evidence) = context.protection.bind_engaged_ip_session_taint(
+            &host,
+            &cookies,
+            bearer,
+            source.client_ip,
+            &config.protection,
+        ) {
+            info!(
+                signal = "engaged-ip-session",
+                session = %evidence.fingerprint(),
+                client = %source.client_ip,
+                peer = %source.peer,
+                ttl_seconds = config.protection.behavior.session.taint_ttl.as_secs(),
+                "bound authenticated session from decoy-engaged IP for cross-IP propagation"
+            );
+        }
+        return;
+    }
     let Some(evidence) = context.protection.propagate_decoy_session_taint(
         &host,
         &cookies,
@@ -3988,6 +4026,59 @@ pub(crate) fn propagate_session_decoy_coupling(
             "decoy active engagement inherited from tainted session across IP rotation"
         );
     }
+}
+
+fn email_dlp_eligible(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &http::request::Parts,
+) -> bool {
+    let policy = &config.limits.response_dlp.email;
+    if !policy.is_active() || policy.is_path_excluded(parts.uri.path()) {
+        return false;
+    }
+    match policy.scope {
+        crate::config::EmailDlpScope::All => true,
+        crate::config::EmailDlpScope::Engaged => {
+            let cookies = crate::request_view::cookie_pairs(&parts.headers);
+            let bearer = crate::protection::bearer_token(&parts.headers);
+            let host = session_host(parts);
+            context.protection.is_confirmed_attacker_for_dlp(
+                source.client_ip,
+                &host,
+                &cookies,
+                bearer,
+                &config.protection,
+                &config.decoys.coupling,
+                crate::decoy::active(config),
+                policy.include_probing,
+            )
+        }
+    }
+}
+
+fn need_response_dlp(
+    config: &CompiledConfig,
+    req_path: &str,
+    resp_headers: &http::HeaderMap,
+    email_eligible: bool,
+) -> bool {
+    let need_cc = config.limits.response_dlp.credit_card.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .credit_card
+            .is_path_excluded(req_path)
+        && crate::response_dlp::should_buffer_for_dlp(resp_headers);
+    let need_email = email_eligible
+        && config.limits.response_dlp.email.is_active()
+        && !config.limits.response_dlp.email.is_path_excluded(req_path)
+        && crate::response_dlp::should_buffer_for_email_dlp(
+            resp_headers,
+            config.limits.response_dlp.email.include_sqlite_dump,
+        );
+    need_cc || need_email
 }
 
 fn taint_session_from_parts(
@@ -5416,14 +5507,10 @@ async fn process_inner(
             websocket::Handshake::Response(response) => {
                 record_behavior(context, source, &parts, response.status(), config, false);
                 record_session_response(context, source, &parts, response.headers(), config);
-                let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
-                    && !config
-                        .limits
-                        .response_dlp
-                        .credit_card
-                        .is_path_excluded(parts.uri.path())
-                    && crate::response_dlp::should_buffer_for_dlp(response.headers());
-                if !config.has_response_rules() && !php_profile && !need_response_dlp {
+                let email_eligible = email_dlp_eligible(context, config, source, &parts);
+                let need_dlp =
+                    need_response_dlp(config, parts.uri.path(), response.headers(), email_eligible);
+                if !config.has_response_rules() && !php_profile && !need_dlp {
                     if config.limits.jwt.algorithm_confusion && response.status().is_success() {
                         let origin =
                             crate::jwt::origin_key(config.upstream.authority(), &parts.headers);
@@ -5454,7 +5541,7 @@ async fn process_inner(
                 let Some(response_inspection) = context.reserve_response_inspection_for(
                     config,
                     source.client_ip,
-                    !skip_response_body && (need_response_dlp || config.has_response_body_rules()),
+                    !skip_response_body && (need_dlp || config.has_response_body_rules()),
                 ) else {
                     context.record_overloaded();
                     return Err(inspection_capacity_error());
@@ -5473,6 +5560,7 @@ async fn process_inner(
                     response,
                     response_inspection,
                     stealth_error_page(context, config, source),
+                    email_eligible,
                 )
                 .await?;
                 let (resp_parts, resp_body) = apply_response_block_coupling(
@@ -5549,15 +5637,10 @@ async fn process_inner(
         );
     }
     let upstream_status_code = response.status();
-    let need_response_dlp = config.limits.response_dlp.credit_card.is_active()
-        && !config
-            .limits
-            .response_dlp
-            .credit_card
-            .is_path_excluded(parts.uri.path())
-        && crate::response_dlp::should_buffer_for_dlp(response.headers());
+    let email_eligible = email_dlp_eligible(context, config, source, &parts);
+    let need_dlp = need_response_dlp(config, parts.uri.path(), response.headers(), email_eligible);
 
-    if !config.has_response_rules() && !php_profile && !need_response_dlp {
+    if !config.has_response_rules() && !php_profile && !need_dlp {
         let upstream_ct = response
             .headers()
             .get(CONTENT_TYPE)
@@ -5697,7 +5780,7 @@ async fn process_inner(
     let Some(response_inspection) = context.reserve_response_inspection_for(
         config,
         source.client_ip,
-        !skip_response_body && (need_response_dlp || config.has_response_body_rules()),
+        !skip_response_body && (need_dlp || config.has_response_body_rules()),
     ) else {
         context.record_overloaded();
         return Err(inspection_capacity_error());
@@ -5716,6 +5799,7 @@ async fn process_inner(
         response,
         response_inspection,
         stealth_error_page(context, config, source),
+        email_eligible,
     )
     .await?;
     let response = apply_response_block_coupling(
@@ -6792,6 +6876,7 @@ categories:
             ClientSource::direct("127.0.0.1:1234".parse().expect("peer")),
             Response::new(full_body("ok")),
             inspection,
+            false,
             false,
         )
         .await

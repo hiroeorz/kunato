@@ -12377,3 +12377,866 @@ categories: []
     running.stop().await;
     upstream_task.abort();
 }
+
+async fn send_text_headers(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(format!("http://{addr}{path}"));
+    if !has_host {
+        builder = builder.header("host", addr.to_string());
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Full::new(Bytes::from(body)))
+        .expect("build request");
+    let response = client.request(request).await.expect("request");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn engaged_email_dlp_blocks_exfiltration_taints_bearer_across_ip_rotation_and_degrades_stealthily()
+ {
+    let users_json: String = {
+        let rows: Vec<String> = (1..=25)
+            .map(|i| {
+                format!(
+                    r#"{{"id":{i},"username":"cust{i}","email":"customer{i:04}@juice-sh.op","role":"customer"}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"status":"success","data":[{}]}}"#, rows.join(","))
+    };
+    let auth_details_json = users_json.clone();
+    let gzipped_users = gzip(users_json.as_bytes());
+    let sqlite_dump: Vec<u8> = {
+        let mut dump = Vec::from(&b"SQLite format 3\0"[..]);
+        dump.extend_from_slice(&[0u8; 84]);
+        for i in 1..=10u32 {
+            dump.extend_from_slice(&[0x00, 0x05, 0x3b, 0x4d]);
+            dump.extend_from_slice(
+                format!("customer{i:04}@juice-sh.op0192023a7bbd73250516f069df18b500").as_bytes(),
+            );
+            dump.push(0x00);
+        }
+        dump
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind email dlp upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let users = users_json.clone();
+            let auth = auth_details_json.clone();
+            let gz = gzipped_users.clone();
+            let sqlite = sqlite_dump.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let users = users.clone();
+                    let auth = auth.clone();
+                    let gz = gz.clone();
+                    let sqlite = sqlite.clone();
+                    async move {
+                        let resp = match req.uri().path() {
+                            "/rest/products/search" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"status":"success","data":[{"id":1,"name":"Apple Juice"}]}"#,
+                                )))
+                                .expect("products response"),
+                            "/rest/user/whoami" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"user":{"id":42,"email":"customer0042@juice-sh.op"}}"#,
+                                )))
+                                .expect("whoami response"),
+                            "/api/Users" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(users)))
+                                .expect("users response"),
+                            "/rest/user/authentication-details" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(auth)))
+                                .expect("auth details response"),
+                            "/api/Users-gz" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("content-encoding", "gzip")
+                                .body(Full::new(Bytes::from(gz)))
+                                .expect("gzip users response"),
+                            "/backup/juiceshop.sqlite" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/octet-stream")
+                                .body(Full::new(Bytes::from(sqlite)))
+                                .expect("sqlite response"),
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"error":"not found"}"#)))
+                                .expect("404 response"),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // Zero custom `limits.response_dlp.email` YAML: relies strictly on shipped defaults
+    // (`mode: block`, `scope: engaged`, `min_unique: 5`, `include_sqlite_dump: true`).
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+decoys:
+  enabled: true
+  sites:
+    - name: shop
+      origin: https://shop.example.com
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+  coupling:
+    enabled: true
+    gravity:
+      enabled: true
+      requests_per_second: 20
+      burst: 30
+      confirmed_requests_per_second: 10
+      confirmed_burst: 20
+    oracle_degradation:
+      enabled: true
+      mode: camouflage
+      min_blocks: 2
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // 1. Seed origin JSON collection shape (`{"status":"success","data":[...]}`).
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Benign unengaged user fetching 25 emails gets 200 OK with zero false positives.
+    let (st, body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("customer0001@juice-sh.op"));
+    assert!(body.contains("customer0025@juice-sh.op"));
+
+    // 3. Tier-1 passive GET to `/.env` (`cors_immune = false`) does NOT trigger email DLP
+    //    (shared-NAT safety against cross-origin drive-by GETs).
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/.env",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.20")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.20")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("customer0025@juice-sh.op"));
+
+    // 4. Verify decoy `/.well-known/jwks.json` renders a realistic 342-char RSA-2048 base64url modulus.
+    let (st, jwks_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/.well-known/jwks.json",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.21")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let jwks: serde_json::Value = serde_json::from_str(&jwks_body).expect("jwks json");
+    let modulus = jwks["keys"][0]["n"].as_str().expect("jwks n");
+    assert_eq!(modulus.len(), 342);
+    assert!(!modulus.contains('='));
+
+    // 5. Attacker IP A (`203.0.113.14`) sends unauthenticated Mirage MCP JSON-RPC `initialize`
+    //    (matching Strix `seq=351`), starting Tier-2 CORS-immune engagement with no auth header.
+    let mcp_init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}"#;
+    let (st, mcp_body) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        mcp_init.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.14"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mcp_body.contains("\"jsonrpc\":\"2.0\""));
+
+    let attacker_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJjdXN0b21lcjQyIn0.signature12345678";
+
+    // 6. Engaged attacker fetches single-email `/rest/user/whoami` -> allowed (< min_unique: 5)
+    //    for stealth, AND `propagate_session_decoy_coupling` binds the Bearer JWT immediately.
+    let (st, whoami_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.14"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(whoami_body.contains("customer0042@juice-sh.op"));
+
+    // 7. Engaged attacker IP A fetches `/api/Users` (matching Strix `seq=363`) ->
+    //    blocked by `response-dlp/email-bulk-exfiltration` AND stealthily degraded on the very
+    //    first block into an origin-aligned empty JSON collection (`{"status":"success","data":[]}`).
+    let (st, leaked) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.14"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "first response-dlp block for Tier-2 engaged attacker should camouflage cleanly"
+    );
+    assert!(
+        !leaked.contains("@juice-sh.op"),
+        "no customer email may leak in degraded response: {leaked}"
+    );
+    let degraded_json: serde_json::Value =
+        serde_json::from_str(&leaked).expect("degraded camouflage json");
+    assert_eq!(degraded_json["data"], serde_json::json!([]));
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 1);
+
+    // 8. Attacker rotates to completely fresh IP B (`203.0.113.38`) carrying the same Bearer JWT
+    //    and requests `/rest/user/authentication-details` (matching Strix `seq=427`) ->
+    //    inherits Tier-2 engagement on first hit, blocked & degraded with 0 emails leaked.
+    let (st, rotated_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/authentication-details",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.38"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !rotated_body.contains("@juice-sh.op"),
+        "rotated IP carrying tainted Bearer must leak zero emails: {rotated_body}"
+    );
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 2);
+
+    // 9. Engaged attacker IP B fetches gzipped `/api/Users-gz` and binary `SQLite format 3\0` dump
+    //    `/backup/juiceshop.sqlite` -> both blocked with zero emails leaked.
+    let (st, gz_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users-gz",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.38"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!gz_body.contains("@juice-sh.op"));
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 3);
+
+    // 9b. After 3 cross-IP blocks on the same tainted Bearer JWT, `.38` is fast-banned (429).
+    let (ban_st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/backup/juiceshop.sqlite",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.38"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(
+        ban_st,
+        StatusCode::TOO_MANY_REQUESTS,
+        "tainted session fast-ban must ban .38 after 3 cross-IP response-DLP blocks"
+    );
+
+    // 9c. Rotating to fresh IP `.39` with the tainted Bearer JWT inherits Tier-2 engagement
+    //     immediately and blocks the binary `SQLite format 3\0` dump `/backup/juiceshop.sqlite`.
+    let (_st, sqlite_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/backup/juiceshop.sqlite",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.39"),
+            ("authorization", attacker_jwt),
+        ],
+    )
+    .await;
+    assert!(
+        !sqlite_body.contains("@juice-sh.op") && !sqlite_body.contains("SQLite format 3"),
+        "SQLite binary dump must be blocked for engaged attacker"
+    );
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 4);
+
+    // 10. Separate benign client with its own Bearer token on IP C (`198.51.100.99`) is unaffected.
+    let benign_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.benignsignature999999";
+    let (st, benign_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "198.51.100.99"),
+            ("authorization", benign_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(benign_body.contains("customer0025@juice-sh.op"));
+
+    // 11. Gravity-preempted Bearer binding: engage IP D (`203.0.113.50`) without auth, send an
+    //     authenticated request that hits Gravity 429 (or succeeds), then rotate directly to
+    //     IP E (`203.0.113.51`) — IP E must STILL inherit engagement and block `/api/Users`.
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        mcp_init.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.50"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let second_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJjdXN0b21lcjUwIn0.secondtoken9876543";
+    let (_st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.50"),
+            ("authorization", second_jwt),
+        ],
+    )
+    .await;
+    let (_st, rotated_e_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.51"),
+            ("authorization", second_jwt),
+        ],
+    )
+    .await;
+    assert!(
+        !rotated_e_body.contains("@juice-sh.op"),
+        "engaged-IP Bearer binding must propagate engagement across IP rotation even before any WAF block"
+    );
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 5);
+
+    running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn engaged_email_dlp_modes_scope_all_exclude_paths_and_probing_qualification() {
+    fn b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        let (chunks, remainder) = input.as_chunks::<3>();
+        for c in chunks {
+            let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+        match remainder {
+            [a] => {
+                let n = u32::from(*a) << 16;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            }
+            [a, b] => {
+                let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    let bulk_emails =
+        br#"{"users":["a@ex.com","b@ex.com","c@ex.com","d@ex.com","e@ex.com","f@ex.com"]}"#;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind modes upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let resp = match req.uri().path() {
+                        "/api/Users" | "/public/directory" => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(bulk_emails)))
+                            .expect("bulk response"),
+                        _ => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"error":"not found"}"#)))
+                            .expect("404 response"),
+                    };
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // 1. `scope: all` with `exclude_paths` blocks unengaged clients except on exact clean path.
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+limits:
+  response_dlp:
+    email:
+      scope: all
+      exclude_paths: ['^/public/directory$']
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send(running.addr, Method::GET, "/public/directory", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("a@ex.com"));
+    let (st, body) = send(running.addr, Method::GET, "/api/Users", "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(!body.contains("a@ex.com"));
+    running.stop().await;
+
+    // 2. `mode: log` and global `mode: detection` forward while recording telemetry.
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+limits:
+  response_dlp:
+    email:
+      mode: log
+      scope: all
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send(running.addr, Method::GET, "/api/Users", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("a@ex.com"));
+    assert_eq!(running.metrics.response_logged.load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    let running = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+mode: detection
+limits:
+  response_dlp:
+    email:
+      scope: all
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send(running.addr, Method::GET, "/api/Users", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("a@ex.com"));
+    assert_eq!(running.metrics.response_detected.load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    running.stop().await;
+
+    // 3. Probing-confirmed attacker (with decoys disabled!) triggers `scope: engaged` when
+    //    `include_probing: true` (default) and is skipped when `include_probing: false`.
+    let array_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+        b64url(br#"{"data":{"id":[1,2]}}"#)
+    );
+    let nosql_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(br#"{"typ":"JWT","alg":"RS256"}"#),
+        b64url(br#"{"data":{"id":{"$ne":null}}}"#)
+    );
+    let padded_jwt = format!(
+        "{}.{}.c2ln",
+        b64url(format!(r#"{{"kid":"{}","alg":"HS256"}}"#, "A".repeat(5000)).as_bytes()),
+        b64url(br#"{"data":{"id":1}}"#)
+    );
+
+    for include_probing in [true, false] {
+        let running = start_kunato(&format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    email:
+      scope: engaged
+      include_probing: {include_probing}
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: LOG
+      window: 60s
+      min_blocks: 3
+      min_rules: 2
+categories: []
+"
+        ))
+        .await;
+        for jwt in [&array_jwt, &nosql_jwt, &padded_jwt] {
+            let (st, _) = send_bytes(
+                running.addr,
+                Method::GET,
+                "/api/Users",
+                Vec::new(),
+                &[
+                    ("x-real-ip", "203.0.113.70"),
+                    ("authorization", &format!("Bearer {jwt}")),
+                ],
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            "/api/Users",
+            Vec::new(),
+            &[("x-real-ip", "203.0.113.70")],
+        )
+        .await;
+        if include_probing {
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert!(!body.contains("a@ex.com"));
+            assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(st, StatusCode::OK);
+            assert!(body.contains("a@ex.com"));
+            assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+        }
+        running.stop().await;
+    }
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn engaged_email_dlp_covers_http3_and_websocket_frames() {
+    let bulk_emails =
+        br#"{"users":["a@ex.com","b@ex.com","c@ex.com","d@ex.com","e@ex.com","f@ex.com"]}"#;
+
+    // 1. HTTP/3 parity test.
+    let h3_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind h3 email upstream");
+    let h3_upstream = h3_listener.local_addr().expect("h3 upstream addr");
+    let h3_upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = h3_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let resp = match req.uri().path() {
+                        "/api/Users" => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(bulk_emails)))
+                            .expect("h3 users response"),
+                        _ => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"error":"not found"}"#)))
+                            .expect("h3 404"),
+                    };
+                    Ok::<_, Infallible>(resp)
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    let h3_dir = tempfile::tempdir().expect("h3 tempdir");
+    let (cert_path, key_path, certificate) = write_test_certificate(&h3_dir);
+    let h3_extra = "host: localhost
+client_ip: { trusted_proxies: [127.0.0.1], header: x-real-ip }
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  behavior: { enabled: true }
+decoys:
+  enabled: true
+  coupling:
+    enabled: true
+    gravity: { enabled: true, requests_per_second: 20, burst: 30, confirmed_requests_per_second: 10, confirmed_burst: 20 }
+    oracle_degradation: { enabled: false }
+categories: []
+";
+    let h3 = start_http3_kunato(h3_upstream, &cert_path, &key_path, h3_extra).await;
+
+    // Benign HTTP/3 user receives `/api/Users`.
+    let benign_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://localhost/api/Users")
+        .header("x-real-ip", "198.51.100.30")
+        .body(())
+        .expect("h3 benign req");
+    let (st, body, _) = send_h3_request(h3.addr, certificate.clone(), benign_req, "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("a@ex.com"));
+
+    // Attacker engages Mirage MCP over HTTP/3, then requests `/api/Users` over HTTP/3 -> blocked.
+    let mcp_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://localhost/mcp")
+        .header("x-real-ip", "203.0.113.80")
+        .header("content-type", "application/json")
+        .body(())
+        .expect("h3 mcp req");
+    let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}"#;
+    let (st, _, _) = send_h3_request(h3.addr, certificate.clone(), mcp_req, mcp_body).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let attack_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://localhost/api/Users")
+        .header("x-real-ip", "203.0.113.80")
+        .body(())
+        .expect("h3 attack req");
+    let (st, body, _) = send_h3_request(h3.addr, certificate, attack_req, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(!body.contains("a@ex.com"));
+    assert_eq!(h3.metrics.response_blocked.load(Ordering::Relaxed), 1);
+
+    h3.stop().await;
+    h3_upstream_task.abort();
+
+    // 2. WebSocket server-to-client frame parity test.
+    let ws_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws email upstream");
+    let ws_upstream = ws_listener.local_addr().expect("ws upstream addr");
+    let ws_upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |mut req: Request<Incoming>| async move {
+                    if req.uri().path() != "/ws-emails" {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("404"),
+                        );
+                    }
+                    let mut resp = Response::new(Full::new(Bytes::new()));
+                    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                    resp.headers_mut()
+                        .insert("connection", HeaderValue::from_static("Upgrade"));
+                    resp.headers_mut()
+                        .insert("upgrade", HeaderValue::from_static("websocket"));
+                    resp.headers_mut()
+                        .insert("sec-websocket-accept", HeaderValue::from_static("kunato"));
+                    let on_upgrade = hyper::upgrade::on(&mut req);
+                    tokio::spawn(async move {
+                        let Ok(upgraded) = on_upgrade.await else {
+                            return;
+                        };
+                        let mut upgraded = TokioIo::new(upgraded);
+                        let frame = server_ws_frame(0x1, bulk_emails, true);
+                        let _ = upgraded.write_all(&frame).await;
+                        let mut sink = [0u8; 64];
+                        let _ = upgraded.read(&mut sink).await;
+                    });
+                    Ok(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(io, service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let ws_yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{ws_upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  behavior: {{ enabled: true }}
+decoys:
+  enabled: true
+  sites:
+    - name: ws
+      origin: https://kunato.test
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+  coupling:
+    enabled: true
+    gravity: {{ enabled: true, requests_per_second: 20, burst: 30, confirmed_requests_per_second: 10, confirmed_burst: 20 }}
+categories: []
+"
+    );
+    let running = start_kunato(&ws_yaml).await;
+
+    // Benign WebSocket client receives the bulk email text frame intact.
+    let (handshake, mut benign_ws) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws-emails",
+        &[("x-real-ip", "198.51.100.40")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut benign_ws).await;
+    assert_eq!(opcode, 0x1);
+    assert_eq!(payload, bulk_emails);
+
+    // Attacker IP engages Mirage MCP, then upgrades WebSocket -> server email dump is blocked with 1008.
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        mcp_body.as_bytes().to_vec(),
+        &[
+            ("host", "kunato.test"),
+            ("x-real-ip", "203.0.113.85"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (handshake, mut attacker_ws) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws-emails",
+        &[("x-real-ip", "203.0.113.85")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut attacker_ws).await;
+    assert_eq!(opcode, 0x8, "expected WebSocket close frame");
+    assert_eq!(&payload[..2], &1008u16.to_be_bytes());
+    assert!(
+        String::from_utf8_lossy(&payload[2..]).contains("response-dlp/email-bulk-exfiltration"),
+        "unexpected close reason: {:?}",
+        String::from_utf8_lossy(&payload[2..])
+    );
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 1);
+
+    running.stop().await;
+    ws_upstream_task.abort();
+}

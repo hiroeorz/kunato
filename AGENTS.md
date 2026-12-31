@@ -77,7 +77,8 @@ blackbox/          # External black-box test driver (separate crate)
 lab/               # Isolated WAF lab with fixtures, pinned tools, multi-IP HTTP/1.x relay, and sandbox protocol/agentic/HTTP2/HTTP3/WebSocket/availability/backpressure/load/restart suites
   cases/           # Replay, ffuf discovery, and deterministic mutation cases
   fixtures/        # DVWA bootstrap, OWASP Juice Shop customer seeder, lab-only CVE fixture, and TLS material
-  multi_ip_relay.py # Bounded HTTP/1.x rotating-IP relay (`X-Real-IP`) for multi-IP ARTEX lab runs
+  multi_ip_relay.py # Bounded HTTP/1.x rotating-IP and traffic-recording relay (`X-Real-IP`) for ARTEX/Strix lab runs
+  strix_watch.py   # Strix `.state/agents.db`, `run.json`, and finding parsers for live/replay watch and HTML timelines
   templates/       # Reviewed Nuclei/ZAP templates and ARTEX/Strix goal templates (incl. Juice Shop)
   tool-runner-*.sh # Bounded wrappers for detached lab scanners
 data/
@@ -113,6 +114,7 @@ docs/
   decoy-phase6-shadow-mcp.md # Detailed design for Phase 6 Shadow Reality & Mirage MCP server
   decoy-phase7-multi-agent-defense.md # Detailed design for Phase 7 multi-agent & role-splitting AI defense
   artex-hardening-and-multi-ip-lab.md # Post-Phase 7 ARTEX hardening and multi-IP lab relay design
+  engaged-response-dlp.md # Engaged-attacker email response DLP, cross-IP session taint binding, and JWKS realism
   engine-gaps.md      # Engine changes the daily CVE intake could not cover with a rule
   next-version-ai-defense.md # Next-version concept for defending home servers against AI-assisted attacks
   monitoring-console.md # Optional console architecture, access, and implementation status

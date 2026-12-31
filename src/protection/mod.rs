@@ -956,6 +956,81 @@ impl ProtectionState {
             .propagate_decoy_taint(host, cookies, bearer, key, &config.behavior.session)
     }
 
+    /// Bind an authenticated session cookie or bearer token presented by an
+    /// already Tier-2 CORS-immune decoy-engaged IP so a subsequent IP rotation
+    /// inherits engagement immediately on the first request.
+    pub(crate) fn bind_engaged_ip_session_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        ip: IpAddr,
+        config: &Protection,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled
+            || !config.behavior.enabled
+            || !config.behavior.session.enabled
+            || !config.behavior.session.propagate_decoy_coupling
+            || config.behavior.session.taint_ttl.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return None;
+        }
+        let key = tracking_key(ip, config);
+        self.sessions.bind_decoy_taint_if_absent(
+            host,
+            cookies,
+            bearer,
+            key,
+            &config.behavior.session,
+        )
+    }
+
+    /// Return whether `ip` (or its active request session credential) is
+    /// confirmed as an attacker for gated response-phase DLP (`scope: engaged`).
+    ///
+    /// Returns `false` when protection is disabled or `ip` is allowlisted.
+    /// Otherwise returns `true` when any of the following hold:
+    /// 1. `decoy_active` and `ip` holds an active Tier-2 CORS-immune decoy
+    ///    engagement (including one inherited across IP rotation),
+    /// 2. `include_probing` is true and `ip` is confirmed by iterative evasion
+    ///    probing or route-scoped under-fire (`probing_origin_blocks > 0`), or
+    /// 3. the request carries an actively tainted session cookie or Bearer
+    ///    token (any taint when `include_probing` is true; only Tier-2
+    ///    decoy-tainted credentials when `include_probing` is false).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_confirmed_attacker_for_dlp(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &Protection,
+        coupling: &crate::decoy::config::Coupling,
+        decoy_active: bool,
+        include_probing: bool,
+    ) -> bool {
+        if !config.enabled || is_allowlisted(normalize_ip(ip), &config.allowlist) {
+            return false;
+        }
+        if decoy_active && self.is_shadow_qualified(ip, config, coupling, true) {
+            return true;
+        }
+        if include_probing && self.probing_origin_blocks(ip, config) > 0 {
+            return true;
+        }
+        config.behavior.enabled
+            && config.behavior.session.enabled
+            && !config.behavior.session.taint_ttl.is_zero()
+            && self.sessions.has_active_taint(
+                host,
+                cookies,
+                bearer,
+                &config.behavior.session,
+                !include_probing,
+            )
+    }
+
     /// Observe a WAF rule block on a request carrying a tracked session cookie
     /// or bearer token. If the credential is already tainted, increments its
     /// cross-IP block count, extends its taint TTL, and immediately fast-bans
@@ -5646,5 +5721,136 @@ mod tests {
             flagged,
             "SPA 200 text/html soft-404 sweep must trigger behavior.enumeration"
         );
+    }
+
+    #[test]
+    fn confirmed_attacker_for_dlp_gates_on_cors_immune_probing_taint_and_allowlist() {
+        let state = ProtectionState::new();
+        let mut cfg = config();
+        cfg.behavior.enabled = true;
+        cfg.behavior.session.enabled = true;
+        cfg.behavior.session.track_bearer = true;
+        cfg.behavior.session.propagate_decoy_coupling = true;
+        cfg.behavior.session.taint_ttl = Duration::from_secs(60);
+        cfg.behavior.probing.enabled = true;
+        cfg.behavior.probing.min_blocks = 2;
+        cfg.behavior.probing.min_rules = 2;
+        cfg.behavior.probing.action = BehaviorAction::Log;
+        let coupling = crate::decoy::config::Coupling::default();
+
+        let clean: IpAddr = "198.51.100.10".parse().unwrap();
+        let tier1: IpAddr = "198.51.100.20".parse().unwrap();
+        let tier2: IpAddr = "203.0.113.14".parse().unwrap();
+        let rotated: IpAddr = "203.0.113.38".parse().unwrap();
+        let prober: IpAddr = "203.0.113.99".parse().unwrap();
+        let bearer = "eyJhbGciOiJSUzI1NiJ9.attacker_token.sig123456";
+
+        for ip in [clean, tier1, tier2, rotated, prober] {
+            assert_eq!(state.check_request(ip, &cfg), Decision::Allow);
+        }
+
+        // Clean client is never confirmed.
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            clean,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            true,
+            true
+        ));
+
+        // Tier-1 passive decoy GET (`cors_immune = false`) does NOT qualify (shared-NAT safe).
+        state.record_decoy_engagement(tier1, &cfg, &coupling, false);
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            tier1,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            true,
+            true
+        ));
+
+        // Tier-2 CORS-immune decoy engagement qualifies when decoys are active, not when disabled.
+        state.record_decoy_engagement(tier2, &cfg, &coupling, true);
+        assert!(state.is_confirmed_attacker_for_dlp(
+            tier2,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            true,
+            true
+        ));
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            tier2,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            false,
+            true
+        ));
+
+        // Allowlisted source is never confirmed even when engaged.
+        let mut allowlisted = cfg.clone();
+        allowlisted.allowlist = vec!["203.0.113.14/32".parse().unwrap()];
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            tier2,
+            "shop.test",
+            &[],
+            None,
+            &allowlisted,
+            &coupling,
+            true,
+            true
+        ));
+
+        // Binding the Bearer token from engaged IP allows fresh rotated IP to qualify immediately.
+        assert!(
+            state
+                .bind_engaged_ip_session_taint("shop.test", &[], Some(bearer), tier2, &cfg)
+                .is_some()
+        );
+        assert!(state.is_confirmed_attacker_for_dlp(
+            rotated,
+            "shop.test",
+            &[],
+            Some(bearer),
+            &cfg,
+            &coupling,
+            true,
+            false
+        ));
+
+        // Iterative probing confirmation qualifies when `include_probing = true` and not when `false`.
+        state.observe_probing(prober, &cfg, "/api/search", "sqli/union", 1);
+        state.observe_probing(prober, &cfg, "/api/search", "xss/script", 2);
+        assert!(state.probing_origin_blocks(prober, &cfg) >= 1);
+        assert!(state.is_confirmed_attacker_for_dlp(
+            prober,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            false,
+            true
+        ));
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            prober,
+            "shop.test",
+            &[],
+            None,
+            &cfg,
+            &coupling,
+            false,
+            false
+        ));
     }
 }

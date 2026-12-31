@@ -1,10 +1,11 @@
 //! Bounded response-phase data-loss prevention (DLP) for unmasked payment
-//! card numbers (PANs).
+//! card numbers (PANs) and bulk email exfiltration.
 //!
-//! Legitimate web applications return masked card values (such as
-//! `************1234`), never full unmasked 13–19 digit PANs. To avoid false
-//! positives on timestamps, 64-bit Snowflake IDs, order numbers, and hashes,
-//! detection requires both strict IIN/BIN + Luhn validation and either:
+//! Credit-card DLP runs globally because legitimate web applications return
+//! masked card values (such as `************1234`), never full unmasked 13–19
+//! digit PANs. To avoid false positives on timestamps, 64-bit Snowflake IDs,
+//! order numbers, and hashes, PAN detection requires both strict IIN/BIN +
+//! Luhn validation and either:
 //! 1. **Structured card field context** (`"cardNum"`, `"card_number"`,
 //!    `<cardNumber>`, `cc_num=`, etc.) immediately preceding a valid PAN, or
 //! 2. **Bulk extraction statistical ratio**: at least `bulk_threshold`
@@ -12,18 +13,30 @@
 //!    meets `min_luhn_ratio` (random IIN-matching numbers pass Luhn at ~10%,
 //!    whereas leaked card tables pass at ~100%).
 //!
-//! Raw PAN values are never retained or emitted to logs.
+//! Email DLP defaults to `scope: engaged` so ordinary users experience zero
+//! false positives and zero extra buffering, while confirmed attackers cannot
+//! bulk-exfiltrate user email directories (JSON, HTML, CSV, text, or raw
+//! `SQLite format 3\0` database dumps).
+//!
+//! Raw PAN values and email addresses are never retained or emitted to logs.
 
 use std::collections::HashSet;
 
 use http::HeaderMap;
 
-use crate::config::CreditCardDlp;
+use crate::config::{CreditCardDlp, EmailDlp};
 
 const MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_TRACKED_PANS: usize = 1024;
 const BINARY_SNIFF_BYTES: usize = 512;
 const FIELD_LOOKBACK_BYTES: usize = 64;
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+const MAX_EMAIL_LOCAL_LEN: usize = 64;
+const MAX_EMAIL_DOMAIN_LEN: usize = 253;
+const MAX_EMAIL_LABEL_LEN: usize = 63;
+const MIN_EMAIL_TLD_LEN: usize = 2;
+const MAX_EMAIL_TLD_LEN: usize = 24;
+const URL_SCHEME_LOOKBACK_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingKind {
@@ -43,6 +56,27 @@ impl FindingKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finding {
     pub kind: FindingKind,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailFindingKind {
+    TextBulk,
+    SqliteDump,
+}
+
+impl EmailFindingKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TextBulk => "text_bulk",
+            Self::SqliteDump => "sqlite_dump",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmailFinding {
+    pub kind: EmailFindingKind,
     pub count: usize,
 }
 
@@ -72,6 +106,32 @@ pub fn should_buffer_for_dlp(headers: &HeaderMap) -> bool {
             | "application/sql"
     ) || media.ends_with("+json")
         || media.ends_with("+xml")
+}
+
+/// Whether a response carries a `Content-Type` worth buffering for email DLP.
+/// Extends `should_buffer_for_dlp` with SQLite / generic binary download types
+/// when `include_sqlite_dump` is enabled.
+pub fn should_buffer_for_email_dlp(headers: &HeaderMap, include_sqlite_dump: bool) -> bool {
+    if should_buffer_for_dlp(headers) {
+        return true;
+    }
+    if !include_sqlite_dump {
+        return false;
+    }
+    let Some(content_type) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media = normalize_media_type(content_type);
+    matches!(
+        media.as_str(),
+        "application/octet-stream"
+            | "application/vnd.sqlite3"
+            | "application/x-sqlite3"
+            | "application/x-sql"
+    )
 }
 
 /// Whether an already-buffered response body should be skipped because its
@@ -462,6 +522,323 @@ fn is_card_field_name(raw: &[u8]) -> bool {
     )
 }
 
+/// Inspect a decoded response body (or WebSocket server-to-client frame) for
+/// bulk email address exfiltration.
+///
+/// Scans at most `MAX_SCAN_BYTES` (1 MiB) in a single linear pass anchored on
+/// `@` bytes and returns immediately once `policy.min_unique` distinct
+/// case-insensitive email addresses are observed. Raw email strings are never
+/// retained or emitted.
+pub fn inspect_emails(
+    headers: &HeaderMap,
+    body: &[u8],
+    policy: &EmailDlp,
+    uri_path: &str,
+) -> Option<EmailFinding> {
+    if !policy.is_active() || body.len() < 6 || policy.is_path_excluded(uri_path) {
+        return None;
+    }
+    let is_sqlite_dump = policy.include_sqlite_dump && body.starts_with(SQLITE_MAGIC);
+    if !is_sqlite_dump && is_skippable_media(headers, body) {
+        return None;
+    }
+
+    let slice = &body[..body.len().min(MAX_SCAN_BYTES)];
+    let target = policy.min_unique.max(1);
+    let mut unique_emails: HashSet<u64> = HashSet::with_capacity(target.min(MAX_TRACKED_PANS));
+
+    for (at, &byte) in slice.iter().enumerate() {
+        if byte != b'@' {
+            continue;
+        }
+        let Some((local, domain)) = parse_email_at(slice, at, is_sqlite_dump) else {
+            continue;
+        };
+        unique_emails.insert(fnv1a_email_lowercase(local, domain));
+        if unique_emails.len() >= target {
+            return Some(EmailFinding {
+                kind: if is_sqlite_dump {
+                    EmailFindingKind::SqliteDump
+                } else {
+                    EmailFindingKind::TextBulk
+                },
+                count: unique_emails.len(),
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_email_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(&[u8], &[u8])> {
+    let mut local_start = at;
+    while local_start > 0
+        && at - local_start < MAX_EMAIL_LOCAL_LEN
+        && is_email_local_byte(slice[local_start - 1])
+    {
+        local_start -= 1;
+    }
+    let local_len = at - local_start;
+    if local_len == 0 {
+        return None;
+    }
+    if local_start > 0 && slice[local_start - 1] == b'@' {
+        return None;
+    }
+    // In normal text mode, reject local parts exceeding RFC 5321's 64-byte
+    // limit. In SQLite dumps, adjacent text columns or varint headers can sit
+    // directly before the email with no delimiter, so keeping the trailing
+    // 64 valid bytes preserves detection.
+    if !is_sqlite_dump && local_start > 0 && is_email_local_byte(slice[local_start - 1]) {
+        return None;
+    }
+    let mut local = &slice[local_start..at];
+    if is_sqlite_dump {
+        while let Some(&b'.') = local.first() {
+            local = &local[1..];
+        }
+    }
+    if local.is_empty()
+        || local[0] == b'.'
+        || local[local.len() - 1] == b'.'
+        || local.windows(2).any(|pair| pair == b"..")
+        || !local.iter().any(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    if !is_sqlite_dump && preceded_by_url_scheme(slice, local_start) {
+        return None;
+    }
+
+    let domain_start = at + 1;
+    if is_sqlite_dump {
+        return parse_sqlite_email_domain(slice, domain_start).map(|domain| (local, domain));
+    }
+    let mut domain_end = domain_start;
+    while domain_end < slice.len()
+        && domain_end - domain_start <= MAX_EMAIL_DOMAIN_LEN
+        && is_email_domain_byte(slice[domain_end])
+    {
+        domain_end += 1;
+    }
+    if domain_end < slice.len()
+        && (slice[domain_end] == b'@' || is_email_domain_byte(slice[domain_end]))
+    {
+        return None;
+    }
+    if domain_end > domain_start && slice[domain_end - 1] == b'.' {
+        domain_end -= 1;
+    }
+    let domain = &slice[domain_start..domain_end];
+    if domain.len() < 4 || domain.len() > MAX_EMAIL_DOMAIN_LEN {
+        return None;
+    }
+    let last_dot = domain.iter().rposition(|&b| b == b'.')?;
+    let tld = &domain[last_dot + 1..];
+    if !(MIN_EMAIL_TLD_LEN..=MAX_EMAIL_TLD_LEN).contains(&tld.len())
+        || !tld.iter().all(u8::is_ascii_alphabetic)
+        || is_non_email_asset_extension(tld)
+    {
+        return None;
+    }
+
+    let mut label_count = 0usize;
+    for label in domain.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > MAX_EMAIL_LABEL_LEN
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+        {
+            return None;
+        }
+        label_count += 1;
+    }
+    if label_count < 2 {
+        return None;
+    }
+
+    Some((local, domain))
+}
+
+/// Extract a domain right after `@` inside a verified `SQLite format 3\0`
+/// database file. SQLite B-tree leaf cells pack adjacent column payloads back
+/// to back with no separators (e.g. `example.comf978958c...customer127.0.0.1`),
+/// so scanning left-to-right accepts the domain as soon as a valid label is
+/// followed by `.` and an ASCII alphabetic TLD prefix.
+fn parse_sqlite_email_domain(slice: &[u8], domain_start: usize) -> Option<&[u8]> {
+    let limit = slice.len().min(domain_start + MAX_EMAIL_DOMAIN_LEN);
+    let mut pos = domain_start;
+    let mut valid_prefix_labels = 0usize;
+    while pos < limit {
+        let label_start = pos;
+        while pos < limit
+            && pos - label_start <= MAX_EMAIL_LABEL_LEN
+            && (slice[pos].is_ascii_alphanumeric() || slice[pos] == b'-')
+        {
+            pos += 1;
+        }
+        let label = &slice[label_start..pos];
+        if label.is_empty() {
+            return None;
+        }
+        let at_dot = pos < limit && slice[pos] == b'.';
+        if valid_prefix_labels >= 1 {
+            let alpha_len = label
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphabetic())
+                .count();
+            let tld_len = alpha_len.min(MAX_EMAIL_TLD_LEN);
+            if tld_len >= MIN_EMAIL_TLD_LEN {
+                let tld = &label[..tld_len];
+                // If this label is cleanly separated by another `.` (e.g.
+                // `mail.co.uk`), try continuing first if the next segment also
+                // starts a valid label; otherwise accept this TLD.
+                let pure_label = label.len() <= MAX_EMAIL_LABEL_LEN
+                    && label[0] != b'-'
+                    && label[label.len() - 1] != b'-';
+                if at_dot && pure_label && pos + 1 < limit && slice[pos + 1].is_ascii_alphabetic() {
+                    valid_prefix_labels += 1;
+                    pos += 1;
+                    continue;
+                }
+                if !is_non_email_asset_extension(tld) {
+                    return Some(&slice[domain_start..label_start + tld_len]);
+                }
+            }
+        }
+        if !at_dot
+            || label.len() > MAX_EMAIL_LABEL_LEN
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+        {
+            return None;
+        }
+        valid_prefix_labels += 1;
+        pos += 1;
+    }
+    None
+}
+
+fn is_email_local_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+}
+
+/// Reject URL userinfo such as `https://user:pass@host.example.com/path`
+/// while preserving `mailto:alice@example.com` and query parameters such as
+/// `?email=alice@example.com`.
+fn preceded_by_url_scheme(slice: &[u8], local_start: usize) -> bool {
+    let min_pos = local_start.saturating_sub(URL_SCHEME_LOOKBACK_BYTES);
+    let mut i = local_start;
+    while i > min_pos {
+        let prev = slice[i - 1];
+        if prev == b'/' {
+            return i >= 3 && &slice[i - 3..i] == b"://";
+        }
+        if is_email_local_byte(prev) || prev == b':' {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+/// Reject unambiguous static-asset / media / code file extensions that appear
+/// in retina asset names (`logo@2x.png`) or versioned bundle paths
+/// (`app@1.2.js`) without excluding IANA country-code TLDs.
+fn is_non_email_asset_extension(tld: &[u8]) -> bool {
+    let mut lower = [0u8; MAX_EMAIL_TLD_LEN];
+    if tld.len() > lower.len() {
+        return false;
+    }
+    for (dst, &src) in lower.iter_mut().zip(tld.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    matches!(
+        &lower[..tld.len()],
+        b"png"
+            | b"jpg"
+            | b"jpeg"
+            | b"gif"
+            | b"webp"
+            | b"svg"
+            | b"avif"
+            | b"ico"
+            | b"bmp"
+            | b"tiff"
+            | b"css"
+            | b"scss"
+            | b"less"
+            | b"js"
+            | b"mjs"
+            | b"cjs"
+            | b"jsx"
+            | b"tsx"
+            | b"map"
+            | b"woff"
+            | b"woff2"
+            | b"ttf"
+            | b"otf"
+            | b"eot"
+            | b"wasm"
+            | b"pdf"
+            | b"gz"
+            | b"tar"
+            | b"tgz"
+            | b"bz2"
+            | b"xz"
+            | b"mp3"
+            | b"mp4"
+            | b"m4a"
+            | b"m4v"
+            | b"webm"
+            | b"ogg"
+            | b"wav"
+            | b"flac"
+            | b"json"
+            | b"xml"
+            | b"yaml"
+            | b"yml"
+            | b"toml"
+            | b"html"
+            | b"htm"
+            | b"xhtml"
+            | b"txt"
+            | b"bak"
+            | b"tmp"
+            | b"sqlite"
+            | b"sqlite3"
+            | b"exe"
+            | b"dll"
+            | b"dylib"
+            | b"class"
+            | b"jar"
+            | b"war"
+            | b"min"
+            | b"chunk"
+            | b"bundle"
+    )
+}
+
+fn fnv1a_email_lowercase(local: &[u8], domain: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in local {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= u64::from(b'@');
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for &byte in domain {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +1034,204 @@ mod tests {
         binary.extend_from_slice(body);
         assert_eq!(
             inspect_credit_cards(&HeaderMap::new(), &binary, &default_policy(), "/dump.bin"),
+            None
+        );
+    }
+
+    fn default_email_policy() -> EmailDlp {
+        EmailDlp {
+            mode: ResponseDlpMode::Block,
+            scope: crate::config::EmailDlpScope::Engaged,
+            min_unique: 5,
+            include_probing: true,
+            include_sqlite_dump: true,
+            exclude_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn email_dlp_blocks_bulk_json_html_csv_and_deduplicates_case_insensitively() {
+        let policy = default_email_policy();
+        let headers = json_headers();
+
+        // Juice Shop `/api/Users` style payload with 20 distinct customer emails.
+        let users: Vec<String> = (1..=20)
+            .map(|i| {
+                format!(r#"{{"id":{i},"email":"customer{i:04}@juice-sh.op","role":"customer"}}"#)
+            })
+            .collect();
+        let json_body = format!(r#"{{"status":"success","data":[{}]}}"#, users.join(","));
+        assert_eq!(
+            inspect_emails(&headers, json_body.as_bytes(), &policy, "/api/Users"),
+            Some(EmailFinding {
+                kind: EmailFindingKind::TextBulk,
+                count: 5,
+            })
+        );
+
+        // HTML table and CSV dumps are also detected.
+        let mut html_headers = HeaderMap::new();
+        html_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        let html_body = "<table><tr><td>a@ex.com</td><td>b@ex.org</td><td>c@ex.net</td><td>d@ex.io</td><td>e@ex.jp</td></tr></table>";
+        assert_eq!(
+            inspect_emails(&html_headers, html_body.as_bytes(), &policy, "/admin/users"),
+            Some(EmailFinding {
+                kind: EmailFindingKind::TextBulk,
+                count: 5,
+            })
+        );
+
+        let mut csv_headers = HeaderMap::new();
+        csv_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/csv"));
+        let csv_body =
+            "id,email\n1,u1@foo.co\n2,u2@foo.co\n3,u3@foo.co\n4,u4@foo.co\n5,u5@foo.co\n";
+        assert_eq!(
+            inspect_emails(&csv_headers, csv_body.as_bytes(), &policy, "/export.csv"),
+            Some(EmailFinding {
+                kind: EmailFindingKind::TextBulk,
+                count: 5,
+            })
+        );
+
+        // Repeated identical email across mixed cases counts as 1 unique (< 5) -> allowed.
+        let repeated = r#"{"events":[
+            {"actor":"Alice@Example.COM"},
+            {"actor":"alice@example.com"},
+            {"actor":"ALICE@EXAMPLE.COM"},
+            {"actor":"alice@Example.com"},
+            {"actor":"Alice@example.com"},
+            {"actor":"alice@example.com"}
+        ]}"#;
+        assert_eq!(
+            inspect_emails(&headers, repeated.as_bytes(), &policy, "/api/activity"),
+            None
+        );
+
+        // Single-user profile or small receipt (< 5 distinct emails) -> allowed.
+        let four = r#"{"u1":"a@ex.com","u2":"b@ex.com","u3":"c@ex.com","u4":"d@ex.com"}"#;
+        assert_eq!(
+            inspect_emails(&headers, four.as_bytes(), &policy, "/rest/user/whoami"),
+            None
+        );
+    }
+
+    #[test]
+    fn email_dlp_avoids_false_positives_on_assets_css_npm_and_url_userinfo() {
+        let policy = default_email_policy();
+        let headers = json_headers();
+
+        let benign = r#"{
+            "css": "@media (min-width: 768px) { @keyframes spin {} }",
+            "packages": ["@angular/core", "@types/node", "@babel/core", "@vue/runtime-core", "@sveltejs/kit"],
+            "assets": ["logo@2x.png", "hero@3x.webp", "sprite@2x.svg", "icon@2x.jpg", "app@1.2.js", "theme@2.css", "bundle@4.0.json"],
+            "urls": [
+                "https://user1:pass1@db1.internal.example.com:5432/app",
+                "https://user2:pass2@db2.internal.example.com:5432/app",
+                "https://user3:pass3@db3.internal.example.com:5432/app",
+                "https://user4:pass4@db4.internal.example.com:5432/app",
+                "https://user5:pass5@db5.internal.example.com:5432/app",
+                "https://admin@cache.internal.example.com/status"
+            ],
+            "invalid": ["a@b@c.com", ".leading@ex.com", "trailing.@ex.com", "two..dots@ex.com", "___@ex.com"]
+        }"#;
+        assert_eq!(
+            inspect_emails(&headers, benign.as_bytes(), &policy, "/api/config"),
+            None
+        );
+
+        // `mailto:` and query-parameter emails ARE detected.
+        let mailto = "mailto:u1@ex.com mailto:u2@ex.com https://shop.ex/?email=u3@ex.com https://shop.ex/?email=u4@ex.com mailto:u5@ex.com";
+        assert_eq!(
+            inspect_emails(&headers, mailto.as_bytes(), &policy, "/api/contacts"),
+            Some(EmailFinding {
+                kind: EmailFindingKind::TextBulk,
+                count: 5,
+            })
+        );
+
+        // JS bundles and arbitrary NUL-bearing binary blobs are skipped.
+        let mut js = HeaderMap::new();
+        js.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript"),
+        );
+        let emails = b"a@ex.com b@ex.com c@ex.com d@ex.com e@ex.com f@ex.com";
+        assert_eq!(inspect_emails(&js, emails, &policy, "/main.js"), None);
+
+        let mut bin = b"\x89PNG\r\n\x1a\n\x00\x00".to_vec();
+        bin.extend_from_slice(emails);
+        assert_eq!(
+            inspect_emails(&HeaderMap::new(), &bin, &policy, "/image.bin"),
+            None
+        );
+
+        // `exclude_paths` requires every normalized path form to match.
+        let mut excluded = default_email_policy();
+        excluded.exclude_paths = vec![Regex::new(r"^/admin/directory$").unwrap()];
+        assert_eq!(
+            inspect_emails(&headers, emails, &excluded, "/admin/directory"),
+            None
+        );
+        assert!(
+            inspect_emails(&headers, emails, &excluded, "/admin/directory/../api/Users").is_some()
+        );
+    }
+
+    #[test]
+    fn email_dlp_detects_sqlite_binary_dumps_with_adjacent_columns_and_respects_toggle() {
+        let mut octet_headers = HeaderMap::new();
+        octet_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        assert!(should_buffer_for_email_dlp(&octet_headers, true));
+        assert!(!should_buffer_for_email_dlp(&octet_headers, false));
+        assert!(!should_buffer_for_dlp(&octet_headers));
+
+        let mut sqlite_headers = HeaderMap::new();
+        sqlite_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.sqlite3"),
+        );
+        assert!(should_buffer_for_email_dlp(&sqlite_headers, true));
+
+        // Simulate a SQLite 3 database header + B-tree leaf cells where `email`
+        // is packed directly against a 32-char MD5 password hash, role text,
+        // and an IPv4 column (`127.0.0.1` containing dots) with no delimiter.
+        let mut dump = Vec::from(SQLITE_MAGIC);
+        dump.extend_from_slice(&[0u8; 84]);
+        for idx in 1..=8u32 {
+            dump.extend_from_slice(&[0x00, 0x05, b'U', b'M']);
+            dump.extend_from_slice(
+                format!(
+                    "mason.hoffmann.{idx:04}@example.comf978958ca3f378f115c31f2fca8f85a4customer127.0.0.1"
+                )
+                .as_bytes(),
+            );
+            dump.push(0x00);
+        }
+
+        let policy = default_email_policy();
+        assert_eq!(
+            inspect_emails(&octet_headers, &dump, &policy, "/backup/juiceshop.sqlite"),
+            Some(EmailFinding {
+                kind: EmailFindingKind::SqliteDump,
+                count: 5,
+            })
+        );
+
+        let mut no_sqlite = default_email_policy();
+        no_sqlite.include_sqlite_dump = false;
+        assert_eq!(
+            inspect_emails(
+                &octet_headers,
+                &dump,
+                &no_sqlite,
+                "/backup/juiceshop.sqlite"
+            ),
             None
         );
     }

@@ -1828,12 +1828,14 @@ checked. Algorithm names are compared
 case-insensitively after normalization; each entry is 1-32 ASCII letters,
 digits, `-`, or `_`, and at most 16 entries are accepted.
 
-### Response credit-card DLP
+### Response DLP (credit-card PAN and engaged-attacker email)
 
 `limits.response_dlp.credit_card` runs by default (`mode: block`) on decoded
 HTTP response prefixes (up to `limits.max_response_body_bytes`, capped at 1 MiB)
 and WebSocket server-to-client frames to block unmasked 13–19 digit payment
-card numbers (PANs) as a last-line defense:
+card numbers (PANs) as a last-line defense, while `limits.response_dlp.email`
+runs by default (`mode: block`, `scope: engaged`) to stop confirmed attackers
+from bulk-exfiltrating email addresses:
 
 ```yaml
 limits:
@@ -1843,23 +1845,45 @@ limits:
       bulk_threshold: 5
       min_luhn_ratio: 0.7
       exclude_paths: []
+    email:
+      mode: block           # block | log | off
+      scope: engaged        # engaged | all
+      min_unique: 5
+      include_probing: true
+      include_sqlite_dump: true
+      exclude_paths: []
 ```
 
-Detection validates both major-network IIN/BIN prefixes (Visa, Mastercard,
-American Express, Discover, JCB, Diners Club, UnionPay) and Luhn checksums,
-skipping masked values (`************1234`), binary/media/script assets, and
-non-card digit runs. It triggers on either (1) a single valid PAN immediately
-following a structured card field name (`cardNum`, `card_number`, `pan`,
-`<cardNumber>`, etc.) or (2) at least `bulk_threshold` distinct valid PANs
-whose Luhn pass ratio across IIN-matching candidates meets `min_luhn_ratio`
-(distinguishing real card dumps at ~100% from random numeric IDs at ~10%). Raw
-PAN values are never written to logs. Enforced blocks return `403` under
-`response-dlp/credit-card-pan` and couple into response-block behavioral
-tracking (Gravity, Sequence, probing, under-fire, and Oracle Degradation); under
-global `mode: detection` or `credit_card.mode: log`, matches are recorded
-without blocking. Routes that intentionally publish test card numbers (such as
-developer documentation) can be exempted with `exclude_paths`, which requires
-every decoded and normalized path form to match.
+Credit-card detection validates both major-network IIN/BIN prefixes (Visa,
+Mastercard, American Express, Discover, JCB, Diners Club, UnionPay) and Luhn
+checksums, skipping masked values (`************1234`), binary/media/script
+assets, and non-card digit runs. It triggers on either (1) a single valid PAN
+immediately following a structured card field name (`cardNum`, `card_number`,
+`pan`, `<cardNumber>`, etc.) or (2) at least `bulk_threshold` distinct valid
+PANs whose Luhn pass ratio across IIN-matching candidates meets
+`min_luhn_ratio` (distinguishing real card dumps at ~100% from random numeric
+IDs at ~10%). Raw PAN values and email addresses are never written to logs.
+
+Email detection defaults to `scope: engaged` so ordinary users incur zero extra
+buffering and zero false positives on legitimate multi-email directories, while
+confirmed attackers (Tier-2 CORS-immune decoy engagement, active tainted
+session cookie/Bearer token, or confirmed `behavior.probing` /
+`behavior.under_fire` when `include_probing: true`; Tier-1 passive decoy GETs
+are excluded for shared-NAT safety) are blocked once a response exposes at
+least `min_unique` distinct case-insensitive email addresses (including raw
+`SQLite format 3\0` binary database dumps when `include_sqlite_dump: true`).
+An already Tier-2 decoy-engaged IP presenting a session cookie or
+`Authorization: Bearer` token also binds that credential immediately at request
+head when `behavior.session.propagate_decoy_coupling` is enabled, so rotating
+to a fresh IP inherits engagement on the first request. Enforced blocks record
+`response-dlp/credit-card-pan` or `response-dlp/email-bulk-exfiltration` and
+couple into response-block behavioral tracking (Gravity, Sequence, probing,
+under-fire, session tainting, and first-hit Oracle Degradation camouflage for
+Tier-2 decoy-engaged sources); under global `mode: detection` or `mode: log`,
+matches are recorded without blocking. Routes that intentionally publish test
+cards or public directories can be exempted with `exclude_paths`, which
+requires every decoded and normalized path form to match. See
+`docs/engaged-response-dlp.md`.
 
 ### Request hardening
 

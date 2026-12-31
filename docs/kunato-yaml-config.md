@@ -208,6 +208,13 @@ limits:
       bulk_threshold: 5
       min_luhn_ratio: 0.7
       exclude_paths: []
+    email:
+      mode: block
+      scope: engaged
+      min_unique: 5
+      include_probing: true
+      include_sqlite_dump: true
+      exclude_paths: []
 
 protection:
   enabled: true
@@ -608,6 +615,12 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.response_dlp.credit_card.bulk_threshold` | `5` | Minimum distinct IIN/BIN + Luhn valid PANs required for unlabeled bulk-dump detection, `1..=1000`. |
 | `limits.response_dlp.credit_card.min_luhn_ratio` | `0.7` | Minimum ratio of Luhn-valid PAN occurrences over IIN-matching 13–19 digit candidates for bulk detection, `0.1..=1.0`. |
 | `limits.response_dlp.credit_card.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from credit-card DLP when every decoded/normalized path form matches (for example documentation pages listing test cards). |
+| `limits.response_dlp.email.mode` | `block` | `block`, `log`, or `off` for response-phase bulk email exfiltration detection (`response-dlp/email-bulk-exfiltration`). |
+| `limits.response_dlp.email.scope` | `engaged` | `engaged` (default: inspect only clients confirmed via Tier-2 CORS-immune decoy engagement, active tainted session, or probing/under-fire) or `all` (inspect every client unconditionally). |
+| `limits.response_dlp.email.min_unique` | `5` | Minimum distinct case-insensitive email addresses required to trigger bulk email DLP, `1..=1000`. Single-user profile responses stay allowed for stealth. |
+| `limits.response_dlp.email.include_probing` | `true` | When `scope: engaged`, also treat sources confirmed by `behavior.probing` / `behavior.under_fire` (and non-decoy tainted sessions) as eligible for email DLP. |
+| `limits.response_dlp.email.include_sqlite_dump` | `true` | When enabled, inspect binary `SQLite format 3\0` database dump responses for embedded email addresses (`kind=sqlite_dump`) even though they contain NUL bytes. |
+| `limits.response_dlp.email.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from email DLP when every decoded/normalized path form matches. |
 
 ## Protection
 

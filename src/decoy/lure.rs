@@ -6,6 +6,7 @@ use serde::Deserialize;
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub const TEXT: &str = "text/plain; charset=utf-8";
 pub const JSON: &str = "application/json";
@@ -674,7 +675,7 @@ pub fn render(template: Template, context: &LureContext<'_>) -> String {
             ticket = b.ticket,
         ),
         Template::Jwks => {
-            let modulus = format!("{}{}", b.commit_full, rotated_hex(&b.commit_full, 5));
+            let modulus = rsa2048_modulus_b64url(b);
             format!(
                 "{}\n",
                 serde_json::json!({
@@ -1395,6 +1396,56 @@ fn rotated_hex(sha: &str, shift: usize) -> String {
         };
         let rotated = (nibble + shift + (idx % 3)) % 16;
         out.push(hex[rotated] as char);
+    }
+    out
+}
+
+/// Derive a deterministic 2048-bit (256-byte) unsigned big-endian synthetic
+/// RSA modulus encoded in unpadded base64url (342 characters, RFC 7518
+/// §6.3.1.1). Sets the MSB so the bit length is exactly 2048 and the LSB so
+/// the modulus is odd. No private key exists.
+fn rsa2048_modulus_b64url(b: &Backstory) -> String {
+    let mut raw = [0u8; 256];
+    for block in 0..8usize {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"kunato-jwks-rsa2048-v1:");
+        ctx.update(b.host.as_bytes());
+        ctx.update(b":");
+        ctx.update(b.project.as_bytes());
+        ctx.update(b":");
+        ctx.update(b.commit_full.as_bytes());
+        ctx.update(&[block as u8]);
+        let sum = ctx.finish();
+        raw[block * 32..(block + 1) * 32].copy_from_slice(sum.as_ref());
+    }
+    raw[0] |= 0x80;
+    raw[255] |= 0x01;
+    base64url_no_pad(&raw)
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64URL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64URL[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64URL[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64URL[(n & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(BASE64URL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64URL[((n >> 12) & 0x3f) as usize] as char);
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(BASE64URL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64URL[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64URL[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
     }
     out
 }
@@ -2405,6 +2456,49 @@ mod tests {
         );
         let jwks_json: serde_json::Value = serde_json::from_str(&jwks_body).expect("jwks json");
         assert_eq!(jwks_json["keys"][0]["kty"], "RSA");
+        assert_eq!(jwks_json["keys"][0]["alg"], "RS256");
+        assert_eq!(jwks_json["keys"][0]["e"], "AQAB");
+        let n = jwks_json["keys"][0]["n"].as_str().expect("jwks modulus");
+        assert_eq!(
+            n.len(),
+            342,
+            "RSA-2048 modulus in unpadded base64url must be exactly 342 characters"
+        );
+        assert!(
+            n.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "modulus must use RFC 7518 unpadded base64url alphabet"
+        );
+        assert!(
+            !n.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "modulus must not look like a hex digest"
+        );
+        // First 6-bit base64url sextet must have MSB set (>= 32) so bit length
+        // is exactly 2048. Since 256 % 3 == 1, the last byte's bottom 2 bits
+        // occupy bits 5..4 of the 342nd char, so an odd modulus has bit 4 set.
+        let idx_of = |c: u8| BASE64URL.iter().position(|&b| b == c).expect("b64url char");
+        assert!(
+            idx_of(n.as_bytes()[0]) >= 32,
+            "RSA-2048 modulus MSB must be set"
+        );
+        assert_ne!(
+            idx_of(n.as_bytes()[341]) & 0x10,
+            0,
+            "RSA-2048 modulus LSB must be odd"
+        );
+        // Deterministic across repeated renders and distinct per backstory.
+        let jwks_repeat = render(
+            Template::Jwks,
+            &make_ctx("/.well-known/jwks.json", &js_backstory, token),
+        );
+        assert_eq!(jwks_body, jwks_repeat);
+        let other_backstory = Backstory::new("portal", id(), "int_key_");
+        let jwks_other = render(
+            Template::Jwks,
+            &make_ctx("/.well-known/jwks.json", &other_backstory, token),
+        );
+        assert_ne!(jwks_body, jwks_other);
 
         let smap_body = render(
             Template::SourceMap,

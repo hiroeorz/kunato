@@ -213,6 +213,52 @@ impl SessionTracker {
         self.record_tainted_block_at(host, cookies, bearer, source_key, config, Instant::now())
     }
 
+    /// Bind an authenticated session credential presented by an already
+    /// Tier-2 CORS-immune decoy-engaged IP so a subsequent IP rotation
+    /// immediately inherits engagement. Returns `Some` only when at least one
+    /// credential transitioned into an active decoy taint; already decoy-tainted
+    /// credentials are left untouched so `tainted_by` does not churn across
+    /// rotated IPs.
+    pub(crate) fn bind_decoy_taint_if_absent(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        source_key: IpAddr,
+        config: &SessionConfig,
+    ) -> Option<SessionTaintEvidence> {
+        self.bind_decoy_taint_if_absent_at(
+            host,
+            cookies,
+            bearer,
+            source_key,
+            config,
+            Instant::now(),
+        )
+    }
+
+    /// Return whether any configured session cookie or bearer token on this
+    /// request currently carries an unexpired taint. When
+    /// `require_decoy_cors_immune` is true, only Tier-2 decoy-tainted sessions
+    /// qualify. Read-only; never mutates tracking state.
+    pub(crate) fn has_active_taint(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &SessionConfig,
+        require_decoy_cors_immune: bool,
+    ) -> bool {
+        self.has_active_taint_at(
+            host,
+            cookies,
+            bearer,
+            config,
+            require_decoy_cors_immune,
+            Instant::now(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn taint_session_at(
         &self,
@@ -346,6 +392,97 @@ impl SessionTracker {
             return Some(SessionTaintEvidence { key });
         }
         None
+    }
+
+    fn bind_decoy_taint_if_absent_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        source_key: IpAddr,
+        config: &SessionConfig,
+        now: Instant,
+    ) -> Option<SessionTaintEvidence> {
+        if !config.enabled || !config.propagate_decoy_coupling || config.taint_ttl.is_zero() {
+            return None;
+        }
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        if keys.len == 0 {
+            return None;
+        }
+        let expires = now + config.taint_ttl;
+        let mut bound: Option<SessionTaintEvidence> = None;
+        for &(key, identity) in &keys.items[..keys.len] {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            if let Some(entry) = shard.entries.get_mut(&key) {
+                let active = entry.tainted_until.is_some_and(|until| until > now);
+                if active && entry.taint_decoy_cors_immune {
+                    continue;
+                }
+                entry.updated = now;
+                if !active {
+                    entry.taint_scored.clear();
+                    entry.decoy_propagated.clear();
+                    entry.tainted_blocks = 0;
+                }
+                entry.taint_decoy_cors_immune = true;
+                entry.tainted_until = Some(expires);
+                entry.tainted_by = Some(source_key);
+                if bound.is_none() {
+                    bound = Some(SessionTaintEvidence { key });
+                }
+                continue;
+            }
+            let entry = Entry {
+                identity,
+                baseline: None,
+                observations: 0,
+                confirmed: false,
+                ambiguous: false,
+                seen: Vec::new(),
+                seen_overflow: false,
+                tainted_until: Some(expires),
+                tainted_by: Some(source_key),
+                taint_decoy_cors_immune: true,
+                taint_scored: Vec::new(),
+                decoy_propagated: Vec::new(),
+                tainted_blocks: 0,
+                updated: now,
+            };
+            self.insert(&mut shard, key, entry, config.max_tracked);
+            if bound.is_none() {
+                bound = Some(SessionTaintEvidence { key });
+            }
+        }
+        bound
+    }
+
+    fn has_active_taint_at(
+        &self,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &SessionConfig,
+        require_decoy_cors_immune: bool,
+        now: Instant,
+    ) -> bool {
+        if !config.enabled || config.taint_ttl.is_zero() {
+            return false;
+        }
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        for &(key, _) in &keys.items[..keys.len] {
+            let shard = lock(&self.shards[shard_index(&key)]);
+            let Some(entry) = shard.entries.get(&key) else {
+                continue;
+            };
+            if entry.tainted_until.is_some_and(|until| until > now)
+                && (!require_decoy_cors_immune || entry.taint_decoy_cors_immune)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn record_tainted_block_at(
@@ -1223,5 +1360,85 @@ mod tests {
                 .observe_taint_at("api.test", &[], Some(token), ip3, &disabled, now)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bind_decoy_taint_if_absent_binds_once_and_has_active_taint_respects_decoy_flag() {
+        let tracker = SessionTracker::new();
+        let mut cfg = config();
+        cfg.taint_ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        let ip1: IpAddr = "203.0.113.14".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.38".parse().unwrap();
+        let ip3: IpAddr = "203.0.113.52".parse().unwrap();
+        let token = "eyJhbGciOiJSUzI1NiJ9.customer_payload.sig987654";
+
+        // Initially clean.
+        assert!(!tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, false, now));
+        assert!(!tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, true, now));
+
+        // First bind from engaged IP1 succeeds and marks Tier-2 decoy taint.
+        assert!(
+            tracker
+                .bind_decoy_taint_if_absent_at("api.test", &[], Some(token), ip1, &cfg, now)
+                .is_some()
+        );
+        assert!(tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, false, now));
+        assert!(tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, true, now));
+
+        // Repeated bind from IP1 or rotated IP2 is a no-op and preserves `tainted_by = ip1`.
+        assert!(
+            tracker
+                .bind_decoy_taint_if_absent_at("api.test", &[], Some(token), ip1, &cfg, now)
+                .is_none()
+        );
+        assert!(
+            tracker
+                .bind_decoy_taint_if_absent_at("api.test", &[], Some(token), ip2, &cfg, now)
+                .is_none()
+        );
+        // Rotated IP2 and IP3 both inherit decoy coupling cleanly.
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("api.test", &[], Some(token), ip2, &cfg, now)
+                .is_some()
+        );
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("api.test", &[], Some(token), ip3, &cfg, now)
+                .is_some()
+        );
+
+        // Non-decoy taint (e.g. probing ban) satisfies `require_decoy_cors_immune = false` only.
+        let probing_token = "eyJhbGciOiJSUzI1NiJ9.prober_payload.sig111111";
+        tracker.taint_session_at("api.test", &[], Some(probing_token), ip1, &cfg, false, now);
+        assert!(tracker.has_active_taint_at(
+            "api.test",
+            &[],
+            Some(probing_token),
+            &cfg,
+            false,
+            now
+        ));
+        assert!(!tracker.has_active_taint_at(
+            "api.test",
+            &[],
+            Some(probing_token),
+            &cfg,
+            true,
+            now
+        ));
+
+        // Binding an engaged IP upgrades a non-decoy taint into a decoy-immune taint.
+        assert!(
+            tracker
+                .bind_decoy_taint_if_absent_at("api.test", &[], Some(probing_token), ip1, &cfg, now)
+                .is_some()
+        );
+        assert!(tracker.has_active_taint_at("api.test", &[], Some(probing_token), &cfg, true, now));
+
+        // Expiry clears `has_active_taint`.
+        let expired = now + Duration::from_secs(61);
+        assert!(!tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, false, expired));
     }
 }

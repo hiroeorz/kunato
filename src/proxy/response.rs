@@ -117,6 +117,7 @@ pub(crate) async fn inspect(
     response: Response<ProxyBody>,
     mut inspection: InspectionGuard,
     stealth_error: bool,
+    email_dlp_eligible: bool,
 ) -> Result<Response<ProxyBody>, HttpError> {
     if config.php.matches(request) && config.php.rejects_response(response.headers()) {
         crate::observations::reject(crate::console::model::RejectionReason::PhpResponse);
@@ -131,14 +132,25 @@ pub(crate) async fn inspect(
     }
     let skip_body_buffering =
         should_skip_body_buffering(response.status(), request.uri.path(), response.headers());
-    let need_dlp_body = !skip_body_buffering
-        && config.limits.response_dlp.credit_card.is_active()
+    let need_cc_dlp = config.limits.response_dlp.credit_card.is_active()
         && !config
             .limits
             .response_dlp
             .credit_card
             .is_path_excluded(request.uri.path())
         && crate::response_dlp::should_buffer_for_dlp(response.headers());
+    let need_email_dlp = email_dlp_eligible
+        && config.limits.response_dlp.email.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .email
+            .is_path_excluded(request.uri.path())
+        && crate::response_dlp::should_buffer_for_email_dlp(
+            response.headers(),
+            config.limits.response_dlp.email.include_sqlite_dump,
+        );
+    let need_dlp_body = !skip_body_buffering && (need_cc_dlp || need_email_dlp);
     let need_body = !skip_body_buffering && (config.has_response_body_rules() || need_dlp_body);
     let buffered = if !need_body {
         let (parts, body) = response.into_parts();
@@ -551,7 +563,7 @@ pub(crate) async fn inspect(
         return Ok(response);
     }
 
-    let mut dlp_detected = false;
+    let mut dlp_detected: Option<&'static str> = None;
     if need_body
         && let Some(finding) = crate::response_dlp::inspect_credit_cards(
             &buffered.parts.headers,
@@ -602,7 +614,7 @@ pub(crate) async fn inspect(
                 return Ok(response);
             }
             crate::config::ResponseDlpMode::Block => {
-                dlp_detected = true;
+                dlp_detected = Some("credit-card-pan");
                 metrics.response_detected.fetch_add(1, Ordering::Relaxed);
                 crate::observations::rule_match(crate::console::model::Phase::Response, true);
                 crate::observations::dimension_match(
@@ -664,6 +676,125 @@ pub(crate) async fn inspect(
         }
     }
 
+    if need_body
+        && email_dlp_eligible
+        && let Some(finding) = crate::response_dlp::inspect_emails(
+            &buffered.parts.headers,
+            inspected_prefix.as_ref(),
+            &config.limits.response_dlp.email,
+            request.uri.path(),
+        )
+    {
+        let detection_only = config.mode() == crate::config::EnforcementMode::Detection;
+        let scope = config.limits.response_dlp.email.scope.as_str();
+        match config.limits.response_dlp.email.mode {
+            crate::config::ResponseDlpMode::Block if !detection_only => {
+                crate::observations::rule_match(crate::console::model::Phase::Response, false);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::config::Action::Block,
+                );
+                crate::observations::reject_rule(
+                    crate::console::model::RejectionReason::ResponseRule,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                );
+                metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "email-bulk-exfiltration",
+                    action = "BLOCK",
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response blocked"
+                );
+                let mut response = forward::block_response_with_stealth(
+                    &crate::config::ResponseSpec::default(),
+                    crate::error_page::accepts_html(&request.headers),
+                    stealth_error,
+                );
+                response.extensions_mut().insert(RuleGenerated);
+                response.extensions_mut().insert(ResponseBlockInfo {
+                    category: "response-dlp".to_owned(),
+                    rule: "email-bulk-exfiltration".to_owned(),
+                    enforced: true,
+                });
+                return Ok(response);
+            }
+            crate::config::ResponseDlpMode::Block => {
+                if dlp_detected.is_none() {
+                    dlp_detected = Some("email-bulk-exfiltration");
+                }
+                metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::console::model::Disposition::Observe,
+                );
+                info!(
+                    event = "response.detected",
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "email-bulk-exfiltration",
+                    action = "BLOCK",
+                    enforced = false,
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response would be blocked (detection-only mode)"
+                );
+            }
+            crate::config::ResponseDlpMode::Log => {
+                metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::console::model::Disposition::Log,
+                );
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "email-bulk-exfiltration",
+                    action = "LOG",
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response rule matched"
+                );
+            }
+            crate::config::ResponseDlpMode::Off => {}
+        }
+    }
+
     if config.limits.jwt.algorithm_confusion && buffered.parts.status.is_success() {
         let origin = crate::jwt::origin_key(config.upstream.authority(), &request.headers);
         jwt_observer.observe_response(
@@ -702,10 +833,10 @@ pub(crate) async fn inspect(
             rule: detected.rule.clone(),
             enforced: false,
         });
-    } else if dlp_detected {
+    } else if let Some(rule) = dlp_detected {
         forwarded.extensions_mut().insert(ResponseBlockInfo {
             category: "response-dlp".to_owned(),
-            rule: "credit-card-pan".to_owned(),
+            rule: rule.to_owned(),
             enforced: false,
         });
     }

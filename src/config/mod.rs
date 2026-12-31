@@ -2131,10 +2131,32 @@ pub enum ResponseDlpMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmailDlpScope {
+    /// Inspect responses only for clients already confirmed as attackers
+    /// (Tier-2 CORS-immune decoy engagement, active tainted session, or
+    /// confirmed evasion probing/under-fire when `include_probing` is true).
+    #[default]
+    Engaged,
+    /// Inspect responses for every client regardless of attacker state.
+    All,
+}
+
+impl EmailDlpScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Engaged => "engaged",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResponseDlpSpec {
     pub credit_card: CreditCardDlpSpec,
+    pub email: EmailDlpSpec,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2157,9 +2179,34 @@ impl Default for CreditCardDlpSpec {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmailDlpSpec {
+    pub mode: ResponseDlpMode,
+    pub scope: EmailDlpScope,
+    pub min_unique: usize,
+    pub include_probing: bool,
+    pub include_sqlite_dump: bool,
+    pub exclude_paths: Vec<String>,
+}
+
+impl Default for EmailDlpSpec {
+    fn default() -> Self {
+        Self {
+            mode: ResponseDlpMode::Block,
+            scope: EmailDlpScope::Engaged,
+            min_unique: 5,
+            include_probing: true,
+            include_sqlite_dump: true,
+            exclude_paths: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResponseDlp {
     pub credit_card: CreditCardDlp,
+    pub email: EmailDlp,
 }
 
 #[derive(Debug, Clone)]
@@ -2171,6 +2218,34 @@ pub struct CreditCardDlp {
 }
 
 impl CreditCardDlp {
+    pub fn is_active(&self) -> bool {
+        self.mode != ResponseDlpMode::Off
+    }
+
+    /// True only when every decoded and normalized form of `raw_path` matches
+    /// at least one configured exclusion pattern.
+    pub fn is_path_excluded(&self, raw_path: &str) -> bool {
+        if self.exclude_paths.is_empty() {
+            return false;
+        }
+        let forms = crate::request_view::routed_path_forms(raw_path);
+        self.exclude_paths
+            .iter()
+            .any(|pattern| forms.iter().all(|form| pattern.is_match(form)))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmailDlp {
+    pub mode: ResponseDlpMode,
+    pub scope: EmailDlpScope,
+    pub min_unique: usize,
+    pub include_probing: bool,
+    pub include_sqlite_dump: bool,
+    pub exclude_paths: Vec<Regex>,
+}
+
+impl EmailDlp {
     pub fn is_active(&self) -> bool {
         self.mode != ResponseDlpMode::Off
     }
@@ -2211,12 +2286,36 @@ fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> Res
         "limits.response_dlp.credit_card.exclude_paths",
         issues,
     );
+
+    let email = &spec.email;
+    if email.min_unique == 0 || email.min_unique > 1000 {
+        issues.push("limits.response_dlp.email.min_unique must be between 1 and 1000".to_owned());
+    }
+    if email.exclude_paths.len() > 64 {
+        issues.push(
+            "limits.response_dlp.email.exclude_paths must contain at most 64 entries".to_owned(),
+        );
+    }
+    let email_exclude_paths = compile_regexes(
+        &email.exclude_paths,
+        "limits.response_dlp.email.exclude_paths",
+        issues,
+    );
+
     ResponseDlp {
         credit_card: CreditCardDlp {
             mode: cc.mode,
             bulk_threshold: cc.bulk_threshold,
             min_luhn_ratio: cc.min_luhn_ratio,
             exclude_paths,
+        },
+        email: EmailDlp {
+            mode: email.mode,
+            scope: email.scope,
+            min_unique: email.min_unique,
+            include_probing: email.include_probing,
+            include_sqlite_dump: email.include_sqlite_dump,
+            exclude_paths: email_exclude_paths,
         },
     }
 }
@@ -10615,6 +10714,55 @@ categories:
             parse_with(
                 BASE,
                 "limits:\n  response_dlp:\n    credit_card:\n      min_luhn_ratio: 0.05\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn response_dlp_email_defaults_to_engaged_block_and_validates() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        let email = &config.limits.response_dlp.email;
+        assert_eq!(email.mode, ResponseDlpMode::Block);
+        assert_eq!(email.scope, EmailDlpScope::Engaged);
+        assert!(email.is_active());
+        assert_eq!(email.min_unique, 5);
+        assert!(email.include_probing);
+        assert!(email.include_sqlite_dump);
+        assert!(email.exclude_paths.is_empty());
+
+        let custom = parse_with(
+            BASE,
+            "limits:\n  response_dlp:\n    email:\n      mode: log\n      scope: all\n      min_unique: 12\n      include_probing: false\n      include_sqlite_dump: false\n      exclude_paths: ['^/public/directory$']\n",
+        )
+        .expect("valid custom email response_dlp");
+        let email = &custom.limits.response_dlp.email;
+        assert_eq!(email.mode, ResponseDlpMode::Log);
+        assert_eq!(email.scope, EmailDlpScope::All);
+        assert_eq!(email.min_unique, 12);
+        assert!(!email.include_probing);
+        assert!(!email.include_sqlite_dump);
+        assert!(email.is_path_excluded("/public/directory"));
+        assert!(!email.is_path_excluded("/public/directory/../api/Users"));
+
+        assert!(
+            parse_with(
+                BASE,
+                "limits:\n  response_dlp:\n    email:\n      min_unique: 0\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                BASE,
+                "limits:\n  response_dlp:\n    email:\n      min_unique: 1001\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                BASE,
+                "limits:\n  response_dlp:\n    email:\n      exclude_paths: ['[unclosed']\n"
             )
             .is_err()
         );
