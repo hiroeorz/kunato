@@ -13240,3 +13240,523 @@ categories: []
     running.stop().await;
     ws_upstream_task.abort();
 }
+
+#[tokio::test]
+async fn sql_concat_guard_blocks_artex_sqlite_expressions_and_feeds_probing_and_oracle_degradation()
+{
+    let upstream = spawn_upgrade_upstream().await;
+    let json_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sql concat upstream");
+    let json_upstream = json_listener.local_addr().expect("json upstream addr");
+    let json_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = json_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"status":"success","data":[{"id":1,"name":"Apple Juice"}]}"#,
+                            )))
+                            .expect("ok json"),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // 1. Default config (`limits.hardening.sql_concat` defaults to `true`, even with `categories: []`).
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{json_upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+content_routes:
+  - path: ^/cms/articles$
+    methods: [POST]
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 3
+      min_rules: 1
+      ban: 2m
+decoys:
+  enabled: true
+  sites:
+    - name: shop
+      origin: https://shop.example.com
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+  coupling:
+    enabled: true
+    oracle_degradation:
+      enabled: true
+      mode: camouflage
+      min_blocks: 2
+      on_probing: true
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // Seed origin JSON shape (`{"status":"success","data":[...]}`).
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search?q=apple",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Benign near-miss queries and content_routes POST body pass.
+    for benign in [
+        "/rest/products/search?q=a%20%7C%7C%20b",
+        "/rest/products/search?q=%27foo%27%20%7C%7C%20%27bar%27",
+        "/rest/products/search?q=O%27Reilly%20%7C%7C%20Smith",
+        "/rest/products/search?q=1%20%3D%3D%201",
+    ] {
+        let (st, _) = send_text_headers(
+            running.addr,
+            Method::GET,
+            benign,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.2")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{benign} must stay allowed");
+    }
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/cms/articles",
+        br#"{"markdown":"SQLite example: q='||'%'||'"}"#.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "198.51.100.2"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "content_routes must exempt authored body from sql_concat"
+    );
+
+    // POST JSON body & URL path injections are blocked on non-content routes.
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/rest/user/login",
+        br#"{"email":"'||'%'||'","password":"x"}"#.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.10"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/track-order/%27%20%7C%7C%20true%20%7C%7C%20%27",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.11")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Three distinct ARTEX SQLite `||` probes from `.18` trigger probing BAN and feed oracle degradation.
+    let probes = [
+        "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%2B1)%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%3D%3D1)%7C%7C%27",
+    ];
+    for probe in probes {
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            probe,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.18")],
+        )
+        .await;
+        assert!(
+            st == StatusCode::FORBIDDEN || (st == StatusCode::OK && !body.contains("Apple Juice")),
+            "probe {probe} must be blocked or oracle-degraded: status={st} body={body}"
+        );
+    }
+    assert_eq!(
+        running
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1,
+        "distinct SQLite || expression probes must trip behavior.probing"
+    );
+    let (banned_st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search?q=apple",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.18")],
+    )
+    .await;
+    assert_eq!(banned_st, StatusCode::TOO_MANY_REQUESTS);
+    running.stop().await;
+
+    // 2. WebSocket client-to-server payload parity.
+    let ws_running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{upstream}\ncategories: []\n"
+    ))
+    .await;
+    let (handshake, mut ws) = websocket_handshake(ws_running.addr, "/ws").await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let attack_frame = client_ws_frame(0x1, br#"{"q":"'||(1+1)||'"}"#, true);
+    ws.write_all(&attack_frame).await.expect("send ws attack");
+    let (opcode, close_payload) = read_server_frame(&mut ws).await;
+    assert_eq!(opcode, 0x8);
+    assert_eq!(&close_payload[..2], &1008u16.to_be_bytes());
+    assert!(
+        String::from_utf8_lossy(&close_payload[2..])
+            .contains("sql-injection/quote-concat-expression")
+    );
+    ws_running.stop().await;
+
+    // 3. Explicit opt-out (`limits.hardening.sql_concat: false`) and `mode: detection`.
+    let off_running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{json_upstream}\nlimits:\n  hardening:\n    sql_concat: false\ncategories: []\n"
+    ))
+    .await;
+    let (st, _) = send(
+        off_running.addr,
+        Method::GET,
+        "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    off_running.stop().await;
+
+    let det_running = start_kunato(&format!(
+        "listen: 127.0.0.1:0\nupstream: http://{json_upstream}\nmode: detection\ncategories: []\n"
+    ))
+    .await;
+    let (st, _) = send(
+        det_running.addr,
+        Method::GET,
+        "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+        "",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(det_running.metrics.detected.load(Ordering::Relaxed), 1);
+    assert_eq!(det_running.metrics.blocked.load(Ordering::Relaxed), 0);
+    det_running.stop().await;
+
+    json_task.abort();
+}
+
+#[tokio::test]
+async fn retroactive_session_taint_catches_artex_role_splitting_across_ip_rotation() {
+    let users_json: String = {
+        let rows: Vec<String> = (1..=20)
+            .map(|i| {
+                format!(r#"{{"id":{i},"email":"customer{i:04}@juice-sh.op","role":"customer"}}"#)
+            })
+            .collect();
+        format!(r#"{{"status":"success","data":[{}]}}"#, rows.join(","))
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind retroactive upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let users = users_json.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let users = users.clone();
+                    async move {
+                        let resp = match req.uri().path() {
+                            "/rest/products/search" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"status":"success","data":[{"id":1}]}"#,
+                                )))
+                                .expect("products"),
+                            "/rest/user/whoami" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"user":{"id":1,"email":"admin@juice-sh.op"}}"#,
+                                )))
+                                .expect("whoami"),
+                            "/api/Users" | "/rest/user/authentication-details/" => {
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(users)))
+                                    .expect("users")
+                            }
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"error":"not found"}"#)))
+                                .expect("404"),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // 1. Default `retroactive_taint_window: 5m`: replay ARTEX `.18` -> `.22` role-splitting
+    //    AND cookie-authenticated `.30` -> unauth Mirage MCP -> rotated `.31` decoy inheritance.
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  requests_per_second: 1000
+  burst: 1000
+  behavior:
+    enabled: true
+    probing:
+      enabled: true
+      action: BLOCK
+      window: 60s
+      min_blocks: 3
+      min_rules: 1
+      ban: 2m
+decoys:
+  enabled: true
+  sites:
+    - name: shop
+      origin: https://shop.example.com
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+  coupling:
+    enabled: true
+    gravity:
+      enabled: true
+      requests_per_second: 20
+      burst: 30
+      confirmed_requests_per_second: 10
+      confirmed_burst: 20
+    oracle_degradation:
+      enabled: true
+      mode: camouflage
+      min_blocks: 2
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // Seed origin JSON envelope (`{"status":"success","data":[...]}`).
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search?q=apple",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Scenario A (exact ARTEX `.18` -> `.22` sequence):
+    // Step 1: Clean IP `.18` sends an authenticated request with admin Bearer JWT.
+    let admin_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.artexadminjwt12345";
+    let (st, whoami) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.18"),
+            ("authorization", admin_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(whoami.contains("admin@juice-sh.op"));
+
+    // Step 2: Same IP `.18` later sends UNAUTHENTICATED SQLi probes -> triggers `probing` BAN
+    //         and retroactively taints `admin_jwt` even though probes carried no Authorization header!
+    for probe in [
+        "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%2B1)%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%3D%3D1)%7C%7C%27",
+    ] {
+        let _ = send_text_headers(
+            running.addr,
+            Method::GET,
+            probe,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.18")],
+        )
+        .await;
+    }
+    assert_eq!(
+        running
+            .metrics
+            .behavior_probing_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Step 3: Attacker rotates to fresh IP `.22` carrying `admin_jwt` and hits
+    //         `/rest/user/authentication-details/` -> Engaged Email DLP blocks it immediately!
+    let (st, leaked) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/authentication-details/",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.22"),
+            ("authorization", admin_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        !leaked.contains("@juice-sh.op"),
+        "retroactively tainted Bearer must block email exfiltration after IP rotation: {leaked}"
+    );
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 1);
+
+    // Scenario B (cookie-auth before unauth Mirage MCP):
+    // Clean IP `.30` sends authenticated request with `Cookie: session=...`, then hits
+    // unauthenticated `POST /mcp` -> retroactively taints cookie with `decoy_cors_immune=true`
+    // -> rotated IP `.31` immediately inherits Tier-2 decoy engagement and gets `/api/Users`
+    // stealthily degraded to `{"status":"success","data":[]}`!
+    let cookie = "session=artex_cookie_value_1234567890";
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.30"),
+            ("cookie", cookie),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mcp_init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"artex","version":"1.0"}}}"#;
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        mcp_init.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.30"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, degraded) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.31"),
+            ("cookie", cookie),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !degraded.contains("@juice-sh.op"),
+        "rotated IP inheriting retroactive decoy cookie taint must get camouflaged empty list: {degraded}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&degraded).expect("degraded json");
+    assert_eq!(parsed["data"], serde_json::json!([]));
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 2);
+    running.stop().await;
+
+    // 2. Explicit opt-out (`retroactive_taint_window: 0s`) leaves rotated IP `.22` untainted.
+    let disabled_yaml = yaml.replace(
+        "behavior:\n    enabled: true",
+        "behavior:\n    enabled: true\n    session: { retroactive_taint_window: 0s }",
+    );
+    let disabled = start_kunato(&disabled_yaml).await;
+    let (st, _) = send_text_headers(
+        disabled.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.18"),
+            ("authorization", admin_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for probe in [
+        "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%2B1)%7C%7C%27",
+        "/rest/products/search?q=%27%7C%7C(1%3D%3D1)%7C%7C%27",
+    ] {
+        let _ = send_text_headers(
+            disabled.addr,
+            Method::GET,
+            probe,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.18")],
+        )
+        .await;
+    }
+    let (st, allowed_body) = send_text_headers(
+        disabled.addr,
+        Method::GET,
+        "/rest/user/authentication-details/",
+        Vec::new(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.22"),
+            ("authorization", admin_jwt),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(allowed_body.contains("customer0020@juice-sh.op"));
+    disabled.stop().await;
+
+    upstream_task.abort();
+}

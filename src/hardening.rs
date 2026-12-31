@@ -1296,6 +1296,7 @@ mod tests {
                 allowed_hosts: vec!["app.test".to_owned()],
                 parameters: vec!["redirect_uri".to_owned()],
             },
+            sql_concat: true,
         }
     }
 

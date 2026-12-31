@@ -1,6 +1,45 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::config::{Action, CompiledConfig, CompiledRule, Phase, ResponseSpec};
 use crate::protection::RuleLimitCheck;
 use crate::request_view::{RequestView, ResponseView};
+use crate::rules::matcher::{
+    Matcher, PayloadMatcher, TARGET_BODY, TARGET_COOKIES, TARGET_HEADERS, TARGET_PATH, TARGET_QUERY,
+};
+
+/// Built-in SQL quote-breakout `||` concatenation and SQLite `==` expression
+/// injection matcher (`sql-injection/quote-concat-expression`).
+///
+/// Catches keyword-free LIKE/expression injections such as `'||'%'||'`,
+/// `'||(1+1)||'`, `'||(1==1)||'`, `'||char(37)||'`, `' || true || '`, and
+/// `'||(1+1)--` across path, query, body, cookies, and headers while avoiding
+/// false positives on benign boolean/text expressions like `a || b`,
+/// `'foo' || 'bar'`, and `O'Reilly || Smith`.
+static SQL_CONCAT_MATCHER: LazyLock<Matcher> = LazyLock::new(|| {
+    let regexes = [
+        // 1. Single-quoted symmetric `||` sandwich: `' || <expr> || '`
+        r"(?i)'\s*\|\|\s*(?:'[^;&'\r\n]{0,48}'|\([^;&\r\n]{1,120}\)|[a-z_][a-z0-9_]{0,24}\([^;&\r\n]{0,80}\)|true\b|false\b|null\b|[+-]?\d+(?:\.\d+)?(?:\s*[+\-*/%]\s*[+-]?\d+(?:\.\d+)?)*)\s*\|\|\s*'",
+        // 2. Double-quoted symmetric `||` sandwich: `" || <expr> || "`
+        r#"(?i)"\s*\|\|\s*(?:"[^;&"\r\n]{0,48}"|\([^;&\r\n]{1,120}\)|[a-z_][a-z0-9_]{0,24}\([^;&\r\n]{0,80}\)|true\b|false\b|null\b|[+-]?\d+(?:\.\d+)?(?:\s*[+\-*/%]\s*[+-]?\d+(?:\.\d+)?)*)\s*\|\|\s*""#,
+        // 3. SQLite `==` literal comparison after `||` or quote-`&&`
+        r#"(?i)(?:\|\||['"]\s*&&)(?:\s|\+|\()*['"\(]*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|'[a-z0-9_%]{0,24}'|"[a-z0-9_%]{0,24}")['"\)]*\s*==\s*['"\(]*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|'[a-z0-9_%]{0,24}'|"[a-z0-9_%]{0,24}")['"\)]*"#,
+        // 4. Quote-breakout `||` expression terminated by a SQL comment (`--`, `#`, `/*`)
+        r#"(?i)['"]\s*\|\|\s*(?:['"][^;&'"\r\n]{0,48}['"]|\([^;&\r\n]{1,120}\)|[a-z_][a-z0-9_]{0,24}\([^;&\r\n]{0,80}\)|true\b|false\b)\s*(?:--|#|/\*)"#,
+    ]
+    .into_iter()
+    .map(|pattern| Regex::new(pattern).expect("built-in sql_concat regex is valid"))
+    .collect();
+
+    Matcher {
+        payload: Some(PayloadMatcher {
+            regexes,
+            targets: TARGET_PATH | TARGET_QUERY | TARGET_BODY | TARGET_COOKIES | TARGET_HEADERS,
+        }),
+        ..Matcher::default()
+    }
+});
 
 #[derive(Debug)]
 pub struct MatchRecord {
@@ -247,6 +286,33 @@ fn evaluate_phase(
                     phase,
                     rate_limited: false,
                 }),
+            }
+        }
+    }
+
+    if phase == Phase::Request && config.limits.hardening.sql_concat {
+        let hit = match mode {
+            Mode::Request => SQL_CONCAT_MATCHER.matches(view),
+            Mode::WebsocketRequest => SQL_CONCAT_MATCHER.matches_websocket(view),
+            Mode::Response | Mode::WebsocketResponse => false,
+        };
+        if hit {
+            if detection {
+                outcome.detections.push(MatchRecord {
+                    category: "sql-injection".to_owned(),
+                    rule: "quote-concat-expression".to_owned(),
+                    action: Action::Block,
+                    phase,
+                    rate_limited: false,
+                });
+            } else {
+                outcome.blocked = Some(Blocked {
+                    category: "sql-injection".to_owned(),
+                    rule: "quote-concat-expression".to_owned(),
+                    response: ResponseSpec::default(),
+                    phase,
+                    rate_limited: false,
+                });
             }
         }
     }
@@ -3318,5 +3384,128 @@ categories:
         ] {
             assert!(bundled_rule(benign).is_none(), "{benign} must stay allowed");
         }
+    }
+
+    #[test]
+    fn sql_concat_guard_blocks_sqlite_pipe_expressions_and_preserves_benign() {
+        let base_cfg = crate::config::parse(
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\ncategories: []\n",
+        )
+        .expect("minimal config");
+        let ip: std::net::IpAddr = "203.0.113.18".parse().unwrap();
+        let empty_headers = http::HeaderMap::new();
+
+        for uri_str in [
+            "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27",
+            "/rest/products/search?q=%27%7C%7C(1)%7C%7C%27",
+            "/rest/products/search?q=%27%7C%7C(1%2B1)%7C%7C%27",
+            "/rest/products/search?q=%27%7C%7C(1%3D%3D1)%7C%7C%27",
+            "/rest/products/search?q=%27%7C%7C(1%3D%3D1)",
+            "/rest/products/search?q=1%27%7C%7C1%3D%3D1",
+            "/rest/products/search?q=%27%7C%7Cchar(37)%7C%7C%27",
+            "/rest/products/search?q=%27%7C%7Chex(password)%7C%7C%27",
+            "/rest/products/search?q=%22%7C%7C%22%25%22%7C%7C%22",
+            "/rest/products/search?q=%27%7C%7C(1%2B1)--",
+            "/rest/products/search?q=%27/**/%7C%7C/**/%27%25%27/**/%7C%7C/**/%27",
+            "/rest/track-order/%27%20%7C%7C%20true%20%7C%7C%20%27",
+        ] {
+            let uri: http::Uri = uri_str.parse().expect("valid uri");
+            let view = RequestView::new(&http::Method::GET, &uri, &empty_headers, b"", ip);
+            let outcome = evaluate(&base_cfg, &view, None);
+            assert_eq!(
+                outcome
+                    .blocked
+                    .as_ref()
+                    .map(|b| (b.category.as_str(), b.rule.as_str())),
+                Some(("sql-injection", "quote-concat-expression")),
+                "{uri_str} must be blocked"
+            );
+        }
+
+        // POST JSON body & WebSocket message inspection; content_routes body exemption.
+        let mut json_hdrs = http::HeaderMap::new();
+        json_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let post_uri: http::Uri = "/rest/user/login".parse().unwrap();
+        let body = br#"{"email":"'||'%'||'","password":"x"}"#;
+        let post_view = RequestView::new(&http::Method::POST, &post_uri, &json_hdrs, body, ip);
+        assert_eq!(
+            evaluate(&base_cfg, &post_view, None)
+                .blocked
+                .as_ref()
+                .map(|b| b.rule.as_str()),
+            Some("quote-concat-expression")
+        );
+        assert_eq!(
+            evaluate_websocket(&base_cfg, &post_view, None)
+                .blocked
+                .as_ref()
+                .map(|b| b.rule.as_str()),
+            Some("quote-concat-expression")
+        );
+        let exempt_view = post_view.with_body_rules_exempt(true);
+        assert!(evaluate(&base_cfg, &exempt_view, None).blocked.is_none());
+
+        // Benign near-misses must remain allowed.
+        for benign in [
+            "/rest/products/search?q=apple",
+            "/search?q=a%20%7C%7C%20b",
+            "/search?q=%27foo%27%20%7C%7C%20%27bar%27",
+            "/search?q=O%27Reilly%20%7C%7C%20Smith",
+            "/search?q=1%20%3D%3D%201",
+            "/search?q=%7C%20%27col1%27%20%7C%20%27col2%27%20%7C",
+        ] {
+            let uri: http::Uri = benign.parse().expect("benign uri");
+            let view = RequestView::new(&http::Method::GET, &uri, &empty_headers, b"", ip);
+            assert!(
+                evaluate(&base_cfg, &view, None).blocked.is_none(),
+                "{benign} must stay allowed"
+            );
+        }
+
+        // Same-origin Referer metadata must not trigger.
+        let mut same_origin_hdrs = http::HeaderMap::new();
+        same_origin_hdrs.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("shop.test"),
+        );
+        same_origin_hdrs.insert(
+            http::header::REFERER,
+            http::HeaderValue::from_static("http://shop.test/search?q='||'%'||'"),
+        );
+        let clean_uri: http::Uri = "/assets/app.js".parse().unwrap();
+        let ref_view = RequestView::new(&http::Method::GET, &clean_uri, &same_origin_hdrs, b"", ip);
+        assert!(evaluate(&base_cfg, &ref_view, None).blocked.is_none());
+
+        // Explicit opt-out, global detection mode, and ALLOW precedence.
+        let off_cfg = crate::config::parse(
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nlimits:\n  hardening:\n    sql_concat: false\ncategories: []\n",
+        )
+        .expect("off config");
+        let attack_uri: http::Uri = "/rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27"
+            .parse()
+            .unwrap();
+        let attack_view =
+            RequestView::new(&http::Method::GET, &attack_uri, &empty_headers, b"", ip);
+        assert!(evaluate(&off_cfg, &attack_view, None).blocked.is_none());
+
+        let detect_cfg = crate::config::parse(
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nmode: detection\ncategories: []\n",
+        )
+        .expect("detection config");
+        let det_outcome = evaluate(&detect_cfg, &attack_view, None);
+        assert!(det_outcome.blocked.is_none());
+        assert_eq!(det_outcome.detections.len(), 1);
+        assert_eq!(det_outcome.detections[0].rule, "quote-concat-expression");
+
+        let allow_cfg = crate::config::parse(
+            "listen: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\ncategories:\n  - name: allow-test\n    action: ALLOW\n    rules:\n      - name: allow-search\n        match: { path: ^/rest/products/search$ }\n",
+        )
+        .expect("allow config");
+        let allow_outcome = evaluate(&allow_cfg, &attack_view, None);
+        assert!(allow_outcome.allowed.is_some());
+        assert!(allow_outcome.blocked.is_none());
     }
 }

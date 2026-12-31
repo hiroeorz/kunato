@@ -1908,6 +1908,7 @@ limits:
     redirects:
       allowed_hosts: [app.example.com]
       parameters: [redirect_uri, next]
+    sql_concat: true
 ```
 
 `ssrf` rejects URL values whose host is a configured internal host or suffix.
@@ -1949,10 +1950,20 @@ decoded with form rules and the PHP dots/spaces-to-underscore mapping before
 comparison, so `redirect.uri`, `redirect+uri`, and `redirect%2Euri` cannot reach
 the same application parameter while skipping the configured `redirect_uri`.
 Control characters and surrounding whitespace are ignored and `\` is read as
-`/`, matching what a browser resolves. The duplicate and redirect checks run on
-every decoded query form (not only the raw one), so a pair separator or
-parameter name that only becomes visible after a second percent pass
-(`redirect_uri%3D...`, `account=one%26account%3Dtwo`) is still inspected.
+`/`, matching what a browser resolves. The duplicate and redirect checks run on every decoded query form (not only the
+raw one), so a pair separator or parameter name that only becomes visible after
+a second percent pass (`redirect_uri%3D...`, `account=one%26account%3Dtwo`) is
+still inspected. `sql_concat` (enabled by default) evaluates a built-in
+`sql-injection/quote-concat-expression` guard alongside request rules across
+path, query, body, cookies, headers, and WebSocket frames to block SQLite/SQL
+quote-breakout `||` concatenation expressions (`'||'%'||'`, `'||(1+1)||'`,
+`'||char(37)||'`, `' || true || '`), SQLite `==` pipe tautologies
+(`'||(1==1)`), and comment-terminated `||` breakouts while preserving benign
+queries such as `a || b`, `'foo' || 'bar'`, `O'Reilly || Smith`, and `1 == 1`.
+Unlike pre-rule structural checks, `sql_concat` respects `ALLOW` rules,
+`content_routes` body exemptions, `mode: detection`, and `disabled_rules`, and
+feeds blocked probes into `probing`, `under-fire`, `sequence`, retroactive
+session tainting, and Oracle Degradation.
 
 ### Response headers
 

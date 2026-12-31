@@ -986,6 +986,126 @@ impl ProtectionState {
         )
     }
 
+    /// Remember the hashed session cookie / Bearer token keys observed on a
+    /// request from `ip` inside a small per-IP ring buffer (`<= 4` entries) so
+    /// a later high-confidence attacker confirmation on an unauthenticated
+    /// request from the same IP can retroactively taint those credentials.
+    pub(crate) fn record_recent_session(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &Protection,
+    ) {
+        self.record_recent_session_at(ip, host, cookies, bearer, config, Instant::now());
+    }
+
+    fn record_recent_session_at(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &Protection,
+        now: Instant,
+    ) {
+        let session_cfg = &config.behavior.session;
+        if !config.enabled
+            || !config.behavior.enabled
+            || !session_cfg.enabled
+            || session_cfg.taint_ttl.is_zero()
+            || session_cfg.retroactive_taint_window.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return;
+        }
+        let keys = SessionTracker::request_taint_keys(host, cookies, bearer, session_cfg);
+        if keys.is_empty() {
+            return;
+        }
+        let window = session_cfg.retroactive_taint_window;
+        let ip_key = tracking_key(ip, config);
+        let mut shard = lock(&self.shards[shard_index(ip_key)]);
+        let Some(entry) = shard.entries.get_mut(&ip_key) else {
+            return;
+        };
+        entry
+            .recent_sessions
+            .retain(|item| now.saturating_duration_since(item.seen_at) <= window);
+        for (key, identity) in keys {
+            if let Some(existing) = entry.recent_sessions.iter_mut().find(|r| r.key == key) {
+                existing.seen_at = now;
+            } else if entry.recent_sessions.len() < MAX_RECENT_SESSIONS_PER_IP {
+                entry.recent_sessions.push(RecentSession {
+                    key,
+                    identity,
+                    seen_at: now,
+                });
+            } else if let Some(oldest) = entry.recent_sessions.iter_mut().min_by_key(|r| r.seen_at)
+            {
+                *oldest = RecentSession {
+                    key,
+                    identity,
+                    seen_at: now,
+                };
+            }
+        }
+    }
+
+    /// Retroactively taint any unexpired recent authenticated sessions
+    /// previously observed from `ip` within `retroactive_taint_window`.
+    /// Copies the bounded key list out of the IP shard before locking
+    /// `SessionTracker` shards to guarantee deadlock-free lock ordering.
+    pub(crate) fn taint_recent_sessions(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        decoy_cors_immune: bool,
+    ) -> Vec<SessionTaintEvidence> {
+        self.taint_recent_sessions_at(ip, config, decoy_cors_immune, Instant::now())
+    }
+
+    fn taint_recent_sessions_at(
+        &self,
+        ip: IpAddr,
+        config: &Protection,
+        decoy_cors_immune: bool,
+        now: Instant,
+    ) -> Vec<SessionTaintEvidence> {
+        let session_cfg = &config.behavior.session;
+        if !config.enabled
+            || !config.behavior.enabled
+            || !session_cfg.enabled
+            || session_cfg.taint_ttl.is_zero()
+            || session_cfg.retroactive_taint_window.is_zero()
+            || is_allowlisted(normalize_ip(ip), &config.allowlist)
+        {
+            return Vec::new();
+        }
+        let window = session_cfg.retroactive_taint_window;
+        let ip_key = tracking_key(ip, config);
+        let recent_keys: Vec<([u8; 16], [u8; 16])> = {
+            let mut shard = lock(&self.shards[shard_index(ip_key)]);
+            let Some(entry) = shard.entries.get_mut(&ip_key) else {
+                return Vec::new();
+            };
+            entry
+                .recent_sessions
+                .retain(|item| now.saturating_duration_since(item.seen_at) <= window);
+            entry
+                .recent_sessions
+                .iter()
+                .map(|item| (item.key, item.identity))
+                .collect()
+        };
+        if recent_keys.is_empty() {
+            return Vec::new();
+        }
+        self.sessions
+            .taint_keys_if_needed(&recent_keys, ip_key, session_cfg, decoy_cors_immune)
+    }
+
     /// Return whether `ip` (or its active request session credential) is
     /// confirmed as an attacker for gated response-phase DLP (`scope: engaged`).
     ///
@@ -2333,6 +2453,15 @@ impl RuleBucket {
     }
 }
 
+const MAX_RECENT_SESSIONS_PER_IP: usize = 4;
+
+#[derive(Clone, Copy)]
+struct RecentSession {
+    key: [u8; 16],
+    identity: [u8; 16],
+    seen_at: Instant,
+}
+
 struct Entry {
     decoy_quota: Option<crate::decoy::Bucket>,
     decoy_log: Option<Instant>,
@@ -2351,6 +2480,7 @@ struct Entry {
     sequence: SequenceEntry,
     probing: ProbingEntry,
     throttle: ThrottleLog,
+    recent_sessions: Vec<RecentSession>,
 }
 
 struct DecoyCouplingEntry {
@@ -2388,6 +2518,7 @@ impl Entry {
             sequence: SequenceEntry::new(now),
             probing: ProbingEntry::new(now),
             throttle: ThrottleLog::default(),
+            recent_sessions: Vec::new(),
         }
     }
 }
@@ -4052,6 +4183,7 @@ mod tests {
                 taint_fast_ban_blocks: 3,
                 track_bearer: true,
                 propagate_decoy_coupling: true,
+                retroactive_taint_window: Duration::from_secs(300),
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -5302,6 +5434,7 @@ mod tests {
             taint_fast_ban_blocks: 3,
             track_bearer: true,
             propagate_decoy_coupling: true,
+            retroactive_taint_window: Duration::from_secs(300),
         };
         cfg.behavior.sequence.action = BehaviorAction::Block;
         cfg.behavior.sequence.ban = Duration::from_secs(180);
@@ -5852,5 +5985,93 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn retroactive_session_taint_bounds_to_4_respects_window_and_allowlist() {
+        let state = ProtectionState::new();
+        let mut cfg = config();
+        cfg.behavior.enabled = true;
+        cfg.behavior.session.enabled = true;
+        cfg.behavior.session.track_bearer = true;
+        cfg.behavior.session.taint_ttl = Duration::from_secs(600);
+        cfg.behavior.session.retroactive_taint_window = Duration::from_secs(120);
+        let coupling = crate::decoy::config::Coupling::default();
+
+        let ip1: IpAddr = "203.0.113.18".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.22".parse().unwrap();
+        assert_eq!(state.check_request(ip1, &cfg), Decision::Allow);
+        assert_eq!(state.check_request(ip2, &cfg), Decision::Allow);
+
+        let t0 = Instant::now();
+        // Record 5 distinct Bearer tokens from ip1; the oldest (tok0) must be evicted (cap = 4).
+        let tokens: Vec<String> = (0..5)
+            .map(|i| format!("eyJhbGciOiJSUzI1NiJ9.payload_{i}.signature00000{i}"))
+            .collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            state.record_recent_session_at(
+                ip1,
+                "shop.test",
+                &[],
+                Some(tok.as_str()),
+                &cfg,
+                t0 + Duration::from_secs(i as u64 * 10),
+            );
+        }
+
+        // At t0 + 135s, tok1 (at t0+10s, age 125s > 120s) is expired, while tok2/3/4 remain live.
+        let tainted =
+            state.taint_recent_sessions_at(ip1, &cfg, false, t0 + Duration::from_secs(135));
+        assert_eq!(
+            tainted.len(),
+            3,
+            "only unexpired recent sessions within cap=4 must be tainted"
+        );
+
+        // Fresh rotated IP ip2 presenting tok4 is immediately confirmed for email DLP, while evicted tok0 / expired tok1 stay clean.
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            ip2,
+            "shop.test",
+            &[],
+            Some(tokens[0].as_str()),
+            &cfg,
+            &coupling,
+            false,
+            true,
+        ));
+        assert!(!state.is_confirmed_attacker_for_dlp(
+            ip2,
+            "shop.test",
+            &[],
+            Some(tokens[1].as_str()),
+            &cfg,
+            &coupling,
+            false,
+            true,
+        ));
+        for tok in &tokens[2..=4] {
+            assert!(state.is_confirmed_attacker_for_dlp(
+                ip2,
+                "shop.test",
+                &[],
+                Some(tok.as_str()),
+                &cfg,
+                &coupling,
+                false,
+                true,
+            ));
+        }
+
+        // Allowlisted IP and `retroactive_taint_window: 0s` are strictly skipped.
+        let ip3: IpAddr = "203.0.113.30".parse().unwrap();
+        assert_eq!(state.check_request(ip3, &cfg), Decision::Allow);
+        let mut disabled = cfg.clone();
+        disabled.behavior.session.retroactive_taint_window = Duration::ZERO;
+        state.record_recent_session_at(ip3, "shop.test", &[], Some(&tokens[0]), &disabled, t0);
+        assert!(
+            state
+                .taint_recent_sessions_at(ip3, &disabled, true, t0)
+                .is_empty()
+        );
     }
 }

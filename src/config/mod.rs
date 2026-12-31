@@ -1837,6 +1837,13 @@ pub struct SessionSpec {
     /// decoy-tainted session cookie or bearer token.
     #[serde(default = "default_true")]
     pub propagate_decoy_coupling: bool,
+    /// Lookback window for retroactively tainting recent authenticated
+    /// sessions observed from an IP when that IP is later confirmed as an
+    /// attacker on an unauthenticated request (Tier-2 decoy engagement,
+    /// probing/under-fire/sequence ban, or JWT policy violation). `0s`
+    /// disables retroactive session tainting.
+    #[serde(default = "minutes5", deserialize_with = "de_duration")]
+    pub retroactive_taint_window: Duration,
 }
 
 impl Default for SessionSpec {
@@ -1851,6 +1858,7 @@ impl Default for SessionSpec {
             taint_fast_ban_blocks: default_session_taint_fast_ban_blocks(),
             track_bearer: true,
             propagate_decoy_coupling: true,
+            retroactive_taint_window: minutes5(),
         }
     }
 }
@@ -2458,7 +2466,7 @@ impl Jwt {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardeningSpec {
     #[serde(default)]
@@ -2469,6 +2477,23 @@ pub struct HardeningSpec {
     pub cache_deception: CacheDeceptionSpec,
     #[serde(default)]
     pub redirects: RedirectSpec,
+    /// Built-in SQL quote-breakout `||` concatenation / SQLite `==` expression
+    /// injection guard evaluated alongside request rules (respects `ALLOW`,
+    /// `content_routes`, `mode: detection`, and `disabled_rules`).
+    #[serde(default = "default_true")]
+    pub sql_concat: bool,
+}
+
+impl Default for HardeningSpec {
+    fn default() -> Self {
+        Self {
+            ssrf: SsrfSpec::default(),
+            duplicate_parameters: DuplicateSpec::default(),
+            cache_deception: CacheDeceptionSpec::default(),
+            redirects: RedirectSpec::default(),
+            sql_concat: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2549,6 +2574,7 @@ pub struct Hardening {
     pub duplicates: DuplicatePolicy,
     pub cache: CachePolicy,
     pub redirects: RedirectPolicy,
+    pub sql_concat: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2679,6 +2705,7 @@ impl From<&HardeningSpec> for Hardening {
                         .collect(),
                 },
             },
+            sql_concat: spec.sql_concat,
         }
     }
 }
@@ -3027,6 +3054,7 @@ impl BehaviorConfig {
                 taint_fast_ban_blocks: 0,
                 track_bearer: false,
                 propagate_decoy_coupling: false,
+                retroactive_taint_window: Duration::ZERO,
             },
             sequence: SequenceConfig {
                 enabled: false,
@@ -3110,6 +3138,7 @@ pub struct SessionConfig {
     pub taint_fast_ban_blocks: u32,
     pub track_bearer: bool,
     pub propagate_decoy_coupling: bool,
+    pub retroactive_taint_window: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4397,7 +4426,13 @@ fn compile(spec: ConfigSpec, sources: RulesSources) -> Result<CompiledConfig, Ve
         &mut issues,
     );
 
-    let limits = Limits::compile(&spec.limits, &mut issues);
+    let mut limits = Limits::compile(&spec.limits, &mut issues);
+    if disabled.contains("sql-injection")
+        || disabled.contains("quote-concat-expression")
+        || disabled.contains("sql-injection/quote-concat-expression")
+    {
+        limits.hardening.sql_concat = false;
+    }
 
     if !issues.is_empty() {
         return Err(issues);
@@ -6079,6 +6114,12 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
                 "protection.behavior.session.taint_fast_ban_blocks must be at most 100".to_owned(),
             );
         }
+        if spec.session.retroactive_taint_window > hours1() {
+            issues.push(
+                "protection.behavior.session.retroactive_taint_window must be at most 1h"
+                    .to_owned(),
+            );
+        }
     }
     let probing = &spec.probing;
     if probing.window < secs10() || probing.window > MAX_BEHAVIOR_WINDOW {
@@ -6215,6 +6256,7 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             taint_fast_ban_blocks: spec.session.taint_fast_ban_blocks,
             track_bearer: spec.session.track_bearer,
             propagate_decoy_coupling: spec.session.propagate_decoy_coupling,
+            retroactive_taint_window: spec.session.retroactive_taint_window,
         },
         sequence: SequenceConfig {
             enabled: spec.sequence.enabled,
@@ -11405,6 +11447,11 @@ console: { enabled: true }
         assert_eq!(cfg.protection.behavior.session.taint_fast_ban_blocks, 3);
         assert!(cfg.protection.behavior.session.track_bearer);
         assert!(cfg.protection.behavior.session.propagate_decoy_coupling);
+        assert_eq!(
+            cfg.protection.behavior.session.retroactive_taint_window,
+            Duration::from_secs(5 * 60)
+        );
+        assert!(cfg.limits.hardening.sql_concat);
 
         let custom = parse_with(
             BASE,
@@ -11416,9 +11463,12 @@ protection:
     retry_after_max: 45s
     probe_extension: 0s
   behavior:
-    session: { taint_ttl: 0s, taint_fast_ban_blocks: 5, track_bearer: false, propagate_decoy_coupling: false }
+    session: { taint_ttl: 0s, taint_fast_ban_blocks: 5, track_bearer: false, propagate_decoy_coupling: false, retroactive_taint_window: 0s }
     probing: { enabled: true, action: LOG, window: 60s, min_blocks: 5, min_rules: 1, ban: 90s }
     under_fire: { enabled: true, action: LOG, window: 30s, min_blocks: 6, min_sources: 3, ban: 60s }
+limits:
+  hardening:
+    sql_concat: false
 ",
         )
         .expect("custom phase 7 config");
@@ -11430,6 +11480,11 @@ protection:
         assert_eq!(custom.protection.behavior.session.taint_fast_ban_blocks, 5);
         assert!(!custom.protection.behavior.session.track_bearer);
         assert!(!custom.protection.behavior.session.propagate_decoy_coupling);
+        assert_eq!(
+            custom.protection.behavior.session.retroactive_taint_window,
+            Duration::ZERO
+        );
+        assert!(!custom.limits.hardening.sql_concat);
         assert_eq!(
             custom.protection.behavior.probing.action,
             BehaviorAction::Log
@@ -11443,6 +11498,7 @@ protection:
             "protection: { ban: { probe_extension: 11m } }\n",
             "protection: { behavior: { session: { taint_ttl: 25h } } }\n",
             "protection: { behavior: { session: { taint_fast_ban_blocks: 101 } } }\n",
+            "protection: { behavior: { session: { retroactive_taint_window: 2h } } }\n",
             "protection: { behavior: { probing: { window: 5s } } }\n",
             "protection: { behavior: { probing: { min_blocks: 1 } } }\n",
             "protection: { behavior: { probing: { min_rules: 0 } } }\n",

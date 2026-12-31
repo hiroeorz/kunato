@@ -185,6 +185,7 @@ limits:
     redirects:
       allowed_hosts: [example.com]
       parameters: [next, return_to]
+    sql_concat: true
   form:
     enabled: true
     max_parts: 64
@@ -275,6 +276,7 @@ protection:
       taint_fast_ban_blocks: 3
       track_bearer: true
       propagate_decoy_coupling: true
+      retroactive_taint_window: 5m
     sequence:
       enabled: true
       action: BLOCK
@@ -597,6 +599,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.hardening.redirects.enabled` | enabled when an allowed host is listed | Validate redirect targets; explicit `false` disables it. |
 | `limits.hardening.redirects.allowed_hosts` | `[]` | Hosts accepted as redirect targets. |
 | `limits.hardening.redirects.parameters` | `[]` | Redirect parameter names; empty uses the built-in list. |
+| `limits.hardening.sql_concat` | `true` | Built-in `sql-injection/quote-concat-expression` guard blocking SQL quote-breakout `\|\|` concatenation expressions (`'\|\|'%'\|\|'`, `'\|\|(1+1)\|\|'`, `'\|\|char(37)\|\|'`, `' \|\| true \|\| '`), SQLite `==` pipe tautologies (`'\|\|(1==1)`), and comment-terminated `\|\|` breakouts across path, query, body, cookies, headers, and WebSocket frames (respects `ALLOW`, `content_routes`, `mode: detection`, and `disabled_rules`). |
 | `limits.form.enabled` | `true` | Validate decoded multipart and URL-encoded forms. |
 | `limits.form.max_parts` | `64` | Maximum multipart parts. |
 | `limits.form.max_headers_per_part` | `16` | Maximum headers per part. |
@@ -674,6 +677,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.session.taint_fast_ban_blocks` | `3` | Total non-rate-limited WAF rule blocks across all IPs carrying an already-tainted session cookie or bearer token before the offending IP is immediately fast-banned inside window 1 (`0` disables fast-ban while keeping `SessionTaint` scoring), 0..100. |
 | `protection.behavior.session.track_bearer` | `true` | Also hash `Authorization: Bearer <token>` headers (domain-separated SHA-256, raw token never retained or logged) for cross-IP session tainting and fast-banning on token-authenticated APIs. |
 | `protection.behavior.session.propagate_decoy_coupling` | `true` | Inherit Tier-2 CORS-immune decoy coupling (Gravity, Oracle Degradation, and Shadow eligibility) at request head when a rotated IP presents a decoy-tainted cookie or bearer token. |
+| `protection.behavior.session.retroactive_taint_window` | `5m` | Lookback window (`0s..=1h`, `0s` disables) for retroactively tainting up to 4 recently seen authenticated sessions from an IP when that IP is later confirmed as an attacker on an unauthenticated request (Tier-2 decoy engagement, `probing`/`under-fire`/`sequence` ban, or JWT policy violation). |
 | `protection.behavior.sequence.enabled` | `true` | Cross-window continuity scoring. |
 | `protection.behavior.sequence.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.sequence.short_window` | `10m` | Short evidence window. |

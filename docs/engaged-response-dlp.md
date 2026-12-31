@@ -217,17 +217,33 @@ required.
 - **Tail leakage beyond `max_response_body_bytes`:** if the first 5 distinct
   emails only appear after the inspected response prefix (default 1 MiB),
   streamed bytes past the prefix are not inspected.
+- **Retroactive session tainting (`protection.behavior.session.retroactive_taint_window`, default `5m`, max `1h`, `0s` disables):**
+  closes the multi-worker role-splitting gap observed in ARTEX run
+  `20261231T142650-e91613d0` (where an authenticated worker used an admin JWT
+  on a clean IP `.18`, a sibling unauthenticated worker triggered a `probing`
+  ban on `.18` minutes later, and `.22` replayed the JWT after IP rotation).
+  Each IP entry retains at most 4 recently seen hashed session/Bearer keys
+  (zero raw credentials); when that IP reaches a high-confidence attacker
+  confirmation (Tier-2 CORS-immune decoy engagement, `probing`/`under-fire`/
+  `sequence` ban, or JWT policy violation), any unexpired recent sessions are
+  retroactively tainted in `SessionTracker` (after dropping the IP shard lock
+  for deadlock-free ordering).
+- **SQLite/SQL `||` concatenation & `==` expression guard (`limits.hardening.sql_concat`, default `true`):**
+  closes both ARTEX Finding #5 (`GET /rest/products/search?q='||'%'||'`,
+  `q='||(1+1)||'`, `q='||(1==1)||'`) and Strix's URL-path `$where` probe
+  (`GET /rest/track-order/' || true || '`) as a built-in rule-engine check
+  (`sql-injection/quote-concat-expression`) without altering signed
+  `dist/rules.yaml`, honoring `ALLOW`, `content_routes`, `mode: detection`,
+  and `disabled_rules` while feeding `probing`, `under-fire`, and Oracle
+  Degradation.
 - **Shared NAT co-tenants during active Tier-2 engagement:** if a legitimate
   user shares the exact same NAT egress IP as an attacker who actively triggers
-  Tier-2 CORS-immune decoy engagement (Mirage MCP / decoy credential reuse),
-  both share the IP's engagement TTL (`15m`), and with
-  `propagate_decoy_coupling: true` an authenticated session from that IP may be
-  bound during that window. Operators behind busy shared NATs can disable
-  `propagate_decoy_coupling` or add trusted corporate egress IPs to
+  Tier-2 CORS-immune decoy engagement (Mirage MCP / decoy credential reuse) or
+  a `probing`/`under-fire` ban, both share the IP window and recent sessions
+  within `retroactive_taint_window` may be bound. Operators behind busy shared
+  NATs can set `retroactive_taint_window: 0s`, disable
+  `propagate_decoy_coupling`, or add trusted corporate egress IPs to
   `protection.allowlist`.
-- **URL-path NoSQL `$where` injection (`/rest/track-order/' || true || '`):**
-  observed separately in the Strix run; managed `dist/rules.yaml` is signed by
-  an offline key and is intentionally left untouched in this change.
 
 ## 6. Evaluation Results
 

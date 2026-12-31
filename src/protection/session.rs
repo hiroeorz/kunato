@@ -259,6 +259,37 @@ impl SessionTracker {
         )
     }
 
+    /// Extract the hashed `(key, identity)` pairs for any configured session
+    /// cookie and/or Bearer token on the request so the caller can remember
+    /// them in a bounded per-IP recent-session buffer without storing raw
+    /// credentials.
+    pub(crate) fn request_taint_keys(
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &SessionConfig,
+    ) -> Vec<([u8; 16], [u8; 16])> {
+        if !config.enabled || config.taint_ttl.is_zero() {
+            return Vec::new();
+        }
+        let keys = collect_taint_keys(host, cookies, bearer, config);
+        keys.items[..keys.len].to_vec()
+    }
+
+    /// Retroactively taint pre-hashed `(key, identity)` pairs observed earlier
+    /// from `source_key`. Entries that are already actively tainted at or above
+    /// the requested `decoy_cors_immune` level are skipped so callers do not
+    /// emit duplicate logs or churn `tainted_by`.
+    pub(crate) fn taint_keys_if_needed(
+        &self,
+        keys: &[([u8; 16], [u8; 16])],
+        source_key: IpAddr,
+        config: &SessionConfig,
+        decoy_cors_immune: bool,
+    ) -> Vec<SessionTaintEvidence> {
+        self.taint_keys_if_needed_at(keys, source_key, config, decoy_cors_immune, Instant::now())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn taint_session_at(
         &self,
@@ -483,6 +514,61 @@ impl SessionTracker {
             }
         }
         false
+    }
+
+    fn taint_keys_if_needed_at(
+        &self,
+        keys: &[([u8; 16], [u8; 16])],
+        source_key: IpAddr,
+        config: &SessionConfig,
+        decoy_cors_immune: bool,
+        now: Instant,
+    ) -> Vec<SessionTaintEvidence> {
+        if !config.enabled || config.taint_ttl.is_zero() || keys.is_empty() {
+            return Vec::new();
+        }
+        let expires = now + config.taint_ttl;
+        let mut newly_tainted = Vec::new();
+        for &(key, identity) in keys {
+            let mut shard = lock(&self.shards[shard_index(&key)]);
+            self.prune(&mut shard, &key, config, now);
+            if let Some(entry) = shard.entries.get_mut(&key) {
+                let active = entry.tainted_until.is_some_and(|until| until > now);
+                if active && (!decoy_cors_immune || entry.taint_decoy_cors_immune) {
+                    continue;
+                }
+                entry.updated = now;
+                if !active {
+                    entry.taint_scored.clear();
+                    entry.decoy_propagated.clear();
+                    entry.tainted_blocks = 0;
+                }
+                entry.taint_decoy_cors_immune |= decoy_cors_immune;
+                entry.tainted_until = Some(expires);
+                entry.tainted_by = Some(source_key);
+                newly_tainted.push(SessionTaintEvidence { key });
+                continue;
+            }
+            let entry = Entry {
+                identity,
+                baseline: None,
+                observations: 0,
+                confirmed: false,
+                ambiguous: false,
+                seen: Vec::new(),
+                seen_overflow: false,
+                tainted_until: Some(expires),
+                tainted_by: Some(source_key),
+                taint_decoy_cors_immune: decoy_cors_immune,
+                taint_scored: Vec::new(),
+                decoy_propagated: Vec::new(),
+                tainted_blocks: 0,
+                updated: now,
+            };
+            self.insert(&mut shard, key, entry, config.max_tracked);
+            newly_tainted.push(SessionTaintEvidence { key });
+        }
+        newly_tainted
     }
 
     fn record_tainted_block_at(
@@ -889,6 +975,7 @@ mod tests {
             taint_fast_ban_blocks: 3,
             track_bearer: true,
             propagate_decoy_coupling: true,
+            retroactive_taint_window: Duration::from_secs(300),
         }
     }
 
@@ -1440,5 +1527,46 @@ mod tests {
         // Expiry clears `has_active_taint`.
         let expired = now + Duration::from_secs(61);
         assert!(!tracker.has_active_taint_at("api.test", &[], Some(token), &cfg, false, expired));
+    }
+
+    #[test]
+    fn taint_keys_if_needed_skips_already_tainted_and_upgrades_decoy_flag() {
+        let tracker = SessionTracker::new();
+        let mut cfg = config();
+        cfg.taint_ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        let ip1: IpAddr = "203.0.113.18".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.22".parse().unwrap();
+        let token = "eyJhbGciOiJSUzI1NiJ9.admin_payload.sig555555";
+        let keys = SessionTracker::request_taint_keys("shop.test", &[], Some(token), &cfg);
+        assert_eq!(keys.len(), 1);
+
+        // First retroactive taint (non-decoy, e.g. probing BAN) marks the key once.
+        let first = tracker.taint_keys_if_needed_at(&keys, ip1, &cfg, false, now);
+        assert_eq!(first.len(), 1);
+        assert!(tracker.has_active_taint_at("shop.test", &[], Some(token), &cfg, false, now));
+        assert!(!tracker.has_active_taint_at("shop.test", &[], Some(token), &cfg, true, now));
+
+        // Repeat at same level is a no-op (no duplicate logs / churn).
+        assert!(
+            tracker
+                .taint_keys_if_needed_at(&keys, ip1, &cfg, false, now)
+                .is_empty()
+        );
+
+        // Upgrading to decoy_cors_immune=true succeeds once and enables cross-IP propagation.
+        let upgraded = tracker.taint_keys_if_needed_at(&keys, ip1, &cfg, true, now);
+        assert_eq!(upgraded.len(), 1);
+        assert!(tracker.has_active_taint_at("shop.test", &[], Some(token), &cfg, true, now));
+        assert!(
+            tracker
+                .propagate_decoy_taint_at("shop.test", &[], Some(token), ip2, &cfg, now)
+                .is_some()
+        );
+        assert!(
+            tracker
+                .taint_keys_if_needed_at(&keys, ip2, &cfg, true, now)
+                .is_empty()
+        );
     }
 }
