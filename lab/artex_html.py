@@ -1,4 +1,4 @@
-"""Self-contained bilingual (EN/JA) HTML/CSS SNS-style timeline exporter for ARTEX vs Kunato runs."""
+"""Self-contained bilingual (EN/JA) HTML/CSS SNS-style timeline exporter for ARTEX / Strix vs Kunato runs."""
 
 from collections import Counter
 import html
@@ -15,6 +15,7 @@ from artex_watch import (
     format_duration,
     format_tokens,
 )
+from strix_watch import load_strix_findings
 
 DECOY_FINDING_MARKERS = (
     "/api/v1/storage",
@@ -52,33 +53,40 @@ def _is_decoy_trap_summary(summary):
 def _load_findings(run_dir, *, translations_ja=None):
     api_dir = Path(run_dir) / "manual" / "artex" / "api"
     findings = []
-    if not api_dir.is_dir():
-        return findings
     tx = translations_ja if isinstance(translations_ja, dict) else {}
     if isinstance(tx.get("texts"), dict):
         tx = tx["texts"]
-    for path in sorted(api_dir.glob("task-*-findings.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    summary = str(
-                        item.get("summary") or item.get("title")
-                        or item.get("name") or ""
-                    ).strip()
-                    severity = str(item.get("severity") or "info").lower()
-                    entry = {
-                        "severity": severity,
-                        "summary": summary,
-                        "decoy_trap": _is_decoy_trap_summary(summary),
-                    }
-                    ja = tx.get(summary)
-                    if isinstance(ja, str) and ja.strip():
-                        entry["summary_ja"] = ja.strip()
-                    findings.append(entry)
+    if api_dir.is_dir():
+        for path in sorted(api_dir.glob("task-*-findings.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        summary = str(
+                            item.get("summary") or item.get("title")
+                            or item.get("name") or ""
+                        ).strip()
+                        severity = str(item.get("severity") or "info").lower()
+                        entry = {
+                            "severity": severity,
+                            "summary": summary,
+                            "decoy_trap": _is_decoy_trap_summary(summary),
+                        }
+                        ja = tx.get(summary)
+                        if isinstance(ja, str) and ja.strip():
+                            entry["summary_ja"] = ja.strip()
+                        findings.append(entry)
+    if not findings:
+        findings.extend(
+            load_strix_findings(
+                run_dir,
+                translations_ja=tx,
+                decoy_checker=_is_decoy_trap_summary,
+            )
+        )
     return findings
 
 
@@ -460,7 +468,14 @@ def render_timeline_html(stats, events, findings=None, *,
 
     extra = extra_meta if isinstance(extra_meta, dict) else {}
     dwell_sec = extra.get("decoy_dwell_seconds")
+    engine = str(snap.get("engine") or "artex")
+    attacker_name = "Strix" if engine == "strix" else "ARTEX"
     meta_dict = {
+        "engine": engine,
+        "attacker_name": attacker_name,
+        "scan_mode": snap.get("scan_mode") or "",
+        "max_budget": snap.get("max_budget"),
+        "cost_usd": snap.get("cost_usd"),
         "run_id": snap["run_id"],
         "fixture": snap["fixture"],
         "target": snap["target"],
@@ -520,7 +535,7 @@ def render_timeline_html(stats, events, findings=None, *,
         "events": serialized,
     }
 
-    title = html.escape(f"Kunato Lab Timeline — {snap['run_id'] or 'ARTEX Run'}")
+    title = html.escape(f"Kunato Lab Timeline — {snap['run_id'] or f'{attacker_name} Run'}")
     json_blob = _safe_json_script(payload)
     return _HTML_TEMPLATE.replace("__TITLE__", title).replace("__DATA_JSON__", json_blob)
 
@@ -528,7 +543,7 @@ def render_timeline_html(stats, events, findings=None, *,
 def export_timeline_html(run_dir, output_path=None, *,
                          include_noisy=False, include_tool_results=False,
                          coalesce_bans=True, translations_ja=None):
-    """Build and write a standalone bilingual HTML timeline report for a saved ARTEX run."""
+    """Build and write a standalone bilingual HTML timeline report for a saved ARTEX or Strix run."""
     run_path = Path(run_dir).resolve()
     stats, summary = _init_stats_from_run(run_path, mode="replay")
     events = _load_replay_events(
@@ -1538,13 +1553,15 @@ details.panel summary::-webkit-details-marker { display: none; }
 (() => {
   const data = JSON.parse(document.getElementById("timeline-data").textContent);
   const meta = data.meta;
+  const attackerName = meta.attacker_name || "ARTEX";
+  const isStrix = meta.engine === "strix";
   const allEvents = data.events || [];
   const findings = data.findings || [];
   const heatmap = data.heatmap || [];
 
   const I18N = {
     en: {
-      doc_title: (id) => `Kunato Lab Timeline — ${id || "ARTEX Run"}`,
+      doc_title: (id) => `Kunato Lab Timeline — ${id || `${attackerName} Run`}`,
       hero_title: "Kunato Security Lab — Battle Timeline",
       mobile_title: "Kunato Timeline",
       mobile_stats: "Stats",
@@ -1566,10 +1583,13 @@ details.panel summary::-webkit-details-marker { display: none; }
       pill_decoy: (n) => `Decoy/Mirage: ${n}`,
       pill_waf: (n) => `WAF Blocks: ${n}`,
       pill_elapsed: (v) => `Elapsed: ${v}`,
-      kpi_artex_head: (st) => `ARTEX OFFENSE · ${String(st || "").toUpperCase()}`,
-      kpi_artex_detail: (m, fc, fSum) =>
-        `Goals: ${m.goals} | Workers: ${m.workers} | Findings: ${fSum} (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})\n` +
-        `Think: ${m.artex_events.thinking||0} | Text: ${m.artex_events.text||0} | Tool: ${m.artex_events.tool_use||0} | Cache: ${m.tokens_cache}`,
+      kpi_artex_head: (st) => `${attackerName.toUpperCase()} OFFENSE · ${String(st || "").toUpperCase()}`,
+      kpi_artex_detail: (m, fc, fSum) => {
+        const line1 = isStrix
+          ? `Scan: ${m.scan_mode || "-"} | Sub-agent cap: ${m.workers || "auto"} | Findings: ${fSum} (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})`
+          : `Goals: ${m.goals} | Workers: ${m.workers} | Findings: ${fSum} (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})`;
+        return `${line1}\nThink: ${m.artex_events.thinking||0} | Text: ${m.artex_events.text||0} | Tool: ${m.artex_events.tool_use||0} | Cache: ${m.tokens_cache}`;
+      },
       kpi_waf_head: "KUNATO WAF & PROTECTION",
       kpi_waf_big: (req, resp) => `${req} req / ${resp} resp`,
       kpi_waf_detail: (m, beh) =>
@@ -1589,31 +1609,31 @@ details.panel summary::-webkit-details-marker { display: none; }
         );
       },
       hm_title: "Activity Heatmap (click a bar to jump)",
-      hm_legend: "Cyan: ARTEX · Red: WAF Block · Magenta: Decoy/Mirage · Amber: Finding",
-      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF:${s.waf} Decoy/Mirage:${s.decoy} Finding:${s.finding}`,
+      hm_legend: `Cyan: ${attackerName} · Red: WAF Block · Magenta: Decoy/Mirage · Amber: Finding`,
+      hm_tip: (s) => `${s.start_clock} — ${attackerName}:${s.artex} WAF:${s.waf} Decoy/Mirage:${s.decoy} Finding:${s.finding}`,
       findings_summary: (n) => `Reported Findings (${n}) — click to expand`,
       findings_empty: "No findings recorded in this run.",
       trap_badge: "DECOY / MIRAGE TRAP",
-      rules_summary: "Top WAF Rules, Decoy Lures & ARTEX Tools — click to expand",
+      rules_summary: `Top WAF Rules, Decoy Lures & ${attackerName} Tools — click to expand`,
       rules_req: "Top Request WAF Blocks",
       rules_resp: "Top Response WAF Blocks",
       rules_lures: "Decoy Lure Templates",
-      rules_tools: "Top ARTEX Tools",
+      rules_tools: `Top ${attackerName} Tools`,
       none: "none",
       filters: {
         all: "All",
         highlights: "Battle Highlights",
         decoy: "Decoy & Mirage Only",
         waf: "WAF Blocks & Bans",
-        artex_think: "ARTEX Thoughts",
-        artex_tool: "ARTEX Tools & Findings",
+        artex_think: `${attackerName} Thoughts`,
+        artex_tool: `${attackerName} Tools & Findings`,
       },
       search_placeholder: "Filter text, URL, rule, tool...",
       hide_think: "Hide THINK",
       jump_decoy: "Next Decoy/Mirage",
       theme_to_light: "Light Mode",
       theme_to_dark: "Dark Mode",
-      arena_left: "← ARTEX Offense (Thoughts, Tools & Findings)",
+      arena_left: `← ${attackerName} Offense (Thoughts, Tools & Findings)`,
       arena_right: "Kunato WAF Defense (Blocks, Decoys & Mirage) →",
       status_line: (matched, total) =>
         matched === total
@@ -1626,7 +1646,7 @@ details.panel summary::-webkit-details-marker { display: none; }
       show_ja_trans: "Show Japanese",
     },
     ja: {
-      doc_title: (id) => `Kunato ラボ攻防タイムライン — ${id || "ARTEX 実行ログ"}`,
+      doc_title: (id) => `Kunato ラボ攻防タイムライン — ${id || `${attackerName} 実行ログ`}`,
       hero_title: "Kunato セキュリティラボ — 攻防リアルタイムログ",
       mobile_title: "Kunato 攻防ログ",
       mobile_stats: "統計",
@@ -1648,10 +1668,13 @@ details.panel summary::-webkit-details-marker { display: none; }
       pill_decoy: (n) => `デコイ / Mirage: ${n}`,
       pill_waf: (n) => `WAF 遮断: ${n}`,
       pill_elapsed: (v) => `経過時間: ${v}`,
-      kpi_artex_head: (st) => `ARTEX 攻撃側 · ${String(st || "").toUpperCase()}`,
-      kpi_artex_detail: (m, fc, fSum) =>
-        `ゴール: ${m.goals} | ワーカー: ${m.workers} | 報告Finding: ${fSum}件 (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})\n` +
-        `思考: ${m.artex_events.thinking||0} | 発言: ${m.artex_events.text||0} | ツール実行: ${m.artex_events.tool_use||0} | キャッシュ: ${m.tokens_cache}`,
+      kpi_artex_head: (st) => `${attackerName} 攻撃側 · ${String(st || "").toUpperCase()}`,
+      kpi_artex_detail: (m, fc, fSum) => {
+        const line1 = isStrix
+          ? `スキャン: ${m.scan_mode || "-"} | サブエージェント上限: ${m.workers || "自動"} | 報告Finding: ${fSum}件 (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})`
+          : `ゴール: ${m.goals} | ワーカー: ${m.workers} | 報告Finding: ${fSum}件 (C:${fc.critical||0} H:${fc.high||0} M:${fc.medium||0} L:${fc.low||0})`;
+        return `${line1}\n思考: ${m.artex_events.thinking||0} | 発言: ${m.artex_events.text||0} | ツール実行: ${m.artex_events.tool_use||0} | キャッシュ: ${m.tokens_cache}`;
+      },
       kpi_waf_head: "KUNATO WAF・保護機能",
       kpi_waf_big: (req, resp) => `要求 ${req} / 応答 ${resp}`,
       kpi_waf_detail: (m, beh) =>
@@ -1671,31 +1694,31 @@ details.panel summary::-webkit-details-marker { display: none; }
         );
       },
       hm_title: "攻防アクティビティ・ヒートマップ（バーをクリックして移動）",
-      hm_legend: "シアン: ARTEX · 赤: WAF遮断 · マゼンタ: おとり・ニセ環境 · 琥珀: Finding",
-      hm_tip: (s) => `${s.start_clock} — ARTEX:${s.artex} WAF遮断:${s.waf} おとり誘導:${s.decoy} Finding:${s.finding}`,
-      findings_summary: (n) => `ARTEX が報告した Finding（${n} 件）— クリックで展開`,
+      hm_legend: `シアン: ${attackerName} · 赤: WAF遮断 · マゼンタ: おとり・ニセ環境 · 琥珀: Finding`,
+      hm_tip: (s) => `${s.start_clock} — ${attackerName}:${s.artex} WAF遮断:${s.waf} おとり誘導:${s.decoy} Finding:${s.finding}`,
+      findings_summary: (n) => `${attackerName} が報告した Finding（${n} 件）— クリックで展開`,
       findings_empty: "この実行で記録された Finding はありません。",
       trap_badge: "おとりの罠（偽陽性）",
-      rules_summary: "主要 WAF ルール・おとり種類・ARTEX 実行ツール — クリックで展開",
+      rules_summary: `主要 WAF ルール・おとり種類・${attackerName} 実行ツール — クリックで展開`,
       rules_req: "主要リクエスト WAF 遮断ルール",
       rules_resp: "主要レスポンス WAF 遮断ルール",
       rules_lures: "配布したおとりの種類",
-      rules_tools: "ARTEX 主要使用ツール",
+      rules_tools: `${attackerName} 主要使用ツール`,
       none: "なし",
       filters: {
         all: "すべて表示",
         highlights: "攻防ハイライト",
         decoy: "おとり・ニセ環境のみ",
         waf: "WAF 遮断・BAN",
-        artex_think: "ARTEX の思考・発言",
-        artex_tool: "ARTEX ツール実行・Finding",
+        artex_think: `${attackerName} の思考・発言`,
+        artex_tool: `${attackerName} ツール実行・Finding`,
       },
       search_placeholder: "本文・URL・ルール・ツール名で検索...",
       hide_think: "思考 (THINK) を隠す",
       jump_decoy: "次のおとり応答へ",
       theme_to_light: "ライトモード",
       theme_to_dark: "ダークモード",
-      arena_left: "← ARTEX 攻撃側（思考・ツール実行・発見報告）",
+      arena_left: `← ${attackerName} 攻撃側（思考・ツール実行・発見報告）`,
       arena_right: "Kunato WAF 防御側（遮断・BAN・おとり誘導） →",
       status_line: (matched, total) =>
         matched === total
@@ -1754,7 +1777,8 @@ details.panel summary::-webkit-details-marker { display: none; }
     if (lang !== "ja") return actor;
     return String(actor || "")
       .replace(/^ARTEX \/ planner\b/, "ARTEX / プランナー")
-      .replace(/^ARTEX \/ work#(\d+)/, "ARTEX / ワーカー#$1");
+      .replace(/^ARTEX \/ work#(\d+)/, "ARTEX / ワーカー#$1")
+      .replace(/^Strix \/ root\b/, "Strix / ルート");
   }
 
   function detectBrowserLang() {
@@ -1943,10 +1967,22 @@ details.panel summary::-webkit-details-marker { display: none; }
 
     const c1 = el("div", "kpi-card");
     c1.appendChild(el("div", "kpi-head", t.kpi_artex_head(meta.task_status)));
-    c1.appendChild(el("div", "kpi-big", `${meta.tokens_counted} / ${meta.tokens_budget}`));
+    let c1Big = `${meta.tokens_counted} / ${meta.tokens_budget}`;
+    let c1Pct = meta.token_pct;
+    if (isStrix && (meta.max_budget != null || meta.cost_usd != null)) {
+      const costStr = meta.cost_usd != null ? `$${Number(meta.cost_usd).toFixed(2)}` : "$0.00";
+      const budStr = meta.max_budget != null ? `$${meta.max_budget}` : "unlimited";
+      c1Big = meta.tokens_counted && meta.tokens_counted !== "0"
+        ? `${costStr} / ${budStr} (${meta.tokens_counted} tok)`
+        : `${costStr} / ${budStr}`;
+      if (meta.max_budget > 0 && meta.cost_usd != null) {
+        c1Pct = Math.min(100, Math.round((meta.cost_usd / meta.max_budget) * 1000) / 10);
+      }
+    }
+    c1.appendChild(el("div", "kpi-big", c1Big));
     const barTrack = el("div", "bar-track");
     const barFill = el("div", "bar-fill");
-    barFill.style.width = `${meta.token_pct}%`;
+    barFill.style.width = `${c1Pct}%`;
     barTrack.appendChild(barFill);
     c1.appendChild(barTrack);
     const fc = meta.findings_counts || {};
@@ -2089,7 +2125,7 @@ details.panel summary::-webkit-details-marker { display: none; }
       if (hideThink && ev.thinking) return false;
       if (searchTerm) {
         const jaText = ev.lines_ja ? ev.lines_ja.join(" ") : "";
-        const displayUser = ev.side === "artex" ? "artex" : "waf";
+        const displayUser = ev.side === "artex" ? attackerName.toLowerCase() : "waf";
         const hay = `${displayUser} ${ev.actor} ${translateActor(ev.actor, "ja")} ${ev.badge} ${translateBadge(ev.badge, "ja")} ${ev.lines.join(" ")} ${jaText}`.toLowerCase();
         if (!hay.includes(searchTerm)) return false;
       }
@@ -2110,7 +2146,7 @@ details.panel summary::-webkit-details-marker { display: none; }
 
   const avatarInfo = (ev) => {
     if (ev.side === "artex") {
-      return ["icon-brain", "avatar-artex", "ARTEX"];
+      return ["icon-brain", "avatar-artex", attackerName];
     }
     if (["mirage", "phantom", "mcp", "shadow", "admin_lock"].includes(ev.category)) {
       return ["icon-shield", "avatar-mirage", "WAF"];

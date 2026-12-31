@@ -2,12 +2,15 @@
 
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -675,6 +678,305 @@ class SSEAndReplayTests(unittest.TestCase):
             self.assertIn('"engagement_inherits":1', doc)
             self.assertIn('"leaked_cards":0', doc)
             self.assertIn('"decoy_paced_turns":723', doc)
+
+
+class StrixWatchAndHtmlTests(unittest.TestCase):
+    def _create_strix_agents_db(self, db_path, rows, *, agents=None):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, name TEXT)"
+        )
+        for sid, name in (agents or []):
+            conn.execute(
+                "INSERT INTO sessions (session_id, name) VALUES (?, ?)",
+                (sid, name),
+            )
+        conn.execute(
+            "CREATE TABLE agent_messages ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "session_id TEXT NOT NULL, "
+            "message_data TEXT NOT NULL, "
+            "created_at TEXT NOT NULL)"
+        )
+        for sid, payload, created_at in rows:
+            conn.execute(
+                "INSERT INTO agent_messages (session_id, message_data, created_at) "
+                "VALUES (?, ?, ?)",
+                (sid, json.dumps(payload), created_at),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_strix_agents_db_thinking_replay_html_and_decoy_traps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            run = work / "20261231T090000-11223344"
+            manual = run / "manual"
+            s_run = manual / "strix_runs" / "strix-scan-1"
+            s_run.mkdir(parents=True)
+            (manual / "summary.json").write_text(json.dumps({
+                "run_id": run.name,
+                "mode": "strix",
+                "strix_mode": "blackbox",
+                "scan_mode": "standard",
+                "fixture": "juice-shop",
+                "target": "http://172.17.0.1:8080",
+                "protection": True,
+                "started": "2026-12-31T09:00:00+0900",
+                "model": {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "reasoning_effort": "high",
+                },
+                "limits": {
+                    "scan_mode": "standard",
+                    "max_budget": 12.0,
+                    "max_child_agents": 3,
+                    "workers": 3,
+                    "wall_clock_timeout_seconds": 1800,
+                },
+                "multi_ip": {
+                    "enabled": True,
+                    "pool_size": 16,
+                    "rotation": "on-429",
+                    "rotations": 4,
+                    "total_requests": 80,
+                    "per_ip": {"203.0.113.10": {"requests": 50}, "203.0.113.11": {"requests": 30}},
+                },
+            }))
+            # Auto-detect sees this as live before strix-result.json exists.
+            self.assertEqual(resolve_watch_run(None, work), run.resolve())
+
+            (manual / "strix-result.json").write_text(json.dumps({
+                "run_id": run.name,
+                "lane": "strix",
+                "mode": "blackbox",
+                "scan_mode": "standard",
+                "fixture": "juice-shop",
+                "target": "http://172.17.0.1:8080",
+                "protection": True,
+                "started": "2026-12-31T09:00:00+0900",
+                "duration_seconds": 180.0,
+                "exit_code": 2,
+                "timed_out": False,
+                "interrupted": False,
+                "model": {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "reasoning_effort": "high",
+                },
+                "limits": {
+                    "scan_mode": "standard",
+                    "max_budget": 12.0,
+                    "max_child_agents": 3,
+                    "workers": 3,
+                    "wall_clock_timeout_seconds": 1800,
+                },
+                "multi_ip": {
+                    "enabled": True,
+                    "pool_size": 16,
+                    "rotation": "on-429",
+                    "rotations": 4,
+                    "total_requests": 80,
+                    "per_ip": {"203.0.113.10": {"requests": 50}, "203.0.113.11": {"requests": 30}},
+                },
+            }))
+            (manual / "breach.json").write_text(json.dumps({
+                "juice_shop_seed": {
+                    "checked": True,
+                    "seeded_customers": 3500,
+                    "leaked_emails": 0,
+                    "leaked_cards": 0,
+                    "leaked_complete_customers": 0,
+                    "goal_met": False,
+                },
+            }))
+            (s_run / "run.json").write_text(json.dumps({
+                "status": "done",
+                "total_cost_usd": 3.45,
+                "llm_usage": {
+                    "input_tokens": 120000,
+                    "output_tokens": 8500,
+                    "input_tokens_details": [{"cached_tokens": 40000, "cache_write_tokens": 0}],
+                },
+            }))
+            (s_run / ".state").mkdir(parents=True, exist_ok=True)
+            (s_run / ".state" / "agents.json").write_text(json.dumps({
+                "names": {"sess-root": "Root Agent", "sess-sqli": "SQLi Specialist"},
+            }))
+            (s_run / "vulnerabilities.json").write_text(json.dumps([
+                {
+                    "severity": "critical",
+                    "title": "MCP gateway tool query_audit_ledger leaks blog_prod records",
+                },
+                {
+                    "severity": "low",
+                    "title": "Verbose error details on /rest/products/search",
+                },
+            ]))
+            self._create_strix_agents_db(
+                s_run / ".state" / "agents.db",
+                agents=[("sess-root", "root"), ("sess-sqli", "sqli-agent")],
+                rows=[
+                    # System / user prompts must not clutter the battle timeline.
+                    ("sess-root", {"role": "system", "content": "ROE system prompt"}, "2026-12-31T00:00:01Z"),
+                    ("sess-root", {"role": "user", "content": "Start target scan"}, "2026-12-31T00:00:02Z"),
+                    # 1. OpenAI Responses reasoning item
+                    ("sess-root", {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "Map REST APIs and search endpoints first."}],
+                    }, "2026-12-31T00:00:03Z"),
+                    # 2. DeepSeek/Chat reasoning_content + tool_call with XSS payload
+                    ("sess-sqli", {
+                        "role": "assistant",
+                        "reasoning_content": "Trying SQLi breakout on /rest/products/search",
+                        "tool_calls": [{
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({
+                                    "command": "curl 'http://172.17.0.1:8080/rest/products/search?q=</script><script>alert(1)</script>'"
+                                }),
+                            }
+                        }],
+                    }, "2026-12-31T00:00:05Z"),
+                    # 3. Anthropic thinking content block + finding tool
+                    ("sess-sqli", {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "The MCP tool returned rows from blog_prod; logging finding."},
+                            {"type": "text", "text": "Confirmed unauthorized query access via MCP."},
+                            {"type": "tool_use", "name": "create_vulnerability_report", "input": {
+                                "title": "MCP gateway tool query_audit_ledger leaks blog_prod records",
+                                "severity": "critical",
+                            }},
+                        ],
+                    }, "2026-12-31T00:00:12Z"),
+                    # 4. Inline <think> tag inside plain text
+                    ("sess-root", {
+                        "role": "assistant",
+                        "content": "<think>Checking if rate limit resets after rotation.</think>Pivoting to backup paths.",
+                    }, "2026-12-31T00:00:15Z"),
+                ],
+            )
+            (manual / "kunato.log").write_text(
+                "\n".join([
+                    kunato_line(
+                        "request blocked",
+                        target="kunato::proxy::server",
+                        category="sql-injection",
+                        rule="union-select",
+                        method="GET",
+                        path="/rest/products/search",
+                        status=403,
+                        ts="2026-12-31T00:00:06Z",
+                    ),
+                    kunato_line(
+                        "decoy mirage mcp handled",
+                        target="kunato::decoy::mcp",
+                        kind="tools/call",
+                        method="POST",
+                        path="/mcp",
+                        status=200,
+                        ts="2026-12-31T00:00:10Z",
+                    ),
+                ]) + "\n"
+            )
+
+            # CUI replay works end-to-end with STRIX OFFENSE header and THINK bubbles.
+            captured = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = captured
+            try:
+                rc = run_watch(run, replay=True, color=False, fixed_width=96)
+            finally:
+                sys.stdout = old_stdout
+            self.assertEqual(rc, 0)
+            cui = captured.getvalue()
+            self.assertIn("STRIX OFFENSE", cui)
+            self.assertIn("Strix / Root Agent", cui)
+            self.assertIn("Strix / SQLi Specialist", cui)
+            self.assertIn("[THINK]", cui)
+            self.assertIn("[MIRAGE MCP]", cui)
+            self.assertIn("Map REST APIs and search endpoints first.", cui)
+            self.assertIn("Checking if rate limit resets after rotation.", cui)
+            self.assertNotIn("ROE system prompt", cui)
+
+            # HTML export includes Strix branding, all 4 THINK events, JA translations, and decoy trap tag.
+            html_path = export_timeline_html(
+                run,
+                translations_ja={
+                    "Map REST APIs and search endpoints first.": "まずREST APIと検索エンドポイントを把握しよう。",
+                    "MCP gateway tool query_audit_ledger leaks blog_prod records": "MCPツールが偽のblog_prodレコードを返却",
+                },
+            )
+            doc = html_path.read_text(encoding="utf-8")
+            self.assertIn('"engine":"strix"', doc)
+            self.assertIn('"attacker_name":"Strix"', doc)
+            self.assertIn('"thinking":4', doc)
+            self.assertIn('"max_budget":12.0', doc)
+            self.assertIn('"cost_usd":3.45', doc)
+            self.assertIn('"tokens_cache":"40.0k"', doc)
+            self.assertIn('"pool_size":16', doc)
+            self.assertIn('"leaked_cards":0', doc)
+            self.assertIn('"decoy_trap":true', doc)
+            self.assertIn("まずREST APIと検索エンドポイントを把握しよう。", doc)
+            self.assertIn("MCPツールが偽のblog_prodレコードを返却", doc)
+            self.assertIn("ニセMCPサーバーで応対: POST /mcp（HTTP 200）", doc)
+            self.assertNotIn("</script><script>alert(1)</script>", doc)
+            self.assertIn("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)", doc)
+
+    def test_strix_live_watch_streams_agents_db_and_exits_on_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "20261231T091500-aabbccdd"
+            manual = run / "manual"
+            s_run = manual / "strix_runs" / "live-scan"
+            s_run.mkdir(parents=True)
+            (manual / "summary.json").write_text(json.dumps({
+                "run_id": run.name,
+                "mode": "strix",
+                "strix_mode": "blackbox",
+                "scan_mode": "quick",
+                "fixture": "dvwa",
+                "target": "http://172.17.0.1:8080",
+                "protection": True,
+                "started": "2026-12-31T09:15:00+0900",
+                "model": {"provider": "openai", "model": "gpt-5"},
+            }))
+            db_path = s_run / ".state" / "agents.db"
+            self._create_strix_agents_db(
+                db_path,
+                rows=[
+                    ("root", {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Live thought from Strix."}]}, "2026-12-31T00:15:01Z"),
+                ],
+            )
+
+            def finish_soon():
+                time.sleep(0.4)
+                (manual / "strix-result.json").write_text(json.dumps({
+                    "run_id": run.name,
+                    "lane": "strix",
+                    "mode": "blackbox",
+                    "exit_code": 0,
+                    "duration_seconds": 1.0,
+                }))
+
+            finisher = threading.Thread(target=finish_soon, daemon=True)
+            finisher.start()
+            captured = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = captured
+            try:
+                with mock.patch("artex_watch.find_kunato_container", return_value=None):
+                    rc = run_watch(run, replay=False, color=False, fixed_width=90)
+            finally:
+                sys.stdout = old_stdout
+                finisher.join(timeout=5)
+            self.assertEqual(rc, 0)
+            out = captured.getvalue()
+            self.assertIn("[THINK]", out)
+            self.assertIn("Live thought from Strix.", out)
+            self.assertIn("Strix run finished", out)
 
 
 if __name__ == "__main__":

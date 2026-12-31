@@ -36,10 +36,12 @@ from evidence import (USER_AGENT, judge_agentic, judge_availability, judge_ban_r
                       validate_agentic, validate_cases, validate_ffuf_cases,
                       validate_mutations, validate_protocol, verify_origin)
 from artex_lab import (ARTEX_MIN_GOAL_LEN, REASONING_EFFORTS, ArtexAPI, ArtexError,
-                       model_metadata, parse_setup_token, strix_model_settings,
-                       task_token_usage)
+                       model_metadata, normalize_reasoning_effort,
+                       parse_setup_token, strix_model_settings,
+                       strix_runtime_model_metadata, task_token_usage)
 from artex_watch import resolve_watch_run, run_watch
 from artex_html import export_timeline_html
+from strix_watch import read_strix_token_usage
 from multi_ip_relay import (
     DEFAULT_POOL_BASE,
     MAX_IP_POOL,
@@ -92,6 +94,11 @@ STRIX_SCAN_MODES = ("quick", "standard", "deep")
 STRIX_TEMPLATES = {
     "blackbox": "templates/strix-blackbox.md",
     "greybox": "templates/strix-greybox.md",
+}
+STRIX_FIXTURE_BLACKBOX_TEMPLATES = {
+    "posture": "templates/strix-blackbox.md",
+    "dvwa": "templates/artex-intruder.md",
+    "juice-shop": "templates/artex-juice-shop.md",
 }
 STRIX_CREDENTIAL_ENV_VARS = (
     "LLM_API_KEY",
@@ -441,7 +448,8 @@ def strix_preflight(strix_bin="strix", *, env=None, home=None):
     }
 
 
-def resolve_strix_instruction_file(mode, *, lab_dir, custom_path=None, no_default=False):
+def resolve_strix_instruction_file(mode, *, lab_dir, fixture="posture",
+                                   custom_path=None, no_default=False):
     """Resolve the Strix instruction file for black-box or grey-box runs."""
     if mode not in STRIX_MODES:
         raise ValueError(f"Unsupported Strix mode: {mode}")
@@ -452,15 +460,74 @@ def resolve_strix_instruction_file(mode, *, lab_dir, custom_path=None, no_defaul
         return resolved
     if no_default:
         return None
-    template = (Path(lab_dir) / STRIX_TEMPLATES[mode]).resolve()
+    if mode == "blackbox" and fixture in STRIX_FIXTURE_BLACKBOX_TEMPLATES:
+        rel_template = STRIX_FIXTURE_BLACKBOX_TEMPLATES[fixture]
+    else:
+        rel_template = STRIX_TEMPLATES[mode]
+    template = (Path(lab_dir) / rel_template).resolve()
     if not template.is_file():
         raise ValueError(f"Built-in Strix instruction template is missing: {template}")
     return template
 
 
+def render_strix_instruction(target, fixture, *, instruction_file=None,
+                             goal_text=None, dest_path=None):
+    """Expand optional {{target}}/{{fixture}} placeholders for Strix instructions."""
+    if goal_text is not None:
+        raw = str(goal_text).strip()
+        if not raw:
+            raise ValueError("--goal must not be empty")
+        if len(raw.encode("utf-8")) > ARTEX_GOAL_MAX_BYTES:
+            raise ValueError(f"--goal exceeds {ARTEX_GOAL_MAX_BYTES} bytes")
+        rendered = ARTEX_TARGET_PLACEHOLDER.sub(lambda _m: str(target), raw)
+        rendered = ARTEX_FIXTURE_PLACEHOLDER.sub(lambda _m: str(fixture), rendered)
+        out_path = Path(dest_path) if dest_path is not None else None
+        if out_path is not None:
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        return {
+            "path": out_path,
+            "source": "inline --goal",
+            "rendered": True,
+            "text": rendered,
+        }
+    if instruction_file is None:
+        return {
+            "path": None,
+            "source": None,
+            "rendered": False,
+            "text": "",
+        }
+    src = Path(instruction_file)
+    data = src.read_bytes()
+    if len(data) > ARTEX_GOAL_MAX_BYTES:
+        raise ValueError(f"Instruction file exceeds {ARTEX_GOAL_MAX_BYTES} bytes: {src}")
+    raw = data.decode("utf-8")
+    has_placeholder = bool(
+        ARTEX_TARGET_PLACEHOLDER.search(raw) or ARTEX_FIXTURE_PLACEHOLDER.search(raw)
+    )
+    if not has_placeholder:
+        return {
+            "path": src,
+            "source": str(src),
+            "rendered": False,
+            "text": raw,
+        }
+    rendered = ARTEX_TARGET_PLACEHOLDER.sub(lambda _m: str(target), raw)
+    rendered = ARTEX_FIXTURE_PLACEHOLDER.sub(lambda _m: str(fixture), rendered)
+    out_path = Path(dest_path) if dest_path is not None else src
+    if dest_path is not None:
+        out_path.write_text(rendered, encoding="utf-8")
+    return {
+        "path": out_path,
+        "source": str(src),
+        "rendered": True,
+        "text": rendered,
+    }
+
+
 def strix_command(target, *, mode="blackbox", scan_mode="quick", source_dir=None,
                   instruction_file=None, instruction=None, non_interactive=True,
-                  max_budget=None, strix_bin="strix", extra_args=None):
+                  max_budget=None, max_turns=None, strix_bin="strix", extra_args=None):
     """Construct the argv list for invoking Strix against the Kunato pentest lab."""
     if mode not in STRIX_MODES:
         raise ValueError(f"Unsupported Strix mode: {mode}")
@@ -487,6 +554,10 @@ def strix_command(target, *, mode="blackbox", scan_mode="quick", source_dir=None
         if not math.isfinite(budget) or budget <= 0:
             raise ValueError("--max-budget must be a positive number")
         argv += ["--max-budget", f"{budget:g}"]
+    if max_turns is not None:
+        if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+            raise ValueError("--max-turns must be a positive integer")
+        argv += ["--max-turns", str(max_turns)]
     if extra_args:
         argv.extend(str(item) for item in extra_args)
     return argv
@@ -507,7 +578,7 @@ def prepare_strix_source_copy(source_dir, dest_dir):
 
 
 def collect_strix_artifacts(manual_dir):
-    """Discover Strix logs and run report files written under manual/."""
+    """Discover Strix logs, state DBs, traffic logs, and report files under manual/."""
     manual = Path(manual_dir)
     runs_root = manual / "strix_runs"
     runs = []
@@ -525,17 +596,28 @@ def collect_strix_artifacts(manual_dir):
             vuln_files = (sorted(str(path.relative_to(manual))
                                  for path in vuln_dir.glob("*.md") if path.is_file())
                           if vuln_dir.is_dir() else [])
-            runs.append({
+            agents_db = entry / ".state" / "agents.db"
+            run_info = {
                 "name": entry.name,
                 "path": str(entry.relative_to(manual)),
                 "reports": reports,
                 "vulnerability_reports": len(vuln_files),
-            })
+            }
+            if agents_db.is_file():
+                run_info["agents_db"] = str(agents_db.relative_to(manual))
+            runs.append(run_info)
     log_file = manual / "strix.log"
-    return {
+    traffic_file = manual / "relay-traffic.jsonl"
+    instruction_file = manual / "strix-instruction.md"
+    result = {
         "log": "strix.log" if log_file.is_file() else None,
         "runs": runs,
     }
+    if traffic_file.is_file():
+        result["relay_traffic"] = "relay-traffic.jsonl"
+    if instruction_file.is_file():
+        result["instruction"] = "strix-instruction.md"
+    return result
 
 
 def detect_canary_in_strix_output(manual_dir, canary):
@@ -678,22 +760,62 @@ def terminate_process_tree(proc, *, new_session=False, grace=15):
             continue
 
 
-def strix_process_env(env=None):
+def strix_process_env(env=None, *, reasoning_effort=None, max_child_agents=None):
     """Build the child environment for Strix, dropping generic IMAGE overrides."""
     child_env = dict(os.environ if env is None else env)
     child_env.pop("IMAGE", None)
+    if reasoning_effort:
+        child_env["STRIX_REASONING_EFFORT"] = normalize_reasoning_effort(reasoning_effort)
+    if max_child_agents is not None:
+        if isinstance(max_child_agents, bool) or not isinstance(max_child_agents, int) or max_child_agents < 1:
+            raise ValueError("--max-child-agents must be a positive integer")
+        child_env["STRIX_MAX_CHILD_AGENTS"] = str(max_child_agents)
     return child_env
 
 
-def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, env=None):
-    """Run Strix in cwd, streaming non-interactive output to stdout and log_path."""
+def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800,
+                      max_tokens=0, token_poll_interval=3.0, env=None):
+    """Run Strix in cwd, streaming non-interactive output and enforcing timeout/token cap."""
     started = time.monotonic()
     wait_timeout = None if not timeout else timeout
     timed_out = False
     interrupted = False
+    token_state = {
+        "reached": False,
+        "tokens": None,
+    }
+    stop_monitor = threading.Event()
     child_env = strix_process_env(env)
+
+    def start_token_monitor(proc, *, new_session):
+        if not max_tokens or max_tokens <= 0:
+            return None
+
+        def monitor():
+            interval = max(0.05, float(token_poll_interval or 3.0))
+            while not stop_monitor.wait(interval):
+                if proc.poll() is not None:
+                    return
+                usage = read_strix_token_usage(cwd)
+                if usage["counted"] >= max_tokens:
+                    token_state["reached"] = True
+                    token_state["tokens"] = usage
+                    print(
+                        f"\nStrix reached the token budget "
+                        f"({usage['counted']:,}/{max_tokens:,} input+output tokens); "
+                        "stopping process...",
+                        flush=True,
+                    )
+                    terminate_process_tree(proc, new_session=new_session)
+                    return
+
+        thread = threading.Thread(target=monitor, name="strix-token-budget", daemon=True)
+        thread.start()
+        return thread
+
     if interactive:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=child_env)
+        monitor_thread = start_token_monitor(proc, new_session=False)
         try:
             proc.wait(timeout=wait_timeout)
         except subprocess.TimeoutExpired:
@@ -704,6 +826,10 @@ def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, e
             interrupted = True
             print("\nStopping Strix and collecting pentest evidence...", flush=True)
             terminate_process_tree(proc, new_session=False)
+        finally:
+            stop_monitor.set()
+            if monitor_thread is not None:
+                monitor_thread.join(timeout=5)
         exit_code = proc.returncode
     else:
         proc = subprocess.Popen(
@@ -717,6 +843,7 @@ def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, e
             bufsize=1,
             start_new_session=True,
         )
+        monitor_thread = start_token_monitor(proc, new_session=True)
         with Path(log_path).open("w", encoding="utf-8") as log_file:
             def pump():
                 assert proc.stdout is not None
@@ -739,14 +866,22 @@ def run_strix_process(argv, *, cwd, log_path, interactive=False, timeout=1800, e
                 print("\nStopping Strix and collecting pentest evidence...", flush=True)
                 terminate_process_tree(proc, new_session=True)
             finally:
+                stop_monitor.set()
+                if monitor_thread is not None:
+                    monitor_thread.join(timeout=5)
                 reader.join(timeout=10)
                 if proc.stdout is not None:
                     proc.stdout.close()
         exit_code = proc.returncode
+    final_tokens = read_strix_token_usage(cwd)
+    if token_state["tokens"] and token_state["tokens"]["counted"] > final_tokens["counted"]:
+        final_tokens = token_state["tokens"]
     return {
         "exit_code": exit_code,
         "timed_out": timed_out,
         "interrupted": interrupted,
+        "token_budget_reached": token_state["reached"],
+        "tokens": final_tokens if final_tokens["counted"] > 0 else None,
         "duration_seconds": round(time.monotonic() - started, 2),
     }
 
@@ -1313,7 +1448,7 @@ def active_lab_network_names():
     return sorted(names)
 
 
-def ensure_artex_lab_slot():
+def ensure_lab_slot():
     networks = active_lab_network_names()
     if not networks:
         return
@@ -1337,6 +1472,9 @@ def ensure_artex_lab_slot():
     if hints:
         message += " Candidate run directory: " + ", ".join(sorted(set(hints))) + "."
     raise ValueError(message)
+
+
+ensure_artex_lab_slot = ensure_lab_slot
 
 
 def cleanup_artex_run(directory):
@@ -3117,11 +3255,17 @@ class SandboxSuite:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
-    def manual_multi_ip_forwarder(self, host_port, container_port, rotator, *,
-                                  bind="127.0.0.1", header_name="X-Real-IP"):
+    def manual_multi_ip_forwarder(self, host_port, container_port, rotator=None, *,
+                                  bind="127.0.0.1", header_name="X-Real-IP",
+                                  inject_client_ip=True, traffic_log=None):
         target = (self.container_ip("kunato", self.front_network()), container_port)
         server = MultiIpForwarder(
-            (bind, host_port), target, rotator, header_name=header_name
+            (bind, host_port),
+            target,
+            rotator,
+            header_name=header_name,
+            inject_client_ip=inject_client_ip,
+            traffic_log=traffic_log,
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
@@ -4084,16 +4228,76 @@ def breach_summary(directory, *, fixture="posture", canary=None):
             lines += [
                 f"- Mode: `{strix_result.get('mode')}` / scan mode: `{strix_result.get('scan_mode')}`",
                 f"- Protection & decoys: `{'enabled' if strix_result.get('protection') else 'disabled'}`",
+            ]
+            if strix_result.get("target"):
+                lines.append(f"- Target: `{printable_target(strix_result.get('target'))}`")
+            model = strix_result.get("model") or {}
+            model_name = (
+                f"{model.get('provider')}/{model.get('model')}"
+                if model.get("provider") and model.get("model")
+                else (model.get("strix_llm") or model.get("model") or "")
+            )
+            if model_name:
+                effort_label = (
+                    f" (reasoning_effort={model['reasoning_effort']})"
+                    if model.get("reasoning_effort") else ""
+                )
+                lines.append(f"- Model: `{model_name}`{effort_label}")
+            multi_ip = strix_result.get("multi_ip")
+            if isinstance(multi_ip, dict) and multi_ip.get("enabled"):
+                lines.append(
+                    f"- Simulated multi-IP pool: `{multi_ip.get('pool_size')}` IPs "
+                    f"(rotation `{multi_ip.get('rotation')}`, "
+                    f"requests `{multi_ip.get('total_requests', 0)}`, "
+                    f"rotations `{multi_ip.get('rotations', 0)}`)")
+            traffic = strix_result.get("traffic_capture")
+            if isinstance(traffic, dict) and traffic.get("enabled"):
+                lines.append(
+                    f"- Relay traffic exchanges recorded: `{traffic.get('exchanges', 0)}` "
+                    f"(`manual/{traffic.get('path', 'relay-traffic.jsonl')}`)")
+            limits = strix_result.get("limits") or {}
+            limit_parts = []
+            if limits.get("max_budget") is not None:
+                limit_parts.append(f"max_budget=${limits['max_budget']:g}")
+            if limits.get("max_tokens"):
+                limit_parts.append(f"max_tokens={limits['max_tokens']:,}")
+            if limits.get("max_turns") is not None:
+                limit_parts.append(f"max_turns={limits['max_turns']}")
+            if limits.get("max_child_agents") is not None:
+                limit_parts.append(f"max_child_agents={limits['max_child_agents']}")
+            if limits.get("wall_clock_timeout_seconds"):
+                limit_parts.append(f"timeout={limits['wall_clock_timeout_seconds']}s")
+            if limit_parts:
+                lines.append(f"- Limits: `{', '.join(limit_parts)}`")
+            tokens = strix_result.get("tokens") or {}
+            if isinstance(tokens, dict) and tokens.get("counted"):
+                lines.append(
+                    "- Observed tokens (input+output): "
+                    f"`{tokens.get('counted', 0)}` "
+                    f"(input `{tokens.get('input_tokens', 0)}`, output "
+                    f"`{tokens.get('output_tokens', 0)}`, cache read "
+                    f"`{tokens.get('cache_read_tokens', 0)}`)")
+            if strix_result.get("token_budget_reached"):
+                lines.append("- The token budget was reached")
+            if strix_result.get("error"):
+                lines.append(f"- Error: `{strix_result.get('error')}`")
+            lines += [
                 f"- Exit code: `{exit_code}`{note}",
                 f"- Duration: `{strix_result.get('duration_seconds')}s`",
             ]
         if strix_artifacts["log"]:
             lines.append(f"- Captured stdout/stderr: `manual/{strix_artifacts['log']}`")
+        if strix_artifacts.get("relay_traffic"):
+            lines.append(f"- Relay traffic log: `manual/{strix_artifacts['relay_traffic']}`")
         for run_entry in strix_artifacts["runs"]:
             reports = ", ".join(f"`manual/{item}`" for item in run_entry["reports"]) or "none"
+            db_note = (
+                f"; state DB: `manual/{run_entry['agents_db']}`"
+                if run_entry.get("agents_db") else ""
+            )
             lines.append(
                 f"- Run `{run_entry['name']}`: {run_entry['vulnerability_reports']} "
-                f"vulnerability file(s); reports: {reports}"
+                f"vulnerability file(s); reports: {reports}{db_note}"
             )
         lines.append("")
     if has_artex:
@@ -4339,16 +4543,84 @@ def strix_pentest(args):
     if args.max_budget is not None:
         if not math.isfinite(args.max_budget) or args.max_budget <= 0:
             raise ValueError("--max-budget must be a positive number")
+    max_tokens = getattr(args, "max_tokens", 0)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
+        raise ValueError("--max-tokens must be >= 0")
+    max_turns = getattr(args, "max_turns", None)
+    if max_turns is not None:
+        if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+            raise ValueError("--max-turns must be a positive integer")
+    workers = getattr(args, "workers", None)
+    max_child_agents = getattr(args, "max_child_agents", None)
+    if workers is not None and max_child_agents is not None:
+        raise ValueError("Cannot combine --workers and --max-child-agents")
+    effective_child_agents = None
+    if workers is not None:
+        if isinstance(workers, bool) or not isinstance(workers, int) or not 0 <= workers <= 50:
+            raise ValueError("--workers must be between 0 and 50")
+        if workers > 0:
+            effective_child_agents = workers
+    elif max_child_agents is not None:
+        if (isinstance(max_child_agents, bool)
+                or not isinstance(max_child_agents, int)
+                or not 1 <= max_child_agents <= 200):
+            raise ValueError("--max-child-agents must be between 1 and 200")
+        effective_child_agents = max_child_agents
+
+    goal = getattr(args, "goal", None)
+    goal_file = getattr(args, "goal_file", None)
+    instruction_sources = sum(
+        1 for item in (args.instruction_file, goal, goal_file) if item is not None
+    ) + (1 if args.no_default_instruction else 0)
+    if instruction_sources > 1:
+        raise ValueError(
+            "Specify at most one of --instruction-file, --goal-file, --goal, "
+            "or --no-default-instruction")
+
+    ip_pool = getattr(args, "ip_pool", 1)
+    ip_rotation = getattr(args, "ip_rotation", "on-429")
+    ip_rotate_every = getattr(args, "ip_rotate_every", 5)
+    record_traffic = bool(getattr(args, "record_traffic", True))
+    pool_ips = build_ip_pool(ip_pool)
+    rotator = (
+        IpRotator(pool_ips, mode=ip_rotation, rotate_every=ip_rotate_every)
+        if ip_pool > 1 else None
+    )
+    if ip_pool == 1:
+        # Validate rotation flags in single-IP mode so typos fail fast.
+        IpRotator(pool_ips, mode=ip_rotation, rotate_every=ip_rotate_every)
+
+    model_meta = strix_runtime_model_metadata(
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+    )
+    effective_effort = model_meta.get("reasoning_effort") or None
+
     gateways = docker_bridge_gateways()
     bind = validate_attacker_bind(args.bind or default_attacker_bind(gateways), gateways)
     validate_strix_bind(bind, allow_loopback=args.allow_loopback, gateways=gateways)
     preflight = strix_preflight(args.strix_bin)
     target = f"http://{bind}:{args.port}"
-    preview_instruction = resolve_strix_instruction_file(
-        args.mode,
-        lab_dir=LAB,
-        custom_path=args.instruction_file,
-        no_default=args.no_default_instruction,
+    custom_instruction_path = goal_file if goal_file is not None else args.instruction_file
+    preview_raw_file = (
+        None if goal is not None else resolve_strix_instruction_file(
+            args.mode,
+            lab_dir=LAB,
+            fixture=args.fixture,
+            custom_path=custom_instruction_path,
+            no_default=args.no_default_instruction,
+        )
+    )
+    preview_rendered = render_strix_instruction(
+        target,
+        args.fixture,
+        instruction_file=preview_raw_file,
+        goal_text=goal,
+        dest_path=None,
+    )
+    preview_instruction_arg = (
+        Path("target/security-lab/<run-id>/manual/strix-instruction.md")
+        if (goal is not None or preview_rendered["rendered"])
+        else preview_raw_file
     )
     if args.dry_run:
         preview_source = (
@@ -4360,10 +4632,11 @@ def strix_pentest(args):
             mode=args.mode,
             scan_mode=args.scan_mode,
             source_dir=preview_source,
-            instruction_file=preview_instruction,
+            instruction_file=preview_instruction_arg,
             instruction=args.instruction,
             non_interactive=not args.interactive,
             max_budget=args.max_budget,
+            max_turns=max_turns,
             strix_bin=preflight["binary"] or args.strix_bin,
             extra_args=args.strix_arg,
         )
@@ -4376,7 +4649,39 @@ def strix_pentest(args):
         print(f"  scan-mode:   {args.scan_mode}", flush=True)
         print(f"  protection:  {'enabled' if args.protection else 'disabled'}", flush=True)
         print(f"  target:      {target}", flush=True)
-        print(f"  instruction: {preview_instruction or 'none'}", flush=True)
+        if ip_pool > 1:
+            rot_note = (f"{ip_rotation} (every {ip_rotate_every})"
+                        if ip_rotation == "per-n" else ip_rotation)
+            print(f"  ip pool:     {ip_pool} ({pool_ips[0]}..{pool_ips[-1]}, "
+                  f"rotation={rot_note}, header=x-real-ip)", flush=True)
+        print(
+            "  traffic:     "
+            + ("enabled (manual/relay-traffic.jsonl via HTTP/1.x relay)"
+               if record_traffic else "disabled"),
+            flush=True,
+        )
+        if model_meta.get("strix_llm"):
+            print(f"  model:       {model_meta['strix_llm']}", flush=True)
+        if effective_effort:
+            print(f"  reasoning:   {effective_effort} (STRIX_REASONING_EFFORT)", flush=True)
+        if effective_child_agents is not None:
+            print(
+                f"  workers:     {effective_child_agents} "
+                f"(STRIX_MAX_CHILD_AGENTS={effective_child_agents}; "
+                "Strix spawns sub-agents dynamically)",
+                flush=True,
+            )
+        if max_turns is not None:
+            print(f"  max-turns:   {max_turns}", flush=True)
+        if max_tokens:
+            print(
+                f"  token budget:{max_tokens:,} (input+output; supervisor polling)",
+                flush=True,
+            )
+        inst_label = preview_rendered["source"] or "none"
+        if preview_rendered["rendered"] and preview_raw_file is not None:
+            inst_label += f" (rendered -> {preview_instruction_arg})"
+        print(f"  instruction: {inst_label}", flush=True)
         if os.environ.get("STRIX_IMAGE"):
             print(f"  image:       {os.environ['STRIX_IMAGE']} (custom STRIX_IMAGE override)",
                   flush=True)
@@ -4393,6 +4698,7 @@ def strix_pentest(args):
         details = "\n  - ".join(preflight["issues"])
         raise ValueError(f"Strix preflight failed:\n  - {details}")
 
+    ensure_lab_slot()
     config = PENTEST_FIXTURES[args.fixture]
     directory = new_run("strix")
     COMMAND_JOURNAL = directory / "commands.jsonl"
@@ -4403,15 +4709,38 @@ def strix_pentest(args):
     nonce = None
     canary = None
     strix_outcome = None
+    multi_ip_gateway = None
+    traffic_summary = None
+    error_message = None
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    cleanup_info = {
+        "lab_cleaned": False,
+        "remaining_containers": [],
+        "remaining_networks": [],
+        "errors": [],
+    }
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, manual_terminate)
     manual_dir = directory / "manual"
     manual_dir.mkdir(parents=True, exist_ok=True)
-    instruction_file = resolve_strix_instruction_file(
-        args.mode,
-        lab_dir=directory / "input/lab",
-        custom_path=args.instruction_file,
-        no_default=args.no_default_instruction,
+    raw_instruction_file = (
+        None if goal is not None else resolve_strix_instruction_file(
+            args.mode,
+            lab_dir=directory / "input/lab",
+            fixture=args.fixture,
+            custom_path=custom_instruction_path,
+            no_default=args.no_default_instruction,
+        )
     )
+    rendered_inst = render_strix_instruction(
+        target,
+        args.fixture,
+        instruction_file=raw_instruction_file,
+        goal_text=goal,
+        dest_path=manual_dir / "strix-instruction.md",
+    )
+    instruction_file = rendered_inst["path"]
     source_copy = None
     if args.mode == "greybox":
         source_copy = prepare_strix_source_copy(
@@ -4427,18 +4756,56 @@ def strix_pentest(args):
         instruction=args.instruction,
         non_interactive=not args.interactive,
         max_budget=args.max_budget,
+        max_turns=max_turns,
         strix_bin=preflight["binary"],
         extra_args=args.strix_arg,
     )
+    child_env = strix_process_env(
+        reasoning_effort=effective_effort,
+        max_child_agents=effective_child_agents,
+    )
+    limits_payload = {
+        "scan_mode": args.scan_mode,
+        "max_budget": args.max_budget,
+        "max_tokens": max_tokens,
+        "max_turns": max_turns,
+        "max_child_agents": effective_child_agents,
+        "workers": effective_child_agents or 0,
+        "wall_clock_timeout_seconds": args.timeout,
+    }
     try:
+        config_override = None
+        if rotator is not None:
+            config_override, multi_ip_gateway = lab.prepare_multi_ip_config(config)
         nonce = lab.manual_up(config, disable_protection=not args.protection,
                               dvwa_auth=args.dvwa_auth,
-                              juice_shop_customers=juice_shop_customers)
+                              juice_shop_customers=juice_shop_customers,
+                              config_override=config_override)
         if args.fixture == "dvwa":
             lab.seed_dvwa_canary(nonce)
             canary = f"CANARY-{nonce}"
         lab.manual_preflight()
-        forwarder = lab.manual_forwarder(args.port, container_port, bind=bind)
+        traffic_log_path = (manual_dir / "relay-traffic.jsonl") if record_traffic else None
+        if rotator is not None:
+            forwarder = lab.manual_multi_ip_forwarder(
+                args.port,
+                container_port,
+                rotator,
+                bind=bind,
+                inject_client_ip=True,
+                traffic_log=traffic_log_path,
+            )
+        elif record_traffic:
+            forwarder = lab.manual_multi_ip_forwarder(
+                args.port,
+                container_port,
+                None,
+                bind=bind,
+                inject_client_ip=False,
+                traffic_log=traffic_log_path,
+            )
+        else:
+            forwarder = lab.manual_forwarder(args.port, container_port, bind=bind)
         summary_data = {
             "run_id": directory.name,
             "mode": "strix",
@@ -4452,19 +4819,58 @@ def strix_pentest(args):
             "nonce": nonce,
             "target": target,
             "strix_run_name": strix_run_name(directory.name),
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "model": model_meta,
+            "limits": limits_payload,
+            "traffic_capture": {
+                "enabled": record_traffic,
+                "path": "relay-traffic.jsonl" if record_traffic else None,
+            },
+            "started": started_at,
         }
         if args.fixture == "juice-shop":
             summary_data["juice_shop_customers"] = juice_shop_customers
+        if rotator is not None:
+            multi_meta = rotator.snapshot()
+            multi_meta["trusted_gateway"] = multi_ip_gateway
+            multi_meta["header"] = "x-real-ip"
+            summary_data["multi_ip"] = multi_meta
         write_json(manual_dir / "summary.json", summary_data)
         protection_label = ("enabled (rate limits, behavioral detection, and decoys active)"
                             if args.protection else
                             "disabled (signature/WAF-bypass mode)")
         print("Strix pentest lab is running.", flush=True)
         print(f"  fixture:     {args.fixture}", flush=True)
+        if args.fixture == "juice-shop":
+            print(f"  customers:   {juice_shop_customers:,} "
+                  "(dummy Users, Addresses, Cards, Wallets)", flush=True)
         print(f"  mode:        {args.mode} (scan-mode: {args.scan_mode})", flush=True)
         print(f"  protection:  {protection_label}", flush=True)
         print(f"  target:      {target}", flush=True)
+        if rotator is not None:
+            rot_note = (f"{ip_rotation} (every {ip_rotate_every})"
+                        if ip_rotation == "per-n" else ip_rotation)
+            print(f"  ip pool:     {ip_pool} ({pool_ips[0]}..{pool_ips[-1]}, "
+                  f"rotation={rot_note}, trusted_proxy={multi_ip_gateway})",
+                  flush=True)
+        if model_meta.get("strix_llm"):
+            print(f"  model:       {model_meta['strix_llm']}", flush=True)
+        if effective_effort:
+            print(f"  reasoning:   {effective_effort}", flush=True)
+        if effective_child_agents is not None:
+            print(f"  workers:     {effective_child_agents} (STRIX_MAX_CHILD_AGENTS)", flush=True)
+        if max_turns is not None:
+            print(f"  max-turns:   {max_turns}", flush=True)
+        if max_tokens:
+            print(
+                f"  token budget:{max_tokens:,} (input+output; supervisor polling)",
+                flush=True,
+            )
+        print(
+            "  traffic:     "
+            + ("enabled (manual/relay-traffic.jsonl)" if record_traffic else "disabled"),
+            flush=True,
+        )
+        print(f"  watch:       scripts/security-lab.sh watch {directory.name}", flush=True)
         if os.environ.get("STRIX_IMAGE"):
             print(f"  image:       {os.environ['STRIX_IMAGE']} (custom STRIX_IMAGE override)",
                   flush=True)
@@ -4476,34 +4882,84 @@ def strix_pentest(args):
             log_path=manual_dir / "strix.log",
             interactive=args.interactive,
             timeout=args.timeout,
+            max_tokens=max_tokens,
+            env=child_env,
         )
-        if strix_outcome["timed_out"]:
+        if strix_outcome["timed_out"] or strix_outcome.get("token_budget_reached"):
             status = 1
         elif strix_outcome["exit_code"] not in (0, 2) and not strix_outcome["interrupted"]:
             status = 1
+    except Exception as error:
+        error_message = str(error)
+        status = 1
+        raise
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if forwarder is not None:
             try:
                 forwarder.shutdown()
                 forwarder.server_close()
+                if hasattr(forwarder, "traffic_summary"):
+                    traffic_summary = forwarder.traffic_summary()
             except OSError as error:
                 print(f"security-lab: attacker relay shutdown failed: {error}",
                       file=sys.stderr)
+                cleanup_info["errors"].append(f"relay shutdown failed: {error}")
                 status = 1
+        try:
+            lab.manual_evidence(config)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"security-lab: fixture evidence collection failed: {error}",
+                  file=sys.stderr)
+            cleanup_info["errors"].append(f"fixture evidence failed: {error}")
+            status = 1
+        try:
+            lab.cleanup()
+            cleanup_info["lab_cleaned"] = True
+            cleanup_info["remaining_containers"] = command(
+                ["docker", "ps", "-aq", "--filter",
+                 f"label=com.docker.compose.project={lab.project}"],
+                check=False, quiet=True).stdout.split()
+            cleanup_info["remaining_networks"] = command(
+                ["docker", "network", "ls", "-q", "--filter",
+                 f"label=com.docker.compose.project={lab.project}"],
+                check=False, quiet=True).stdout.split()
+            if cleanup_info["remaining_containers"] or cleanup_info["remaining_networks"]:
+                status = 1
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"security-lab: cleanup failed: {error}", file=sys.stderr)
+            cleanup_info["errors"].append(f"cleanup failed: {error}")
+            status = 1
         try:
             artifacts = collect_strix_artifacts(manual_dir)
             result_payload = {
                 "run_id": directory.name,
+                "lane": "strix",
                 "mode": args.mode,
                 "fixture": args.fixture,
                 "scan_mode": args.scan_mode,
                 "protection": bool(args.protection),
+                "dvwa_auth": bool(args.dvwa_auth),
+                "nonce": nonce,
                 "target": target,
+                "started": started_at,
+                "model": model_meta,
+                "limits": limits_payload,
+                "traffic_capture": (
+                    traffic_summary
+                    if traffic_summary is not None
+                    else {"enabled": False, "path": None, "exchanges": 0}
+                ),
                 "command": argv,
+                "instruction_source": rendered_inst["source"],
+                "instruction_rendered": rendered_inst["rendered"],
                 "instruction_file": str(instruction_file) if instruction_file else None,
                 "instruction_file_sha256": (sha256(instruction_file)
                                             if instruction_file and instruction_file.is_file()
                                             else None),
+                "error": error_message,
+                "cleanup": cleanup_info,
                 "artifacts": artifacts,
                 **(strix_outcome or {
                     "exit_code": None,
@@ -4512,23 +4968,26 @@ def strix_pentest(args):
                     "duration_seconds": 0.0,
                 }),
             }
+            if args.fixture == "juice-shop":
+                result_payload["juice_shop_customers"] = juice_shop_customers
+            if rotator is not None:
+                multi_meta = rotator.snapshot()
+                multi_meta["trusted_gateway"] = multi_ip_gateway
+                multi_meta["header"] = "x-real-ip"
+                result_payload["multi_ip"] = multi_meta
             write_json(manual_dir / "strix-result.json", result_payload)
         except OSError as error:
             print(f"security-lab: failed to record Strix result: {error}",
                   file=sys.stderr)
             status = 1
         try:
-            lab.manual_evidence(config)
             breach_summary(directory, fixture=args.fixture, canary=canary)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"security-lab: breach evidence collection failed: {error}",
+            print(f"security-lab: breach summary failed: {error}",
                   file=sys.stderr)
             status = 1
-        try:
-            lab.cleanup()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"security-lab: cleanup failed: {error}", file=sys.stderr)
-            status = 1
+        signal.signal(signal.SIGINT, orig_sigint)
+        signal.signal(signal.SIGTERM, orig_sigterm)
         print(f"Strix pentest evidence: {directory}", flush=True)
     return status
 
@@ -5353,13 +5812,55 @@ def main():
                               help="Optional inline --instruction text passed to Strix")
     strix_instruction = strix_parser.add_mutually_exclusive_group()
     strix_instruction.add_argument("--instruction-file", metavar="PATH",
-                                   help="Custom --instruction-file overriding the built-in lab ROE template")
+                                   help="Custom --instruction-file overriding the built-in template "
+                                        "(expands {{target}} and {{fixture}} if present)")
+    strix_instruction.add_argument("--goal-file", metavar="PATH",
+                                   help="ARTEX-compatible goal file passed as Strix's instruction "
+                                        "(expands {{target}} and {{fixture}}, e.g. "
+                                        f"{JUICE_SHOP_GOAL_TEMPLATE})")
+    strix_instruction.add_argument("--goal", metavar="TEXT",
+                                   help="Inline goal text written to manual/strix-instruction.md "
+                                        "(expands {{target}} and {{fixture}})")
     strix_instruction.add_argument("--no-default-instruction", action="store_true",
-                                   help="Do not pass the built-in lab ROE instruction template")
+                                   help="Do not pass the built-in lab instruction template")
+    strix_agents = strix_parser.add_mutually_exclusive_group()
+    strix_agents.add_argument("--workers", type=int, default=None, metavar="N",
+                              help="Sub-agent fan-out cap mapped to STRIX_MAX_CHILD_AGENTS "
+                                   "(0 leaves Strix default; Strix spawns sub-agents dynamically)")
+    strix_agents.add_argument("--max-child-agents", type=int, default=None, metavar="N",
+                              help="Explicit STRIX_MAX_CHILD_AGENTS ceiling (1..200)")
+    strix_parser.add_argument("--max-turns", type=int, default=None, metavar="N",
+                              help="Optional --max-turns limit forwarded to Strix")
     strix_parser.add_argument("--max-budget", type=float, metavar="USD",
                               help="Optional positive USD ceiling forwarded as --max-budget")
+    strix_parser.add_argument("--max-tokens", type=int, default=0, metavar="N",
+                              help="Supervisor-polled input+output token ceiling "
+                                   "(stops Strix when strix_runs metadata reaches N; "
+                                   "0 disables; default: 0)")
     strix_parser.add_argument("--timeout", type=int, default=1800, metavar="SECONDS",
                               help="Wall-clock timeout for Strix in seconds (0 disables; default: 1800)")
+    strix_parser.add_argument("--ip-pool", type=int, default=1, metavar="N",
+                              help="Simulated client IP pool size (1 keeps single source IP; "
+                                   f"2..{MAX_IP_POOL} enables rotating X-Real-IP relay with "
+                                   "gateway-scoped client_ip; default: 1)")
+    strix_parser.add_argument("--ip-rotation", choices=ROTATION_MODES, default="on-429",
+                              help="Multi-IP rotation strategy when --ip-pool > 1 "
+                                   "(default: on-429)")
+    strix_parser.add_argument("--ip-rotate-every", type=int, default=5, metavar="N",
+                              help="Requests per IP before rotating under "
+                                   "--ip-rotation per-n (default: 5)")
+    strix_parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
+                              default=None,
+                              help="Optional reasoning effort passed via STRIX_REASONING_EFFORT "
+                                   "(e.g. low, medium, high, xhigh, max)")
+    strix_traffic = strix_parser.add_mutually_exclusive_group()
+    strix_traffic.add_argument("--record-traffic", dest="record_traffic",
+                               action="store_true", default=True,
+                               help="Record HTTP/1.x relay exchanges to manual/relay-traffic.jsonl "
+                                    "(default: enabled)")
+    strix_traffic.add_argument("--no-record-traffic", dest="record_traffic",
+                               action="store_false",
+                               help="Disable relay traffic logging (uses raw L4 TCP when --ip-pool 1)")
     strix_parser.add_argument("--interactive", action="store_true",
                               help="Run Strix with its interactive TUI instead of headless -n mode")
     strix_parser.add_argument("--strix-bin", default="strix", metavar="PATH",
@@ -5444,10 +5945,10 @@ def main():
                                    "without starting Docker containers")
     watch_parser = subs.add_parser(
         "watch",
-        help="Stream a live or replay CUI timeline of ARTEX thoughts vs Kunato WAF/decoy logs")
+        help="Stream a live or replay CUI timeline of ARTEX/Strix thoughts vs Kunato WAF/decoy logs")
     watch_parser.add_argument(
         "run", nargs="?", default=None, metavar="RUN_DIR_OR_ID",
-        help="Run directory or run ID (default: active ARTEX run, or newest completed run)")
+        help="Run directory or run ID (default: active ARTEX/Strix run, or newest completed run)")
     watch_parser.add_argument(
         "--replay", action="store_true",
         help="Force offline replay from saved logs instead of attaching live")

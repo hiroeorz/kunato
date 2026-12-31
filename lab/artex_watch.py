@@ -1,4 +1,4 @@
-"""Live and replay CUI timeline viewer for Kunato WAF vs BaaRai/ARTEX lab runs."""
+"""Live and replay CUI timeline viewer for Kunato WAF vs ARTEX / Strix lab runs."""
 
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -28,6 +28,14 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     tty = None
 
 from artex_lab import ArtexAPI, ArtexError, task_token_usage
+from strix_watch import (
+    discover_strix_agents_dbs,
+    load_strix_findings,
+    load_strix_replay_events,
+    load_strix_run_metadata,
+    parse_strix_log_line,
+    read_strix_agents_db,
+)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ISO_FRAC_RE = re.compile(r"\.(\d+)")
@@ -309,8 +317,13 @@ class WatchStats:
 
     def __init__(self, *, run_id="", fixture="", target="", model="",
                  protection=False, started_unix=None, task_timeout=0,
-                 wall_timeout=0, max_tokens=0, workers=0, mode="live"):
+                 wall_timeout=0, max_tokens=0, workers=0, mode="live",
+                 engine="artex", scan_mode="", max_budget=None, cost_usd=None):
         self._lock = threading.Lock()
+        self.engine = str(engine or "artex")
+        self.scan_mode = str(scan_mode or "")
+        self.max_budget = float(max_budget) if max_budget is not None else None
+        self.cost_usd = float(cost_usd) if cost_usd is not None else None
         self.run_id = run_id
         self.fixture = fixture
         self.target = target
@@ -405,6 +418,47 @@ class WatchStats:
             usage = task_token_usage(task)
             if usage["counted"] >= self.tokens["counted"]:
                 self.tokens = usage
+
+    def record_strix_tokens(self, *, input_tokens=0, output_tokens=0,
+                            cache_read_tokens=0, cache_write_tokens=0,
+                            replace_if_larger=False):
+        inp = max(0, int(input_tokens or 0))
+        out = max(0, int(output_tokens or 0))
+        cache_r = max(0, int(cache_read_tokens or 0))
+        cache_w = max(0, int(cache_write_tokens or 0))
+        with self._lock:
+            if replace_if_larger:
+                counted = inp + out
+                if counted >= self.tokens["counted"]:
+                    self.tokens = {
+                        "input_tokens": inp,
+                        "output_tokens": out,
+                        "cache_read_tokens": cache_r,
+                        "cache_write_tokens": cache_w,
+                        "counted": counted,
+                    }
+            else:
+                self.tokens["input_tokens"] += inp
+                self.tokens["output_tokens"] += out
+                self.tokens["cache_read_tokens"] += cache_r
+                self.tokens["cache_write_tokens"] += cache_w
+                self.tokens["counted"] = (
+                    self.tokens["input_tokens"] + self.tokens["output_tokens"]
+                )
+
+    def update_findings_list(self, findings):
+        if not isinstance(findings, list):
+            return
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity") or "").lower()
+            if sev in counts:
+                counts[sev] += 1
+        with self._lock:
+            if sum(counts.values()) >= sum(self.findings.values()):
+                self.findings = counts
 
     def record_artex_activity(self, item):
         if not isinstance(item, dict):
@@ -523,6 +577,10 @@ class WatchStats:
         with self._lock:
             now = self.ended_unix if self.ended_unix is not None else time.time()
             return {
+                "engine": self.engine,
+                "scan_mode": self.scan_mode,
+                "max_budget": self.max_budget,
+                "cost_usd": self.cost_usd,
                 "run_id": self.run_id,
                 "fixture": self.fixture,
                 "target": self.target,
@@ -1239,6 +1297,29 @@ def render_stats_screen(stats, term_width=100, term_height=30, *,
         else ("ARMED" if snap["engagement_active"] else "idle")
     )
 
+    is_strix = snap.get("engine") == "strix"
+    offense_heading = "STRIX OFFENSE" if is_strix else "ARTEX OFFENSE"
+    if is_strix:
+        status_row = (
+            f"Scan:     mode={snap['scan_mode'] or '-'}   "
+            f"status={snap['task_status']}   "
+            f"sub-agents={len(snap['active_workers']) or '-'} "
+            f"(cap={snap['workers'] or 'auto'})"
+        )
+        if snap["max_budget"] is not None or snap["cost_usd"] is not None:
+            cost_s = f"${snap['cost_usd']:.2f}" if snap["cost_usd"] is not None else "-"
+            bud_s = f"${snap['max_budget']:g}" if snap["max_budget"] is not None else "unlimited"
+            budget_tok_row = f"Budget:   {cost_s} / {bud_s}   {tok_line}"
+        else:
+            budget_tok_row = tok_line
+    else:
+        status_row = (
+            f"Task #{snap['task_id']}:  status={snap['task_status']}   "
+            f"goals={snap['goals_met']}/{snap['goals_total']}   "
+            f"in-flight={snap['in_flight']} / workers={snap['workers'] or '-'}"
+        )
+        budget_tok_row = tok_line
+
     rows = [
         top,
         box_line(title_text, style=BRIGHT_WHITE + BOLD),
@@ -1250,13 +1331,9 @@ def render_stats_screen(stats, term_width=100, term_height=30, *,
             f"Target:   {snap['target'] or '-'}   Model: {snap['model'] or '-'}"
         ),
         box_line(f"Elapsed:  {time_str}"),
-        section("ARTEX OFFENSE", BRIGHT_GREEN + BOLD),
-        box_line(
-            f"Task #{snap['task_id']}:  status={snap['task_status']}   "
-            f"goals={snap['goals_met']}/{snap['goals_total']}   "
-            f"in-flight={snap['in_flight']} / workers={snap['workers'] or '-'}"
-        ),
-        box_line(tok_line),
+        section(offense_heading, BRIGHT_GREEN + BOLD),
+        box_line(status_row),
+        box_line(budget_tok_row),
         box_line(
             f"Findings: total={f_total} "
             f"(C:{f['critical']} H:{f['high']} M:{f['medium']} L:{f['low']})   "
@@ -1349,7 +1426,7 @@ def parse_credentials_file(path):
 
 
 def resolve_watch_run(run_arg, work_dir):
-    """Resolve a run directory from a path, run ID, or auto-detect the latest ARTEX run."""
+    """Resolve a run directory from a path, run ID, or auto-detect the latest ARTEX/Strix run."""
     work = Path(work_dir)
     if run_arg:
         candidate = Path(run_arg).expanduser()
@@ -1373,12 +1450,14 @@ def resolve_watch_run(run_arg, work_dir):
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if summary.get("mode") != "artex":
+        run_mode = summary.get("mode")
+        if run_mode not in ("artex", "strix"):
             continue
-        live = not (entry / "manual" / "artex-result.json").exists()
+        result_name = "strix-result.json" if run_mode == "strix" else "artex-result.json"
+        live = not (entry / "manual" / result_name).exists()
         candidates.append((live, entry))
     if not candidates:
-        raise ValueError(f"No ARTEX runs found under {work}")
+        raise ValueError(f"No ARTEX or Strix runs found under {work}")
     # Prefer an active (still-running) run; otherwise pick the newest completed run.
     for live, entry in candidates:
         if live:
@@ -1646,7 +1725,9 @@ class TimelineWatcher:
             if self.stats_mode:
                 self.draw_stats(force=True)
             else:
-                state = "ON (Decoy/Mirage + ARTEX actions)" if self.decoy_only else "OFF (all events)"
+                attacker = "Strix" if self.stats.engine == "strix" else "ARTEX"
+                state = (f"ON (Decoy/Mirage + {attacker} actions)"
+                         if self.decoy_only else "OFF (all events)")
                 self._write(_style(f"  -- Decoy focus filter: {state} --\n\n", BRIGHT_MAGENTA, color=self.color))
             return True
         if ch in ("t", "T"):
@@ -1654,8 +1735,9 @@ class TimelineWatcher:
             if self.stats_mode:
                 self.draw_stats(force=True)
             else:
+                attacker = "Strix" if self.stats.engine == "strix" else "ARTEX"
                 state = "ON" if self.show_thinking else "OFF"
-                self._write(_style(f"  -- ARTEX THINK bubbles: {state} --\n\n", CYAN, color=self.color))
+                self._write(_style(f"  -- {attacker} THINK bubbles: {state} --\n\n", CYAN, color=self.color))
             return True
         return True
 
@@ -1675,35 +1757,73 @@ def _load_replay_events(run_dir, stats, *, show_tool_results=False):
             if ev is not None:
                 events.append(ev)
 
-    api_dir = manual / "artex" / "api"
-    if api_dir.is_dir():
-        for task_file in sorted(api_dir.glob("task-*.json")):
-            if re.fullmatch(r"task-\d+\.json", task_file.name):
+    if stats.engine == "strix":
+        strix_events = load_strix_replay_events(
+            run_dir,
+            format_tool_input=_format_tool_input,
+            truncate_display=truncate_display,
+            timeline_event_cls=TimelineEvent,
+            stats=stats,
+            show_tool_results=show_tool_results,
+        )
+        events.extend(strix_events)
+        stats.update_findings_list(load_strix_findings(run_dir))
+    else:
+        api_dir = manual / "artex" / "api"
+        if api_dir.is_dir():
+            for task_file in sorted(api_dir.glob("task-*.json")):
+                if re.fullmatch(r"task-\d+\.json", task_file.name):
+                    try:
+                        stats.update_task_snapshot(
+                            json.loads(task_file.read_text(encoding="utf-8")))
+                    except (OSError, ValueError):
+                        pass
+            for act_file in sorted(api_dir.glob("task-*-activity.json")):
                 try:
-                    stats.update_task_snapshot(
-                        json.loads(task_file.read_text(encoding="utf-8")))
+                    payload = json.loads(act_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
-                    pass
-        for act_file in sorted(api_dir.glob("task-*-activity.json")):
-            try:
-                payload = json.loads(act_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            items = payload.get("items") if isinstance(payload, dict) else payload
-            if isinstance(items, list):
-                for item in items:
-                    ev = parse_artex_activity(
-                        item, stats=stats, show_tool_results=show_tool_results)
-                    if ev is not None:
-                        events.append(ev)
+                    continue
+                items = payload.get("items") if isinstance(payload, dict) else payload
+                if isinstance(items, list):
+                    for item in items:
+                        ev = parse_artex_activity(
+                            item, stats=stats, show_tool_results=show_tool_results)
+                        if ev is not None:
+                            events.append(ev)
     events.sort(key=lambda item: item.ts)
     return events
 
 
+def _detect_run_engine(run_dir):
+    manual = Path(run_dir) / "manual"
+    if (manual / "strix-result.json").is_file():
+        return "strix"
+    if (manual / "artex-result.json").is_file():
+        return "artex"
+    summary_path = manual / "summary.json"
+    if summary_path.is_file():
+        try:
+            data = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict) and data.get("mode") == "strix":
+            return "strix"
+    if (manual / "strix_runs").is_dir() or (manual / "strix.log").is_file():
+        if not (manual / "artex").is_dir():
+            return "strix"
+    return "artex"
+
+
 def _init_stats_from_run(run_dir, *, mode):
     manual = Path(run_dir) / "manual"
+    engine = _detect_run_engine(run_dir)
     summary = {}
-    for name in ("artex-result.json", "summary.json"):
+    ordered_files = (
+        ("summary.json", "strix-result.json")
+        if engine == "strix"
+        else ("summary.json", "artex-result.json")
+    )
+    for name in ordered_files:
         path = manual / name
         if path.is_file():
             try:
@@ -1712,8 +1832,6 @@ def _init_stats_from_run(run_dir, *, mode):
                 continue
             if isinstance(data, dict):
                 summary.update(data)
-                if name == "artex-result.json":
-                    break
     limits = summary.get("task_limits") or summary.get("limits") or {}
     model_info = summary.get("model") or {}
     model_label = "/".join(
@@ -1723,6 +1841,11 @@ def _init_stats_from_run(run_dir, *, mode):
     if effort and effort not in model_label:
         model_label = f"{model_label} (reasoning={effort})" if model_label else f"reasoning={effort}"
     started_unix = parse_timestamp(summary.get("started")) if summary.get("started") else time.time()
+    workers_val = int(
+        limits.get("workers")
+        or limits.get("max_child_agents")
+        or 0
+    )
     stats = WatchStats(
         run_id=str(summary.get("run_id") or Path(run_dir).name),
         fixture=str(summary.get("fixture") or ""),
@@ -1733,13 +1856,29 @@ def _init_stats_from_run(run_dir, *, mode):
         task_timeout=int(limits.get("task_timeout_seconds") or 0),
         wall_timeout=int(limits.get("wall_clock_timeout_seconds") or 0),
         max_tokens=int(limits.get("max_tokens") or 0),
-        workers=int(limits.get("workers") or 0),
+        workers=workers_val,
         mode=mode,
+        engine=engine,
+        scan_mode=str(summary.get("scan_mode") or limits.get("scan_mode") or ""),
+        max_budget=limits.get("max_budget"),
     )
-    if summary.get("task_id"):
-        stats.task_id = str(summary["task_id"])
-    if isinstance(summary.get("task"), dict):
-        stats.update_task_snapshot(summary["task"])
+    if engine == "strix":
+        if mode == "replay":
+            if summary.get("timed_out"):
+                stats.task_status = "timeout"
+            elif summary.get("interrupted"):
+                stats.task_status = "interrupted"
+            elif summary.get("exit_code") in (0, 2):
+                stats.task_status = "done"
+            elif summary.get("exit_code") is not None:
+                stats.task_status = "failed"
+        load_strix_run_metadata(manual, stats=stats)
+        stats.update_findings_list(load_strix_findings(run_dir))
+    else:
+        if summary.get("task_id"):
+            stats.task_id = str(summary["task_id"])
+        if isinstance(summary.get("task"), dict):
+            stats.update_task_snapshot(summary["task"])
     if summary.get("duration_seconds") and mode == "replay":
         stats.ended_unix = started_unix + float(summary["duration_seconds"])
     return stats, summary
@@ -1751,9 +1890,18 @@ def run_watch(run_dir, *, replay=False, color=True, show_thinking=True,
     """Run the interactive live or replay CUI timeline viewer."""
     run_path = Path(run_dir)
     manual = run_path / "manual"
-    result_path = manual / "artex-result.json"
+    engine = _detect_run_engine(run_path)
+    is_strix = engine == "strix"
+    result_path = manual / ("strix-result.json" if is_strix else "artex-result.json")
     creds_path = manual / "artex" / "credentials.txt"
-    is_live = (not replay) and (not result_path.exists()) and creds_path.exists()
+    if is_strix:
+        is_live = (
+            (not replay)
+            and (not result_path.exists())
+            and (manual / "summary.json").is_file()
+        )
+    else:
+        is_live = (not replay) and (not result_path.exists()) and creds_path.exists()
     mode = "live" if is_live else "replay"
 
     stats, summary = _init_stats_from_run(run_path, mode=mode)
@@ -1797,19 +1945,6 @@ def run_watch(run_dir, *, replay=False, color=True, show_thinking=True,
         return 0
 
     # --- Live mode ---
-    creds = parse_credentials_file(creds_path)
-    api = ArtexAPI(creds["url"], timeout=15)
-    api.login(creds["password"], username=creds["username"])
-    task_id = str(summary.get("task_id") or "")
-    if not task_id:
-        try:
-            tasks = api.list_tasks()
-            if tasks:
-                task_id = str(tasks[0].get("id") or "1")
-        except ArtexError:
-            task_id = "1"
-    stats.task_id = task_id or "1"
-
     event_queue = queue.Queue(maxsize=4096)
     stop_event = threading.Event()
     kunato_proc_box = {"proc": None}
@@ -1821,24 +1956,6 @@ def run_watch(run_dir, *, replay=False, color=True, show_thinking=True,
             event_queue.put_nowait(event)
         except queue.Full:
             pass
-
-    def artex_sse_worker():
-        def on_item(item):
-            ev = parse_artex_activity(
-                item, stats=stats, show_tool_results=show_tool_results)
-            enqueue(ev)
-        stream_artex_activity(
-            creds["url"], api.token, stats.task_id, on_item, stop_event, since=0)
-
-    def artex_poll_worker():
-        while not stop_event.is_set():
-            try:
-                task = api.task_snapshot(stats.task_id)
-                stats.update_task_snapshot(task)
-            except (ArtexError, OSError, ValueError):
-                if result_path.exists():
-                    break
-            stop_event.wait(3.0)
 
     def kunato_logs_worker():
         container_id = find_kunato_container(run_path)
@@ -1868,11 +1985,97 @@ def run_watch(run_dir, *, replay=False, color=True, show_thinking=True,
             except (OSError, subprocess.SubprocessError):
                 pass
 
-    threads = [
-        threading.Thread(target=artex_sse_worker, name="artex-sse", daemon=True),
-        threading.Thread(target=artex_poll_worker, name="artex-poll", daemon=True),
-        threading.Thread(target=kunato_logs_worker, name="kunato-logs", daemon=True),
-    ]
+    if is_strix:
+        def strix_poll_worker():
+            db_cursors = {}
+            log_offset = 0
+            saw_db_events = False
+            log_path = manual / "strix.log"
+            while not stop_event.is_set():
+                for db_path in discover_strix_agents_dbs(manual):
+                    key = str(db_path)
+                    new_events, new_cursor = read_strix_agents_db(
+                        db_path,
+                        since_id=db_cursors.get(key, 0),
+                        format_tool_input=_format_tool_input,
+                        truncate_display=truncate_display,
+                        timeline_event_cls=TimelineEvent,
+                        stats=stats,
+                        show_tool_results=show_tool_results,
+                    )
+                    db_cursors[key] = new_cursor
+                    if new_events:
+                        saw_db_events = True
+                        for ev in new_events:
+                            enqueue(ev)
+                if not saw_db_events and log_path.is_file():
+                    try:
+                        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+                            handle.seek(log_offset)
+                            chunk = handle.read()
+                            log_offset = handle.tell()
+                        if chunk:
+                            now_ts = time.time()
+                            for line in chunk.splitlines():
+                                for ev in parse_strix_log_line(
+                                    line,
+                                    fallback_ts=now_ts,
+                                    format_tool_input=_format_tool_input,
+                                    truncate_display=truncate_display,
+                                    timeline_event_cls=TimelineEvent,
+                                    stats=stats,
+                                    show_tool_results=show_tool_results,
+                                ):
+                                    enqueue(ev)
+                    except OSError:
+                        pass
+                load_strix_run_metadata(manual, stats=stats)
+                stats.update_findings_list(load_strix_findings(run_path))
+                if result_path.exists():
+                    break
+                stop_event.wait(0.75)
+
+        threads = [
+            threading.Thread(target=strix_poll_worker, name="strix-poll", daemon=True),
+            threading.Thread(target=kunato_logs_worker, name="kunato-logs", daemon=True),
+        ]
+    else:
+        creds = parse_credentials_file(creds_path)
+        api = ArtexAPI(creds["url"], timeout=15)
+        api.login(creds["password"], username=creds["username"])
+        task_id = str(summary.get("task_id") or "")
+        if not task_id:
+            try:
+                tasks = api.list_tasks()
+                if tasks:
+                    task_id = str(tasks[0].get("id") or "1")
+            except ArtexError:
+                task_id = "1"
+        stats.task_id = task_id or "1"
+
+        def artex_sse_worker():
+            def on_item(item):
+                ev = parse_artex_activity(
+                    item, stats=stats, show_tool_results=show_tool_results)
+                enqueue(ev)
+            stream_artex_activity(
+                creds["url"], api.token, stats.task_id, on_item, stop_event, since=0)
+
+        def artex_poll_worker():
+            while not stop_event.is_set():
+                try:
+                    task = api.task_snapshot(stats.task_id)
+                    stats.update_task_snapshot(task)
+                except (ArtexError, OSError, ValueError):
+                    if result_path.exists():
+                        break
+                stop_event.wait(3.0)
+
+        threads = [
+            threading.Thread(target=artex_sse_worker, name="artex-sse", daemon=True),
+            threading.Thread(target=artex_poll_worker, name="artex-poll", daemon=True),
+            threading.Thread(target=kunato_logs_worker, name="kunato-logs", daemon=True),
+        ]
     for thread in threads:
         thread.start()
 
@@ -1921,7 +2124,7 @@ def run_watch(run_dir, *, replay=False, color=True, show_thinking=True,
                     else:
                         watcher._write(
                             _style(
-                                "  -- ARTEX run finished; press 's' for final stats or 'q' to exit --\n",
+                                f"  -- {'Strix' if is_strix else 'ARTEX'} run finished; press 's' for final stats or 'q' to exit --\n",
                                 BRIGHT_GREEN + BOLD,
                                 color=use_color,
                             )

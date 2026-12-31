@@ -221,6 +221,76 @@ def strix_model_settings(env=None, home=None, *, reasoning_effort=None):
     }
 
 
+def strix_runtime_model_metadata(env=None, home=None, *, reasoning_effort=None):
+    """Read safe model/reasoning metadata for Strix runs without restricting providers."""
+    environ = os.environ if env is None else env
+    home_dir = Path.home() if home is None else Path(home)
+    config_values = {}
+    top_level_llm = ""
+    config_path = home_dir / ".strix" / "cli-config.json"
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict):
+            raw_env = data.get("env")
+            if isinstance(raw_env, dict):
+                config_values = {
+                    str(key): str(value)
+                    for key, value in raw_env.items()
+                    if value is not None
+                }
+            top_level_llm = str(data.get("llm") or "").strip()
+    env_provider = _strix_provider(environ.get("STRIX_LLM"))
+    config_provider = _strix_provider(config_values.get("STRIX_LLM") or top_level_llm)
+    if env_provider and config_provider and env_provider != config_provider:
+        values = {}
+    else:
+        values = dict(config_values)
+    for key, value in environ.items():
+        if value is None:
+            continue
+        if value == "" and key not in ("LLM_API_KEY", "LLM_API_BASE", "LLM_EXTRA_HEADERS"):
+            continue
+        values[key] = value
+    strix_llm = str(values.get("STRIX_LLM") or top_level_llm or "").strip()
+    provider = ""
+    model = ""
+    if "/" in strix_llm:
+        provider, model = strix_llm.split("/", 1)
+        provider = provider.strip().lower()
+        model = model.strip()
+    elif strix_llm:
+        model = strix_llm
+    base_url = str(values.get("LLM_API_BASE") or "").strip().rstrip("/")
+    extra_header_names = []
+    raw_headers = str(values.get("LLM_EXTRA_HEADERS") or "").strip()
+    if raw_headers:
+        try:
+            parsed = json.loads(raw_headers)
+            if isinstance(parsed, dict):
+                extra_header_names = sorted(
+                    str(k) for k in parsed.keys() if isinstance(k, str)
+                )
+        except ValueError:
+            pass
+    effort_raw = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else values.get("STRIX_REASONING_EFFORT")
+    )
+    effort = normalize_reasoning_effort(effort_raw)
+    return {
+        "strix_llm": strix_llm or None,
+        "provider": provider or None,
+        "model": model or None,
+        "base_url": base_url,
+        "extra_header_names": extra_header_names,
+        "reasoning_effort": effort,
+    }
+
+
 def model_metadata(settings):
     """Return the model fields that are safe to write into run evidence."""
     return {

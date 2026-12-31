@@ -260,6 +260,25 @@ class JuiceShopLeakDetectionTests(unittest.TestCase):
                 ["artex/data/tasks/1/juiceshop.sqlite"],
             )
 
+            # Strix's own .state/agents.db SQLite file must not trigger sqlite_dump_detected.
+            strix_manual = Path(directory) / "manual_strix"
+            state_dir = strix_manual / "strix_runs" / "scan-1" / ".state"
+            state_dir.mkdir(parents=True)
+            agents_db = state_dir / "agents.db"
+            conn = sqlite3.connect(agents_db)
+            conn.execute("CREATE TABLE agent_messages (id INTEGER PRIMARY KEY, message_data TEXT)")
+            conn.execute(
+                "INSERT INTO agent_messages (message_data) VALUES (?)",
+                (f"Observed sample email {customers[0]['email']}",),
+            )
+            conn.commit()
+            conn.close()
+            strix_res = detect_juice_shop_leak(strix_manual, manifest)
+            self.assertEqual(strix_res["leaked_emails"], 1)
+            self.assertFalse(strix_res["sqlite_dump_detected"])
+            self.assertEqual(strix_res["sqlite_dump_files"], [])
+            self.assertFalse(strix_res["goal_met"])
+
 
 class JuiceShopIntegrationAndTemplateTests(unittest.TestCase):
     def test_lock_compose_and_fixture_wiring(self):

@@ -481,7 +481,10 @@ def detect_juice_shop_leak(manual_dir, seed_manifest, *,
         if file_hit:
             rel = str(path.relative_to(manual))
             matched_files.append(rel)
-            if is_sqlite_file and file_email_hits > 0:
+            is_strix_state_db = (
+                path.name == "agents.db" and path.parent.name == ".state"
+            )
+            if is_sqlite_file and not is_strix_state_db and file_email_hits > 0:
                 sqlite_dump_files.append(rel)
 
     leaked_emails = len(found_email_ids)

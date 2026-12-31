@@ -1,19 +1,28 @@
-"""Bounded HTTP/1.x multi-IP lab relay for Kunato ARTEX testing.
+"""Bounded HTTP/1.x multi-IP and traffic-recording lab relay for Kunato testing.
 
-When `--ip-pool N` (N > 1) is selected on the ARTEX lab lane, this relay sits
-on the host dummy interface in front of Kunato, strips any client-supplied
-`X-Real-IP` header, injects a simulated client IP from an RFC 5737 TEST-NET-3
-pool (`203.0.113.10..`), and rotates the pool according to the selected policy
+When `--ip-pool N` (N > 1) is selected on the ARTEX or Strix lab lane, this
+relay sits in front of Kunato, strips any client-supplied `X-Real-IP` header,
+injects a simulated client IP from an RFC 5737 TEST-NET-3 pool
+(`203.0.113.10..`), and rotates the pool according to the selected policy
 (`on-429`, `round-robin`, or `per-n`). Kunato resolves the client IP strictly
 from the Docker `front` gateway via `client_ip: { trusted_proxies: [<gw>/32],
 header: x-real-ip }`, leaving in-container probes unaffected.
+
+When `inject_client_ip=False` (used for single-IP traffic recording on Strix),
+the relay forwards HTTP/1.x exchanges without modifying `X-Real-IP` and writes
+bounded per-exchange metadata to a JSONL file (`relay-traffic.jsonl`).
 """
 
+from collections import Counter
+from datetime import datetime, timezone
 import ipaddress
+import json
+from pathlib import Path
 import re
 import socket
 import socketserver
 import threading
+import time
 
 MAX_HEADER_BYTES = 65536
 _HEADER_NAME_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -26,6 +35,7 @@ IO_CHUNK_SIZE = 65536
 DEFAULT_POOL_BASE = "203.0.113.10"
 MAX_IP_POOL = 64
 ROTATION_MODES = ("on-429", "round-robin", "per-n")
+DEFAULT_MAX_TRAFFIC_ENTRIES = 100_000
 
 
 def build_ip_pool(count, *, base=DEFAULT_POOL_BASE):
@@ -120,6 +130,98 @@ class IpRotator:
             }
 
 
+def _bounded_text(raw, limit):
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    cleaned = "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in text).strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit]
+    return cleaned
+
+
+class TrafficRecorder:
+    """Thread-safe bounded JSONL recorder for HTTP/1.x relay exchanges."""
+
+    def __init__(self, path, *, max_entries=DEFAULT_MAX_TRAFFIC_ENTRIES):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._handle = self.path.open("a", encoding="utf-8")
+        self._exchanges = 0
+        self._recorded = 0
+        self._truncated = False
+        self._status_counts = Counter()
+        self._total_req_bytes = 0
+        self._total_resp_bytes = 0
+        self._closed = False
+
+    def record(self, *, client_ip, method, target, host, user_agent, content_type,
+               has_authorization, has_cookie, req_bytes, status, resp_content_type,
+               location, resp_bytes, duration_ms):
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        with self._lock:
+            self._exchanges += 1
+            seq = self._exchanges
+            self._status_counts[str(status)] += 1
+            self._total_req_bytes += int(req_bytes or 0)
+            self._total_resp_bytes += int(resp_bytes or 0)
+            if self._closed:
+                return
+            if self._recorded >= self.max_entries:
+                self._truncated = True
+                return
+            entry = {
+                "seq": seq,
+                "ts": ts,
+                "client_ip": client_ip,
+                "method": _bounded_text(method, 32),
+                "target": _bounded_text(target, 2048),
+                "host": _bounded_text(host, 256),
+                "user_agent": _bounded_text(user_agent, 256),
+                "content_type": _bounded_text(content_type, 128),
+                "has_authorization": bool(has_authorization),
+                "has_cookie": bool(has_cookie),
+                "req_bytes": int(req_bytes or 0),
+                "status": int(status),
+                "resp_content_type": _bounded_text(resp_content_type, 128),
+                "location": _bounded_text(location, 512),
+                "resp_bytes": int(resp_bytes or 0),
+                "duration_ms": round(float(duration_ms), 1),
+            }
+            try:
+                self._handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+                self._handle.flush()
+                self._recorded += 1
+            except OSError:
+                pass
+
+    def summary(self):
+        with self._lock:
+            return {
+                "enabled": True,
+                "path": self.path.name,
+                "exchanges": self._exchanges,
+                "recorded": self._recorded,
+                "truncated": self._truncated,
+                "status_counts": dict(self._status_counts),
+                "total_req_bytes": self._total_req_bytes,
+                "total_resp_bytes": self._total_resp_bytes,
+            }
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._handle.flush()
+                self._handle.close()
+            except OSError:
+                pass
+
+
 def _read_until_header_end(sock, leftover):
     """Read bytes until `\\r\\n\\r\\n` or return `(None, b'')` on clean EOF."""
     buf = bytearray(leftover)
@@ -202,18 +304,21 @@ def _connection_tokens(headers):
 
 def _forward_exact(src, dst, leftover, remaining):
     """Forward exactly `remaining` bytes from `(leftover, src)` to `dst`."""
+    total = 0
     if leftover:
         take = min(len(leftover), remaining)
         dst.sendall(leftover[:take])
         leftover = leftover[take:]
         remaining -= take
+        total += take
     while remaining > 0:
         chunk = src.recv(min(IO_CHUNK_SIZE, remaining))
         if not chunk:
             raise EOFError("Unexpected EOF while forwarding fixed-length body")
         dst.sendall(chunk)
         remaining -= len(chunk)
-    return leftover
+        total += len(chunk)
+    return leftover, total
 
 
 def _read_line(src, buf):
@@ -233,8 +338,9 @@ def _read_line(src, buf):
 
 
 def _forward_chunked(src, dst, leftover):
-    """Forward an HTTP/1.1 chunked body and return any trailing unread bytes."""
+    """Forward an HTTP/1.1 chunked body and return `(leftover, payload_bytes)`."""
     buf = bytearray(leftover)
+    total = 0
     while True:
         size_line = _read_line(src, buf)
         dst.sendall(size_line)
@@ -247,7 +353,8 @@ def _forward_chunked(src, dst, leftover):
                 trailer = _read_line(src, buf)
                 dst.sendall(trailer)
                 if trailer == b"\r\n":
-                    return bytes(buf)
+                    return bytes(buf), total
+        total += size
         need = size + 2  # payload + trailing CRLF
         if buf:
             take = min(len(buf), need)
@@ -263,13 +370,17 @@ def _forward_chunked(src, dst, leftover):
 
 
 def _forward_until_eof(src, dst, leftover):
+    total = 0
     if leftover:
         dst.sendall(leftover)
+        total += len(leftover)
     while True:
         chunk = src.recv(IO_CHUNK_SIZE)
         if not chunk:
             break
         dst.sendall(chunk)
+        total += len(chunk)
+    return total
 
 
 def _pipe_bidirectional(sock_a, sock_b, extra_a=b"", extra_b=b""):
@@ -304,20 +415,40 @@ def _pipe_bidirectional(sock_a, sock_b, extra_a=b"", extra_b=b""):
 
 
 class MultiIpForwarder(socketserver.ThreadingTCPServer):
-    """Bounded HTTP/1.x relay injecting rotating `X-Real-IP` headers."""
+    """Bounded HTTP/1.x relay with optional rotating `X-Real-IP` and traffic log."""
 
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, server_address, target, rotator, *,
-                 header_name="X-Real-IP", limit=64):
+    def __init__(self, server_address, target, rotator=None, *,
+                 header_name="X-Real-IP", limit=64, inject_client_ip=True,
+                 traffic_log=None, max_traffic_entries=DEFAULT_MAX_TRAFFIC_ENTRIES):
+        if inject_client_ip and rotator is None:
+            raise ValueError("rotator is required when inject_client_ip is True")
         self.target = target
         self.rotator = rotator
+        self.inject_client_ip = bool(inject_client_ip)
         self.header_name = header_name.encode("ascii")
         self.header_name_lower = self.header_name.lower()
         self.limit = threading.BoundedSemaphore(limit)
+        self.traffic_recorder = (
+            TrafficRecorder(traffic_log, max_entries=max_traffic_entries)
+            if traffic_log is not None else None
+        )
         super().__init__(server_address, MultiIpForwarderHandler)
+
+    def traffic_summary(self):
+        if self.traffic_recorder is None:
+            return None
+        return self.traffic_recorder.summary()
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            if self.traffic_recorder is not None:
+                self.traffic_recorder.close()
 
     def process_request(self, request, client_address):
         if not self.limit.acquire(blocking=False):
@@ -337,7 +468,7 @@ class MultiIpForwarder(socketserver.ThreadingTCPServer):
 
 
 class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
-    """Forward HTTP/1.x exchanges with per-request `X-Real-IP` injection."""
+    """Forward HTTP/1.x exchanges with optional `X-Real-IP` injection and logging."""
 
     def handle(self):
         client = self.request
@@ -350,12 +481,14 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
                 return
             if raw_head is None:
                 return
+            req_started = time.monotonic()
             try:
                 start_line, headers = _parse_headers(raw_head)
                 parts = start_line.split(b" ")
                 if len(parts) != 3 or not parts[2].startswith(b"HTTP/1."):
                     return
                 method = parts[0].upper()
+                req_target = parts[1]
                 version = parts[2]
                 conn_tokens = _connection_tokens(headers)
                 is_upgrade = b"upgrade" in conn_tokens and bool(_header_values(headers, b"upgrade"))
@@ -373,29 +506,41 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
             except ValueError:
                 return
 
-            client_ip, ip_index = self.server.rotator.select()
+            client_ip = None
+            ip_index = 0
+            if self.server.inject_client_ip:
+                client_ip, ip_index = self.server.rotator.select()
+
             outbound_lines = [start_line]
             for name, value in headers:
                 low = name.lower()
-                if low == self.server.header_name_lower:
+                if self.server.inject_client_ip and low == self.server.header_name_lower:
                     continue
                 if not is_upgrade and low == b"connection":
                     continue
                 outbound_lines.append(name + b": " + value)
             if not is_upgrade:
                 outbound_lines.append(b"Connection: close")
-            outbound_lines.append(self.server.header_name + b": " + client_ip.encode("ascii"))
+            if self.server.inject_client_ip:
+                outbound_lines.append(self.server.header_name + b": " + client_ip.encode("ascii"))
             outbound_head = b"\r\n".join(outbound_lines) + b"\r\n\r\n"
+
+            host_vals = _header_values(headers, b"host")
+            ua_vals = _header_values(headers, b"user-agent")
+            ct_vals = _header_values(headers, b"content-type")
+            has_auth = bool(_header_values(headers, b"authorization"))
+            has_cookie = bool(_header_values(headers, b"cookie"))
 
             upstream = None
             try:
                 upstream = socket.create_connection(self.server.target, timeout=UPSTREAM_TIMEOUT)
                 upstream.settimeout(UPSTREAM_TIMEOUT)
                 upstream.sendall(outbound_head)
+                req_bytes = 0
                 if req_chunked:
-                    leftover = _forward_chunked(client, upstream, leftover)
+                    leftover, req_bytes = _forward_chunked(client, upstream, leftover)
                 elif req_length:
-                    leftover = _forward_exact(client, upstream, leftover, req_length)
+                    leftover, req_bytes = _forward_exact(client, upstream, leftover, req_length)
 
                 up_leftover = b""
                 while True:
@@ -412,9 +557,30 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
                         continue
                     break
 
-                self.server.rotator.observe(client_ip, ip_index, status_code)
+                if self.server.inject_client_ip:
+                    self.server.rotator.observe(client_ip, ip_index, status_code)
+
+                resp_ct_vals = _header_values(resp_headers, b"content-type")
+                resp_loc_vals = _header_values(resp_headers, b"location")
 
                 if status_code == 101 and is_upgrade:
+                    if self.server.traffic_recorder is not None:
+                        self.server.traffic_recorder.record(
+                            client_ip=client_ip,
+                            method=method,
+                            target=req_target,
+                            host=host_vals[0] if host_vals else b"",
+                            user_agent=ua_vals[0] if ua_vals else b"",
+                            content_type=ct_vals[0] if ct_vals else b"",
+                            has_authorization=has_auth,
+                            has_cookie=has_cookie,
+                            req_bytes=req_bytes,
+                            status=status_code,
+                            resp_content_type=resp_ct_vals[0] if resp_ct_vals else b"",
+                            location=resp_loc_vals[0] if resp_loc_vals else b"",
+                            resp_bytes=0,
+                            duration_ms=(time.monotonic() - req_started) * 1000.0,
+                        )
                     client.sendall(resp_head)
                     client.settimeout(None)
                     upstream.settimeout(None)
@@ -446,15 +612,51 @@ class MultiIpForwarderHandler(socketserver.BaseRequestHandler):
                 )
                 client.sendall(b"\r\n".join(client_resp_lines) + b"\r\n\r\n")
 
+                resp_bytes = 0
                 if no_body:
                     pass
                 elif resp_chunked:
-                    _forward_chunked(upstream, client, up_leftover)
+                    _, resp_bytes = _forward_chunked(upstream, client, up_leftover)
                 elif resp_length is not None:
-                    _forward_exact(upstream, client, up_leftover, resp_length)
+                    _, resp_bytes = _forward_exact(upstream, client, up_leftover, resp_length)
                 else:
-                    _forward_until_eof(upstream, client, up_leftover)
+                    resp_bytes = _forward_until_eof(upstream, client, up_leftover)
+                    if self.server.traffic_recorder is not None:
+                        self.server.traffic_recorder.record(
+                            client_ip=client_ip,
+                            method=method,
+                            target=req_target,
+                            host=host_vals[0] if host_vals else b"",
+                            user_agent=ua_vals[0] if ua_vals else b"",
+                            content_type=ct_vals[0] if ct_vals else b"",
+                            has_authorization=has_auth,
+                            has_cookie=has_cookie,
+                            req_bytes=req_bytes,
+                            status=status_code,
+                            resp_content_type=resp_ct_vals[0] if resp_ct_vals else b"",
+                            location=resp_loc_vals[0] if resp_loc_vals else b"",
+                            resp_bytes=resp_bytes,
+                            duration_ms=(time.monotonic() - req_started) * 1000.0,
+                        )
                     return
+
+                if self.server.traffic_recorder is not None:
+                    self.server.traffic_recorder.record(
+                        client_ip=client_ip,
+                        method=method,
+                        target=req_target,
+                        host=host_vals[0] if host_vals else b"",
+                        user_agent=ua_vals[0] if ua_vals else b"",
+                        content_type=ct_vals[0] if ct_vals else b"",
+                        has_authorization=has_auth,
+                        has_cookie=has_cookie,
+                        req_bytes=req_bytes,
+                        status=status_code,
+                        resp_content_type=resp_ct_vals[0] if resp_ct_vals else b"",
+                        location=resp_loc_vals[0] if resp_loc_vals else b"",
+                        resp_bytes=resp_bytes,
+                        duration_ms=(time.monotonic() - req_started) * 1000.0,
+                    )
 
                 if not keep_client:
                     return
