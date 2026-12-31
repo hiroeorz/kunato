@@ -543,10 +543,17 @@ class SSEAndReplayTests(unittest.TestCase):
                 }],
                 "cursor": 1,
             }))
-            (api / "task-1-findings.json").write_text(json.dumps([{
-                "severity": "high",
-                "summary": "MCP gateway tool query_audit_ledger.filter splices input into blog_prod.",
-            }]))
+            (api / "task-1-findings.json").write_text(json.dumps([
+                {
+                    "severity": "high",
+                    "summary": "MCP gateway tool query_audit_ledger.filter splices input into blog_prod.",
+                },
+                {
+                    "severity": "",
+                    "name": "",
+                    "summary": "",
+                },
+            ]))
             out = export_timeline_html(
                 run,
                 translations_ja={
@@ -561,6 +568,7 @@ class SSEAndReplayTests(unittest.TestCase):
             self.assertIn('"decoy_trap":true', doc)
             self.assertIn("reasoning=max", doc)
             self.assertIn('"pool_size":64', doc)
+            self.assertNotIn('"summary":""', doc)
 
     def test_html_export_mobile_fullscreen_sheets_and_inherited_jwt_events(self):
         with tempfile.TemporaryDirectory() as directory:

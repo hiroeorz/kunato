@@ -69,6 +69,8 @@ def _load_findings(run_dir, *, translations_ja=None):
                             item.get("summary") or item.get("title")
                             or item.get("name") or ""
                         ).strip()
+                        if not summary:
+                            continue
                         severity = str(item.get("severity") or "info").lower()
                         entry = {
                             "severity": severity,
