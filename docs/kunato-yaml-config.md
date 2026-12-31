@@ -211,11 +211,19 @@ limits:
       exclude_paths: []
     email:
       mode: block
-      scope: engaged
+      scope: tiered
+      exempt_operators: true
       min_unique: 5
       include_probing: true
       include_sqlite_dump: true
       exclude_paths: []
+      drip:
+        enabled: true
+        window: 15m
+        source_min_unique: 10
+        route_min_unique: 30
+        route_min_sources: 3
+        route_duration: 15m
 
 protection:
   enabled: true
@@ -619,11 +627,18 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.response_dlp.credit_card.min_luhn_ratio` | `0.7` | Minimum ratio of Luhn-valid PAN occurrences over IIN-matching 13–19 digit candidates for bulk detection, `0.1..=1.0`. |
 | `limits.response_dlp.credit_card.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from credit-card DLP when every decoded/normalized path form matches (for example documentation pages listing test cards). |
 | `limits.response_dlp.email.mode` | `block` | `block`, `log`, or `off` for response-phase bulk email exfiltration detection (`response-dlp/email-bulk-exfiltration`). |
-| `limits.response_dlp.email.scope` | `engaged` | `engaged` (default: inspect only clients confirmed via Tier-2 CORS-immune decoy engagement, active tainted session, or probing/under-fire) or `all` (inspect every client unconditionally). |
+| `limits.response_dlp.email.scope` | `tiered` | `tiered` (default: three-tier policy — operators are auto-exempt when `exempt_operators: true`, unengaged non-operators receive bulk textual/structured/HTML responses with emails masked to `<first>***@***.invalid` including chunked streaming redaction past `max_response_body_bytes` while binary SQLite dumps still block, and confirmed attackers are blocked / oracle-degraded), `engaged` (block confirmed attackers only; pass unengaged responses unmodified), or `all` (block every non-operator client). |
+| `limits.response_dlp.email.exempt_operators` | `true` | Automatically exempt operator clients matched by `protection.allowlist` or an active per-client manual `kunato admin-access open --client <ip>` override (never broad non-client `open` or `default: open`). |
 | `limits.response_dlp.email.min_unique` | `5` | Minimum distinct case-insensitive email addresses required to trigger bulk email DLP, `1..=1000`. Single-user profile responses stay allowed for stealth. |
 | `limits.response_dlp.email.include_probing` | `true` | When `scope: engaged`, also treat sources confirmed by `behavior.probing` / `behavior.under_fire` (and non-decoy tainted sessions) as eligible for email DLP. |
 | `limits.response_dlp.email.include_sqlite_dump` | `true` | When enabled, inspect binary `SQLite format 3\0` database dump responses for embedded email addresses (`kind=sqlite_dump`) even though they contain NUL bytes. |
 | `limits.response_dlp.email.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from email DLP when every decoded/normalized path form matches. |
+| `limits.response_dlp.email.drip.enabled` | `true` | Track cumulative distinct email addresses across repeated low-volume responses (1–4 emails per response) to defeat slow IDOR loops, small-page walks, cross-IP JWT dripping, and distributed scraping. |
+| `limits.response_dlp.email.drip.window` | `15m` | Sliding budget window (`10s..=24h`) for per-IP, per-session, and normalized-route cumulative unique email counts. |
+| `limits.response_dlp.email.drip.source_min_unique` | `10` | Cumulative distinct case-insensitive email addresses returned to one IP or one session credential (cookie/Bearer) within `window` before subsequent email responses are masked (Tier 2) or blocked (Tier 3); `0` disables per-source/session budgets, `0..=1000`. Repeated responses carrying the same single email (such as `/api/me`) stay at count `1`. |
+| `limits.response_dlp.email.drip.route_min_unique` | `30` | Cumulative distinct email addresses returned across a normalized route pattern (such as `/api/users/:id`) within `window` before tripping the distributed route circuit breaker; `0` disables the route breaker, `0..=5000`. |
+| `limits.response_dlp.email.drip.route_min_sources` | `3` | Minimum distinct client IPs required alongside `route_min_unique` to trip the route circuit breaker, `1..=1000`. |
+| `limits.response_dlp.email.drip.route_duration` | `15m` | Duration (`10s..=24h`) a tripped route circuit breaker remains active, forcing masking (Tier 2) or blocking (Tier 3) on every non-operator email response on that route pattern. |
 
 ## Protection
 

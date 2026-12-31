@@ -1,11 +1,14 @@
 use std::borrow::Cow;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context as TaskContext, Poll};
 
 use bytes::Bytes;
-use http::{Response, StatusCode};
+use http::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, TRANSFER_ENCODING};
+use http::{HeaderValue, Response, StatusCode};
 use hyper::body::{Body, Frame};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::client_ip::ClientSource;
@@ -28,6 +31,21 @@ pub(crate) struct RuleGenerated;
 /// a soft-404 when `detect_spa_soft_404` is enabled.
 #[derive(Clone, Copy)]
 pub(crate) struct SpaSoft404;
+
+/// Effective response-phase email DLP disposition for the current client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmailDlpAction {
+    /// Disabled, excluded path, operator exemption, or unengaged under
+    /// `scope: engaged`.
+    Skip,
+    /// Unengaged non-operator under `scope: tiered`: mask bulk emails in
+    /// textual/structured/HTML responses (streaming past `max_response_body_bytes`);
+    /// binary SQLite dumps still block.
+    Mask,
+    /// Confirmed attacker (engaged) under any scope, or non-operator under
+    /// `scope: all`: block (or oracle-degrade) bulk email responses.
+    Block,
+}
 
 /// Metadata attached to a response blocked (or detected in `mode: detection`)
 /// by a response-phase rule so the proxy can couple response blocks into
@@ -109,6 +127,7 @@ pub async fn buffer_prefix(
 pub(crate) async fn inspect(
     config: &Arc<CompiledConfig>,
     metrics: &Metrics,
+    protection: &crate::protection::ProtectionState,
     upload_slots: &Arc<Semaphore>,
     jwt_observer: &crate::jwt::JwtOriginObserver,
     request: &http::request::Parts,
@@ -117,7 +136,7 @@ pub(crate) async fn inspect(
     response: Response<ProxyBody>,
     mut inspection: InspectionGuard,
     stealth_error: bool,
-    email_dlp_eligible: bool,
+    email_dlp_action: EmailDlpAction,
 ) -> Result<Response<ProxyBody>, HttpError> {
     if config.php.matches(request) && config.php.rejects_response(response.headers()) {
         crate::observations::reject(crate::console::model::RejectionReason::PhpResponse);
@@ -139,17 +158,33 @@ pub(crate) async fn inspect(
             .credit_card
             .is_path_excluded(request.uri.path())
         && crate::response_dlp::should_buffer_for_dlp(response.headers());
-    let need_email_dlp = email_dlp_eligible
-        && config.limits.response_dlp.email.is_active()
-        && !config
-            .limits
-            .response_dlp
-            .email
-            .is_path_excluded(request.uri.path())
-        && crate::response_dlp::should_buffer_for_email_dlp(
-            response.headers(),
-            config.limits.response_dlp.email.include_sqlite_dump,
-        );
+    let need_email_dlp = match email_dlp_action {
+        EmailDlpAction::Skip => false,
+        EmailDlpAction::Mask => {
+            config.limits.response_dlp.email.is_active()
+                && !config
+                    .limits
+                    .response_dlp
+                    .email
+                    .is_path_excluded(request.uri.path())
+                && crate::response_dlp::should_buffer_for_email_masking(
+                    response.headers(),
+                    config.limits.response_dlp.email.include_sqlite_dump,
+                )
+        }
+        EmailDlpAction::Block => {
+            config.limits.response_dlp.email.is_active()
+                && !config
+                    .limits
+                    .response_dlp
+                    .email
+                    .is_path_excluded(request.uri.path())
+                && crate::response_dlp::should_buffer_for_email_dlp(
+                    response.headers(),
+                    config.limits.response_dlp.email.include_sqlite_dump,
+                )
+        }
+    };
     let need_dlp_body = !skip_body_buffering && (need_cc_dlp || need_email_dlp);
     let need_body = !skip_body_buffering && (config.has_response_body_rules() || need_dlp_body);
     let buffered = if !need_body {
@@ -254,6 +289,7 @@ pub(crate) async fn inspect(
     };
     let mut body_truncated = buffered.truncated;
     let mut charset_checkable = true;
+    let mut encoding_decodable = true;
     let inspected_prefix: Cow<'_, [u8]> = match decoded_prefix {
         crate::decoding::DecodeOutcome::NotEncoded => Cow::Borrowed(&buffered.prefix),
         crate::decoding::DecodeOutcome::Decoded { body, complete } => {
@@ -272,6 +308,7 @@ pub(crate) async fn inspect(
         }
         crate::decoding::DecodeOutcome::Unsupported | crate::decoding::DecodeOutcome::Malformed => {
             charset_checkable = false;
+            encoding_decodable = false;
             metrics
                 .response_decode_skipped
                 .fetch_add(1, Ordering::Relaxed);
@@ -676,18 +713,201 @@ pub(crate) async fn inspect(
         }
     }
 
-    if need_body
-        && email_dlp_eligible
-        && let Some(finding) = crate::response_dlp::inspect_emails(
+    let email_finding = if need_body
+        && email_dlp_action != EmailDlpAction::Skip
+        && let Some(inspection_result) = crate::response_dlp::inspect_emails_detailed(
             &buffered.parts.headers,
             inspected_prefix.as_ref(),
             &config.limits.response_dlp.email,
             request.uri.path(),
-        )
-    {
+        ) {
+        let drip_trigger = if config.limits.response_dlp.email.drip.is_active()
+            && !inspection_result.is_sqlite_dump
+        {
+            let cookies = crate::request_view::cookie_pairs(&request.headers);
+            let bearer = crate::protection::bearer_token(&request.headers);
+            let host = crate::proxy::server::session_host(request);
+            protection.observe_response_emails(
+                source.client_ip,
+                &host,
+                &cookies,
+                bearer,
+                request.uri.path(),
+                &inspection_result.unique_hashes,
+                &config.protection,
+                &config.limits.response_dlp.email.drip,
+            )
+        } else {
+            None
+        };
+        inspection_result.bulk.or_else(|| {
+            drip_trigger.map(|trigger| crate::response_dlp::EmailFinding {
+                kind: trigger.finding_kind(),
+                count: trigger.count(),
+            })
+        })
+    } else {
+        None
+    };
+
+    if let Some(finding) = email_finding {
         let detection_only = config.mode() == crate::config::EnforcementMode::Detection;
         let scope = config.limits.response_dlp.email.scope.as_str();
+        // Binary SQLite dumps and undecodable Content-Encoding streams cannot
+        // be text-masked safely; always fail closed to BLOCK.
+        let effective_action = if finding.kind == crate::response_dlp::EmailFindingKind::SqliteDump
+            || !encoding_decodable
+        {
+            EmailDlpAction::Block
+        } else {
+            email_dlp_action
+        };
+        let action_label = match effective_action {
+            EmailDlpAction::Mask => "MASK",
+            EmailDlpAction::Block | EmailDlpAction::Skip => "BLOCK",
+        };
         match config.limits.response_dlp.email.mode {
+            crate::config::ResponseDlpMode::Block
+                if !detection_only && effective_action == EmailDlpAction::Mask =>
+            {
+                let encodings = if body_truncated {
+                    crate::decoding::parse_content_encodings(&buffered.parts.headers)
+                } else {
+                    Some(Vec::new())
+                };
+                if let Some(encodings) = encodings {
+                    metrics.response_masked.fetch_add(1, Ordering::Relaxed);
+                    crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                    crate::observations::dimension_match(
+                        crate::console::model::Phase::Response,
+                        "response-dlp",
+                        "email-bulk-exfiltration",
+                        crate::config::Action::Log,
+                    );
+                    crate::observations::rule_detail(
+                        crate::console::model::Phase::Response,
+                        "response-dlp",
+                        "email-bulk-exfiltration",
+                        crate::console::model::Disposition::Log,
+                    );
+                    let mut parts = buffered.parts;
+                    parts.headers.remove(CONTENT_ENCODING);
+                    parts.headers.remove(TRANSFER_ENCODING);
+                    parts.headers.remove(ETAG);
+                    parts
+                        .headers
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+                    if !body_truncated {
+                        let (masked, masked_total) =
+                            crate::response_dlp::mask_emails_bytes(inspected_prefix.as_ref());
+                        if let Ok(len) = HeaderValue::from_str(&masked.len().to_string()) {
+                            parts.headers.insert(CONTENT_LENGTH, len);
+                        } else {
+                            parts.headers.remove(CONTENT_LENGTH);
+                        }
+                        info!(
+                            phase = "response",
+                            category = "response-dlp",
+                            rule = "email-bulk-exfiltration",
+                            action = "MASK",
+                            kind = finding.kind.as_str(),
+                            matches = finding.count,
+                            masked = masked_total,
+                            scope,
+                            streaming = false,
+                            client = %source.client_ip,
+                            peer = %source.peer,
+                            status = parts.status.as_u16(),
+                            "response bulk emails masked"
+                        );
+                        return Ok(Response::from_parts(parts, crate::proxy::full_body(masked)));
+                    }
+
+                    parts.headers.remove(CONTENT_LENGTH);
+                    info!(
+                        phase = "response",
+                        category = "response-dlp",
+                        rule = "email-bulk-exfiltration",
+                        action = "MASK",
+                        kind = finding.kind.as_str(),
+                        matches = finding.count,
+                        scope,
+                        streaming = true,
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        status = parts.status.as_u16(),
+                        "response bulk emails streaming masked"
+                    );
+                    inspection.shrink_to(buffered.body.held_bytes());
+                    let guarded_raw = buffered.body.with_guard(Arc::new(inspection)).boxed();
+                    if encodings.is_empty() {
+                        let body = StreamingEmailMaskedBody::new(guarded_raw).boxed();
+                        return Ok(Response::from_parts(parts, body));
+                    }
+                    let permit = match Arc::clone(upload_slots).acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            warn!("response streaming mask semaphore is closed");
+                            return Err(HttpError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "response inspection unavailable",
+                            ));
+                        }
+                    };
+                    let max_decompressed = config
+                        .limits
+                        .max_response_body_bytes
+                        .saturating_mul(8)
+                        .max(STREAM_MASK_MIN_DECOMPRESSED_CAP_BYTES);
+                    let body = spawn_streaming_decoded_email_masker(
+                        guarded_raw,
+                        encodings,
+                        permit,
+                        max_decompressed,
+                    );
+                    return Ok(Response::from_parts(parts, body));
+                }
+                // Unsupported encoding layers fall through to fail-closed block.
+                crate::observations::rule_match(crate::console::model::Phase::Response, false);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                    crate::config::Action::Block,
+                );
+                crate::observations::reject_rule(
+                    crate::console::model::RejectionReason::ResponseRule,
+                    "response-dlp",
+                    "email-bulk-exfiltration",
+                );
+                metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "email-bulk-exfiltration",
+                    action = "BLOCK",
+                    kind = finding.kind.as_str(),
+                    matches = finding.count,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response blocked"
+                );
+                let mut response = forward::block_response_with_stealth(
+                    &crate::config::ResponseSpec::default(),
+                    crate::error_page::accepts_html(&request.headers),
+                    stealth_error,
+                );
+                response.extensions_mut().insert(RuleGenerated);
+                response.extensions_mut().insert(ResponseBlockInfo {
+                    category: "response-dlp".to_owned(),
+                    rule: "email-bulk-exfiltration".to_owned(),
+                    enforced: true,
+                });
+                return Ok(response);
+            }
             crate::config::ResponseDlpMode::Block if !detection_only => {
                 crate::observations::rule_match(crate::console::model::Phase::Response, false);
                 crate::observations::dimension_match(
@@ -751,7 +971,7 @@ pub(crate) async fn inspect(
                     phase = "response",
                     category = "response-dlp",
                     rule = "email-bulk-exfiltration",
-                    action = "BLOCK",
+                    action = action_label,
                     enforced = false,
                     kind = finding.kind.as_str(),
                     matches = finding.count,
@@ -782,6 +1002,7 @@ pub(crate) async fn inspect(
                     category = "response-dlp",
                     rule = "email-bulk-exfiltration",
                     action = "LOG",
+                    disposition = action_label,
                     kind = finding.kind.as_str(),
                     matches = finding.count,
                     scope,
@@ -841,6 +1062,259 @@ pub(crate) async fn inspect(
         });
     }
     Ok(forwarded)
+}
+
+const STREAM_MASK_MIN_DECOMPRESSED_CAP_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_MASK_READ_CHUNK_BYTES: usize = 16 * 1024;
+const STREAM_MASK_CHANNEL_CAPACITY: usize = 4;
+
+/// Streaming HTTP body wrapper that masks email addresses chunk-by-chunk across
+/// an uncompressed upstream response without buffering the entire body.
+struct StreamingEmailMaskedBody {
+    inner: ProxyBody,
+    masker: crate::response_dlp::StreamingEmailMasker,
+    done: bool,
+}
+
+impl StreamingEmailMaskedBody {
+    fn new(inner: ProxyBody) -> Self {
+        Self {
+            inner,
+            masker: crate::response_dlp::StreamingEmailMasker::new(),
+            done: false,
+        }
+    }
+}
+
+impl Body for StreamingEmailMaskedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(err))) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    let masked = this.masker.push_chunk(&data);
+                    if !masked.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(masked)))));
+                    }
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    let final_bytes = this.masker.finish();
+                    if !final_bytes.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(final_bytes)))));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+}
+
+struct ChannelReader {
+    rx: mpsc::Receiver<Result<Bytes, String>>,
+    current: Bytes,
+    offset: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: mpsc::Receiver<Result<Bytes, String>>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.current = chunk;
+                    self.offset = 0;
+                }
+                Some(Err(msg)) => return Err(std::io::Error::other(msg)),
+                None => return Ok(0),
+            }
+        }
+        let available = &self.current[self.offset..];
+        let take = available.len().min(buf.len());
+        buf[..take].copy_from_slice(&available[..take]);
+        self.offset += take;
+        if self.offset >= self.current.len() {
+            self.current = Bytes::new();
+            self.offset = 0;
+        }
+        Ok(take)
+    }
+}
+
+struct ChannelMaskedBody {
+    rx: mpsc::Receiver<Result<Bytes, BoxError>>,
+    _cancel: Option<oneshot::Sender<()>>,
+    done: bool,
+}
+
+impl ChannelMaskedBody {
+    fn new(rx: mpsc::Receiver<Result<Bytes, BoxError>>, cancel: oneshot::Sender<()>) -> Self {
+        Self {
+            rx,
+            _cancel: Some(cancel),
+            done: false,
+        }
+    }
+}
+
+impl Body for ChannelMaskedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        match this.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            Poll::Ready(Some(Err(err))) => {
+                this.done = true;
+                this._cancel = None;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.done = true;
+                this._cancel = None;
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+}
+
+fn spawn_streaming_decoded_email_masker(
+    mut raw_body: ProxyBody,
+    encodings: Vec<String>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    max_decompressed_bytes: usize,
+) -> ProxyBody {
+    let (raw_tx, raw_rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_MASK_CHANNEL_CAPACITY);
+    let (out_tx, out_rx) = mpsc::channel::<Result<Bytes, BoxError>>(STREAM_MASK_CHANNEL_CAPACITY);
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                _ = &mut cancel_rx => break,
+                frame = raw_body.frame() => frame,
+            };
+            match next {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let sent = tokio::select! {
+                        _ = &mut cancel_rx => break,
+                        res = raw_tx.send(Ok(data)) => res,
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(err)) => {
+                    let _ = raw_tx.send(Err(err.to_string())).await;
+                    break;
+                }
+                None => break,
+            }
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let reader: Box<dyn std::io::Read + Send> = Box::new(ChannelReader::new(raw_rx));
+        let Some(mut decoder) = crate::decoding::streaming_content_decoder(reader, &encodings)
+        else {
+            let _ = out_tx.blocking_send(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported response content-encoding for streaming masking",
+            ))));
+            return;
+        };
+        let mut masker = crate::response_dlp::StreamingEmailMasker::new();
+        let mut buf = vec![0u8; STREAM_MASK_READ_CHUNK_BYTES];
+        let mut total_decoded = 0usize;
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => {
+                    let tail = masker.finish();
+                    if !tail.is_empty() {
+                        let _ = out_tx.blocking_send(Ok(Bytes::from(tail)));
+                    }
+                    return;
+                }
+                Ok(n) => {
+                    total_decoded = total_decoded.saturating_add(n);
+                    if total_decoded > max_decompressed_bytes {
+                        let _ = out_tx.blocking_send(Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "decompressed response exceeded streaming email mask limit",
+                        ))));
+                        return;
+                    }
+                    let masked = masker.push_chunk(&buf[..n]);
+                    if !masked.is_empty() && out_tx.blocking_send(Ok(Bytes::from(masked))).is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = out_tx.blocking_send(Err(Box::new(err)));
+                    return;
+                }
+            }
+        }
+    });
+
+    ChannelMaskedBody::new(out_rx, cancel_tx).boxed()
 }
 
 fn response_media_type(headers: &http::HeaderMap) -> Option<String> {

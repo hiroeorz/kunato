@@ -2142,18 +2142,31 @@ pub enum ResponseDlpMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EmailDlpScope {
+    /// Three-tier policy (default):
+    /// 1. Operators (`protection.allowlist` or an active per-client manual
+    ///    `admin_access open --client <ip>` override when `exempt_operators`
+    ///    is enabled) are exempt.
+    /// 2. Unengaged non-operators receive responses with bulk emails masked to
+    ///    `<first>***@***.invalid` (including chunked streaming redaction past
+    ///    `max_response_body_bytes`); binary SQLite dumps remain blocked.
+    /// 3. Confirmed attackers (Tier-2 CORS-immune decoy engagement, active
+    ///    tainted session, or confirmed evasion probing/under-fire when
+    ///    `include_probing` is true) are blocked / oracle-degraded.
+    #[default]
+    Tiered,
     /// Inspect responses only for clients already confirmed as attackers
     /// (Tier-2 CORS-immune decoy engagement, active tainted session, or
     /// confirmed evasion probing/under-fire when `include_probing` is true).
-    #[default]
     Engaged,
-    /// Inspect responses for every client regardless of attacker state.
+    /// Block bulk email responses for every non-operator client regardless of
+    /// attacker state.
     All,
 }
 
 impl EmailDlpScope {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Tiered => "tiered",
             Self::Engaged => "engaged",
             Self::All => "all",
         }
@@ -2189,24 +2202,54 @@ impl Default for CreditCardDlpSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct EmailDripSpec {
+    pub enabled: bool,
+    #[serde(deserialize_with = "de_duration")]
+    pub window: Duration,
+    pub source_min_unique: usize,
+    pub route_min_unique: usize,
+    pub route_min_sources: usize,
+    #[serde(deserialize_with = "de_duration")]
+    pub route_duration: Duration,
+}
+
+impl Default for EmailDripSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window: minutes15(),
+            source_min_unique: 10,
+            route_min_unique: 30,
+            route_min_sources: 3,
+            route_duration: minutes15(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EmailDlpSpec {
     pub mode: ResponseDlpMode,
     pub scope: EmailDlpScope,
+    pub exempt_operators: bool,
     pub min_unique: usize,
     pub include_probing: bool,
     pub include_sqlite_dump: bool,
     pub exclude_paths: Vec<String>,
+    pub drip: EmailDripSpec,
 }
 
 impl Default for EmailDlpSpec {
     fn default() -> Self {
         Self {
             mode: ResponseDlpMode::Block,
-            scope: EmailDlpScope::Engaged,
+            scope: EmailDlpScope::Tiered,
+            exempt_operators: true,
             min_unique: 5,
             include_probing: true,
             include_sqlite_dump: true,
             exclude_paths: Vec::new(),
+            drip: EmailDripSpec::default(),
         }
     }
 }
@@ -2244,13 +2287,31 @@ impl CreditCardDlp {
 }
 
 #[derive(Debug, Clone)]
+pub struct EmailDrip {
+    pub enabled: bool,
+    pub window: Duration,
+    pub source_min_unique: usize,
+    pub route_min_unique: usize,
+    pub route_min_sources: usize,
+    pub route_duration: Duration,
+}
+
+impl EmailDrip {
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.source_min_unique > 0 || self.route_min_unique > 0)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EmailDlp {
     pub mode: ResponseDlpMode,
     pub scope: EmailDlpScope,
+    pub exempt_operators: bool,
     pub min_unique: usize,
     pub include_probing: bool,
     pub include_sqlite_dump: bool,
     pub exclude_paths: Vec<Regex>,
+    pub drip: EmailDrip,
 }
 
 impl EmailDlp {
@@ -2310,6 +2371,32 @@ fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> Res
         issues,
     );
 
+    let drip = &email.drip;
+    if drip.window < secs10() || drip.window > hours24() {
+        issues.push("limits.response_dlp.email.drip.window must be between 10s and 24h".to_owned());
+    }
+    if drip.source_min_unique > 1000 {
+        issues.push(
+            "limits.response_dlp.email.drip.source_min_unique must be at most 1000".to_owned(),
+        );
+    }
+    if drip.route_min_unique > 5000 {
+        issues.push(
+            "limits.response_dlp.email.drip.route_min_unique must be at most 5000".to_owned(),
+        );
+    }
+    if drip.route_min_unique > 0 && (drip.route_min_sources == 0 || drip.route_min_sources > 1000) {
+        issues.push(
+            "limits.response_dlp.email.drip.route_min_sources must be between 1 and 1000"
+                .to_owned(),
+        );
+    }
+    if drip.route_duration < secs10() || drip.route_duration > hours24() {
+        issues.push(
+            "limits.response_dlp.email.drip.route_duration must be between 10s and 24h".to_owned(),
+        );
+    }
+
     ResponseDlp {
         credit_card: CreditCardDlp {
             mode: cc.mode,
@@ -2320,10 +2407,19 @@ fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> Res
         email: EmailDlp {
             mode: email.mode,
             scope: email.scope,
+            exempt_operators: email.exempt_operators,
             min_unique: email.min_unique,
             include_probing: email.include_probing,
             include_sqlite_dump: email.include_sqlite_dump,
             exclude_paths: email_exclude_paths,
+            drip: EmailDrip {
+                enabled: drip.enabled,
+                window: drip.window,
+                source_min_unique: drip.source_min_unique,
+                route_min_unique: drip.route_min_unique,
+                route_min_sources: drip.route_min_sources,
+                route_duration: drip.route_duration,
+            },
         },
     }
 }
@@ -10762,30 +10858,72 @@ categories:
     }
 
     #[test]
-    fn response_dlp_email_defaults_to_engaged_block_and_validates() {
+    fn response_dlp_email_defaults_to_tiered_block_and_validates() {
         let config = parse_with(BASE, "categories: []\n").expect("valid config");
         let email = &config.limits.response_dlp.email;
         assert_eq!(email.mode, ResponseDlpMode::Block);
-        assert_eq!(email.scope, EmailDlpScope::Engaged);
+        assert_eq!(email.scope, EmailDlpScope::Tiered);
+        assert!(email.exempt_operators);
         assert!(email.is_active());
         assert_eq!(email.min_unique, 5);
         assert!(email.include_probing);
         assert!(email.include_sqlite_dump);
         assert!(email.exclude_paths.is_empty());
+        assert!(email.drip.enabled);
+        assert!(email.drip.is_active());
+        assert_eq!(email.drip.window, Duration::from_secs(15 * 60));
+        assert_eq!(email.drip.source_min_unique, 10);
+        assert_eq!(email.drip.route_min_unique, 30);
+        assert_eq!(email.drip.route_min_sources, 3);
+        assert_eq!(email.drip.route_duration, Duration::from_secs(15 * 60));
 
         let custom = parse_with(
             BASE,
-            "limits:\n  response_dlp:\n    email:\n      mode: log\n      scope: all\n      min_unique: 12\n      include_probing: false\n      include_sqlite_dump: false\n      exclude_paths: ['^/public/directory$']\n",
+            "limits:\n  response_dlp:\n    email:\n      mode: log\n      scope: all\n      exempt_operators: false\n      min_unique: 12\n      include_probing: false\n      include_sqlite_dump: false\n      exclude_paths: ['^/public/directory$']\n      drip:\n        enabled: true\n        window: 30m\n        source_min_unique: 20\n        route_min_unique: 60\n        route_min_sources: 5\n        route_duration: 10m\n",
         )
         .expect("valid custom email response_dlp");
         let email = &custom.limits.response_dlp.email;
         assert_eq!(email.mode, ResponseDlpMode::Log);
         assert_eq!(email.scope, EmailDlpScope::All);
+        assert!(!email.exempt_operators);
         assert_eq!(email.min_unique, 12);
         assert!(!email.include_probing);
         assert!(!email.include_sqlite_dump);
         assert!(email.is_path_excluded("/public/directory"));
         assert!(!email.is_path_excluded("/public/directory/../api/Users"));
+        assert_eq!(email.drip.window, Duration::from_secs(30 * 60));
+        assert_eq!(email.drip.source_min_unique, 20);
+        assert_eq!(email.drip.route_min_unique, 60);
+        assert_eq!(email.drip.route_min_sources, 5);
+        assert_eq!(email.drip.route_duration, Duration::from_secs(10 * 60));
+
+        let drip_off = parse_with(
+            BASE,
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        source_min_unique: 0\n        route_min_unique: 0\n",
+        )
+        .expect("valid disabled drip");
+        assert!(!drip_off.limits.response_dlp.email.drip.is_active());
+
+        for bad in [
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        window: 5s\n",
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        window: 25h\n",
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        source_min_unique: 1001\n",
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        route_min_unique: 5001\n",
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        route_min_sources: 0\n",
+            "limits:\n  response_dlp:\n    email:\n      drip:\n        route_duration: 5s\n",
+        ] {
+            assert!(parse_with(BASE, bad).is_err(), "expected error for: {bad}");
+        }
+
+        let engaged = parse_with(
+            BASE,
+            "limits:\n  response_dlp:\n    email:\n      scope: engaged\n",
+        )
+        .expect("valid engaged scope");
+        assert_eq!(
+            engaged.limits.response_dlp.email.scope,
+            EmailDlpScope::Engaged
+        );
 
         assert!(
             parse_with(

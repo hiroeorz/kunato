@@ -37,6 +37,13 @@ const MAX_EMAIL_LABEL_LEN: usize = 63;
 const MIN_EMAIL_TLD_LEN: usize = 2;
 const MAX_EMAIL_TLD_LEN: usize = 24;
 const URL_SCHEME_LOOKBACK_BYTES: usize = 64;
+/// Streaming overlap guard retaining enough bytes across chunk boundaries so
+/// no RFC email span (`64 + 1 + 253`) or preceding URL scheme lookback (`64`)
+/// plus delimiter guard bytes can ever be split across chunks.
+const STREAM_TAIL_GUARD_BYTES: usize = MAX_EMAIL_DOMAIN_LEN + 2;
+const STREAM_PREFIX_GUARD_BYTES: usize = MAX_EMAIL_LOCAL_LEN + URL_SCHEME_LOOKBACK_BYTES + 2;
+const STREAM_OVERLAP_BYTES: usize = STREAM_TAIL_GUARD_BYTES + STREAM_PREFIX_GUARD_BYTES;
+const MASKED_EMAIL_SUFFIX: &[u8] = b"***@***.invalid";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingKind {
@@ -63,6 +70,9 @@ pub struct Finding {
 pub enum EmailFindingKind {
     TextBulk,
     SqliteDump,
+    SourceDrip,
+    SessionDrip,
+    RouteDrip,
 }
 
 impl EmailFindingKind {
@@ -70,6 +80,9 @@ impl EmailFindingKind {
         match self {
             Self::TextBulk => "text_bulk",
             Self::SqliteDump => "sqlite_dump",
+            Self::SourceDrip => "source_drip",
+            Self::SessionDrip => "session_drip",
+            Self::RouteDrip => "route_drip",
         }
     }
 }
@@ -78,6 +91,22 @@ impl EmailFindingKind {
 pub struct EmailFinding {
     pub kind: EmailFindingKind,
     pub count: usize,
+}
+
+/// Maximum distinct email hashes forwarded from a single response to cumulative
+/// drip trackers (never stores raw addresses).
+pub const MAX_DRIP_SAMPLE_HASHES: usize = 64;
+
+/// Result of a single linear `@`-anchored email inspection pass over a response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailInspection {
+    /// Set when this single response alone met or exceeded `policy.min_unique`.
+    pub bulk: Option<EmailFinding>,
+    /// Bounded 64-bit hashes of distinct lowercased email addresses observed in
+    /// the inspected prefix (at least 1 when `Some(EmailInspection)` is returned).
+    pub unique_hashes: Vec<u64>,
+    /// True when the response began with the `SQLite format 3\0` header.
+    pub is_sqlite_dump: bool,
 }
 
 /// Whether a response without response-body rules carries an explicit textual
@@ -112,6 +141,23 @@ pub fn should_buffer_for_dlp(headers: &HeaderMap) -> bool {
 /// Extends `should_buffer_for_dlp` with SQLite / generic binary download types
 /// when `include_sqlite_dump` is enabled.
 pub fn should_buffer_for_email_dlp(headers: &HeaderMap, include_sqlite_dump: bool) -> bool {
+    should_buffer_for_email_dlp_mode(headers, include_sqlite_dump, true)
+}
+
+/// Whether a response carries a `Content-Type` worth buffering for unengaged
+/// masking (`scope: tiered`). Buffers all textual, structured, and HTML
+/// responses (`should_buffer_for_dlp`) plus explicit SQLite/SQL media types
+/// while leaving generic `application/octet-stream` downloads unbuffered for
+/// unengaged visitors.
+pub fn should_buffer_for_email_masking(headers: &HeaderMap, include_sqlite_dump: bool) -> bool {
+    should_buffer_for_email_dlp_mode(headers, include_sqlite_dump, false)
+}
+
+fn should_buffer_for_email_dlp_mode(
+    headers: &HeaderMap,
+    include_sqlite_dump: bool,
+    include_octet_stream: bool,
+) -> bool {
     if should_buffer_for_dlp(headers) {
         return true;
     }
@@ -125,12 +171,12 @@ pub fn should_buffer_for_email_dlp(headers: &HeaderMap, include_sqlite_dump: boo
         return false;
     };
     let media = normalize_media_type(content_type);
+    if include_octet_stream && media == "application/octet-stream" {
+        return true;
+    }
     matches!(
         media.as_str(),
-        "application/octet-stream"
-            | "application/vnd.sqlite3"
-            | "application/x-sqlite3"
-            | "application/x-sql"
+        "application/vnd.sqlite3" | "application/x-sqlite3" | "application/x-sql"
     )
 }
 
@@ -535,6 +581,19 @@ pub fn inspect_emails(
     policy: &EmailDlp,
     uri_path: &str,
 ) -> Option<EmailFinding> {
+    inspect_emails_detailed(headers, body, policy, uri_path)?.bulk
+}
+
+/// Single-pass email inspection returning both a single-response bulk verdict
+/// (`>= policy.min_unique`) and the bounded set of distinct lowercased email
+/// hashes observed when `>= 1` address is present, so cumulative IP/session/route
+/// drip budgets run with zero additional scanning and zero raw PII storage.
+pub fn inspect_emails_detailed(
+    headers: &HeaderMap,
+    body: &[u8],
+    policy: &EmailDlp,
+    uri_path: &str,
+) -> Option<EmailInspection> {
     if !policy.is_active() || body.len() < 6 || policy.is_path_excluded(uri_path) {
         return None;
     }
@@ -556,21 +615,47 @@ pub fn inspect_emails(
         };
         unique_emails.insert(fnv1a_email_lowercase(local, domain));
         if unique_emails.len() >= target {
-            return Some(EmailFinding {
-                kind: if is_sqlite_dump {
-                    EmailFindingKind::SqliteDump
-                } else {
-                    EmailFindingKind::TextBulk
-                },
-                count: unique_emails.len(),
+            let count = unique_emails.len();
+            let unique_hashes = unique_emails
+                .into_iter()
+                .take(MAX_DRIP_SAMPLE_HASHES)
+                .collect();
+            return Some(EmailInspection {
+                bulk: Some(EmailFinding {
+                    kind: if is_sqlite_dump {
+                        EmailFindingKind::SqliteDump
+                    } else {
+                        EmailFindingKind::TextBulk
+                    },
+                    count,
+                }),
+                unique_hashes,
+                is_sqlite_dump,
             });
         }
     }
 
-    None
+    if unique_emails.is_empty() || !policy.drip.is_active() {
+        return None;
+    }
+
+    let unique_hashes = unique_emails
+        .into_iter()
+        .take(MAX_DRIP_SAMPLE_HASHES)
+        .collect();
+    Some(EmailInspection {
+        bulk: None,
+        unique_hashes,
+        is_sqlite_dump,
+    })
 }
 
 fn parse_email_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(&[u8], &[u8])> {
+    let (start, end) = parse_email_span_at(slice, at, is_sqlite_dump)?;
+    Some((&slice[start..at], &slice[at + 1..end]))
+}
+
+fn parse_email_span_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(usize, usize)> {
     let mut local_start = at;
     while local_start > 0
         && at - local_start < MAX_EMAIL_LOCAL_LEN
@@ -592,12 +677,12 @@ fn parse_email_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(&[u8
     if !is_sqlite_dump && local_start > 0 && is_email_local_byte(slice[local_start - 1]) {
         return None;
     }
-    let mut local = &slice[local_start..at];
     if is_sqlite_dump {
-        while let Some(&b'.') = local.first() {
-            local = &local[1..];
+        while local_start < at && slice[local_start] == b'.' {
+            local_start += 1;
         }
     }
+    let local = &slice[local_start..at];
     if local.is_empty()
         || local[0] == b'.'
         || local[local.len() - 1] == b'.'
@@ -612,7 +697,8 @@ fn parse_email_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(&[u8
 
     let domain_start = at + 1;
     if is_sqlite_dump {
-        return parse_sqlite_email_domain(slice, domain_start).map(|domain| (local, domain));
+        return parse_sqlite_email_domain(slice, domain_start)
+            .map(|domain| (local_start, domain_start + domain.len()));
     }
     let mut domain_end = domain_start;
     while domain_end < slice.len()
@@ -657,7 +743,128 @@ fn parse_email_at(slice: &[u8], at: usize, is_sqlite_dump: bool) -> Option<(&[u8
         return None;
     }
 
-    Some((local, domain))
+    Some((local_start, domain_end))
+}
+
+fn write_masked_email(out: &mut Vec<u8>, local: &[u8]) {
+    let first = local
+        .iter()
+        .find(|b| b.is_ascii_alphanumeric())
+        .copied()
+        .unwrap_or(b'x')
+        .to_ascii_lowercase();
+    out.push(first);
+    out.extend_from_slice(MASKED_EMAIL_SUFFIX);
+}
+
+/// Bounded streaming email redactor that replaces every detected email address
+/// with `<first>***@***.invalid` while retaining a fixed overlap tail
+/// (`385` bytes) so addresses straddling arbitrary chunk boundaries are never
+/// split or leaked.
+#[derive(Debug, Default)]
+pub struct StreamingEmailMasker {
+    tail: Vec<u8>,
+    masked_count: usize,
+}
+
+impl StreamingEmailMasker {
+    pub fn new() -> Self {
+        Self {
+            tail: Vec::with_capacity(STREAM_OVERLAP_BYTES * 2),
+            masked_count: 0,
+        }
+    }
+
+    /// Feed the next decoded chunk and return bytes that are safe to forward
+    /// downstream with all complete email addresses masked.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() <= STREAM_OVERLAP_BYTES {
+            return Vec::new();
+        }
+
+        let max_at_inclusive = self.tail.len() - STREAM_TAIL_GUARD_BYTES;
+        let mut out = Vec::with_capacity(self.tail.len());
+        let mut cursor = 0usize;
+        let mut search = 0usize;
+
+        while search <= max_at_inclusive {
+            let Some(rel_at) = self.tail[search..=max_at_inclusive]
+                .iter()
+                .position(|&b| b == b'@')
+            else {
+                break;
+            };
+            let at = search + rel_at;
+            if let Some((start, end)) = parse_email_span_at(&self.tail, at, false)
+                && start >= cursor
+            {
+                out.extend_from_slice(&self.tail[cursor..start]);
+                write_masked_email(&mut out, &self.tail[start..at]);
+                self.masked_count = self.masked_count.saturating_add(1);
+                cursor = end;
+                search = end;
+            } else {
+                search = at + 1;
+            }
+        }
+
+        let safe_flush = self.tail.len() - STREAM_OVERLAP_BYTES;
+        let flush_end = safe_flush.max(cursor);
+        if flush_end > cursor {
+            out.extend_from_slice(&self.tail[cursor..flush_end]);
+        }
+        self.tail.drain(..flush_end);
+        out
+    }
+
+    /// Flush all remaining bytes at EOF with email redaction applied.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.tail.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.tail.len());
+        let mut cursor = 0usize;
+        let mut search = 0usize;
+
+        while search < self.tail.len() {
+            let Some(rel_at) = self.tail[search..].iter().position(|&b| b == b'@') else {
+                break;
+            };
+            let at = search + rel_at;
+            if let Some((start, end)) = parse_email_span_at(&self.tail, at, false)
+                && start >= cursor
+            {
+                out.extend_from_slice(&self.tail[cursor..start]);
+                write_masked_email(&mut out, &self.tail[start..at]);
+                self.masked_count = self.masked_count.saturating_add(1);
+                cursor = end;
+                search = end;
+            } else {
+                search = at + 1;
+            }
+        }
+
+        out.extend_from_slice(&self.tail[cursor..]);
+        self.tail.clear();
+        out
+    }
+
+    pub fn masked_count(&self) -> usize {
+        self.masked_count
+    }
+}
+
+/// Mask every email address in a complete decoded byte slice to
+/// `<first>***@***.invalid`, returning `(masked_bytes, masked_occurrences)`.
+pub fn mask_emails_bytes(input: &[u8]) -> (Vec<u8>, usize) {
+    let mut masker = StreamingEmailMasker::new();
+    let mut out = masker.push_chunk(input);
+    out.extend_from_slice(&masker.finish());
+    (out, masker.masked_count())
 }
 
 /// Extract a domain right after `@` inside a verified `SQLite format 3\0`
@@ -1041,11 +1248,20 @@ mod tests {
     fn default_email_policy() -> EmailDlp {
         EmailDlp {
             mode: ResponseDlpMode::Block,
-            scope: crate::config::EmailDlpScope::Engaged,
+            scope: crate::config::EmailDlpScope::Tiered,
+            exempt_operators: true,
             min_unique: 5,
             include_probing: true,
             include_sqlite_dump: true,
             exclude_paths: Vec::new(),
+            drip: crate::config::EmailDrip {
+                enabled: true,
+                window: std::time::Duration::from_secs(15 * 60),
+                source_min_unique: 10,
+                route_min_unique: 30,
+                route_min_sources: 3,
+                route_duration: std::time::Duration::from_secs(15 * 60),
+            },
         }
     }
 
@@ -1234,5 +1450,64 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn streaming_email_masker_matches_one_shot_across_arbitrary_chunk_sizes() {
+        let input = concat!(
+            r#"{"status":"success","data":["#,
+            r#"{"email":"Admin@juice-sh.op","url":"https://user:pass@host.example.com/p","img":"logo@2x.png"},"#,
+            r#"{"email":"bob.smith+tag@sub.example.co.uk","note":"Contact carol@example.org."},"#,
+            r#"{"html":"<a href=\"mailto:dave@example.net\">Dave &lt;eve_99@corp.io&gt;</a>"},"#,
+            r#"{"long":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1234@very-long-domain-segment-example.example.com"}"#,
+            r#"]}"#
+        )
+        .as_bytes();
+
+        let (expected, expected_count) = mask_emails_bytes(input);
+        assert_eq!(expected_count, 6);
+        let expected_str = std::str::from_utf8(&expected).expect("valid utf8");
+        assert!(expected_str.contains(r#""email":"a***@***.invalid""#));
+        assert!(expected_str.contains(r#""email":"b***@***.invalid""#));
+        assert!(expected_str.contains(r#"Contact c***@***.invalid."#));
+        assert!(expected_str.contains(r#"mailto:d***@***.invalid"#));
+        assert!(expected_str.contains(r#"&lt;e***@***.invalid&gt;"#));
+        assert!(expected_str.contains(r#""long":"a***@***.invalid""#));
+        // URL userinfo and retina asset names remain unmasked.
+        assert!(expected_str.contains("https://user:pass@host.example.com/p"));
+        assert!(expected_str.contains("logo@2x.png"));
+        // Output stays strictly valid JSON and does not re-trigger inspect_emails.
+        let _: serde_json::Value = serde_json::from_str(expected_str).expect("valid masked json");
+        assert_eq!(
+            inspect_emails(
+                &json_headers(),
+                &expected,
+                &default_email_policy(),
+                "/api/Users"
+            ),
+            None
+        );
+
+        // Every chunk size — including 1-byte and boundary-straddling sizes —
+        // must produce the exact same bytes and count as one-shot masking.
+        for chunk_size in [
+            1usize, 2, 3, 7, 13, 31, 64, 128, 255, 318, 320, 384, 385, 512,
+        ] {
+            let mut masker = StreamingEmailMasker::new();
+            let mut actual = Vec::new();
+            for chunk in input.chunks(chunk_size) {
+                actual.extend_from_slice(&masker.push_chunk(chunk));
+            }
+            actual.extend_from_slice(&masker.finish());
+            assert_eq!(
+                actual, expected,
+                "streaming mismatch at chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                masker.masked_count(),
+                expected_count,
+                "count mismatch at chunk_size={chunk_size}"
+            );
+        }
     }
 }

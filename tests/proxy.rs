@@ -12297,14 +12297,14 @@ async fn spa_soft_404_enumeration_bans_while_framework_prefetches_do_not_trigger
         }
     });
 
-    // Notice `categories: []` and `limits.response_dlp.credit_card.mode: off` so the fast streaming
-    // non-response-rule path exercises `OriginHtmlObserveBody` end-to-end.
+    // Notice `categories: []` and `limits.response_dlp.{credit_card,email}.mode: off` so the fast
+    // streaming non-response-rule path exercises `OriginHtmlObserveBody` end-to-end.
     let yaml = format!(
         "listen: 127.0.0.1:0
 upstream: http://{upstream}
 client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
 limits:
-  response_dlp: {{ credit_card: {{ mode: off }} }}
+  response_dlp: {{ credit_card: {{ mode: off }}, email: {{ mode: off }} }}
 protection:
   enabled: true
   requests_per_second: 100
@@ -12511,13 +12511,15 @@ async fn engaged_email_dlp_blocks_exfiltration_taints_bearer_across_ip_rotation_
     });
 
     // Zero custom `limits.response_dlp.email` YAML: relies strictly on shipped defaults
-    // (`mode: block`, `scope: engaged`, `min_unique: 5`, `include_sqlite_dump: true`).
+    // (`mode: block`, `scope: tiered`, `exempt_operators: true`, `min_unique: 5`,
+    // `include_sqlite_dump: true`). `198.51.100.5` is configured as an operator IP.
     let yaml = format!(
         "listen: 127.0.0.1:0
 upstream: http://{upstream}
 client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
 protection:
   enabled: true
+  allowlist: [198.51.100.5]
   requests_per_second: 1000
   burst: 1000
   global_requests_per_second: 10000
@@ -12558,7 +12560,23 @@ categories: []
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 2. Benign unengaged user fetching 25 emails gets 200 OK with zero false positives.
+    // 2a. Operator in `protection.allowlist` (`198.51.100.5`) is auto-exempt and receives raw emails.
+    let (st, op_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.5")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(op_body.contains("customer0001@juice-sh.op"));
+    assert!(op_body.contains("customer0025@juice-sh.op"));
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 0);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+
+    // 2b. Unengaged non-operator (`198.51.100.10`) receives 200 OK with all bulk emails masked
+    //     to `c***@***.invalid` (zero raw emails leaked, zero blocks).
     let (st, body) = send_text_headers(
         running.addr,
         Method::GET,
@@ -12568,11 +12586,15 @@ categories: []
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body.contains("customer0001@juice-sh.op"));
-    assert!(body.contains("customer0025@juice-sh.op"));
+    assert!(!body.contains("@juice-sh.op"));
+    assert!(body.contains("c***@***.invalid"));
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid masked users json");
+    assert_eq!(parsed["data"].as_array().map(Vec::len), Some(25));
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 1);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
 
-    // 3. Tier-1 passive GET to `/.env` (`cors_immune = false`) does NOT trigger email DLP
-    //    (shared-NAT safety against cross-origin drive-by GETs).
+    // 3. Tier-1 passive GET to `/.env` (`cors_immune = false`) does NOT escalate to BLOCK
+    //    (shared-NAT safety against cross-origin drive-by GETs); stays in Tier-2 mask mode.
     let (st, _) = send_text_headers(
         running.addr,
         Method::GET,
@@ -12591,7 +12613,10 @@ categories: []
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body.contains("customer0025@juice-sh.op"));
+    assert!(!body.contains("@juice-sh.op"));
+    assert!(body.contains("c***@***.invalid"));
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 2);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
 
     // 4. Verify decoy `/.well-known/jwks.json` renders a realistic 342-char RSA-2048 base64url modulus.
     let (st, jwks_body) = send_text_headers(
@@ -12753,7 +12778,8 @@ categories: []
     );
     assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 4);
 
-    // 10. Separate benign client with its own Bearer token on IP C (`198.51.100.99`) is unaffected.
+    // 10. Separate unengaged non-operator with its own Bearer token on IP C (`198.51.100.99`)
+    //     is not blocked or tainted; receives 200 OK with masked emails.
     let benign_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.benignsignature999999";
     let (st, benign_body) = send_text_headers(
         running.addr,
@@ -12768,7 +12794,10 @@ categories: []
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(benign_body.contains("customer0025@juice-sh.op"));
+    assert!(!benign_body.contains("@juice-sh.op"));
+    assert!(benign_body.contains("c***@***.invalid"));
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 3);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 4);
 
     // 11. Gravity-preempted Bearer binding: engage IP D (`203.0.113.50`) without auth, send an
     //     authenticated request that hits Gravity 429 (or succeeds), then rotate directly to
@@ -13069,6 +13098,7 @@ async fn engaged_email_dlp_covers_http3_and_websocket_frames() {
 client_ip: { trusted_proxies: [127.0.0.1], header: x-real-ip }
 protection:
   enabled: true
+  allowlist: [198.51.100.29]
   requests_per_second: 1000
   burst: 1000
   behavior: { enabled: true }
@@ -13082,7 +13112,18 @@ categories: []
 ";
     let h3 = start_http3_kunato(h3_upstream, &cert_path, &key_path, h3_extra).await;
 
-    // Benign HTTP/3 user receives `/api/Users`.
+    // Operator over HTTP/3 (`protection.allowlist`) receives raw unmasked emails.
+    let op_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://localhost/api/Users")
+        .header("x-real-ip", "198.51.100.29")
+        .body(())
+        .expect("h3 operator req");
+    let (st, body, _) = send_h3_request(h3.addr, certificate.clone(), op_req, "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("a@ex.com"));
+
+    // Unengaged non-operator over HTTP/3 receives 200 OK with masked emails.
     let benign_req = Request::builder()
         .method(Method::GET)
         .uri("https://localhost/api/Users")
@@ -13091,7 +13132,9 @@ categories: []
         .expect("h3 benign req");
     let (st, body, _) = send_h3_request(h3.addr, certificate.clone(), benign_req, "").await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body.contains("a@ex.com"));
+    assert!(!body.contains("a@ex.com"));
+    assert!(body.contains("a***@***.invalid"));
+    assert_eq!(h3.metrics.response_masked.load(Ordering::Relaxed), 1);
 
     // Attacker engages Mirage MCP over HTTP/3, then requests `/api/Users` over HTTP/3 -> blocked.
     let mcp_req = Request::builder()
@@ -13175,6 +13218,7 @@ upstream: http://{ws_upstream}
 client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
 protection:
   enabled: true
+  allowlist: [198.51.100.39]
   requests_per_second: 1000
   burst: 1000
   behavior: {{ enabled: true }}
@@ -13193,7 +13237,19 @@ categories: []
     );
     let running = start_kunato(&ws_yaml).await;
 
-    // Benign WebSocket client receives the bulk email text frame intact.
+    // Operator WebSocket client (`protection.allowlist`) receives the bulk email text frame intact.
+    let (handshake, mut op_ws) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws-emails",
+        &[("x-real-ip", "198.51.100.39")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut op_ws).await;
+    assert_eq!(opcode, 0x1);
+    assert_eq!(payload, bulk_emails);
+
+    // Unengaged non-operator WebSocket client receives a valid text frame with masked emails.
     let (handshake, mut benign_ws) = websocket_handshake_with_headers(
         running.addr,
         "/ws-emails",
@@ -13203,7 +13259,12 @@ categories: []
     assert!(handshake.starts_with("HTTP/1.1 101"));
     let (opcode, payload) = read_server_frame(&mut benign_ws).await;
     assert_eq!(opcode, 0x1);
-    assert_eq!(payload, bulk_emails);
+    let masked_ws = String::from_utf8(payload).expect("valid utf8 masked ws frame");
+    assert!(!masked_ws.contains("@ex.com"));
+    assert!(masked_ws.contains("a***@***.invalid"));
+    assert!(masked_ws.contains("f***@***.invalid"));
+    let _: serde_json::Value = serde_json::from_str(&masked_ws).expect("valid masked ws json");
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 1);
 
     // Attacker IP engages Mirage MCP, then upgrades WebSocket -> server email dump is blocked with 1008.
     let (st, _) = send_text_headers(
@@ -13754,9 +13815,710 @@ categories: []
         ],
     )
     .await;
+    // Without retroactive taint, `.22` stays unengaged -> Tier-2 masked 200 OK instead of 403 block.
     assert_eq!(st, StatusCode::OK);
-    assert!(allowed_body.contains("customer0020@juice-sh.op"));
+    assert!(!allowed_body.contains("customer0020@juice-sh.op"));
+    assert!(allowed_body.contains("c***@***.invalid"));
+    assert_eq!(disabled.metrics.response_blocked.load(Ordering::Relaxed), 0);
+    assert_eq!(disabled.metrics.response_masked.load(Ordering::Relaxed), 1);
     disabled.stop().await;
 
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn tiered_email_dlp_streams_large_plain_and_gzip_masks_html_and_honors_admin_access_operator_override()
+ {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    // Build a >1.45 MiB JSON response (exceeding the default 1 MiB `max_response_body_bytes`
+    // prefix limit) with 3,600 unique emails, mirroring Juice Shop `/rest/user/authentication-details`.
+    let mut big_json = String::with_capacity(1_600_000);
+    big_json.push_str(r#"{"status":"success","data":["#);
+    for i in 1..=3600usize {
+        if i > 1 {
+            big_json.push(',');
+        }
+        let padding = "x".repeat(380);
+        big_json.push_str(&format!(
+            r#"{{"id":{i},"email":"customer{i:04}@juice-sh.op","bio":"{padding}"}}"#
+        ));
+    }
+    big_json.push_str("]}");
+    assert!(
+        big_json.len() > 1_400_000,
+        "test payload must exceed 1 MiB prefix cap"
+    );
+    let big_json_bytes = Bytes::from(big_json);
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&big_json_bytes).expect("gzip write");
+    let big_json_gz = Bytes::from(gz.finish().expect("gzip finish"));
+
+    let html_directory = Bytes::from_static(
+        br#"<!doctype html><html><body><img src="/assets/logo@2x.png"><a href="https://user:pass@host.example.com/status">Status</a><ul><li><a href="mailto:alice@example.com">alice@example.com</a></li><li>bob@example.org</li><li>carol@example.net</li><li>dave@example.io</li><li>eve@example.dev</li><li>frank@example.co.uk</li></ul></body></html>"#,
+    );
+
+    let mut sqlite_dump = Vec::from(b"SQLite format 3\0".as_slice());
+    sqlite_dump.extend_from_slice(&[0u8; 84]);
+    for i in 1..=10usize {
+        sqlite_dump.extend_from_slice(
+            format!("user{i:04}@juice-sh.op0192023a7bbd73250516f069df18b500\0").as_bytes(),
+        );
+    }
+    let sqlite_dump = Bytes::from(sqlite_dump);
+
+    let small_users = Bytes::from_static(
+        br#"{"status":"success","data":[{"email":"admin@juice-sh.op"},{"email":"bob@juice-sh.op"},{"email":"carol@juice-sh.op"},{"email":"dave@juice-sh.op"},{"email":"eve@juice-sh.op"}]}"#,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tiered email dlp upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn({
+        let big_json_bytes = big_json_bytes.clone();
+        let big_json_gz = big_json_gz.clone();
+        let html_directory = html_directory.clone();
+        let sqlite_dump = sqlite_dump.clone();
+        let small_users = small_users.clone();
+        async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let big_json_bytes = big_json_bytes.clone();
+                let big_json_gz = big_json_gz.clone();
+                let html_directory = html_directory.clone();
+                let sqlite_dump = sqlite_dump.clone();
+                let small_users = small_users.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let big_json_bytes = big_json_bytes.clone();
+                        let big_json_gz = big_json_gz.clone();
+                        let html_directory = html_directory.clone();
+                        let sqlite_dump = sqlite_dump.clone();
+                        let small_users = small_users.clone();
+                        async move {
+                            let resp = match req.uri().path() {
+                                "/big-plain" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header("etag", "\"big-plain-v1\"")
+                                    .header("cache-control", "public, max-age=600")
+                                    .body(Full::new(big_json_bytes))
+                                    .unwrap(),
+                                "/big-gzip" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header("content-encoding", "gzip")
+                                    .header("etag", "\"big-gzip-v1\"")
+                                    .body(Full::new(big_json_gz))
+                                    .unwrap(),
+                                "/directory.html" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/html; charset=utf-8")
+                                    .header("etag", "\"dir-v1\"")
+                                    .body(Full::new(html_directory))
+                                    .unwrap(),
+                                "/backup.sqlite" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/vnd.sqlite3")
+                                    .body(Full::new(sqlite_dump))
+                                    .unwrap(),
+                                "/admin/users" | "/api/Users" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header("etag", "\"users-v1\"")
+                                    .body(Full::new(small_users))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                });
+            }
+        }
+    });
+
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+admin:
+  enabled: true
+  listen: 127.0.0.1:0
+admin_access:
+  enabled: true
+  default: open
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  allowlist: [198.51.100.5]
+  requests_per_second: 1000
+  burst: 1000
+categories: []
+"
+    );
+    let running = start_kunato_with_admin(&yaml).await;
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let fetch_bytes = |path: &'static str, ip: &'static str| {
+        let client = client.clone();
+        let addr = running.addr;
+        async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{addr}{path}"))
+                .header("host", "shop.example.com")
+                .header("x-real-ip", ip)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.expect("http request");
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes();
+            (status, headers, body)
+        }
+    };
+    let fetch = |path: &'static str, ip: &'static str| async move {
+        let (status, headers, body) = fetch_bytes(path, ip).await;
+        (
+            status,
+            headers,
+            String::from_utf8(body.to_vec()).expect("utf8"),
+        )
+    };
+
+    // 1. Streaming >1.45 MiB plain JSON: chunked, Cache-Control: no-store, ETag stripped,
+    //    valid JSON, and ZERO raw emails anywhere from byte 0 through byte 1.45 MiB!
+    let (st, hdrs, plain_masked) = fetch("/big-plain", "203.0.113.10").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(hdrs.get("etag").is_none());
+    assert!(
+        hdrs.get("content-length").is_none(),
+        "streaming mask must use chunked framing"
+    );
+    assert!(!plain_masked.contains("@juice-sh.op"));
+    let parsed_plain: serde_json::Value =
+        serde_json::from_str(&plain_masked).expect("valid streaming masked plain json");
+    let rows = parsed_plain["data"].as_array().expect("data array");
+    assert_eq!(rows.len(), 3600);
+    assert_eq!(rows[0]["email"], "c***@***.invalid");
+    assert_eq!(rows[3599]["email"], "c***@***.invalid");
+
+    // 2. Streaming >1.45 MiB gzip-compressed JSON: decompressed + chunked masked end-to-end!
+    let (st, hdrs, gz_masked) = fetch("/big-gzip", "203.0.113.11").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs.get("content-encoding").is_none());
+    assert!(hdrs.get("etag").is_none());
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(!gz_masked.contains("@juice-sh.op"));
+    let parsed_gz: serde_json::Value =
+        serde_json::from_str(&gz_masked).expect("valid streaming masked gzip json");
+    let gz_rows = parsed_gz["data"].as_array().expect("gz data array");
+    assert_eq!(gz_rows.len(), 3600);
+    assert_eq!(gz_rows[0]["email"], "c***@***.invalid");
+    assert_eq!(gz_rows[3599]["email"], "c***@***.invalid");
+
+    // 3. HTML page with bulk emails: masks emails while preserving HTML, retina image, URL userinfo.
+    let (st, hdrs, html_masked) = fetch("/directory.html", "203.0.113.12").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs.get("etag").is_none());
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(html_masked.contains(r#"src="/assets/logo@2x.png""#));
+    assert!(html_masked.contains("https://user:pass@host.example.com/status"));
+    assert!(html_masked.contains(r#"href="mailto:a***@***.invalid""#));
+    assert!(html_masked.contains("<li>b***@***.invalid</li>"));
+    assert!(html_masked.contains("<li>f***@***.invalid</li>"));
+    assert!(!html_masked.contains("alice@example.com"));
+    assert!(!html_masked.contains("frank@example.co.uk"));
+
+    // 4. Binary SQLite dump for unengaged non-operator is BLOCKED (403), never corrupted/masked.
+    let (st, _, sqlite_resp) = fetch("/backup.sqlite", "203.0.113.13").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(!sqlite_resp.contains("@juice-sh.op"));
+    assert!(!sqlite_resp.contains("SQLite format 3"));
+
+    // 5. Operator exemption via `admin-access open --client <ip>` (and NOT broad `open`).
+    let (st, _, before_open) = fetch("/api/Users", "198.51.100.77").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!before_open.contains("admin@juice-sh.op"));
+    assert!(before_open.contains("a***@***.invalid"));
+
+    // Broad non-client `PUT /admin-access/open` must NOT exempt random clients.
+    let (admin_st, _) = send_with_headers(
+        running.admin_addr,
+        Method::PUT,
+        "/admin-access/open?ttl=60s",
+        "",
+    )
+    .await;
+    assert_eq!(admin_st, StatusCode::OK);
+    let (st, _, after_broad_open) = fetch("/api/Users", "198.51.100.77").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!after_broad_open.contains("admin@juice-sh.op"));
+
+    // Per-client `PUT /admin-access/open?client=198.51.100.77&ttl=60s` exempts `198.51.100.77`
+    // on both `/admin/users` and SPA `/api/Users` while keeping other clients masked.
+    let (admin_st, _) = send_with_headers(
+        running.admin_addr,
+        Method::PUT,
+        "/admin-access/open?client=198.51.100.77&ttl=60s",
+        "",
+    )
+    .await;
+    assert_eq!(admin_st, StatusCode::OK);
+    for path in ["/admin/users", "/api/Users"] {
+        let (st, _, op_body) = fetch(path, "198.51.100.77").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            op_body.contains("admin@juice-sh.op"),
+            "operator client override must receive raw emails on {path}"
+        );
+    }
+    let (st, _, bystander_body) = fetch("/api/Users", "198.51.100.78").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!bystander_body.contains("admin@juice-sh.op"));
+    assert!(bystander_body.contains("a***@***.invalid"));
+
+    // Per-client `PUT /admin-access/close?client=198.51.100.77&ttl=60s` revokes exemption immediately.
+    let (admin_st, _) = send_with_headers(
+        running.admin_addr,
+        Method::PUT,
+        "/admin-access/close?client=198.51.100.77&ttl=60s",
+        "",
+    )
+    .await;
+    assert_eq!(admin_st, StatusCode::OK);
+    let (st, _, after_close) = fetch("/api/Users", "198.51.100.77").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!after_close.contains("admin@juice-sh.op"));
+    assert!(after_close.contains("a***@***.invalid"));
+
+    // 6. Operator in `protection.allowlist` (`198.51.100.5`) still gets >1.5 MiB gzip untouched.
+    let (st, hdrs, op_gz) = fetch_bytes("/big-gzip", "198.51.100.5").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let mut gz_dec = flate2::read::MultiGzDecoder::new(op_gz.as_ref());
+    let mut op_plain = String::new();
+    std::io::Read::read_to_string(&mut gz_dec, &mut op_plain).expect("gunzip operator body");
+    assert!(op_plain.contains("customer3600@juice-sh.op"));
+
+    running.stop().await;
+
+    // 7. Explicit `scope: engaged` opt-out leaves unengaged non-operators completely unmasked.
+    let engaged_only = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+limits:
+  response_dlp:
+    email:
+      scope: engaged
+categories: []
+"
+    ))
+    .await;
+    let (st, raw_body) = send(engaged_only.addr, Method::GET, "/api/Users", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw_body.contains("admin@juice-sh.op"));
+    engaged_only.stop().await;
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn cumulative_email_drip_masks_slow_idor_cross_ip_jwt_and_distributed_route_while_blocking_engaged_and_exempting_operators()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind email drip upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path();
+                    let query = req.uri().query().unwrap_or("");
+                    let body = if path == "/rest/user/whoami" {
+                        r#"{"user":{"id":1,"email":"owner@juice-sh.op"}}"#.to_owned()
+                    } else if path == "/rest/products/search" {
+                        r#"{"status":"success","data":[{"id":1,"name":"Apple Juice"}]}"#.to_owned()
+                    } else if let Some(id_str) = path
+                        .strip_prefix("/api/Users/")
+                        .or_else(|| path.strip_prefix("/api/members/"))
+                        .or_else(|| path.strip_prefix("/api/profiles/"))
+                    {
+                        format!(
+                            r#"{{"status":"success","data":{{"id":"{id_str}","email":"customer{id_str}@juice-sh.op"}}}}"#
+                        )
+                    } else if path == "/api/Users" {
+                        let page: usize = query
+                            .strip_prefix("page=")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1);
+                        let base = (page - 1) * 4;
+                        let rows: Vec<String> = (1..=4)
+                            .map(|k| {
+                                let id = base + k;
+                                format!(r#"{{"id":{id},"email":"paged{id:04}@juice-sh.op"}}"#)
+                            })
+                            .collect();
+                        format!(r#"{{"status":"success","data":[{}]}}"#, rows.join(","))
+                    } else {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"error":"not found"}"#)))
+                                .unwrap(),
+                        );
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // Zero custom `limits.response_dlp.email` YAML: tests shipped defaults
+    // (`scope: tiered`, `min_unique: 5`, `drip.source_min_unique: 10`,
+    // `drip.route_min_unique: 30`, `drip.route_min_sources: 3`).
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  allowlist: [198.51.100.5]
+  requests_per_second: 1000
+  burst: 1000
+  global_requests_per_second: 10000
+  behavior:
+    enabled: true
+decoys:
+  enabled: true
+  sites:
+    - name: shop
+      origin: https://shop.example.com
+      sink: /api/v1/storage/list
+      presets: [dotenv]
+  coupling:
+    enabled: true
+    gravity:
+      enabled: true
+      requests_per_second: 50
+      burst: 100
+      confirmed_requests_per_second: 50
+      confirmed_burst: 100
+    oracle_degradation:
+      enabled: true
+      mode: camouflage
+      min_blocks: 2
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+
+    // Seed origin JSON collection shape for oracle degradation.
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Scenario A: Normal user hitting `/rest/user/whoami` 20x sees only 1 unique email -> never masked.
+    for _ in 0..20 {
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            "/rest/user/whoami",
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.10")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("owner@juice-sh.op"));
+    }
+
+    // Scenario B: Operator in `protection.allowlist` (`198.51.100.5`) walks 40 distinct users
+    // unmasked and does NOT charge the route circuit breaker.
+    for id in 1..=40 {
+        let path = format!("/api/Users/{id}");
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.5")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains(&format!("customer{id}@juice-sh.op")));
+    }
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 0);
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 0);
+
+    // Scenario C: Single-IP slow IDOR drip (`GET /api/Users/101..=111`, 1 email/req).
+    // First 9 pass; 10th and 11th are masked to `c***@***.invalid`.
+    for id in 101..=109 {
+        let path = format!("/api/Users/{id}");
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains(&format!("customer{id}@juice-sh.op")));
+    }
+    for id in 110..=111 {
+        let path = format!("/api/Users/{id}");
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            !body.contains("@juice-sh.op"),
+            "expected mask on {path}: {body}"
+        );
+        assert!(body.contains("c***@***.invalid"));
+        let _: serde_json::Value = serde_json::from_str(&body).expect("valid masked json");
+    }
+    // Non-email endpoint stays unaffected for that IP.
+    let (st, search_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/products/search",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(search_body.contains("Apple Juice"));
+
+    // Scenario D: Paginated `?page=1..3` drip (4 emails/page < `min_unique: 5`).
+    // Pages 1 (4) and 2 (8) pass; page 3 (12 >= 10) is masked.
+    for page in 1..=2 {
+        let path = format!("/api/Users?page={page}");
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.11")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("@juice-sh.op"));
+    }
+    let (st, page3) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users?page=3",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.11")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!page3.contains("@juice-sh.op"));
+    assert!(page3.contains("p***@***.invalid"));
+
+    // Scenario E: Cross-IP JWT drip — rotating across 11 distinct IPs with the same Bearer JWT,
+    // fetching 1 unique email per IP -> 10th & 11th IPs are caught by `session_drip` and masked!
+    let rotating_jwt = "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJkcmlwX3VzZXIifQ.dripjwt1234567890";
+    for idx in 1..=9usize {
+        let ip = format!("203.0.113.{}", 20 + idx);
+        let path = format!("/api/Users/{}", 200 + idx);
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[
+                ("host", "shop.example.com"),
+                ("x-real-ip", &ip),
+                ("authorization", rotating_jwt),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("@juice-sh.op"));
+    }
+    for idx in 10..=11usize {
+        let ip = format!("203.0.113.{}", 20 + idx);
+        let path = format!("/api/Users/{}", 200 + idx);
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[
+                ("host", "shop.example.com"),
+                ("x-real-ip", &ip),
+                ("authorization", rotating_jwt),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            !body.contains("@juice-sh.op"),
+            "cross-IP session drip must mask IP {ip}: {body}"
+        );
+        assert!(body.contains("c***@***.invalid"));
+    }
+
+    // Scenario F: Confirmed attacker (Mirage MCP engaged) dripping 1 email/req ->
+    // single `/rest/user/whoami` passes for stealth, then on 10th distinct email is BLOCKED
+    // (degraded to empty collection under oracle degradation).
+    let mcp_init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"drip","version":"1.0"}}}"#;
+    let (st, _) = send_text_headers(
+        running.addr,
+        Method::POST,
+        "/mcp",
+        mcp_init.to_vec(),
+        &[
+            ("host", "shop.example.com"),
+            ("x-real-ip", "203.0.113.40"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, whoami) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.40")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(whoami.contains("owner@juice-sh.op"));
+
+    // 8 more distinct emails on isolated `/api/members/:id` (total 9) stay below 10;
+    // 10th triggers `source_drip` BLOCK + oracle camouflage.
+    for id in 301..=308 {
+        let path = format!("/api/members/{id}");
+        let (st, body) = send_text_headers(
+            running.addr,
+            Method::GET,
+            &path,
+            Vec::new(),
+            &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.40")],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains(&format!("customer{id}@juice-sh.op")));
+    }
+    let (st, blocked_drip) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/members/309",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "203.0.113.40")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!blocked_drip.contains("@juice-sh.op"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&blocked_drip).expect("degraded empty json");
+    assert_eq!(parsed["data"], serde_json::json!([]));
+    assert_eq!(running.metrics.response_blocked.load(Ordering::Relaxed), 1);
+
+    // Scenario G: Distributed unauthenticated route circuit breaker on isolated `/api/profiles/:id`.
+    // 4 fresh IPs each fetch 8 unique emails (< 10 per IP so none trip `source_drip`); together
+    // they reach 32 >= 30 across 4 >= 3 IPs, tripping `route_drip` so a brand-new 5th IP
+    // `198.51.100.55` is masked on its VERY FIRST hit, while `/rest/user/whoami` stays unmasked.
+    for src in 1..=4usize {
+        let ip = format!("198.51.100.{}", 50 + src);
+        for j in 1..=8usize {
+            let id = src * 1000 + j;
+            let path = format!("/api/profiles/{id}");
+            let (st, _) = send_text_headers(
+                running.addr,
+                Method::GET,
+                &path,
+                Vec::new(),
+                &[("host", "shop.example.com"), ("x-real-ip", &ip)],
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+    }
+    let (st, first_hit_masked) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/profiles/9999",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.55")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !first_hit_masked.contains("@juice-sh.op"),
+        "tripped route circuit breaker must mask brand-new IP on first hit: {first_hit_masked}"
+    );
+    assert!(first_hit_masked.contains("c***@***.invalid"));
+
+    let (st, unrelated_whoami) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/rest/user/whoami",
+        Vec::new(),
+        &[("host", "shop.example.com"), ("x-real-ip", "198.51.100.55")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(unrelated_whoami.contains("owner@juice-sh.op"));
+
+    running.stop().await;
     upstream_task.abort();
 }

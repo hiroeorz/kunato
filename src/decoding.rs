@@ -1695,6 +1695,200 @@ fn content_encodings(value: &HeaderValue) -> Option<Vec<String>> {
 /// Combine every `Content-Encoding` field in order, as HTTP semantics require:
 /// a message may carry the header more than once, and treating only the first
 /// value would let a second encoding hide an uninspected body.
+pub(crate) fn parse_content_encodings(headers: &HeaderMap) -> Option<Vec<String>> {
+    header_content_encodings(headers)
+}
+
+/// Build a layered streaming `Read` decoder over `reader` for the declared
+/// `encodings` (applied in reverse order, matching HTTP `Content-Encoding`
+/// unwrapping). Returns `None` if any layer names an unsupported encoding.
+pub(crate) fn streaming_content_decoder(
+    mut reader: Box<dyn Read + Send>,
+    encodings: &[String],
+) -> Option<Box<dyn Read + Send>> {
+    for encoding in encodings.iter().rev() {
+        reader = match encoding.as_str() {
+            "gzip" | "x-gzip" => Box::new(MultiGzDecoder::new(reader)),
+            "deflate" => Box::new(DeflateStreamReader::new(reader)),
+            "br" => Box::new(BrotliDecoder::new(reader, DECODE_BUFFER_BYTES)),
+            "zstd" => Box::new(MultiZstdReader::new(reader)),
+            _ => return None,
+        };
+    }
+    Some(reader)
+}
+
+/// Streaming HTTP `deflate` reader that auto-detects RFC 1950 zlib framing vs
+/// raw RFC 1951 deflate on the first bytes without buffering the full body.
+struct DeflateStreamReader {
+    state: DeflateStreamState,
+}
+
+type ChainedStreamReader = std::io::Chain<std::io::Cursor<Vec<u8>>, Box<dyn Read + Send>>;
+
+enum DeflateStreamState {
+    Init(Option<Box<dyn Read + Send>>),
+    Zlib(ZlibDecoder<ChainedStreamReader>),
+    Raw(DeflateDecoder<ChainedStreamReader>),
+    Done,
+}
+
+impl DeflateStreamReader {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Self {
+            state: DeflateStreamState::Init(Some(inner)),
+        }
+    }
+}
+
+impl Read for DeflateStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match &mut self.state {
+                DeflateStreamState::Done => return Ok(0),
+                DeflateStreamState::Zlib(dec) => return dec.read(buf),
+                DeflateStreamState::Raw(dec) => return dec.read(buf),
+                DeflateStreamState::Init(slot) => {
+                    let Some(mut inner) = slot.take() else {
+                        self.state = DeflateStreamState::Done;
+                        return Ok(0);
+                    };
+                    let mut initial = Vec::with_capacity(64);
+                    let mut scratch = [0u8; 64];
+                    while initial.len() < 64 {
+                        match inner.read(&mut scratch[..64 - initial.len()]) {
+                            Ok(0) => break,
+                            Ok(n) => initial.extend_from_slice(&scratch[..n]),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(err) => {
+                                self.state = DeflateStreamState::Done;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    if initial.is_empty() {
+                        self.state = DeflateStreamState::Done;
+                        return Ok(0);
+                    }
+                    let zlib_header_valid = initial.len() >= 2
+                        && (initial[0] & 0x0f) == 8
+                        && (initial[0] >> 4) <= 7
+                        && (((u16::from(initial[0]) << 8) | u16::from(initial[1])) % 31 == 0);
+                    let use_zlib = zlib_header_valid && {
+                        let mut probe = [0u8; 16];
+                        match ZlibDecoder::new(initial.as_slice()).read(&mut probe) {
+                            Ok(_) => true,
+                            Err(err) => matches!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+                        }
+                    };
+                    let chained = std::io::Cursor::new(initial).chain(inner);
+                    self.state = if use_zlib {
+                        DeflateStreamState::Zlib(ZlibDecoder::new(chained))
+                    } else {
+                        DeflateStreamState::Raw(DeflateDecoder::new(chained))
+                    };
+                }
+            }
+        }
+    }
+}
+
+struct PeekByteReader {
+    inner: Box<dyn Read + Send>,
+    peeked: Option<u8>,
+}
+
+impl PeekByteReader {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Self {
+            inner,
+            peeked: None,
+        }
+    }
+
+    fn peek_eof(&mut self) -> std::io::Result<bool> {
+        if self.peeked.is_some() {
+            return Ok(false);
+        }
+        let mut byte = [0u8; 1];
+        loop {
+            match self.inner.read(&mut byte) {
+                Ok(0) => return Ok(true),
+                Ok(_) => {
+                    self.peeked = Some(byte[0]);
+                    return Ok(false);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Read for PeekByteReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(byte) = self.peeked.take() {
+            buf[0] = byte;
+            return Ok(1);
+        }
+        self.inner.read(buf)
+    }
+}
+
+struct MultiZstdReader {
+    decoder: Option<ZstdDecoder<PeekByteReader, ruzstd::decoding::FrameDecoder>>,
+    inner: Option<PeekByteReader>,
+    frames: usize,
+}
+
+impl MultiZstdReader {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Self {
+            decoder: None,
+            inner: Some(PeekByteReader::new(inner)),
+            frames: 0,
+        }
+    }
+}
+
+impl Read for MultiZstdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(mut decoder) = self.decoder.take() {
+                match decoder.read(buf) {
+                    Ok(0) => {
+                        self.inner = Some(decoder.into_inner());
+                        continue;
+                    }
+                    result => {
+                        self.decoder = Some(decoder);
+                        return result;
+                    }
+                }
+            }
+            let Some(mut inner) = self.inner.take() else {
+                return Ok(0);
+            };
+            if inner.peek_eof()? {
+                return Ok(0);
+            }
+            if self.frames >= MAX_ZSTD_FRAMES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "zstd stream exceeded maximum frame count",
+                ));
+            }
+            let decoder = ZstdDecoder::new_with_max_window_size(inner, MAX_ZSTD_WINDOW_BYTES)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            self.frames += 1;
+            self.decoder = Some(decoder);
+        }
+    }
+}
+
 fn header_content_encodings(headers: &HeaderMap) -> Option<Vec<String>> {
     let mut encodings = Vec::new();
     for value in headers.get_all(CONTENT_ENCODING) {
@@ -3804,6 +3998,77 @@ mod tests {
             multiline.forms.is_empty(),
             "pretty-printed JSON without control bytes must not allocate extra forms: {:?}",
             multiline.forms
+        );
+    }
+
+    #[test]
+    fn streaming_content_decoder_decodes_gzip_deflate_and_brotli() {
+        use flate2::Compression;
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let payload = "alpha@example.com beta@example.com gamma@example.com\n".repeat(400);
+
+        // 1. gzip
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(payload.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let mut dec = streaming_content_decoder(
+            Box::new(std::io::Cursor::new(gz_bytes)),
+            &["gzip".to_owned()],
+        )
+        .expect("gzip decoder");
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload.as_bytes());
+
+        // 2. zlib-wrapped deflate (RFC 1950)
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(payload.as_bytes()).unwrap();
+        let zlib_bytes = zlib.finish().unwrap();
+        let mut dec = streaming_content_decoder(
+            Box::new(std::io::Cursor::new(zlib_bytes)),
+            &["deflate".to_owned()],
+        )
+        .expect("zlib deflate decoder");
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload.as_bytes());
+
+        // 3. raw deflate (RFC 1951)
+        let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw.write_all(payload.as_bytes()).unwrap();
+        let raw_bytes = raw.finish().unwrap();
+        let mut dec = streaming_content_decoder(
+            Box::new(std::io::Cursor::new(raw_bytes)),
+            &["deflate".to_owned()],
+        )
+        .expect("raw deflate decoder");
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload.as_bytes());
+
+        // 4. brotli
+        let mut br_bytes = Vec::new();
+        {
+            let mut encoder = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+            encoder.write_all(payload.as_bytes()).unwrap();
+            encoder.flush().unwrap();
+        }
+        let mut dec =
+            streaming_content_decoder(Box::new(std::io::Cursor::new(br_bytes)), &["br".to_owned()])
+                .expect("br decoder");
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload.as_bytes());
+
+        // 5. Unsupported encoding returns None
+        assert!(
+            streaming_content_decoder(
+                Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+                &["lz4".to_owned()],
+            )
+            .is_none()
         );
     }
 }

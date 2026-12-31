@@ -4039,41 +4039,80 @@ pub(crate) fn propagate_session_decoy_coupling(
     }
 }
 
-fn email_dlp_eligible(
+pub(crate) fn resolve_email_dlp_action(
+    config: &CompiledConfig,
+    protection: &ProtectionState,
+    admin_access: &AdminAccessState,
+    source_ip: IpAddr,
+    host: &str,
+    uri_path: &str,
+    headers: &http::HeaderMap,
+) -> crate::proxy::response::EmailDlpAction {
+    let policy = &config.limits.response_dlp.email;
+    if !policy.is_active() || policy.is_path_excluded(uri_path) {
+        return crate::proxy::response::EmailDlpAction::Skip;
+    }
+    let normalized = normalize_ip(source_ip);
+    if policy.exempt_operators {
+        if crate::protection::is_allowlisted(normalized, &config.protection.allowlist) {
+            return crate::proxy::response::EmailDlpAction::Skip;
+        }
+        if config.admin_access.enabled {
+            let forms = crate::request_view::path_forms(uri_path);
+            if config.admin_access.has_operator_open_override(
+                admin_access,
+                normalized,
+                &forms,
+                std::time::Instant::now(),
+            ) {
+                return crate::proxy::response::EmailDlpAction::Skip;
+            }
+        }
+    }
+    let cookies = crate::request_view::cookie_pairs(headers);
+    let bearer = crate::protection::bearer_token(headers);
+    if protection.is_confirmed_attacker_for_dlp(
+        source_ip,
+        host,
+        &cookies,
+        bearer,
+        &config.protection,
+        &config.decoys.coupling,
+        crate::decoy::active(config),
+        policy.include_probing,
+    ) {
+        return crate::proxy::response::EmailDlpAction::Block;
+    }
+    match policy.scope {
+        crate::config::EmailDlpScope::Tiered => crate::proxy::response::EmailDlpAction::Mask,
+        crate::config::EmailDlpScope::All => crate::proxy::response::EmailDlpAction::Block,
+        crate::config::EmailDlpScope::Engaged => crate::proxy::response::EmailDlpAction::Skip,
+    }
+}
+
+fn email_dlp_action(
     context: &Context,
     config: &CompiledConfig,
     source: ClientSource,
     parts: &http::request::Parts,
-) -> bool {
-    let policy = &config.limits.response_dlp.email;
-    if !policy.is_active() || policy.is_path_excluded(parts.uri.path()) {
-        return false;
-    }
-    match policy.scope {
-        crate::config::EmailDlpScope::All => true,
-        crate::config::EmailDlpScope::Engaged => {
-            let cookies = crate::request_view::cookie_pairs(&parts.headers);
-            let bearer = crate::protection::bearer_token(&parts.headers);
-            let host = session_host(parts);
-            context.protection.is_confirmed_attacker_for_dlp(
-                source.client_ip,
-                &host,
-                &cookies,
-                bearer,
-                &config.protection,
-                &config.decoys.coupling,
-                crate::decoy::active(config),
-                policy.include_probing,
-            )
-        }
-    }
+) -> crate::proxy::response::EmailDlpAction {
+    let host = session_host(parts);
+    resolve_email_dlp_action(
+        config,
+        &context.protection,
+        &context.admin_access,
+        source.client_ip,
+        &host,
+        parts.uri.path(),
+        &parts.headers,
+    )
 }
 
 fn need_response_dlp(
     config: &CompiledConfig,
     req_path: &str,
     resp_headers: &http::HeaderMap,
-    email_eligible: bool,
+    email_action: crate::proxy::response::EmailDlpAction,
 ) -> bool {
     let need_cc = config.limits.response_dlp.credit_card.is_active()
         && !config
@@ -4082,13 +4121,25 @@ fn need_response_dlp(
             .credit_card
             .is_path_excluded(req_path)
         && crate::response_dlp::should_buffer_for_dlp(resp_headers);
-    let need_email = email_eligible
-        && config.limits.response_dlp.email.is_active()
-        && !config.limits.response_dlp.email.is_path_excluded(req_path)
-        && crate::response_dlp::should_buffer_for_email_dlp(
-            resp_headers,
-            config.limits.response_dlp.email.include_sqlite_dump,
-        );
+    let need_email = match email_action {
+        crate::proxy::response::EmailDlpAction::Skip => false,
+        crate::proxy::response::EmailDlpAction::Mask => {
+            config.limits.response_dlp.email.is_active()
+                && !config.limits.response_dlp.email.is_path_excluded(req_path)
+                && crate::response_dlp::should_buffer_for_email_masking(
+                    resp_headers,
+                    config.limits.response_dlp.email.include_sqlite_dump,
+                )
+        }
+        crate::proxy::response::EmailDlpAction::Block => {
+            config.limits.response_dlp.email.is_active()
+                && !config.limits.response_dlp.email.is_path_excluded(req_path)
+                && crate::response_dlp::should_buffer_for_email_dlp(
+                    resp_headers,
+                    config.limits.response_dlp.email.include_sqlite_dump,
+                )
+        }
+    };
     need_cc || need_email
 }
 
@@ -4142,7 +4193,7 @@ fn taint_recent_sessions_for_ip(
     }
 }
 
-fn session_host(parts: &http::request::Parts) -> String {
+pub(crate) fn session_host(parts: &http::request::Parts) -> String {
     parts
         .uri
         .authority()
@@ -5529,6 +5580,7 @@ async fn process_inner(
             context.config_snapshot(),
             context.inspection_budget(),
             context.protection_state(),
+            context.admin_access_state(),
             Arc::clone(&context.metrics),
             Arc::clone(&context.jwt_observer),
             &parts,
@@ -5549,9 +5601,9 @@ async fn process_inner(
             websocket::Handshake::Response(response) => {
                 record_behavior(context, source, &parts, response.status(), config, false);
                 record_session_response(context, source, &parts, response.headers(), config);
-                let email_eligible = email_dlp_eligible(context, config, source, &parts);
+                let email_action = email_dlp_action(context, config, source, &parts);
                 let need_dlp =
-                    need_response_dlp(config, parts.uri.path(), response.headers(), email_eligible);
+                    need_response_dlp(config, parts.uri.path(), response.headers(), email_action);
                 if !config.has_response_rules() && !php_profile && !need_dlp {
                     if config.limits.jwt.algorithm_confusion && response.status().is_success() {
                         let origin =
@@ -5591,6 +5643,7 @@ async fn process_inner(
                 let inspected = crate::proxy::response::inspect(
                     config,
                     &context.metrics,
+                    &context.protection,
                     &context.upload_slots,
                     &context.jwt_observer,
                     &parts,
@@ -5602,7 +5655,7 @@ async fn process_inner(
                     response,
                     response_inspection,
                     stealth_error_page(context, config, source),
-                    email_eligible,
+                    email_action,
                 )
                 .await?;
                 let (resp_parts, resp_body) = apply_response_block_coupling(
@@ -5679,8 +5732,8 @@ async fn process_inner(
         );
     }
     let upstream_status_code = response.status();
-    let email_eligible = email_dlp_eligible(context, config, source, &parts);
-    let need_dlp = need_response_dlp(config, parts.uri.path(), response.headers(), email_eligible);
+    let email_action = email_dlp_action(context, config, source, &parts);
+    let need_dlp = need_response_dlp(config, parts.uri.path(), response.headers(), email_action);
 
     if !config.has_response_rules() && !php_profile && !need_dlp {
         let upstream_ct = response
@@ -5830,6 +5883,7 @@ async fn process_inner(
     let response = crate::proxy::response::inspect(
         config,
         &context.metrics,
+        &context.protection,
         &context.upload_slots,
         &context.jwt_observer,
         &parts,
@@ -5841,7 +5895,7 @@ async fn process_inner(
         response,
         response_inspection,
         stealth_error_page(context, config, source),
-        email_eligible,
+        email_action,
     )
     .await?;
     let response = apply_response_block_coupling(
@@ -6908,6 +6962,7 @@ categories:
         let response = crate::proxy::response::inspect(
             &config,
             &server.context.metrics,
+            &server.context.protection,
             &server.context.upload_slots,
             &server.context.jwt_observer,
             &parts,
@@ -6919,7 +6974,7 @@ categories:
             Response::new(full_body("ok")),
             inspection,
             false,
-            false,
+            crate::proxy::response::EmailDlpAction::Skip,
         )
         .await
         .expect("inspected response");

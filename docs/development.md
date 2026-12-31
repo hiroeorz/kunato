@@ -1828,14 +1828,14 @@ checked. Algorithm names are compared
 case-insensitively after normalization; each entry is 1-32 ASCII letters,
 digits, `-`, or `_`, and at most 16 entries are accepted.
 
-### Response DLP (credit-card PAN and engaged-attacker email)
+### Response DLP (credit-card PAN and three-tier email protection)
 
 `limits.response_dlp.credit_card` runs by default (`mode: block`) on decoded
 HTTP response prefixes (up to `limits.max_response_body_bytes`, capped at 1 MiB)
 and WebSocket server-to-client frames to block unmasked 13–19 digit payment
 card numbers (PANs) as a last-line defense, while `limits.response_dlp.email`
-runs by default (`mode: block`, `scope: engaged`) to stop confirmed attackers
-from bulk-exfiltrating email addresses:
+runs by default (`mode: block`, `scope: tiered`, `exempt_operators: true`) to
+prevent bulk email exfiltration across structured data and HTML:
 
 ```yaml
 limits:
@@ -1847,11 +1847,19 @@ limits:
       exclude_paths: []
     email:
       mode: block           # block | log | off
-      scope: engaged        # engaged | all
+      scope: tiered         # tiered | engaged | all
+      exempt_operators: true
       min_unique: 5
       include_probing: true
       include_sqlite_dump: true
       exclude_paths: []
+      drip:
+        enabled: true
+        window: 15m
+        source_min_unique: 10
+        route_min_unique: 30
+        route_min_sources: 3
+        route_duration: 15m
 ```
 
 Credit-card detection validates both major-network IIN/BIN prefixes (Visa,
@@ -1864,14 +1872,34 @@ PANs whose Luhn pass ratio across IIN-matching candidates meets
 `min_luhn_ratio` (distinguishing real card dumps at ~100% from random numeric
 IDs at ~10%). Raw PAN values and email addresses are never written to logs.
 
-Email detection defaults to `scope: engaged` so ordinary users incur zero extra
-buffering and zero false positives on legitimate multi-email directories, while
-confirmed attackers (Tier-2 CORS-immune decoy engagement, active tainted
-session cookie/Bearer token, or confirmed `behavior.probing` /
-`behavior.under_fire` when `include_probing: true`; Tier-1 passive decoy GETs
-are excluded for shared-NAT safety) are blocked once a response exposes at
-least `min_unique` distinct case-insensitive email addresses (including raw
-`SQLite format 3\0` binary database dumps when `include_sqlite_dump: true`).
+Email detection defaults to `scope: tiered` with `exempt_operators: true`:
+1. **Operators** matching `protection.allowlist` or an active per-client manual
+   `kunato admin-access open --client <ip>` override are automatically exempt.
+2. **Unengaged non-operators** receive bulk textual, structured, and HTML
+   responses (`>= min_unique` distinct emails, default `5`) with every email
+   address masked to `<first>***@***.invalid` (`kunato_response_masked_total`,
+   `Cache-Control: no-store`, `ETag` removed), using chunked streaming
+   decompression and a 385-byte overlap window past `max_response_body_bytes`
+   so responses larger than 1 MiB (plain or compressed) are masked to EOF.
+   Binary `SQLite format 3\0` dumps remain blocked (`403`).
+3. **Confirmed attackers** (Tier-2 CORS-immune decoy engagement, active or
+   retroactively tainted session cookie/Bearer token, or confirmed
+   `behavior.probing` / `behavior.under_fire` when `include_probing: true`;
+   Tier-1 passive decoy GETs are excluded for shared-NAT safety) are blocked
+   once a response exposes at least `min_unique` distinct case-insensitive
+   email addresses (including raw `SQLite format 3\0` binary database dumps
+   when `include_sqlite_dump: true`).
+
+`limits.response_dlp.email.drip` (enabled by default) extends the same
+three-tier enforcement to low-and-slow responses containing fewer than
+`min_unique` emails (such as `/api/Users/1`, `/2`, ... IDOR loops, `?limit=4`
+walks, cross-IP JWT dripping, and distributed unauthenticated scraping) by
+tracking bounded 64-bit hashes of distinct lowercased emails per client IP, per
+session cookie/Bearer token (`source_min_unique: 10` per `window: 15m`), and
+per normalized route pattern (`/api/users/:id`, `route_min_unique: 30` across
+`route_min_sources: 3` IPs for `route_duration: 15m`) without storing raw
+addresses. Repeated visits returning one user's own email stay at count `1`.
+
 An already Tier-2 decoy-engaged IP presenting a session cookie or
 `Authorization: Bearer` token also binds that credential immediately at request
 head when `behavior.session.propagate_decoy_coupling` is enabled, so rotating
@@ -1880,10 +1908,11 @@ to a fresh IP inherits engagement on the first request. Enforced blocks record
 couple into response-block behavioral tracking (Gravity, Sequence, probing,
 under-fire, session tainting, and first-hit Oracle Degradation camouflage for
 Tier-2 decoy-engaged sources); under global `mode: detection` or `mode: log`,
-matches are recorded without blocking. Routes that intentionally publish test
-cards or public directories can be exempted with `exclude_paths`, which
-requires every decoded and normalized path form to match. See
-`docs/engaged-response-dlp.md`.
+matches are recorded without blocking or masking. Routes that intentionally
+publish test cards or public directories can be exempted with `exclude_paths`,
+which requires every decoded and normalized path form to match; `scope:
+engaged` restores unmasked passthrough for unengaged traffic and `scope: all`
+blocks every non-operator client. See `docs/engaged-response-dlp.md`.
 
 ### Request hardening
 

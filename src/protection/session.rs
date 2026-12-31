@@ -276,6 +276,29 @@ impl SessionTracker {
         keys.items[..keys.len].to_vec()
     }
 
+    /// Extract hashed session keys (configured session cookies and/or Bearer
+    /// tokens) for cross-IP cumulative email drip budgeting. Works even when
+    /// `taint_ttl` is zero or `protection.enabled` is false (Bearer tokens are
+    /// still hashed so cross-IP JWT dripping cannot bypass via disabled
+    /// behavioral protection).
+    pub(crate) fn credential_keys(
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        config: &SessionConfig,
+    ) -> Vec<[u8; 16]> {
+        if config.enabled {
+            let keys = collect_taint_keys(host, cookies, bearer, config);
+            return keys.items[..keys.len].iter().map(|(key, _)| *key).collect();
+        }
+        if let Some(token) = bearer
+            && (MIN_BEARER_TOKEN_BYTES..=MAX_COOKIE_VALUE_BYTES).contains(&token.len())
+        {
+            return vec![bearer_session_key(host, token)];
+        }
+        Vec::new()
+    }
+
     /// Retroactively taint pre-hashed `(key, identity)` pairs observed earlier
     /// from `source_key`. Entries that are already actively tainted at or above
     /// the requested `decoy_cors_immune` level are skipped so callers do not

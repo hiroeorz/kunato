@@ -42,15 +42,15 @@ Separately, Strix's reasoning traces also noted that Kunato's decoy
 realistic 2048-bit RSA base64url modulus (~342 characters), giving an AI agent
 a low-effort decoy fingerprint.
 
-## 2. Why Email DLP Defaults to `scope: engaged`
+## 2. Three-Tier Email DLP Policy (`scope: tiered` default)
 
-Credit-card PANs and email addresses have fundamentally different false-positive
+Credit-card PANs and email addresses have fundamentally different operational
 profiles in legitimate web traffic:
 
-| Data class | Appears in normal responses? | Default scope | Rationale |
+| Data class | Appears in normal responses? | Default policy | Rationale |
 | --- | --- | --- | --- |
-| Unmasked credit-card PAN (`credit_card`) | Almost never (apps mask to `****1234`) | Global (all clients) | Strict IIN/BIN + Luhn + structured-field or bulk-ratio validation keeps false positives near zero globally. |
-| Email addresses (`email`) | Frequently (admin user tables, contact directories, comment/member lists, team pages) | `engaged` (confirmed attackers only) | Gating bulk email DLP on confirmed-attacker status yields **0% false positives** and **zero extra response buffering/CPU overhead** for normal users, while stopping mass PII exfiltration by confirmed attackers. Operators on sites that never legitimately return bulk emails may opt into `scope: all`. |
+| Unmasked credit-card PAN (`credit_card`) | Almost never (apps mask to `****1234`) | Global block (all clients) | Strict IIN/BIN + Luhn + structured-field or bulk-ratio validation keeps false positives near zero globally. |
+| Email addresses (`email`) | Frequently in admin user tables, sometimes in public directories/HTML | Three-tier (`scope: tiered`, `exempt_operators: true`, `min_unique: 5`) | **Tier 1 (Operators)** matched by `protection.allowlist` or an active per-client manual `kunato admin-access open --client <ip>` override are auto-exempt so admin workflows remain untouched. **Tier 2 (Unengaged non-operators)** receive `200` responses with all email addresses masked to `<first>***@***.invalid` across structured data (JSON/CSV/XML/SQL/text) and HTML — including chunked streaming decompression + overlap-window masking past `max_response_body_bytes` (1 MiB) — preventing clean-IP first-hit BOLA/default-credential leaks while keeping pages functional (`SQLite format 3\0` binary dumps remain blocked). **Tier 3 (Confirmed attackers)** are blocked (`403` or camouflaged `200 {"data":[]}` under `oracle_degradation`) and coupled into session tainting. Operators who prefer unmasked passthrough for unengaged traffic may set `scope: engaged`, and operators who want unconditional blocking may set `scope: all`. |
 
 ## 3. Architecture
 
@@ -145,9 +145,54 @@ precision bounds:
   profile/session endpoints (`/rest/user/whoami`, `/api/me`) returning 1–3
   emails pass untouched so an engaged attacker is not tipped off prematurely.
 
-### 3.4 Response Blocking, Coupling, and Stealth Camouflage
+### 3.4 Response Masking, Blocking, Coupling, and Stealth Camouflage
 
-When `inspect_emails` triggers on HTTP/1.1, HTTP/2, or HTTP/3:
+#### Tier 1: Operator Auto-Exemption (`exempt_operators: true`)
+
+Before evaluating bulk email actions, Kunato exempts a client when
+`exempt_operators` is enabled and either:
+- the normalized client IP matches `protection.allowlist`, or
+- `admin_access` is enabled and the client holds an active manual per-client
+  `kunato admin-access open --client <ip>` override (broad non-client `open`
+  overrides and `default: open` never qualify, and a newer `close` or TTL
+  expiry immediately revokes the exemption).
+
+#### Tier 2: Unengaged Non-Operator Masking (`scope: tiered`, default)
+
+When `inspect_emails` triggers (`>= min_unique`, default `5`) on a textual,
+structured, or HTML response for an unengaged non-operator:
+
+- **Mask format:** every detected email address in the response is replaced
+  with `<first_alnum_lower>***@***.invalid` (for example `a***@***.invalid`),
+  which is strictly safe ASCII inside JSON, HTML, CSV, XML, and `mailto:` links
+  without breaking syntax or exposing address length, while leaving URL
+  userinfo (`https://user:pass@host.example.com`) and retina assets
+  (`logo@2x.png`) intact.
+- **Complete bodies (`<= max_response_body_bytes`):** masked in memory on the
+  already-decoded prefix, stripping `Content-Encoding`, `Transfer-Encoding`,
+  and `ETag`, updating `Content-Length`, and setting `Cache-Control: no-store`.
+- **Large bodies (`> max_response_body_bytes`, e.g., 1.42 MiB gzipped JSON):**
+  Kunato strips `Content-Encoding`, `Content-Length`, `Transfer-Encoding`, and
+  `ETag`, sets `Cache-Control: no-store`, and streams the full upstream body
+  through `StreamingEmailMasker` (retaining a fixed 385-byte overlap tail so no
+  email or URL-scheme lookback is ever split across chunk boundaries). For
+  compressed upstream streams (`gzip`, `deflate`, `br`, `zstd`), a bounded
+  channel + `upload_slots`-guarded blocking decoder unwraps chunks in 16 KiB
+  slices up to a hard safety ceiling (`max(64 MiB, 8 * max_response_body_bytes)`)
+  and aborts cleanly on client disconnect or `timeouts.response_body` deadline.
+- **Fail-closed exceptions:** binary `SQLite format 3\0` database dumps and
+  undecodable `Content-Encoding` streams are never text-masked; they always
+  fail closed to `403` block.
+- **Telemetry:** increments `kunato_response_masked_total` and emits a
+  structured `action="MASK"` log without raw email values, without triggering
+  behavioral bans or Gravity penalties on unengaged visitors.
+- **WebSocket:** masks server-to-client bulk-email frames in place and forwards
+  a freshly framed RFC 6455 data frame.
+
+#### Tier 3: Confirmed-Attacker Blocking, Coupling, and Stealth Camouflage
+
+When `inspect_emails` triggers for a confirmed attacker (or under `scope: all`)
+on HTTP/1.1, HTTP/2, or HTTP/3:
 
 - Under `mode: block` (and global `mode: blocking`):
   - Records `category: "response-dlp"`, `rule: "email-bulk-exfiltration"`,
@@ -172,7 +217,33 @@ When `inspect_emails` triggers on HTTP/1.1, HTTP/2, or HTTP/3:
   server-to-client frames using live `ProtectionState` and `CompiledConfig`,
   closing with `1008 response-dlp/email-bulk-exfiltration` on block.
 
-### 3.5 Decoy JWKS RSA-2048 Modulus Realism (`src/decoy/lure.rs`)
+### 3.5 Cumulative Email Drip Protection (`limits.response_dlp.email.drip`)
+
+To defeat low-and-slow exfiltration below `min_unique` (such as `GET /api/Users/1`,
+`/2`, `/3` IDOR loops, `?limit=4` paginated walks, cross-IP rotated JWT dripping,
+or distributed unauthenticated scraping), `inspect_emails_detailed()` forwards
+the bounded set of 64-bit lowercased email hashes (zero raw addresses, zero extra
+scanning) from non-operator responses into `EmailDripTracker`
+(`src/protection/email_drip.rs`):
+
+- **Per-IP & per-session cumulative budget (`source_min_unique: 10` per `window: 15m`):**
+  counts distinct email hashes per client IP and per hashed session cookie /
+  `Authorization: Bearer` token (max 4,096 entries each). Repeating one user's
+  own profile (`/rest/user/whoami`, `/api/me`) hundreds of times stays at
+  unique count `1` and never trips. Once a source IP or session reaches
+  `source_min_unique`, its hash vector is freed and every subsequent email
+  response within `window` is masked (Tier 2, `kind=source_drip` /
+  `kind=session_drip`) or blocked/degraded (Tier 3) — even across IP rotation.
+- **Normalized-route distributed circuit breaker (`route_min_unique: 30`, `route_min_sources: 3`, `route_duration: 15m`):**
+  collapses numeric IDs, UUIDs, hex ObjectIds, and opaque tokens into `:id`
+  (for example `/api/Users/42` -> `/api/users/:id`, isolated per host across at
+  most 256 routes). Once `route_min_sources` distinct IPs extract
+  `route_min_unique` distinct emails from that route pattern, every subsequent
+  non-operator email response on that route — including from brand-new IPs — is
+  immediately masked or blocked (`kind=route_drip`) for `route_duration` while
+  unrelated routes and exempt operators remain untouched.
+
+### 3.6 Decoy JWKS RSA-2048 Modulus Realism (`src/decoy/lure.rs`)
 
 `Template::Jwks` (`/.well-known/jwks.json`) now derives a deterministic
 256-byte (2048-bit) unsigned big-endian synthetic RSA modulus from the site
@@ -193,11 +264,19 @@ limits:
       exclude_paths: []
     email:
       mode: block               # block | log | off
-      scope: engaged            # engaged | all
+      scope: tiered             # tiered | engaged | all
+      exempt_operators: true    # auto-exempt protection.allowlist & manual --client admin-access open
       min_unique: 5             # 1..=1000
       include_probing: true     # include probing / under-fire confirmed sources
       include_sqlite_dump: true # scan `SQLite format 3\0` binary DB dumps
       exclude_paths: []         # up to 64 regexes; all normalized forms must match
+      drip:
+        enabled: true           # cumulative low-and-slow drip protection
+        window: 15m             # sliding budget window (10s..=24h)
+        source_min_unique: 10   # per-IP / per-session distinct email budget (0 disables)
+        route_min_unique: 30    # per-normalized-route distinct email budget (0 disables)
+        route_min_sources: 3    # distinct client IPs required to trip route breaker
+        route_duration: 15m     # how long a tripped route stays masked/blocked
 ```
 
 All fields are optional and ship enabled by default with zero configuration
@@ -205,18 +284,22 @@ required.
 
 ## 5. Limitations & Non-Goals
 
-- **Clean first-hit BOLA without prior engagement:** if an attacker obtains a
-  valid token and hits a BOLA endpoint (`GET /api/Users`) from a clean IP
-  without ever touching a decoy, triggering probing/under-fire, or reusing a
-  tainted session, `scope: engaged` will not block that request. Fixing BOLA
-  remains an origin authorization responsibility; operators who never serve
-  multi-email responses may set `scope: all`.
+- **Clean first-hit BOLA & low-and-slow IDOR dripping:** under the default
+  `scope: tiered`, clean first-hit bulk email dumps (structured data or HTML,
+  even past 1 MiB via chunked streaming masking) have every email address
+  masked to `<first>***@***.invalid`, and repeated 1–4 email IDOR loops,
+  cross-IP JWT drips, and distributed scraping are caught by
+  `limits.response_dlp.email.drip` (default 10 distinct emails per IP/session
+  or 30 across 3+ IPs per normalized route within 15m). Fixing BOLA remains an
+  origin authorization responsibility, and ultra-slow multi-day dripping slower
+  than `drip.window` remains outside in-memory windowing.
 - **Transformed or obfuscated output:** base64-encoded, hex-encoded,
   custom-encrypted, or server-masked email dumps are not decoded beyond
   standard HTTP `Content-Encoding` (`gzip`/`deflate`/`br`/`zstd`).
-- **Tail leakage beyond `max_response_body_bytes`:** if the first 5 distinct
-  emails only appear after the inspected response prefix (default 1 MiB),
-  streamed bytes past the prefix are not inspected.
+- **Late-tail detection beyond `max_response_body_bytes`:** initial detection
+  requires at least `min_unique` distinct emails to appear within the inspected
+  response prefix (default 1 MiB). Once triggered, streaming masking redacts
+  every email through the entire response body to EOF.
 - **Retroactive session tainting (`protection.behavior.session.retroactive_taint_window`, default `5m`, max `1h`, `0s` disables):**
   closes the multi-worker role-splitting gap observed in ARTEX run
   `20261231T142650-e91613d0` (where an authenticated worker used an admin JWT

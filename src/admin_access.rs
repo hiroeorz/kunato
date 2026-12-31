@@ -329,6 +329,47 @@ impl AdminAccess {
         matched_any
     }
 
+    /// Return whether `client` currently holds an active manual per-client
+    /// `open` override (`--client <ip>`) that exempts operator sessions from
+    /// bulk email response DLP.
+    ///
+    /// - When `path_forms` matches one or more configured admin functions,
+    ///   every matching function must resolve to a client-scoped `open`
+    ///   override.
+    /// - When `path_forms` falls outside preset admin paths (for example SPA
+    ///   backend data routes such as `/api/Users`), returns `true` when
+    ///   `client` holds any active per-client `open` override that has not
+    ///   been superseded by a newer `close` override. Broad non-client `open`
+    ///   overrides and `default: open` never qualify.
+    pub fn has_operator_open_override(
+        &self,
+        state: &AdminAccessState,
+        client: IpAddr,
+        path_forms: &[Cow<'_, str>],
+        now: Instant,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mut matched_any = false;
+        for function in &self.functions {
+            if !function.matches(path_forms) {
+                continue;
+            }
+            matched_any = true;
+            if !matches!(
+                state.state_with_meta(client, &function.name, now),
+                Some((AccessState::Open, _, true))
+            ) {
+                return false;
+            }
+        }
+        if matched_any {
+            return true;
+        }
+        state.has_active_client_open(client, now)
+    }
+
     /// Resolve the effective state for every matching function using manual
     /// overrides and the configured default only (no automatic decoy locks).
     pub fn decide<'a>(
@@ -506,6 +547,34 @@ impl AdminAccessState {
     pub fn state_for(&self, client: IpAddr, function: &str, now: Instant) -> Option<AccessState> {
         self.state_with_meta(client, function, now)
             .map(|(state, _, _)| state)
+    }
+
+    /// Return whether `client` holds at least one unexpired per-client `open`
+    /// override (`--client <ip>`) that is not superseded by a newer matching
+    /// or broader `close` override.
+    pub fn has_active_client_open(&self, client: IpAddr, now: Instant) -> bool {
+        let overrides = self.lock();
+        overrides
+            .iter()
+            .any(|((override_client, override_function), entry)| {
+                if *override_client != Some(client)
+                    || entry.state != AccessState::Open
+                    || entry.expires <= now
+                {
+                    return false;
+                }
+                let superseded =
+                    overrides
+                        .iter()
+                        .any(|((close_client, close_function), close_entry)| {
+                            close_entry.state == AccessState::Close
+                                && close_entry.expires > now
+                                && close_entry.sequence > entry.sequence
+                                && close_client.is_none_or(|c| c == client)
+                                && (close_function.is_none() || close_function == override_function)
+                        });
+                !superseded
+            })
     }
 
     fn state_with_meta(
@@ -1655,5 +1724,86 @@ mod tests {
             );
         }
         assert!(!cms.matches(&path_forms("/_next/static/app.js")));
+    }
+
+    #[test]
+    fn operator_open_override_requires_per_client_open_and_honors_close_and_expiry() {
+        let policy = AdminAccess {
+            enabled: true,
+            default: AccessState::Open,
+            default_ttl: DEFAULT_TTL,
+            max_ttl: MAX_TTL,
+            max_overrides: 8,
+            functions: vec![AdminFunction::new(
+                "generic-admin".to_owned(),
+                vec![Regex::new(r"(?i)^/admin(?:/|$)").unwrap()],
+                Vec::new(),
+            )],
+        };
+        let state = AdminAccessState::new();
+        let now = Instant::now();
+        let op: IpAddr = "198.51.100.5".parse().unwrap();
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        let admin_path = path_forms("/admin/users");
+        let api_path = path_forms("/api/Users");
+
+        // `default: open` alone and broad non-client `open` never qualify.
+        assert!(!policy.has_operator_open_override(&state, op, &admin_path, now));
+        assert!(!policy.has_operator_open_override(&state, op, &api_path, now));
+        state
+            .set(
+                None,
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                8,
+                now,
+            )
+            .expect("broad open");
+        assert!(!policy.has_operator_open_override(&state, op, &admin_path, now));
+        assert!(!policy.has_operator_open_override(&state, op, &api_path, now));
+
+        // Explicit per-client `--client <ip>` open exempts both admin and SPA API paths for `op` only.
+        state
+            .set(
+                Some(op),
+                None,
+                AccessState::Open,
+                Duration::from_secs(60),
+                8,
+                now,
+            )
+            .expect("client open");
+        assert!(policy.has_operator_open_override(&state, op, &admin_path, now));
+        assert!(policy.has_operator_open_override(&state, op, &api_path, now));
+        assert!(!policy.has_operator_open_override(&state, other, &api_path, now));
+
+        // Expires automatically after TTL.
+        let expired = now + Duration::from_secs(61);
+        assert!(!policy.has_operator_open_override(&state, op, &api_path, expired));
+
+        // Superseded immediately by a newer `close`.
+        state
+            .set(
+                Some(op),
+                None,
+                AccessState::Close,
+                Duration::from_secs(60),
+                8,
+                now + Duration::from_secs(1),
+            )
+            .expect("client close");
+        assert!(!policy.has_operator_open_override(
+            &state,
+            op,
+            &admin_path,
+            now + Duration::from_secs(2)
+        ));
+        assert!(!policy.has_operator_open_override(
+            &state,
+            op,
+            &api_path,
+            now + Duration::from_secs(2)
+        ));
     }
 }

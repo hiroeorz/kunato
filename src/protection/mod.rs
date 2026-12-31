@@ -16,6 +16,10 @@ use crate::config::{
 use crate::decoding::{normalize_path, percent_decode_forms};
 use crate::geoip::CountryCode;
 
+mod email_drip;
+use email_drip::EmailDripTracker;
+pub(crate) use email_drip::EmailDripTrigger;
+
 mod session;
 pub(crate) use session::bearer_token;
 use session::{SessionEvidence, SessionTaintEvidence, SessionTracker};
@@ -288,6 +292,7 @@ pub struct ProtectionState {
     global_auth: Mutex<GlobalAuthWindow>,
     under_fire: Mutex<UnderFireTable>,
     sessions: SessionTracker,
+    email_drip: EmailDripTracker,
     tarpit_active: Arc<AtomicUsize>,
     tarpit_seq: AtomicU64,
 }
@@ -837,6 +842,7 @@ impl ProtectionState {
             }),
             under_fire: Mutex::new(UnderFireTable::default()),
             sessions: SessionTracker::new(),
+            email_drip: EmailDripTracker::new(),
             tarpit_active: Arc::new(AtomicUsize::new(0)),
             tarpit_seq: AtomicU64::new(1),
         }
@@ -1104,6 +1110,32 @@ impl ProtectionState {
         }
         self.sessions
             .taint_keys_if_needed(&recent_keys, ip_key, session_cfg, decoy_cors_immune)
+    }
+
+    /// Record distinct lowercased email hashes observed on a non-operator
+    /// response into bounded per-IP, per-session (Bearer/Cookie), and
+    /// normalized-route cumulative drip trackers. Returns a trigger once any
+    /// budget or distributed route circuit breaker is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_response_emails(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        cookies: &[(Cow<'_, str>, Cow<'_, str>)],
+        bearer: Option<&str>,
+        path: &str,
+        email_hashes: &[u64],
+        protection: &Protection,
+        drip: &crate::config::EmailDrip,
+    ) -> Option<EmailDripTrigger> {
+        if !drip.is_active() || email_hashes.is_empty() {
+            return None;
+        }
+        let ip_key = tracking_key(ip, protection);
+        let session_keys =
+            SessionTracker::credential_keys(host, cookies, bearer, &protection.behavior.session);
+        self.email_drip
+            .observe(ip_key, &session_keys, host, path, email_hashes, drip)
     }
 
     /// Return whether `ip` (or its active request session credential) is

@@ -21,6 +21,7 @@ pub struct Metrics {
     pub logged: AtomicU64,
     pub detected: AtomicU64,
     pub response_blocked: AtomicU64,
+    pub response_masked: AtomicU64,
     pub response_logged: AtomicU64,
     pub response_detected: AtomicU64,
     pub response_truncated: AtomicU64,
@@ -114,6 +115,7 @@ impl Metrics {
             logged: AtomicU64::new(0),
             detected: AtomicU64::new(0),
             response_blocked: AtomicU64::new(0),
+            response_masked: AtomicU64::new(0),
             response_logged: AtomicU64::new(0),
             response_detected: AtomicU64::new(0),
             response_truncated: AtomicU64::new(0),
@@ -234,6 +236,12 @@ impl Metrics {
             "kunato_response_blocked_total",
             "Upstream responses replaced by BLOCK rules.",
             self.response_blocked.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "kunato_response_masked_total",
+            "Upstream responses with bulk email addresses masked by response DLP.",
+            self.response_masked.load(Ordering::Relaxed),
         );
         counter(
             &mut out,

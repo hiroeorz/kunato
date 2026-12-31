@@ -67,6 +67,7 @@ pub(crate) async fn forward_handshake(
     live_config: Arc<Snapshot<CompiledConfig>>,
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
+    admin_access: Arc<crate::admin_access::AdminAccessState>,
     metrics: Arc<Metrics>,
     jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     parts: &http::request::Parts,
@@ -222,6 +223,7 @@ pub(crate) async fn forward_handshake(
         live_config,
         inspection,
         protection,
+        admin_access,
         metrics,
         jwt_observer,
         owned,
@@ -252,6 +254,7 @@ async fn tunnel(
     live_config: Arc<Snapshot<CompiledConfig>>,
     inspection: Arc<InspectionBudget>,
     protection: Arc<ProtectionState>,
+    admin_access: Arc<crate::admin_access::AdminAccessState>,
     metrics: Arc<Metrics>,
     jwt_observer: Arc<crate::jwt::JwtOriginObserver>,
     request: OwnedRequest,
@@ -289,6 +292,7 @@ async fn tunnel(
         close_rx,
         Arc::clone(&live_config),
         Arc::clone(&protection),
+        admin_access,
         inspection.clone(),
         Arc::clone(&metrics),
         request.clone(),
@@ -337,6 +341,7 @@ async fn pump_upstream_to_client<R, W>(
     mut close: mpsc::Receiver<CloseCommand>,
     live_config: Arc<Snapshot<CompiledConfig>>,
     protection: Arc<ProtectionState>,
+    admin_access: Arc<crate::admin_access::AdminAccessState>,
     inspection: Arc<InspectionBudget>,
     metrics: Arc<Metrics>,
     request: OwnedRequest,
@@ -417,7 +422,7 @@ async fn pump_upstream_to_client<R, W>(
                     continue;
                 }
                 message_deadline = None;
-                let (_, payload, raw) = message.finish();
+                let (opcode, payload, mut raw) = message.finish();
                 // Established tunnels follow a hot reload: each message is
                 // evaluated against the configuration current at that moment.
                 let config = live_config.load();
@@ -561,135 +566,196 @@ async fn pump_upstream_to_client<R, W>(
                     }
                 }
                 let email_policy = &config.limits.response_dlp.email;
-                let email_dlp_eligible = email_policy.is_active()
-                    && !email_policy.is_path_excluded(request.uri.path())
-                    && match email_policy.scope {
-                        crate::config::EmailDlpScope::All => true,
-                        crate::config::EmailDlpScope::Engaged => {
-                            let cookies = crate::request_view::cookie_pairs(&request.headers);
-                            let bearer = crate::protection::bearer_token(&request.headers);
-                            let host = request
-                                .uri
-                                .authority()
-                                .map(|value| value.host().to_ascii_lowercase())
-                                .or_else(|| {
-                                    request
-                                        .headers
-                                        .get(http::header::HOST)
-                                        .and_then(|value| value.to_str().ok())
-                                        .and_then(|value| value.parse::<http::uri::Authority>().ok())
-                                        .map(|value| value.host().to_ascii_lowercase())
-                                })
-                                .unwrap_or_default();
-                            protection.is_confirmed_attacker_for_dlp(
-                                source_ip,
-                                &host,
-                                &cookies,
-                                bearer,
-                                &config.protection,
-                                &config.decoys.coupling,
-                                crate::decoy::active(&config),
-                                email_policy.include_probing,
-                            )
-                        }
-                    };
-                if email_dlp_eligible
-                    && let Some(finding) = crate::response_dlp::inspect_emails(
+                let ws_host = request
+                    .uri
+                    .authority()
+                    .map(|value| value.host().to_ascii_lowercase())
+                    .or_else(|| {
+                        request
+                            .headers
+                            .get(http::header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.parse::<http::uri::Authority>().ok())
+                            .map(|value| value.host().to_ascii_lowercase())
+                    })
+                    .unwrap_or_default();
+                let email_action = crate::proxy::server::resolve_email_dlp_action(
+                    &config,
+                    &protection,
+                    &admin_access,
+                    source_ip,
+                    &ws_host,
+                    request.uri.path(),
+                    &request.headers,
+                );
+                if email_action != crate::proxy::response::EmailDlpAction::Skip
+                    && let Some(inspection_result) = crate::response_dlp::inspect_emails_detailed(
                         &HeaderMap::new(),
                         &payload,
                         email_policy,
                         request.uri.path(),
                     )
                 {
-                    let detection_only =
-                        config.mode() == crate::config::EnforcementMode::Detection;
-                    let scope = email_policy.scope.as_str();
-                    match email_policy.mode {
-                        crate::config::ResponseDlpMode::Block if !detection_only => {
-                            metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
-                            metrics.observations.record_websocket_rejection(
-                                &ws_ctx,
-                                RejectionReason::ResponseRule,
-                                Some(("response-dlp", "email-bulk-exfiltration")),
-                            );
-                            warn!(
-                                event = "response.blocked",
-                                client = %source.client_ip,
-                                peer = %source.peer,
-                                method = %request.method,
-                                path = %safe_path,
-                                direction = "server_to_client",
-                                category = "response-dlp",
-                                rule = "email-bulk-exfiltration",
-                                action = "BLOCK",
-                                kind = finding.kind.as_str(),
-                                matches = finding.count,
-                                scope,
-                                status = 403u16,
-                                "WebSocket response payload blocked"
-                            );
-                            close_and_flush(
-                                &mut writer,
-                                1008,
-                                "response-dlp/email-bulk-exfiltration",
+                    let drip_trigger =
+                        if email_policy.drip.is_active() && !inspection_result.is_sqlite_dump {
+                            let cookies = crate::request_view::cookie_pairs(&request.headers);
+                            let bearer = crate::protection::bearer_token(&request.headers);
+                            protection.observe_response_emails(
+                                source_ip,
+                                &ws_host,
+                                &cookies,
+                                bearer,
+                                request.uri.path(),
+                                &inspection_result.unique_hashes,
+                                &config.protection,
+                                &email_policy.drip,
                             )
-                            .await;
-                            return;
+                        } else {
+                            None
+                        };
+                    if let Some(finding) = inspection_result.bulk.or_else(|| {
+                        drip_trigger.map(|trigger| crate::response_dlp::EmailFinding {
+                            kind: trigger.finding_kind(),
+                            count: trigger.count(),
+                        })
+                    }) {
+                        let detection_only =
+                            config.mode() == crate::config::EnforcementMode::Detection;
+                        let scope = email_policy.scope.as_str();
+                        let effective_action = if finding.kind
+                            == crate::response_dlp::EmailFindingKind::SqliteDump
+                        {
+                            crate::proxy::response::EmailDlpAction::Block
+                        } else {
+                            email_action
+                        };
+                        let action_label = match effective_action {
+                            crate::proxy::response::EmailDlpAction::Mask => "MASK",
+                            crate::proxy::response::EmailDlpAction::Block
+                            | crate::proxy::response::EmailDlpAction::Skip => "BLOCK",
+                        };
+                        match email_policy.mode {
+                            crate::config::ResponseDlpMode::Block
+                                if !detection_only
+                                    && effective_action
+                                        == crate::proxy::response::EmailDlpAction::Mask =>
+                            {
+                                let (masked, masked_total) =
+                                    crate::response_dlp::mask_emails_bytes(&payload);
+                                raw = vec![server_data_frame(opcode, &masked)];
+                                metrics.response_masked.fetch_add(1, Ordering::Relaxed);
+                                metrics.observations.record_websocket_rule_match(
+                                    &ws_ctx,
+                                    Phase::Response,
+                                    "response-dlp",
+                                    "email-bulk-exfiltration",
+                                    crate::config::Action::Log,
+                                    Disposition::Log,
+                                );
+                                warn!(
+                                    event = "response.masked",
+                                    client = %source.client_ip,
+                                    peer = %source.peer,
+                                    method = %request.method,
+                                    path = %safe_path,
+                                    direction = "server_to_client",
+                                    category = "response-dlp",
+                                    rule = "email-bulk-exfiltration",
+                                    action = "MASK",
+                                    kind = finding.kind.as_str(),
+                                    matches = finding.count,
+                                    masked = masked_total,
+                                    scope,
+                                    "WebSocket response bulk emails masked"
+                                );
+                            }
+                            crate::config::ResponseDlpMode::Block if !detection_only => {
+                                metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                                metrics.observations.record_websocket_rejection(
+                                    &ws_ctx,
+                                    RejectionReason::ResponseRule,
+                                    Some(("response-dlp", "email-bulk-exfiltration")),
+                                );
+                                warn!(
+                                    event = "response.blocked",
+                                    client = %source.client_ip,
+                                    peer = %source.peer,
+                                    method = %request.method,
+                                    path = %safe_path,
+                                    direction = "server_to_client",
+                                    category = "response-dlp",
+                                    rule = "email-bulk-exfiltration",
+                                    action = "BLOCK",
+                                    kind = finding.kind.as_str(),
+                                    matches = finding.count,
+                                    scope,
+                                    status = 403u16,
+                                    "WebSocket response payload blocked"
+                                );
+                                close_and_flush(
+                                    &mut writer,
+                                    1008,
+                                    "response-dlp/email-bulk-exfiltration",
+                                )
+                                .await;
+                                return;
+                            }
+                            crate::config::ResponseDlpMode::Block => {
+                                metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                                metrics.observations.record_websocket_rule_match(
+                                    &ws_ctx,
+                                    Phase::Response,
+                                    "response-dlp",
+                                    "email-bulk-exfiltration",
+                                    crate::config::Action::Block,
+                                    Disposition::Observe,
+                                );
+                                warn!(
+                                    event = "response.detected",
+                                    client = %source.client_ip,
+                                    peer = %source.peer,
+                                    method = %request.method,
+                                    path = %safe_path,
+                                    direction = "server_to_client",
+                                    category = "response-dlp",
+                                    rule = "email-bulk-exfiltration",
+                                    action = action_label,
+                                    enforced = false,
+                                    kind = finding.kind.as_str(),
+                                    matches = finding.count,
+                                    scope,
+                                    "WebSocket response payload would be blocked (detection-only mode)"
+                                );
+                            }
+                            crate::config::ResponseDlpMode::Log => {
+                                metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                                metrics.observations.record_websocket_rule_match(
+                                    &ws_ctx,
+                                    Phase::Response,
+                                    "response-dlp",
+                                    "email-bulk-exfiltration",
+                                    crate::config::Action::Log,
+                                    Disposition::Log,
+                                );
+                                warn!(
+                                    event = "response.matched",
+                                    client = %source.client_ip,
+                                    peer = %source.peer,
+                                    method = %request.method,
+                                    path = %safe_path,
+                                    direction = "server_to_client",
+                                    category = "response-dlp",
+                                    rule = "email-bulk-exfiltration",
+                                    action = "LOG",
+                                    disposition = action_label,
+                                    kind = finding.kind.as_str(),
+                                    matches = finding.count,
+                                    scope,
+                                    "WebSocket response payload logged"
+                                );
+                            }
+                            crate::config::ResponseDlpMode::Off => {}
                         }
-                        crate::config::ResponseDlpMode::Block => {
-                            metrics.response_detected.fetch_add(1, Ordering::Relaxed);
-                            metrics.observations.record_websocket_rule_match(
-                                &ws_ctx,
-                                Phase::Response,
-                                "response-dlp",
-                                "email-bulk-exfiltration",
-                                crate::config::Action::Block,
-                                Disposition::Observe,
-                            );
-                            warn!(
-                                event = "response.detected",
-                                client = %source.client_ip,
-                                peer = %source.peer,
-                                method = %request.method,
-                                path = %safe_path,
-                                direction = "server_to_client",
-                                category = "response-dlp",
-                                rule = "email-bulk-exfiltration",
-                                action = "BLOCK",
-                                enforced = false,
-                                kind = finding.kind.as_str(),
-                                matches = finding.count,
-                                scope,
-                                "WebSocket response payload would be blocked (detection-only mode)"
-                            );
-                        }
-                        crate::config::ResponseDlpMode::Log => {
-                            metrics.response_logged.fetch_add(1, Ordering::Relaxed);
-                            metrics.observations.record_websocket_rule_match(
-                                &ws_ctx,
-                                Phase::Response,
-                                "response-dlp",
-                                "email-bulk-exfiltration",
-                                crate::config::Action::Log,
-                                Disposition::Log,
-                            );
-                            warn!(
-                                event = "response.matched",
-                                client = %source.client_ip,
-                                peer = %source.peer,
-                                method = %request.method,
-                                path = %safe_path,
-                                direction = "server_to_client",
-                                category = "response-dlp",
-                                rule = "email-bulk-exfiltration",
-                                action = "LOG",
-                                kind = finding.kind.as_str(),
-                                matches = finding.count,
-                                scope,
-                                "WebSocket response payload logged"
-                            );
-                        }
-                        crate::config::ResponseDlpMode::Off => {}
                     }
                 }
                 for record in outcome.logs {
@@ -1238,6 +1304,23 @@ async fn send_close(close: &mpsc::Sender<CloseCommand>, code: u16, reason: &str)
     if close.send(command).await.is_ok() {
         let _ = wait.await;
     }
+}
+
+fn server_data_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len <= 125 {
+        frame.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
 }
 
 fn close_frame(code: u16, reason: &str) -> Vec<u8> {
