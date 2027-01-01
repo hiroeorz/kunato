@@ -1576,3 +1576,109 @@ POST /api/search header="Content-Type: application/json" body="{\"email\":\"glob
 POST /api/comments header="Content-Type: application/json" body="{\"note\":\"Use 'or' and 'glob' as SQL operators\",\"status\":\"ok\"}"
 GET /api/search?q=users+or+email+glob+pattern
 GET /api/search?q=or+1+or+2+documentation
+
+# --- CVE-2026-13403: benign PDF generation parameter ---
+GET /pdf?code=report-1
+# --- CVE-2025-24016: normal run_as auth context ---
+POST /security/user/authenticate/run_as header="Content-Type: application/json" body="{\"auth_context\":{\"name\":\"analyst\",\"roles\":[\"readonly\"]}}"
+# --- CVE-2026-146868: benign client upload filename ---
+POST /awv/upload header="Content-Type: application/octet-stream" body="filename=\"photo.png\""
+# --- CVE-2026-152654: canonical management console path ---
+GET /Console/SystemStatus
+# --- CVE-2026-161211: built-in checker preset ---
+GET /?doc=%3Chtml%3E%3C%2Fhtml%3E&preset=html5
+# --- CVE-2026-139968: normal Movable Type Data API list query ---
+GET /cgi-bin/mt/mt-data-api.cgi/v2/sites?items=%5B%7B%22type%22%3A%22category%22%2C%22args%22%3A%7B%22category_id%22%3A1%7D%7D%5D
+# --- CVE-2026-45247: normal non-object CacheWarmer cookie ---
+GET / header="Cookie: CacheWarmer=eyJjdXJyZW5jeSI6IlVTRCJ9"
+# --- CVE-2026-94182: ordinary Release Station XML-RPC read method ---
+POST /rpc/release/xmlrpc header="Content-Type: text/xml" body="<?xml version=\"1.0\"?><methodCall><methodName>releaseStation.getConfig</methodName><params><param><value><string>token</string></value></param></params></methodCall>"
+# --- CVE-2020-15175: normal plugin image request ---
+GET /front/pluginimage.send.php?plugin=myplugin&name=logo.png
+# --- CVE-2026-160777 / CVE-2026-160778: normal ticket and vote requests ---
+POST /api/Tickets header="Content-Type: application/json" body="{\"summary\":\"Printer offline\",\"details\":\"Check queue\",\"client_id\":1}"
+POST /api/kbarticle/vote header="Content-Type: application/json" body="{\"article_id\":1,\"vote\":-1}"
+# --- CVE-2027-1983: allowed image filename ---
+POST /actions/elements/save header="Content-Type: application/x-www-form-urlencoded" body="filename=hero.jpg"
+# --- CVE-2026-163604: normal relatedToEntries GraphQL argument ---
+POST /actions/graphql/api header="Content-Type: application/json" body="{\"query\":\"{ entries(relatedToEntries: 1) { id } }\"}"
+# --- CVE-2026-162920: normal standalone TikZ document ---
+POST /tikz/svg header="Content-Type: text/plain" body="\\documentclass{standalone}\\begin{document}hello\\end{document}"
+# --- CVE-2026-52351: normal ILIAS table navigation value ---
+GET /ilias.php?myst_lu_table_nav=login
+# --- CVE-2026-162896: ordinary public path ---
+GET /public/status
+# --- CVE-2026-162879: normal Magic download file under files root ---
+GET /files/system/openai/download-txt?file=report.txt
+# --- CVE-2026-163880: normal Countly event segmentation ---
+GET /i?app_key=abc&events=%7B%22name%22%3A%22view%22%7D
+# --- CVE-2026-163906: normal static plugin asset ---
+GET /static/plugins/app/index.js
+# --- CVE-2026-163631: normal ImageMagick raw operation ---
+POST /api/operations/raw header="Content-Type: text/plain" body="convert logo.png -resize 100x100 out.png"
+# --- CVE-2026-163936: normal Cloud Commander pack name ---
+PUT /api/v1/pack?name=archive1
+# --- CVE-2026-163931 / 163932 / 163933 / 163934: normal package assets ---
+GET /edward/index.js
+GET /dword/index.js
+GET /deepword/index.js
+GET /qword/index.js
+# --- CVE-2027-26730: normal Cozy-Nest image path ---
+GET /cozy-nest/image?path=images%2Fuser.png
+# --- CVE-2027-26731: normal transaction lookup ---
+POST /src/admin/transactions-ajax.php header="Content-Type: application/x-www-form-urlencoded" body="op=atloan_id&member_id=1"
+# --- CVE-2026-162564: normal Ravada login and language ---
+GET /login_openid
+POST /user_settings header="Content-Type: application/x-www-form-urlencoded" body="language=en"
+# --- CVE-2026-162566: normal LDAP login ---
+POST /login_ldap.php header="Content-Type: application/x-www-form-urlencoded" body="username=alice&password=correct-horse-battery-staple"
+# --- CVE-2026-162577: normal subtitle locale ---
+POST /y2b/subtitle header="Content-Type: application/x-www-form-urlencoded" body="url=https://example.com/v&locale=en"
+# --- CVE-2026-162654: normal thumbnail name ---
+GET /api/thumbnail/video1.jpg
+# --- CVE-2026-162563: normal XWiki view path ---
+GET /bin/view/Main/
+# --- CVE-2026-162432: normal anonymous API description ---
+GET /nessie-openapi/openapi.yaml
+# --- CVE-2026-162368: normal relative project file path ---
+GET /api/projects/1/file?path=src%2fmain.py
+# --- CVE-2026-163973: reading the MCP server list ---
+GET /api/mcp/servers
+# --- CVE-2026-162918: non-Playwright status path ---
+GET /playwright/status
+# --- CVE-2026-163464 / CVE-2026-163465: reading plugin list ---
+GET /api/plugins
+GET /api/swarm/status
+# --- CVE-2026-162908: external Vertex AI endpoint ---
+POST /v1/graphql header="Content-Type: application/json" body="{\"query\":\"{ Get { Things { name } } }\",\"apiEndpoint\":\"https://us-central1-aiplatform.googleapis.com\"}"
+# --- CVE-2026-160657: reading PaperCut SMTP rules ---
+GET /api/rules
+# --- CVE-2026-160967: ordinary TestLink login page ---
+GET /login.php
+# --- CVE-2026-160697: ordinary Leed action ---
+GET /action.php?action=login
+# --- CVE-2026-163528: normal media directory move ---
+POST /api/panel/media/move_directories header="Content-Type: application/json" body="{\"source_path\":\"media/a\",\"dest_path\":\"media/b\"}"
+# --- CVE-2026-160790: normal CDR recording ---
+GET /pbxcore/api/cdr/v2/playback?view=recordings%2F1001.wav
+# --- CVE-2026-160872: normal command parameter value ---
+GET /scripts/cmd.php?PARAM2=status
+# --- CVE-2026-159153: normal static resource ---
+GET /resources/logo.png
+# --- CVE-2026-159174: normal shared file name ---
+GET /raw/file.txt
+# --- CVE-2026-160575: normal coverage file ---
+POST /merge header="Content-Type: application/json" body="{\"coverage\":{\"index.html\":\"x\"}}"
+# --- CVE-2026-163919 / CVE-2026-163920: normal upload identifier and external image ---
+POST /api/public/merge header="Content-Type: application/json" body="{\"identifier\":\"chunk-1\"}"
+POST /api/file/upload-markdown-link-image header="Content-Type: application/json" body="{\"url\":\"https://example.com/image.png\"}"
+# --- CVE-2026-163930: normal file deletion ---
+DELETE /api/fs/remove header="Content-Type: application/json" body="{\"files\":[\"notes.txt\"]}"
+# --- CVE-2027-26756: ordinary Jellyfin web asset ---
+GET /web/index.html
+# --- CVE-2027-26759: ordinary initialization status path ---
+GET /init/status
+# --- CVE-2026-160819: normal WikiManager wiki id ---
+GET /bin/view/WikiManager/CreateWiki?wikiId=testwiki
+# --- CVE-2026-160932: normal Mail status sort field ---
+GET /bin/view/Mail/SendMailStatusJSON?sort=date

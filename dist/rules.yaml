@@ -2967,6 +2967,179 @@ categories:
       - name: ambiguous-signed-parameter
         match: { regex: '(?i)(?:(?:^|[?&])[^=&\s%\[]*(?:\.|%2e|%20|\+|\x20)[^=&\s]*=[^&]*(?:&[^&]*)*&_hash=|(?:^|[?&])_hash=[^&]*(?:&[^&]*)*&[^=&\s%\[]*(?:\.|%2e|%20|\+|\x20)[^=&\s]*=)', in: [query] }
 
+  # Signatures for the 2026-12-19..2027-01-01 vulnerability intake.
+  - name: cve-2027-01-01-signatures
+    action: BLOCK
+    rules:
+      # CVE-2026-160777 / CVE-2026-160778 (HaloPSA, KEV): anonymous ticket and
+      # knowledge-base vote requests using Slack import flags reach extra
+      # actions and SQL lookup with permission checks skipped.
+      - name: halopsa-slack-import-extra-actions
+        match:
+          method: POST
+          path: '(?i)^/api/(?:tickets|kbarticle/vote)/?$'
+          regex: '(?i)(?:["\x27]?_importtype["\x27]?\s*[:=]\s*["\x27]?slack\b|["\x27]?_isimport["\x27]?\s*[:=]\s*["\x27]?true\b|["\x27]?(?:extra_actions|sqllookup)["\x27]?\s*[:=])'
+          in: [query, body]
+      # CVE-2026-161211 (Nu Html Checker, KEV): the web service fetches and
+      # compiles caller-supplied schema or preset URLs, including data: URLs.
+      - name: vnu-request-supplied-schema-url
+        match:
+          regex: '(?i)(?:^|[?&"\x27\s])(?:schema|preset)(?:\[\])?["\x27]?\s*(?:=|:)\s*["\x27]?\s*(?:https?(?:%3a|:)|data(?:%3a|:))'
+          in: [query, body]
+      - name: vnu-multipart-request-supplied-schema-url
+        match:
+          regex: '(?is)name=["\x27](?:schema|preset)["\x27][^<]{0,256}?(?:https?|data)(?:%3a|:)'
+          in: [body]
+      # CVE-2026-139968 (Movable Type, KEV): the Data API __legacy list filter
+      # evaluates caller-controlled Perl code.
+      - name: movable-type-data-api-legacy-filter
+        match:
+          path: '(?i)(^|/)mt-data-api\.cgi(/|$)'
+          regex: '(?i)__legacy'
+          in: [query, body]
+      # CVE-2026-45247 (Mirasvit Cache Warmer, KEV): the CacheWarmer cookie
+      # carries a base64 serialized PHP object that reaches unserialize().
+      - name: mirasvit-cachewarmer-cookie-object
+        match:
+          cookies:
+            CacheWarmer: '(?i)(?:CacheWarmer(?::|%3A))?(?:Tz|Qz|YT)[A-Za-z0-9+/=_-]{8,}'
+      # CVE-2026-94182 (PaperCut NG/MF, KEV): the Release Station XML-RPC
+      # authenticate method returns a server-wide token without credentials.
+      - name: papercut-release-station-xmlrpc-authenticate
+        match:
+          method: POST
+          path: '(?i)^/rpc/release/xmlrpc/?$'
+          regex: '(?i)<methodName>\s*(?:releaseStation|release-station)\.authenticate\s*</methodName>'
+          in: [body]
+      # CVE-2025-24016 (Wazuh Server, KEV): DAPI parameters deserialize a
+      # forged __unhandled_exc__ object on the run_as endpoint.
+      - name: wazuh-dapi-unhandled-exception
+        match:
+          path: '(?i)^/security/user/authenticate/run_as/?$'
+          regex: '(?i)"__unhandled_exc__"\s*:'
+          in: [body]
+      # CVE-2020-15175 (GLPI, KEV): plugin=.. reaches the parent files
+      # directory and clean deletes its .htaccess.
+      - name: glpi-pluginimage-delete-traversal
+        match:
+          path: '(?i)(^|/)front/pluginimage\.send\.php$'
+          regex: '(?i)(?:^|[?&"\x27\s])plugin=\.\.(?:[/\\%&?#\x27"\s]|$)'
+          in: [query, body]
+      # CVE-2026-152654 (SonicWall SMA 1000, KEV): a leading double slash
+      # resolves to the protected /Console management API after the raw-path
+      # authentication filter lets the alternate path through.
+      - name: sonicwall-sma-alternate-console-path
+        match: { path: '(?i)^//+console(?:/|$)' }
+      # CVE-2026-163604 (Craft CMS): relation GraphQL arguments pass
+      # unvalidated criteria keys to query methods such as andWhere().
+      - name: craft-graphql-relation-criteria-injection
+        match:
+          path: '(?i)(^|/)actions/graphql/api/?$'
+          regex: '(?i)relatedTo(?:Entries|Assets|Categories|Tags|Users)[^\r\n]{0,400}\b(?:andWhere|orWhere|attachBehaviors)\b'
+          in: [query, body]
+      # CVE-2026-162920 (Kroki Server): a nested virtual-font PostScript
+      # special reaches Ghostscript %pipe% execution through the TikZ renderer.
+      - name: kroki-tikz-postscript-pipe
+        match:
+          path: '(?i)^/tikz/svg/?$'
+          regex: '(?i)(?:\\special\s*\{[^{}]{0,300}(?:ps\s*:|%pipe%)|%pipe%|\\openout\b|\\write18\b)'
+          in: [query, body]
+      # CVE-2026-52351 (ILIAS): MyStaff table navigation sort value reaches
+      # raw ORDER BY SQL in list queries.
+      - name: ilias-mystaff-table-navigation-sqli
+        match:
+          regex: '(?i)(?:^|[?&"\x27\s])myst_lu_table_nav=[^&\s]{0,512}(?:\b(?:select|union|insert|update|delete|drop|sleep|benchmark|extractvalue|updatexml)\b|case\s+when|\bfrom\b)'
+          in: [query, body]
+      # CVE-2026-160932 (XWiki Platform): Mail.SendMailStatusJSON sort
+      # parameter is concatenated into an HQL query.
+      - name: xwiki-mail-status-sort-hql-injection
+        match:
+          path: '(?i)(^|/)bin/(?:get|view)/Mail/SendMailStatusJSON$'
+          regex: '(?i)(?:^|[?&])sort=[^&]*(?:\b(?:select|from|where|union|sleep|update|delete|insert)\b|\)|;|%27)'
+          in: [query, body]
+      # CVE-2026-162564 (UPC Ravada): /login_openid trusts client-supplied
+      # OIDC claim headers, and /user_settings evaluates the language value.
+      - name: ravada-login-openid-preferred-username
+        match:
+          path: '(?i)^/login_openid/?$'
+          headers:
+            OIDC_CLAIM_preferred_username: '.*'
+      - name: ravada-login-openid-at-hash
+        match:
+          path: '(?i)^/login_openid/?$'
+          headers:
+            OIDC_CLAIM_at_hash: '.*'
+      - name: ravada-user-settings-language-eval
+        match:
+          path: '(?i)^/user_settings/?$'
+          regex: '(?i)(?:(?:^|[?&])language=[^&\s]{0,120}(?:["\x27;]|%22|%3b)|"language"\s*:\s*"[^"]{0,120}(?:\\"|;)[^"]{0,120}")'
+          in: [query, body]
+      # CVE-2026-162566 (openDCIM): login_ldap.php accepts the built-in
+      # emergency password dcimadmin regardless of the configured auth mode.
+      - name: opendcim-ldap-debug-default-credentials
+        match:
+          path: '(?i)(^|/)login_ldap\.php$'
+          regex: '(?i)dcimadmin'
+          in: [query, body]
+      # CVE-2026-162896 (OAuth2 Proxy): a leading double slash is parsed as an
+      # authority while downstream routing keeps the protected path segment.
+      - name: oauth2-proxy-leading-double-slash-exemption
+        match: { path: '(?i)^//(?:protected|public|admin|api|auth|internal|private)(?:/|$)' }
+      # CVE-2026-163973 (Data-Analysis-Agent): unauthenticated MCP server
+      # registration can launch a stdio command.
+      - name: data-analysis-agent-unauthenticated-mcp-register
+        match:
+          method: POST
+          path: '(?i)^/api/mcp/servers/?$'
+      # CVE-2026-162918 (OpenSID): Playwright test-support endpoints are
+      # exposed without authentication.
+      - name: opensid-playwright-test-endpoints
+        match: { path: '(?i)^/playwright/(?:artisan|query|select|user)(?:/|$)' }
+      # CVE-2026-163464 / CVE-2026-163465 (Guaardvark): missing auth on swarm
+      # launch and plugin control routes.
+      - name: guaardvark-unauthenticated-swarm-launch
+        match:
+          method: POST
+          path: '(?i)^/api/swarm/launch/?$'
+      - name: guaardvark-unauthenticated-plugin-control
+        match:
+          method: [POST, PUT, PATCH, DELETE]
+          path: '(?i)^/api/plugins(?:/|$)'
+      # CVE-2026-160657 (PaperCut SMTP): unauthenticated PUT /api/rules stores
+      # an Invoke Process rule that executes an arbitrary program.
+      - name: papercut-smtp-unauthenticated-rules
+        match:
+          method: [PUT, POST, PATCH]
+          path: '(?i)^/api/rules(?:/|$)'
+      # CVE-2026-160967 (TestLink): install/installNewDB.php remains reachable
+      # after installation and writes caller data into PHP configuration.
+      - name: testlink-installer-exposure
+        match: { path: '(?i)(^|/)install/installNewDB\.php(?:/|$)' }
+      # CVE-2026-160697 (LeedRSS Leed): unauthenticated action.php installPlugin
+      # extracts an arbitrary archive URL into the plugins directory.
+      - name: leedrss-unauthenticated-plugin-install
+        match:
+          path: '(?i)(^|/)action\.php$'
+          regex: '(?i)installPlugin'
+          in: [query, body]
+      # CVE-2027-26759 (AudioBookRequest): unauthenticated setup endpoint
+      # creates a root administrator.
+      - name: audiobookrequest-unauthenticated-init
+        match:
+          method: POST
+          path: '(?i)^/init/hx-init/?$'
+      # CVE-2027-26756 (Jellyfin-MonWUI-Plugin): configuration and slider
+      # routes lack authentication and expose or rewrite plugin state.
+      - name: jellyfin-monwui-unauth-config
+        match: { path: '(?i)^/(?:Plugins/JMSFusion/(?:Configuration|Slider|slider)|slider)(?:/|$)' }
+      # CVE-2026-160819 (XWiki Platform): WikiManager.CreateWiki evaluates a
+      # macro supplied in the wikiId URL parameter for viewing users.
+      - name: xwiki-wikimanager-createwiki-wikiid
+        match:
+          path: '(?i)(^|/)bin/(?:get|view)/WikiManager/CreateWiki$'
+          regex: '(?i)(?:^|[?&])(?:wikiId|wikiid)=[^&]*(?:\{\{|%7b%7b)'
+          in: [query, body]
+
   # Response inspection runs after the upstream response arrives. Response
   # bodies are inspected up to limits.max_response_body_bytes; gzip, deflate,
   # br, and zstd bodies are decompressed for matching first. When the limit is
