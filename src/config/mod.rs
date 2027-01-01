@@ -1678,6 +1678,8 @@ pub struct EnumerationSpec {
     pub distinct_paths: u32,
     #[serde(default = "default_true")]
     pub detect_spa_soft_404: bool,
+    #[serde(default = "default_true")]
+    pub count_server_errors: bool,
 }
 
 impl Default for EnumerationSpec {
@@ -1688,6 +1690,7 @@ impl Default for EnumerationSpec {
             not_found_ratio: default_not_found_ratio(),
             distinct_paths: default_distinct_paths(),
             detect_spa_soft_404: true,
+            count_server_errors: true,
         }
     }
 }
@@ -2178,6 +2181,31 @@ impl EmailDlpScope {
 pub struct ResponseDlpSpec {
     pub credit_card: CreditCardDlpSpec,
     pub email: EmailDlpSpec,
+    pub user_directory: UserDirectoryDlpSpec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UserDirectoryDlpSpec {
+    pub mode: ResponseDlpMode,
+    pub scope: EmailDlpScope,
+    pub exempt_operators: bool,
+    pub min_records: usize,
+    pub include_probing: bool,
+    pub exclude_paths: Vec<String>,
+}
+
+impl Default for UserDirectoryDlpSpec {
+    fn default() -> Self {
+        Self {
+            mode: ResponseDlpMode::Block,
+            scope: EmailDlpScope::Tiered,
+            exempt_operators: true,
+            min_records: 100,
+            include_probing: true,
+            exclude_paths: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2258,6 +2286,35 @@ impl Default for EmailDlpSpec {
 pub struct ResponseDlp {
     pub credit_card: CreditCardDlp,
     pub email: EmailDlp,
+    pub user_directory: UserDirectoryDlp,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserDirectoryDlp {
+    pub mode: ResponseDlpMode,
+    pub scope: EmailDlpScope,
+    pub exempt_operators: bool,
+    pub min_records: usize,
+    pub include_probing: bool,
+    pub exclude_paths: Vec<Regex>,
+}
+
+impl UserDirectoryDlp {
+    pub fn is_active(&self) -> bool {
+        self.mode != ResponseDlpMode::Off
+    }
+
+    /// True only when every decoded and normalized form of `raw_path` matches
+    /// at least one configured exclusion pattern.
+    pub fn is_path_excluded(&self, raw_path: &str) -> bool {
+        if self.exclude_paths.is_empty() {
+            return false;
+        }
+        let forms = crate::request_view::routed_path_forms(raw_path);
+        self.exclude_paths
+            .iter()
+            .any(|pattern| forms.iter().all(|form| pattern.is_match(form)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2371,6 +2428,24 @@ fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> Res
         issues,
     );
 
+    let user_directory = &spec.user_directory;
+    if !(2..=10000).contains(&user_directory.min_records) {
+        issues.push(
+            "limits.response_dlp.user_directory.min_records must be between 2 and 10000".to_owned(),
+        );
+    }
+    if user_directory.exclude_paths.len() > 64 {
+        issues.push(
+            "limits.response_dlp.user_directory.exclude_paths must contain at most 64 entries"
+                .to_owned(),
+        );
+    }
+    let user_directory_exclude_paths = compile_regexes(
+        &user_directory.exclude_paths,
+        "limits.response_dlp.user_directory.exclude_paths",
+        issues,
+    );
+
     let drip = &email.drip;
     if drip.window < secs10() || drip.window > hours24() {
         issues.push("limits.response_dlp.email.drip.window must be between 10s and 24h".to_owned());
@@ -2420,6 +2495,14 @@ fn compile_response_dlp(spec: &ResponseDlpSpec, issues: &mut Vec<String>) -> Res
                 route_min_sources: drip.route_min_sources,
                 route_duration: drip.route_duration,
             },
+        },
+        user_directory: UserDirectoryDlp {
+            mode: user_directory.mode,
+            scope: user_directory.scope,
+            exempt_operators: user_directory.exempt_operators,
+            min_records: user_directory.min_records,
+            include_probing: user_directory.include_probing,
+            exclude_paths: user_directory_exclude_paths,
         },
     }
 }
@@ -3119,6 +3202,7 @@ impl BehaviorConfig {
                 not_found_ratio: default_not_found_ratio(),
                 distinct_paths: default_distinct_paths(),
                 detect_spa_soft_404: false,
+                count_server_errors: false,
             },
             auth: AuthConfig {
                 enabled: false,
@@ -3196,6 +3280,7 @@ pub struct EnumerationConfig {
     pub not_found_ratio: f64,
     pub distinct_paths: u32,
     pub detect_spa_soft_404: bool,
+    pub count_server_errors: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -6321,6 +6406,7 @@ fn compile_behavior(spec: &BehaviorSpec, issues: &mut Vec<String>) -> BehaviorCo
             not_found_ratio: spec.enumeration.not_found_ratio,
             distinct_paths: spec.enumeration.distinct_paths,
             detect_spa_soft_404: spec.enumeration.detect_spa_soft_404,
+            count_server_errors: spec.enumeration.count_server_errors,
         },
         auth: AuthConfig {
             enabled: spec.auth.enabled,
@@ -8744,6 +8830,8 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
         assert_eq!(behavior.enumeration.action, BehaviorAction::Block);
         assert_eq!(behavior.enumeration.not_found_ratio, 0.5);
         assert_eq!(behavior.enumeration.distinct_paths, 40);
+        assert!(behavior.enumeration.detect_spa_soft_404);
+        assert!(behavior.enumeration.count_server_errors);
         assert!(behavior.auth.enabled);
         assert_eq!(behavior.auth.action, BehaviorAction::Block);
         assert_eq!(behavior.auth.min_failures, 20);
@@ -8783,7 +8871,7 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
     enabled: false
     window: 30s
     min_requests: 5
-    enumeration: { enabled: false, action: BLOCK, not_found_ratio: 0.25, distinct_paths: 10 }
+    enumeration: { enabled: false, action: BLOCK, not_found_ratio: 0.25, distinct_paths: 10, count_server_errors: false }
     auth: { enabled: true, action: BLOCK, min_failures: 3, paths: ['^/custom$'] }
     global_auth: { enabled: false, window: 10s, min_failures: 50, action: BLOCK, ban: 5s }
     scraping: { enabled: false }
@@ -8798,6 +8886,7 @@ tls: { acme: { enabled: true, domains: [example.com, www.example.com] } }
         assert_eq!(behavior.enumeration.action, BehaviorAction::Block);
         assert_eq!(behavior.enumeration.not_found_ratio, 0.25);
         assert_eq!(behavior.enumeration.distinct_paths, 10);
+        assert!(!behavior.enumeration.count_server_errors);
         assert!(behavior.auth.enabled);
         assert_eq!(behavior.auth.action, BehaviorAction::Block);
         assert_eq!(behavior.auth.min_failures, 3);
@@ -10946,6 +11035,41 @@ categories:
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn response_dlp_user_directory_defaults_to_tiered_block_and_validates() {
+        let config = parse_with(BASE, "categories: []\n").expect("valid config");
+        let policy = &config.limits.response_dlp.user_directory;
+        assert_eq!(policy.mode, ResponseDlpMode::Block);
+        assert_eq!(policy.scope, EmailDlpScope::Tiered);
+        assert!(policy.exempt_operators);
+        assert_eq!(policy.min_records, 100);
+        assert!(policy.include_probing);
+        assert!(policy.exclude_paths.is_empty());
+        assert!(policy.is_active());
+
+        let custom = parse_with(
+            BASE,
+            "limits:\n  response_dlp:\n    user_directory:\n      mode: log\n      scope: engaged\n      exempt_operators: false\n      min_records: 25\n      include_probing: false\n      exclude_paths: ['^/admin/directory$']\n",
+        )
+        .expect("valid custom user_directory response_dlp");
+        let policy = &custom.limits.response_dlp.user_directory;
+        assert_eq!(policy.mode, ResponseDlpMode::Log);
+        assert_eq!(policy.scope, EmailDlpScope::Engaged);
+        assert!(!policy.exempt_operators);
+        assert_eq!(policy.min_records, 25);
+        assert!(!policy.include_probing);
+        assert!(policy.is_path_excluded("/admin/directory"));
+        assert!(!policy.is_path_excluded("/admin/directory/../api/Users"));
+
+        for bad in [
+            "limits:\n  response_dlp:\n    user_directory:\n      min_records: 1\n",
+            "limits:\n  response_dlp:\n    user_directory:\n      min_records: 10001\n",
+            "limits:\n  response_dlp:\n    user_directory:\n      exclude_paths: ['[unclosed']\n",
+        ] {
+            assert!(parse_with(BASE, bad).is_err(), "expected error for: {bad}");
+        }
     }
 
     #[test]

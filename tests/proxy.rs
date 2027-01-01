@@ -4411,6 +4411,64 @@ protection:
 }
 
 #[tokio::test]
+async fn behavior_enumeration_counts_500_scan_responses_and_can_be_disabled() {
+    let upstream = spawn_upstream(StatusCode::INTERNAL_SERVER_ERROR, "unexpected failure").await;
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+protection:
+  behavior:
+    min_requests: 1
+    enumeration: {{ enabled: true, action: LOG, not_found_ratio: 0.0, distinct_paths: 1 }}
+    auth: {{ enabled: false }}
+    global_auth: {{ enabled: false }}
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let (status, _) = send(running.addr, Method::GET, "/missing-one", "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        running.metrics.behavior_not_found.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        running
+            .metrics
+            .behavior_enumeration_flags
+            .load(Ordering::Relaxed),
+        1
+    );
+    running.stop().await;
+
+    let disabled = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+protection:
+  behavior:
+    min_requests: 1
+    enumeration: {{ enabled: true, action: LOG, not_found_ratio: 0.0, distinct_paths: 1, count_server_errors: false }}
+    auth: {{ enabled: false }}
+    global_auth: {{ enabled: false }}
+"
+    );
+    let running = start_kunato(&disabled).await;
+    let (status, _) = send(running.addr, Method::GET, "/missing-one", "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        running.metrics.behavior_not_found.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        running
+            .metrics
+            .behavior_enumeration_flags
+            .load(Ordering::Relaxed),
+        0
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn behavior_enumeration_detection_mode_does_not_ban() {
     let upstream = spawn_upstream(StatusCode::NOT_FOUND, "missing").await;
     let yaml = format!(
@@ -8246,6 +8304,65 @@ async fn partial_http2_preface_is_closed_within_the_header_timeout() {
     );
 
     running.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_handshake_semantic_404_is_replaced_with_decoy_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind semantic handshake upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(|_request: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Full::new(Bytes::from_static(
+                                b"<title>Error: Unexpected path: /api/v1/storage/env</title>",
+                            )))
+                            .expect("response"),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+    let yaml = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+decoys:
+  enabled: true
+  camouflage: {{ mode: origin }}
+  default_site: blog
+  sites:
+    - name: blog
+      origin: https://kunato.test
+      sink: /_decoy/api/v1/storage/list
+      presets: [dotenv]
+categories: []
+"
+    );
+    let running = start_kunato(&yaml).await;
+    let (handshake, _stream) =
+        websocket_handshake_with_headers(running.addr, "/api/v1/storage/env", &[]).await;
+    assert!(
+        handshake.starts_with("HTTP/1.1 404"),
+        "upgrade semantic 500 must become decoy 404: {handshake}"
+    );
+    assert!(
+        handshake.to_ascii_lowercase().contains("connection: close"),
+        "HTTP/1.1 semantic fallback must close the connection: {handshake}"
+    );
+    assert!(!handshake.contains("Unexpected path"));
+    running.stop().await;
+    upstream_task.abort();
 }
 
 #[tokio::test]
@@ -14520,5 +14637,457 @@ categories: []
     assert!(unrelated_whoami.contains("owner@juice-sh.op"));
 
     running.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn user_directory_dlp_masks_tiered_blocks_all_and_honors_modes_and_operators() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind user directory upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |request: Request<Incoming>| async move {
+                    let count = if request.uri().path() == "/api/Users-small" {
+                        4
+                    } else {
+                        12
+                    };
+                    let rows: Vec<serde_json::Value> = (0..count)
+                        .map(|index| {
+                            serde_json::json!({
+                                "id": index + 1,
+                                "email": format!("user{index}@example.test"),
+                                "username": format!("user{index}"),
+                                "role": if index == 0 { "admin" } else { "customer" },
+                                "deluxeToken": format!("token{index}"),
+                                "lastLoginIp": "203.0.113.10",
+                                "isActive": true
+                            })
+                        })
+                        .collect();
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "status": "success",
+                        "data": rows
+                    }))
+                    .expect("json body");
+                    let response = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(body)))
+                        .expect("response");
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    let base = |extra: &str| {
+        format!(
+            "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  allowlist: [198.51.100.5]
+limits:
+  response_dlp:
+    email: {{ mode: off }}
+{extra}categories: []
+"
+        )
+    };
+
+    // Default tiered policy masks unengaged non-operators while exempting allowlisted operators.
+    let default_config = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  allowlist: [198.51.100.5]
+limits:
+  response_dlp:
+    email: {{ mode: off }}
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    );
+    let running = start_kunato(&default_config).await;
+    let (st, body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("masked json");
+    let rows = parsed["data"].as_array().expect("data rows");
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0]["email"], "***");
+    assert_eq!(rows[0]["username"], "***");
+    assert_eq!(rows[0]["role"], "***");
+    assert_eq!(rows[0]["deluxeToken"], "***");
+    assert_eq!(rows[0]["lastLoginIp"], "***");
+    assert_eq!(rows[0]["isActive"], true);
+    assert!(!body.contains("@example.test"));
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 1);
+
+    let (st, operator_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "198.51.100.5")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(operator_body.contains("user0@example.test"));
+    assert!(operator_body.contains("\"role\":\"admin\""));
+
+    let (st, small_body) = send_text_headers(
+        running.addr,
+        Method::GET,
+        "/api/Users-small",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.11")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(small_body.contains("user0@example.test"));
+    running.stop().await;
+
+    // scope: all blocks non-operators; `mode: log` only logs and `mode: off` disables.
+    let all_running = start_kunato(&base(
+        "    user_directory: { scope: all, min_records: 10 }\n",
+    ))
+    .await;
+    let (st, _) = send_text_headers(
+        all_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        all_running.metrics.response_blocked.load(Ordering::Relaxed),
+        1
+    );
+    let (st, _) = send_text_headers(
+        all_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "198.51.100.5")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    all_running.stop().await;
+
+    let log_running = start_kunato(&base(
+        "    user_directory: { mode: log, min_records: 10 }\n",
+    ))
+    .await;
+    let (st, raw_body) = send_text_headers(
+        log_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw_body.contains("user0@example.test"));
+    assert_eq!(
+        log_running.metrics.response_logged.load(Ordering::Relaxed),
+        1
+    );
+    log_running.stop().await;
+
+    let off_running = start_kunato(&base(
+        "    user_directory: { mode: off, min_records: 10 }\n",
+    ))
+    .await;
+    let (st, raw_body) = send_text_headers(
+        off_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw_body.contains("user0@example.test"));
+    off_running.stop().await;
+
+    let detection_running = start_kunato(&format!(
+        "mode: detection\n{}",
+        base("    user_directory: { min_records: 10 }\n")
+    ))
+    .await;
+    let (st, raw_body) = send_text_headers(
+        detection_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw_body.contains("user0@example.test"));
+    assert_eq!(
+        detection_running
+            .metrics
+            .response_detected
+            .load(Ordering::Relaxed),
+        1
+    );
+    detection_running.stop().await;
+
+    // A truncated JSON prefix that already shows enough user records fails
+    // closed to a block when the complete body cannot be masked.
+    let truncated_running = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  max_response_body_bytes: 512
+  response_dlp:
+    email: {{ mode: off }}
+    user_directory: {{ min_records: 2 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, _) = send_text_headers(
+        truncated_running.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        truncated_running
+            .metrics
+            .response_blocked
+            .load(Ordering::Relaxed),
+        1
+    );
+    truncated_running.stop().await;
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn user_directory_dlp_composes_with_email_metrics_and_encoding_fail_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind composition upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |request: Request<Incoming>| async move {
+                    let rows: Vec<serde_json::Value> = (0..12)
+                        .map(|index| {
+                            serde_json::json!({
+                                "id": index + 1,
+                                "email": format!("user{index}@example.test"),
+                                "username": format!("user{index}"),
+                                "role": "customer",
+                                "profile": {
+                                    "phone": format!("555-{index:04}"),
+                                    "backupEmail": format!("backup{index}@example.test")
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut payload = serde_json::json!({
+                        "status": "success",
+                        "data": rows
+                    });
+                    if request.uri().path() == "/api/Users-extra" {
+                        payload["contacts"] = serde_json::json!([
+                            "contact0@example.test",
+                            "contact1@example.test",
+                            "contact2@example.test",
+                            "contact3@example.test",
+                            "contact4@example.test",
+                            "contact5@example.test"
+                        ]);
+                        payload["backupEmail"] = serde_json::json!("owner-backup@example.test");
+                    }
+                    let body = serde_json::to_vec(&payload).expect("json body");
+                    let encoded = request.uri().path() == "/api/Users-encoded";
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json");
+                    if encoded {
+                        builder = builder.header("content-encoding", "compress");
+                    }
+                    let response = builder
+                        .body(Full::new(Bytes::from(body)))
+                        .expect("response");
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    // Both DLP layers mask on the same response; external emails still receive
+    // email masking, and response_masked counts the response only once.
+    let both = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send_text_headers(
+        both.addr,
+        Method::GET,
+        "/api/Users-extra",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("masked json");
+    assert_eq!(parsed["data"][0]["email"], "***");
+    assert_eq!(parsed["data"][0]["profile"]["phone"], "***");
+    assert_eq!(parsed["data"][0]["profile"]["backupEmail"], "***");
+    assert!(!body.contains("user0@example.test"));
+    assert!(!body.contains("contact0@example.test"));
+    assert!(!body.contains("owner-backup@example.test"));
+    assert!(body.contains("***@***.invalid"));
+    assert_eq!(both.metrics.response_masked.load(Ordering::Relaxed), 1);
+    both.stop().await;
+
+    // A stronger email BLOCK policy is not bypassed by user_directory masking.
+    let blocked = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    email: {{ scope: all }}
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, _) = send_text_headers(
+        blocked.addr,
+        Method::GET,
+        "/api/Users",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(blocked.metrics.response_blocked.load(Ordering::Relaxed), 1);
+    assert_eq!(blocked.metrics.response_masked.load(Ordering::Relaxed), 0);
+    blocked.stop().await;
+
+    // Global detection mode counts one response once even when both DLP policies match.
+    let detected = start_kunato(&format!(
+        "mode: detection
+listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send_text_headers(
+        detected.addr,
+        Method::GET,
+        "/api/Users-extra",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("user0@example.test"));
+    assert_eq!(
+        detected.metrics.response_detected.load(Ordering::Relaxed),
+        1
+    );
+    detected.stop().await;
+
+    // Mode log also counts the response once across both policies.
+    let logged = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    email: {{ mode: log }}
+    user_directory: {{ mode: log, min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, body) = send_text_headers(
+        logged.addr,
+        Method::GET,
+        "/api/Users-extra",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("user0@example.test"));
+    assert_eq!(logged.metrics.response_logged.load(Ordering::Relaxed), 1);
+    logged.stop().await;
+
+    // An unsupported Content-Encoding on a JSON response fails closed under
+    // user_directory enforcement, while log/detection-only modes still pass through.
+    let encoded = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    email: {{ mode: off }}
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (st, _) = send_text_headers(
+        encoded.addr,
+        Method::GET,
+        "/api/Users-encoded",
+        Vec::new(),
+        &[("x-real-ip", "203.0.113.10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    encoded.stop().await;
+
     upstream_task.abort();
 }

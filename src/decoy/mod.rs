@@ -5,6 +5,7 @@ pub mod config;
 pub mod lure;
 mod mcp;
 pub mod metrics;
+mod not_found;
 mod oracle;
 mod phantom;
 mod response;
@@ -20,6 +21,7 @@ mod trail;
 
 pub(crate) use config::RequestScheme;
 pub(crate) use mcp::MAX_MCP_BODY_BYTES;
+pub(crate) use not_found::{body_looks_route_not_found, semantic_not_found_candidate};
 pub(crate) use response::finalize;
 pub use runtime::Runtime;
 pub(crate) use runtime::{Bucket, QuotaPolicy};
@@ -2993,11 +2995,14 @@ pub(crate) fn ghost(
     status: StatusCode,
     rule_generated: bool,
     upstream_content_type: Option<&str>,
+    semantic_not_found: bool,
 ) -> Option<DispatchOutcome> {
     if !active(config) {
         return None;
     }
-    let is_404 = status == StatusCode::NOT_FOUND;
+    let semantic_not_found =
+        semantic_not_found && !rule_generated && config.decoys.ghost.upstream_404;
+    let is_404 = status == StatusCode::NOT_FOUND || semantic_not_found;
     let is_spa_soft_404 = !is_404
         && !rule_generated
         && status == StatusCode::OK
@@ -3051,7 +3056,37 @@ pub(crate) fn ghost(
         return None;
     }
 
+    let path_disabled = forms
+        .iter()
+        .any(|form| site.disabled_paths.contains(form.as_ref()));
+    let api_route = path.starts_with("/api/") || path.starts_with("/rest/");
+    let semantic_fallback = || {
+        let mut response = fallback_response(
+            &config.decoys,
+            metrics,
+            StatusCode::NOT_FOUND,
+            parts.method == Method::HEAD,
+            api_route,
+        );
+        if matches!(
+            parts.version,
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        ) {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        DispatchOutcome {
+            response,
+            engagement: None,
+        }
+    };
+
     if !matches!(parts.method, Method::GET | Method::HEAD) {
+        if semantic_not_found && config.decoys.ghost.upstream_404 && !path_disabled {
+            return Some(semantic_fallback());
+        }
         return None;
     }
 
@@ -3121,9 +3156,6 @@ pub(crate) fn ghost(
         {
             return None;
         }
-        let path_disabled = forms
-            .iter()
-            .any(|form| site.disabled_paths.contains(form.as_ref()));
         if path_disabled {
             return None;
         }
@@ -3138,6 +3170,9 @@ pub(crate) fn ghost(
             }
         }
         if ambiguous {
+            if semantic_not_found {
+                return Some(semantic_fallback());
+            }
             return None;
         }
         if is_spa_soft_404 {
@@ -3153,7 +3188,12 @@ pub(crate) fn ghost(
             selected
         }
     };
-    let template = discovery.or_else(|| family.map(|classified| classified.template))?;
+    let Some(template) = discovery.or_else(|| family.map(|classified| classified.template)) else {
+        if semantic_not_found {
+            return Some(semantic_fallback());
+        }
+        return None;
+    };
     let head = parts.method == Method::HEAD;
     let token = if discovery.is_some() {
         None

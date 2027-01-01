@@ -224,6 +224,13 @@ limits:
         route_min_unique: 30
         route_min_sources: 3
         route_duration: 15m
+    user_directory:
+      mode: block
+      scope: tiered
+      exempt_operators: true
+      min_records: 100
+      include_probing: true
+      exclude_paths: []
 
 protection:
   enabled: true
@@ -254,6 +261,7 @@ protection:
       not_found_ratio: 0.5
       distinct_paths: 40
       detect_spa_soft_404: true
+      count_server_errors: true
     auth:
       enabled: true
       action: BLOCK
@@ -639,6 +647,12 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `limits.response_dlp.email.drip.route_min_unique` | `30` | Cumulative distinct email addresses returned across a normalized route pattern (such as `/api/users/:id`) within `window` before tripping the distributed route circuit breaker; `0` disables the route breaker, `0..=5000`. |
 | `limits.response_dlp.email.drip.route_min_sources` | `3` | Minimum distinct client IPs required alongside `route_min_unique` to trip the route circuit breaker, `1..=1000`. |
 | `limits.response_dlp.email.drip.route_duration` | `15m` | Duration (`10s..=24h`) a tripped route circuit breaker remains active, forcing masking (Tier 2) or blocking (Tier 3) on every non-operator email response on that route pattern. |
+| `limits.response_dlp.user_directory.mode` | `block` | `block`, `log`, or `off` for response-phase bulk user-directory JSON detection (`response-dlp/user-directory-bulk`). |
+| `limits.response_dlp.user_directory.scope` | `tiered` | `tiered` (default: operators exempt when `exempt_operators: true`, unengaged non-operators receive JSON responses with user records masked, and confirmed attackers are blocked), `engaged` (block confirmed attackers only), or `all` (block every non-operator client). |
+| `limits.response_dlp.user_directory.exempt_operators` | `true` | Automatically exempt operator clients matched by `protection.allowlist` or an active per-client manual `kunato admin-access open --client <ip>` override. |
+| `limits.response_dlp.user_directory.min_records` | `100` | Minimum number of user-shaped JSON objects in one array to trigger bulk user-directory DLP, `2..=10000`. User-shaped objects contain at least two normalized fields from a user-directory set (`email`, `username`, `password`, `role`, `deluxeToken`, `lastLoginIp`, `totpSecret`, names, phone, and related names). Truncated prefixes are scanned incrementally; masking fails closed to a block when the full body cannot be rewritten. |
+| `limits.response_dlp.user_directory.include_probing` | `true` | When `scope: engaged`, also treat sources confirmed by `behavior.probing` / `behavior.under_fire` and non-decoy tainted sessions as eligible for user-directory DLP. |
+| `limits.response_dlp.user_directory.exclude_paths` | `[]` | Regex path patterns (up to 64) excluded from user-directory DLP when every decoded/normalized path form matches. |
 
 ## Protection
 
@@ -664,11 +678,12 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `protection.behavior.enabled` | `true` | Per-source and global behavioral observation. |
 | `protection.behavior.window` | `60s` | Behavior window. |
 | `protection.behavior.min_requests` | `30` | Minimum requests before enumeration scoring. |
-| `protection.behavior.enumeration.enabled` | `true` | Enable 404 enumeration detection. |
+| `protection.behavior.enumeration.enabled` | `true` | Enable missing-path and server-error enumeration detection. |
 | `protection.behavior.enumeration.action` | `BLOCK` | `LOG` or `BLOCK`. |
-| `protection.behavior.enumeration.not_found_ratio` | `0.5` | 404 ratio threshold. |
-| `protection.behavior.enumeration.distinct_paths` | `40` | Distinct 404 path threshold. |
+| `protection.behavior.enumeration.not_found_ratio` | `0.5` | Missing/failure response ratio threshold (404, counted 5xx, and SPA soft-404). |
+| `protection.behavior.enumeration.distinct_paths` | `40` | Distinct missing/failure path threshold. |
 | `protection.behavior.enumeration.detect_spa_soft_404` | `true` | Count repeated `200 text/html` responses matching the passively observed root `/` SPA shell across distinct non-root paths as soft-404 enumeration. |
+| `protection.behavior.enumeration.count_server_errors` | `true` | Count upstream `5xx` responses on non-static paths as missing-path enumeration evidence; disable when a broken upstream emits many 500s across many distinct paths. |
 | `protection.behavior.auth.enabled` | `true` | Enable authentication-failure detection. |
 | `protection.behavior.auth.action` | `BLOCK` | `LOG` or `BLOCK`. |
 | `protection.behavior.auth.min_failures` | `20` | Failure threshold. |
@@ -837,7 +852,7 @@ state/user isolation matrix, optional `nftables` snippet, and residual risks.
 | `decoys.camouflage.not_found.body` | none | Required with `style: custom`; at most 4096 bytes. |
 | `decoys.default_site` | generated site name | Site used when no origin or alias matches a well-formed Host. |
 | `decoys.families` | all nine | `env`, `vcs`, `backup`, `cloud`, `ssh`, `ci`, `history`, `debug`, `api-docs`. |
-| `decoys.ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document. |
+| `decoys.ghost.upstream_404` | `true` | Replace an upstream 404, or a bounded non-404 error body that explicitly reports a missing route (for example Express `500 Unexpected path: ...`, `Cannot GET /...`, or `404 page not found`), with a matching family/discovery lure or the site's camouflage 404 for any method. |
 | `decoys.ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response. |
 | `decoys.ghost.spa_soft_404` | `true` | Treat an upstream `200 OK` with an HTML `Content-Type` (`text/html` or `application/xhtml+xml`) as a soft-404 strictly for non-HTML machine-readable discovery and specification routes (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`, `/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/llms.txt`, `openapi.json`/`swagger.json`/`openapi.yaml`/`swagger.yaml`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`, `*.js.map`/`*.mjs.map`, `debug.log`/`error.log`/`laravel.log`, `.npmrc`, `*.sql`, well-known SSH private keys), and allow root `POST /mcp` (`Content-Type: application/json`) Mirage MCP takeover over SPA `200 text/html` or non-JSON `405` fallbacks; never overrides real JSON/XML/plain-text responses or HTML pages such as `/docs`. |
 | `decoys.discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404. |

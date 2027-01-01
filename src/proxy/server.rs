@@ -4039,7 +4039,8 @@ pub(crate) fn propagate_session_decoy_coupling(
     }
 }
 
-pub(crate) fn resolve_email_dlp_action(
+#[allow(clippy::too_many_arguments)]
+fn resolve_dlp_action(
     config: &CompiledConfig,
     protection: &ProtectionState,
     admin_access: &AdminAccessState,
@@ -4047,15 +4048,19 @@ pub(crate) fn resolve_email_dlp_action(
     host: &str,
     uri_path: &str,
     headers: &http::HeaderMap,
-) -> crate::proxy::response::EmailDlpAction {
-    let policy = &config.limits.response_dlp.email;
-    if !policy.is_active() || policy.is_path_excluded(uri_path) {
-        return crate::proxy::response::EmailDlpAction::Skip;
+    active: bool,
+    excluded: bool,
+    scope: crate::config::EmailDlpScope,
+    exempt_operators: bool,
+    include_probing: bool,
+) -> crate::proxy::response::ResponseDlpAction {
+    if !active || excluded {
+        return crate::proxy::response::ResponseDlpAction::Skip;
     }
     let normalized = normalize_ip(source_ip);
-    if policy.exempt_operators {
+    if exempt_operators {
         if crate::protection::is_allowlisted(normalized, &config.protection.allowlist) {
-            return crate::proxy::response::EmailDlpAction::Skip;
+            return crate::proxy::response::ResponseDlpAction::Skip;
         }
         if config.admin_access.enabled {
             let forms = crate::request_view::path_forms(uri_path);
@@ -4065,7 +4070,7 @@ pub(crate) fn resolve_email_dlp_action(
                 &forms,
                 std::time::Instant::now(),
             ) {
-                return crate::proxy::response::EmailDlpAction::Skip;
+                return crate::proxy::response::ResponseDlpAction::Skip;
             }
         }
     }
@@ -4079,15 +4084,67 @@ pub(crate) fn resolve_email_dlp_action(
         &config.protection,
         &config.decoys.coupling,
         crate::decoy::active(config),
-        policy.include_probing,
+        include_probing,
     ) {
-        return crate::proxy::response::EmailDlpAction::Block;
+        return crate::proxy::response::ResponseDlpAction::Block;
     }
-    match policy.scope {
-        crate::config::EmailDlpScope::Tiered => crate::proxy::response::EmailDlpAction::Mask,
-        crate::config::EmailDlpScope::All => crate::proxy::response::EmailDlpAction::Block,
-        crate::config::EmailDlpScope::Engaged => crate::proxy::response::EmailDlpAction::Skip,
+    match scope {
+        crate::config::EmailDlpScope::Tiered => crate::proxy::response::ResponseDlpAction::Mask,
+        crate::config::EmailDlpScope::All => crate::proxy::response::ResponseDlpAction::Block,
+        crate::config::EmailDlpScope::Engaged => crate::proxy::response::ResponseDlpAction::Skip,
     }
+}
+
+pub(crate) fn resolve_email_dlp_action(
+    config: &CompiledConfig,
+    protection: &ProtectionState,
+    admin_access: &AdminAccessState,
+    source_ip: IpAddr,
+    host: &str,
+    uri_path: &str,
+    headers: &http::HeaderMap,
+) -> crate::proxy::response::ResponseDlpAction {
+    let policy = &config.limits.response_dlp.email;
+    resolve_dlp_action(
+        config,
+        protection,
+        admin_access,
+        source_ip,
+        host,
+        uri_path,
+        headers,
+        policy.is_active(),
+        policy.is_path_excluded(uri_path),
+        policy.scope,
+        policy.exempt_operators,
+        policy.include_probing,
+    )
+}
+
+pub(crate) fn resolve_user_directory_dlp_action(
+    config: &CompiledConfig,
+    protection: &ProtectionState,
+    admin_access: &AdminAccessState,
+    source_ip: IpAddr,
+    host: &str,
+    uri_path: &str,
+    headers: &http::HeaderMap,
+) -> crate::proxy::response::ResponseDlpAction {
+    let policy = &config.limits.response_dlp.user_directory;
+    resolve_dlp_action(
+        config,
+        protection,
+        admin_access,
+        source_ip,
+        host,
+        uri_path,
+        headers,
+        policy.is_active(),
+        policy.is_path_excluded(uri_path),
+        policy.scope,
+        policy.exempt_operators,
+        policy.include_probing,
+    )
 }
 
 fn email_dlp_action(
@@ -4095,7 +4152,7 @@ fn email_dlp_action(
     config: &CompiledConfig,
     source: ClientSource,
     parts: &http::request::Parts,
-) -> crate::proxy::response::EmailDlpAction {
+) -> crate::proxy::response::ResponseDlpAction {
     let host = session_host(parts);
     resolve_email_dlp_action(
         config,
@@ -4108,11 +4165,46 @@ fn email_dlp_action(
     )
 }
 
+fn user_directory_dlp_action(
+    context: &Context,
+    config: &CompiledConfig,
+    source: ClientSource,
+    parts: &http::request::Parts,
+) -> crate::proxy::response::ResponseDlpAction {
+    let host = session_host(parts);
+    resolve_user_directory_dlp_action(
+        config,
+        &context.protection,
+        &context.admin_access,
+        source.client_ip,
+        &host,
+        parts.uri.path(),
+        &parts.headers,
+    )
+}
+
+fn should_buffer_user_directory_dlp(
+    config: &CompiledConfig,
+    req_path: &str,
+    resp_headers: &http::HeaderMap,
+    action: crate::proxy::response::ResponseDlpAction,
+) -> bool {
+    action != crate::proxy::response::ResponseDlpAction::Skip
+        && config.limits.response_dlp.user_directory.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .user_directory
+            .is_path_excluded(req_path)
+        && crate::response_dlp::should_buffer_for_user_directory(resp_headers)
+}
+
 fn need_response_dlp(
     config: &CompiledConfig,
     req_path: &str,
     resp_headers: &http::HeaderMap,
-    email_action: crate::proxy::response::EmailDlpAction,
+    email_action: crate::proxy::response::ResponseDlpAction,
+    user_directory_action: crate::proxy::response::ResponseDlpAction,
 ) -> bool {
     let need_cc = config.limits.response_dlp.credit_card.is_active()
         && !config
@@ -4122,8 +4214,8 @@ fn need_response_dlp(
             .is_path_excluded(req_path)
         && crate::response_dlp::should_buffer_for_dlp(resp_headers);
     let need_email = match email_action {
-        crate::proxy::response::EmailDlpAction::Skip => false,
-        crate::proxy::response::EmailDlpAction::Mask => {
+        crate::proxy::response::ResponseDlpAction::Skip => false,
+        crate::proxy::response::ResponseDlpAction::Mask => {
             config.limits.response_dlp.email.is_active()
                 && !config.limits.response_dlp.email.is_path_excluded(req_path)
                 && crate::response_dlp::should_buffer_for_email_masking(
@@ -4131,7 +4223,7 @@ fn need_response_dlp(
                     config.limits.response_dlp.email.include_sqlite_dump,
                 )
         }
-        crate::proxy::response::EmailDlpAction::Block => {
+        crate::proxy::response::ResponseDlpAction::Block => {
             config.limits.response_dlp.email.is_active()
                 && !config.limits.response_dlp.email.is_path_excluded(req_path)
                 && crate::response_dlp::should_buffer_for_email_dlp(
@@ -4140,7 +4232,9 @@ fn need_response_dlp(
                 )
         }
     };
-    need_cc || need_email
+    let need_user_directory =
+        should_buffer_user_directory_dlp(config, req_path, resp_headers, user_directory_action);
+    need_cc || need_email || need_user_directory
 }
 
 fn taint_session_from_parts(
@@ -5490,6 +5584,7 @@ async fn process_inner(
             response.status(),
             true,
             None,
+            false,
         ) {
             if let Some(event) = ghost.engagement {
                 apply_decoy_coupling(context, config, source, Some(&parts), event);
@@ -5602,9 +5697,25 @@ async fn process_inner(
                 record_behavior(context, source, &parts, response.status(), config, false);
                 record_session_response(context, source, &parts, response.headers(), config);
                 let email_action = email_dlp_action(context, config, source, &parts);
-                let need_dlp =
-                    need_response_dlp(config, parts.uri.path(), response.headers(), email_action);
-                if !config.has_response_rules() && !php_profile && !need_dlp {
+                let user_directory_action =
+                    user_directory_dlp_action(context, config, source, &parts);
+                let need_dlp = need_response_dlp(
+                    config,
+                    parts.uri.path(),
+                    response.headers(),
+                    email_action,
+                    user_directory_action,
+                );
+                let semantic_candidate = crate::decoy::semantic_not_found_candidate(
+                    config,
+                    source,
+                    &parts,
+                    response.status(),
+                    response.headers(),
+                    Some(&context.admin_access),
+                );
+                if !config.has_response_rules() && !php_profile && !need_dlp && !semantic_candidate
+                {
                     if config.limits.jwt.algorithm_confusion && response.status().is_success() {
                         let origin =
                             crate::jwt::origin_key(config.upstream.authority(), &parts.headers);
@@ -5635,7 +5746,8 @@ async fn process_inner(
                 let Some(response_inspection) = context.reserve_response_inspection_for(
                     config,
                     source.client_ip,
-                    !skip_response_body && (need_dlp || config.has_response_body_rules()),
+                    !skip_response_body
+                        && (need_dlp || config.has_response_body_rules() || semantic_candidate),
                 ) else {
                     context.record_overloaded();
                     return Err(inspection_capacity_error());
@@ -5656,17 +5768,43 @@ async fn process_inner(
                     response_inspection,
                     stealth_error_page(context, config, source),
                     email_action,
+                    user_directory_action,
+                    Some(&context.admin_access),
                 )
                 .await?;
-                let (resp_parts, resp_body) = apply_response_block_coupling(
+                let response = apply_response_block_coupling(
                     context,
                     config,
                     source,
                     &parts,
                     inspected_body.as_ref(),
                     inspected,
-                )
-                .into_parts();
+                );
+                let semantic_not_found = response
+                    .extensions()
+                    .get::<crate::proxy::response::SemanticNotFound>()
+                    .is_some();
+                if semantic_not_found
+                    && !crate::decoy::is_local(&response)
+                    && let Some(ghost) = crate::decoy::ghost(
+                        &parts,
+                        ghost_body.as_ref(),
+                        config,
+                        source,
+                        &context.metrics,
+                        &context.protection,
+                        response.status(),
+                        false,
+                        response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok()),
+                        true,
+                    )
+                {
+                    return Ok(ghost.response);
+                }
+                let (resp_parts, resp_body) = response.into_parts();
                 let resp_body = if crate::proxy::response::is_event_stream(&resp_parts.headers) {
                     resp_body
                 } else {
@@ -5732,10 +5870,25 @@ async fn process_inner(
         );
     }
     let upstream_status_code = response.status();
+    let semantic_candidate = crate::decoy::semantic_not_found_candidate(
+        config,
+        source,
+        &parts,
+        upstream_status_code,
+        response.headers(),
+        Some(&context.admin_access),
+    );
     let email_action = email_dlp_action(context, config, source, &parts);
-    let need_dlp = need_response_dlp(config, parts.uri.path(), response.headers(), email_action);
+    let user_directory_action = user_directory_dlp_action(context, config, source, &parts);
+    let need_dlp = need_response_dlp(
+        config,
+        parts.uri.path(),
+        response.headers(),
+        email_action,
+        user_directory_action,
+    );
 
-    if !config.has_response_rules() && !php_profile && !need_dlp {
+    if !config.has_response_rules() && !php_profile && !need_dlp && !semantic_candidate {
         let upstream_ct = response
             .headers()
             .get(CONTENT_TYPE)
@@ -5751,6 +5904,7 @@ async fn process_inner(
                 upstream_status_code,
                 false,
                 upstream_ct,
+                false,
             )
         {
             // Ghost-root `/mcp` absorbs valid MCP turns locally without counting
@@ -5875,7 +6029,7 @@ async fn process_inner(
     let Some(response_inspection) = context.reserve_response_inspection_for(
         config,
         source.client_ip,
-        !skip_response_body && (need_dlp || config.has_response_body_rules()),
+        !skip_response_body && (need_dlp || config.has_response_body_rules() || semantic_candidate),
     ) else {
         context.record_overloaded();
         return Err(inspection_capacity_error());
@@ -5896,6 +6050,8 @@ async fn process_inner(
         response_inspection,
         stealth_error_page(context, config, source),
         email_action,
+        user_directory_action,
+        Some(&context.admin_access),
     )
     .await?;
     let response = apply_response_block_coupling(
@@ -5921,6 +6077,10 @@ async fn process_inner(
         .extensions()
         .get::<crate::proxy::response::SpaSoft404>()
         .is_some();
+    let semantic_not_found = response
+        .extensions()
+        .get::<crate::proxy::response::SemanticNotFound>()
+        .is_some();
     let upstream_ct = response
         .headers()
         .get(CONTENT_TYPE)
@@ -5936,6 +6096,7 @@ async fn process_inner(
             response.status(),
             rule_generated,
             upstream_ct,
+            semantic_not_found,
         )
     {
         if !(ghost_mcp && !rule_generated) {
@@ -6974,7 +7135,9 @@ categories:
             Response::new(full_body("ok")),
             inspection,
             false,
-            crate::proxy::response::EmailDlpAction::Skip,
+            crate::proxy::response::ResponseDlpAction::Skip,
+            crate::proxy::response::ResponseDlpAction::Skip,
+            None,
         )
         .await
         .expect("inspected response");

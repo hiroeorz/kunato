@@ -1828,14 +1828,17 @@ checked. Algorithm names are compared
 case-insensitively after normalization; each entry is 1-32 ASCII letters,
 digits, `-`, or `_`, and at most 16 entries are accepted.
 
-### Response DLP (credit-card PAN and three-tier email protection)
+### Response DLP (credit-card PAN, email, and user-directory protection)
 
 `limits.response_dlp.credit_card` runs by default (`mode: block`) on decoded
 HTTP response prefixes (up to `limits.max_response_body_bytes`, capped at 1 MiB)
 and WebSocket server-to-client frames to block unmasked 13–19 digit payment
 card numbers (PANs) as a last-line defense, while `limits.response_dlp.email`
 runs by default (`mode: block`, `scope: tiered`, `exempt_operators: true`) to
-prevent bulk email exfiltration across structured data and HTML:
+prevent bulk email exfiltration across structured data and HTML, and
+`limits.response_dlp.user_directory` runs by default (`mode: block`,
+`scope: tiered`, `exempt_operators: true`, `min_records: 100`) to detect and
+mask or block bulk user-directory JSON responses:
 
 ```yaml
 limits:
@@ -1860,6 +1863,13 @@ limits:
         route_min_unique: 30
         route_min_sources: 3
         route_duration: 15m
+    user_directory:
+      mode: block           # block | log | off
+      scope: tiered         # tiered | engaged | all
+      exempt_operators: true
+      min_records: 100
+      include_probing: true
+      exclude_paths: []
 ```
 
 Credit-card detection validates both major-network IIN/BIN prefixes (Visa,
@@ -1913,6 +1923,28 @@ publish test cards or public directories can be exempted with `exclude_paths`,
 which requires every decoded and normalized path form to match; `scope:
 engaged` restores unmasked passthrough for unengaged traffic and `scope: all`
 blocks every non-operator client. See `docs/engaged-response-dlp.md`.
+
+`limits.response_dlp.user_directory` applies to complete JSON responses
+(`application/json`, `text/json`, or `+json`) and recognizes a bulk
+user-directory array when it contains at least `min_records` user-shaped
+objects. A user record has at least two normalized user-directory fields
+(`email`, `username`, `password`/`passwordHash`, `role`/`roles`,
+`deluxeToken`, `lastLoginIp`/`lastLoginTime`, `totpSecret`, names, phone,
+permissions, and similar keys). Under `scope: tiered`, unengaged non-operators
+receive the same JSON shape with those field values replaced by `"***"`
+(`kunato_response_masked_total`, `Cache-Control: no-store`, `Content-Length`
+updated) while confirmed attackers are blocked with
+`response-dlp/user-directory-bulk`; `mode: log`, `mode: off`, global
+`mode: detection`, operator exemption, and `exclude_paths` behave like the
+other response DLP policies. Prefixes cut at `max_response_body_bytes` are
+scanned incrementally from complete JSON objects (so a large user list is still
+detected once `min_records` complete records are visible); when the body is
+truncated or encoded in a form that cannot be rewritten as JSON, masking fails
+closed to a `403` block instead of forwarding a partially masked list.
+Non-JSON bodies are not parsed by this shape detector, and assigning
+`role`/`password` to other business objects is the false-positive boundary to
+check with `mode: log` before tightening; `email` DLP remains an independent
+layer for textual/HTML/XML/SQLite-dump responses and streaming email masking.
 
 ### Request hardening
 
@@ -2724,6 +2756,10 @@ that is later returned in another request. The layer has four surfaces:
   `/backup.sql`) without listing every variant.
 - **Ghost responses** replace a 404 that would otherwise hide a sensitive path
   with a lure, including a 404 produced by the managed `sensitive-files` rules.
+  They also recognize upstream error bodies that explicitly report a missing
+  route (semantic 404, for example Express `500 Error: Unexpected path: ...`)
+  and replace them with the matching lure or the site's camouflage 404 instead
+  of leaking the upstream error page.
 - **Discovery documents** synthesize `robots.txt`, `sitemap.xml`, and
   `/.well-known/security.txt` only when the upstream has no such document.
 - **The fake API** serves a sink, scope documentation, a dummy export, and an
@@ -2837,7 +2873,7 @@ The table below describes the defaults.
 | `camouflage.not_found.body` | none | Required with `style: custom`; non-empty and `<= 4096` bytes |
 | `default_site` | generated site | Name of an enabled site used when no origin or alias matches a well-formed Host; the generated single site is selected automatically |
 | `families` | all nine | Shape families; at most 16, duplicates are ignored |
-| `ghost.upstream_404` | `true` | Replace an upstream 404 for a family path or discovery document |
+| `ghost.upstream_404` | `true` | Replace an upstream 404 or a semantic route-missing error (`Unexpected path:`, `Cannot GET /...`, `404 page not found`, etc. even with status 500) for a family path, discovery document, or the site's camouflage 404 fallback |
 | `ghost.rule_404` | `true` | Replace a 404 produced by the WAF's own rule response |
 | `ghost.spa_soft_404` | `true` | Treat upstream `200 text/html` responses as soft-404 strictly on non-HTML machine discovery and spec routes (`robots.txt`, `sitemap.xml`, `security.txt`, `/.well-known/mcp.json`, `agent-card.json`, `/llms.txt`, `openapi`/`swagger` `.json`/`.yaml`, `*.sql`, well-known SSH keys) |
 | `discovery.robots` | `true` | Synthesize `/robots.txt` when the upstream returns 404 |
@@ -2969,14 +3005,21 @@ returning `404`.
 
 #### Ghost, discovery, and the ladder
 
-The ghost hook runs only for `GET` and `HEAD` and only when the final response
-is `404`. It never reads the request body and never forwards an owned route.
-For HTTP/1.x it closes the connection after replacing an upstream body so the
-unread remainder cannot be reused. An upstream 404 is replaced when
-`ghost.upstream_404` is set; a 404 produced by a request- or response-phase
-rule is replaced when `ghost.rule_404` is set. Structural rejections such as
-`400` or `413` are not replaced. `default_site` applies here exactly as it does
-to explicit routes.
+The ghost hook runs for `GET` and `HEAD` when the final response is `404` or a
+bounded semantic route-not-found response: selected error statuses (`400`,
+`405`, and `5xx`) whose small `text/plain`, HTML, or JSON body contains an
+explicit missing-route marker (`Unexpected path:`, `Cannot GET/POST /...`,
+`404 page not found`, `No route matched`, `RouteNotFoundException`, JSON
+`not_found`, etc.). For non-GET/HEAD methods a semantic 404 returns the site's
+camouflage 404 instead of forwarding the upstream error (root `/mcp` keeps its
+Mirage MCP takeover when `mcp.ghost_root` is enabled); it never reads the
+request body and never forwards an owned route. For HTTP/1.x it closes the
+connection after replacing an upstream body so the unread remainder cannot be
+reused. An upstream 404 or semantic 404 is replaced when `ghost.upstream_404`
+is set; a 404 produced by a request- or response-phase rule is replaced when
+`ghost.rule_404` is set. Structural rejections such as `400`/`413` without a
+missing-route marker are not replaced. `default_site` applies here exactly as
+it does to explicit routes.
 
 Discovery documents are independent of the ghost switches: when enabled they
 replace an upstream 404 at `/robots.txt`, `/sitemap.xml`, or

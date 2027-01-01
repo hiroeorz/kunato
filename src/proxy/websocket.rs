@@ -588,7 +588,7 @@ async fn pump_upstream_to_client<R, W>(
                     request.uri.path(),
                     &request.headers,
                 );
-                if email_action != crate::proxy::response::EmailDlpAction::Skip
+                if email_action != crate::proxy::response::ResponseDlpAction::Skip
                     && let Some(inspection_result) = crate::response_dlp::inspect_emails_detailed(
                         &HeaderMap::new(),
                         &payload,
@@ -625,20 +625,20 @@ async fn pump_upstream_to_client<R, W>(
                         let effective_action = if finding.kind
                             == crate::response_dlp::EmailFindingKind::SqliteDump
                         {
-                            crate::proxy::response::EmailDlpAction::Block
+                            crate::proxy::response::ResponseDlpAction::Block
                         } else {
                             email_action
                         };
                         let action_label = match effective_action {
-                            crate::proxy::response::EmailDlpAction::Mask => "MASK",
-                            crate::proxy::response::EmailDlpAction::Block
-                            | crate::proxy::response::EmailDlpAction::Skip => "BLOCK",
+                            crate::proxy::response::ResponseDlpAction::Mask => "MASK",
+                            crate::proxy::response::ResponseDlpAction::Block
+                            | crate::proxy::response::ResponseDlpAction::Skip => "BLOCK",
                         };
                         match email_policy.mode {
                             crate::config::ResponseDlpMode::Block
                                 if !detection_only
                                     && effective_action
-                                        == crate::proxy::response::EmailDlpAction::Mask =>
+                                        == crate::proxy::response::ResponseDlpAction::Mask =>
                             {
                                 let (masked, masked_total) =
                                     crate::response_dlp::mask_emails_bytes(&payload);

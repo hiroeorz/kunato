@@ -240,7 +240,7 @@ impl Metrics {
         counter(
             &mut out,
             "kunato_response_masked_total",
-            "Upstream responses with bulk email addresses masked by response DLP.",
+            "Upstream responses with bulk email addresses or user-directory fields masked by response DLP.",
             self.response_masked.load(Ordering::Relaxed),
         );
         counter(
@@ -354,7 +354,7 @@ impl Metrics {
         counter(
             &mut out,
             "kunato_behavior_not_found_total",
-            "404 responses on non-static paths observed for behavioral detection.",
+            "404 and counted 5xx responses on non-static paths observed for behavioral detection.",
             self.behavior_not_found.load(Ordering::Relaxed),
         );
         counter(

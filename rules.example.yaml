@@ -3207,6 +3207,16 @@ limits:
       bulk_threshold: 5
       min_luhn_ratio: 0.7
       exclude_paths: []
+    # Bulk user-directory JSON responses (for example a 3,500-row /api/Users
+    # listing) are detected by record count and user-shaped fields. Unengaged
+    # non-operators receive masked field values; confirmed attackers are blocked.
+    user_directory:
+      mode: block
+      scope: tiered
+      exempt_operators: true
+      min_records: 100
+      include_probing: true
+      exclude_paths: []
   # The engine default. `strict` also rejects executable and script bytes
   # behind a generic or explicitly executable declared type, so an ELF sent as
   # `application/octet-stream` is a 403. Use `mismatch` (safe claims only) when
@@ -3332,6 +3342,7 @@ protection:
       not_found_ratio: 0.5
       distinct_paths: 40
       detect_spa_soft_404: true
+      count_server_errors: true
     auth:
       enabled: true
       action: BLOCK

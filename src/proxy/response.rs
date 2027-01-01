@@ -32,18 +32,24 @@ pub(crate) struct RuleGenerated;
 #[derive(Clone, Copy)]
 pub(crate) struct SpaSoft404;
 
-/// Effective response-phase email DLP disposition for the current client.
+/// Marks an upstream non-404 error response whose body explicitly reports a
+/// missing route (for example Express `500 Error: Unexpected path: ...`) so
+/// the decoy ghost layer can treat it as a 404.
+#[derive(Clone, Copy)]
+pub(crate) struct SemanticNotFound;
+
+/// Effective response-phase DLP disposition for the current client and policy
+/// (email or user-directory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EmailDlpAction {
+pub(crate) enum ResponseDlpAction {
     /// Disabled, excluded path, operator exemption, or unengaged under
     /// `scope: engaged`.
     Skip,
-    /// Unengaged non-operator under `scope: tiered`: mask bulk emails in
-    /// textual/structured/HTML responses (streaming past `max_response_body_bytes`);
-    /// binary SQLite dumps still block.
+    /// Unengaged non-operator under `scope: tiered`: mask sensitive response
+    /// data (bulk emails or user-directory fields).
     Mask,
     /// Confirmed attacker (engaged) under any scope, or non-operator under
-    /// `scope: all`: block (or oracle-degrade) bulk email responses.
+    /// `scope: all`: block (or oracle-degrade) matching responses.
     Block,
 }
 
@@ -136,7 +142,9 @@ pub(crate) async fn inspect(
     response: Response<ProxyBody>,
     mut inspection: InspectionGuard,
     stealth_error: bool,
-    email_dlp_action: EmailDlpAction,
+    email_dlp_action: ResponseDlpAction,
+    user_directory_dlp_action: ResponseDlpAction,
+    admin_access: Option<&crate::admin_access::AdminAccessState>,
 ) -> Result<Response<ProxyBody>, HttpError> {
     if config.php.matches(request) && config.php.rejects_response(response.headers()) {
         crate::observations::reject(crate::console::model::RejectionReason::PhpResponse);
@@ -151,6 +159,14 @@ pub(crate) async fn inspect(
     }
     let skip_body_buffering =
         should_skip_body_buffering(response.status(), request.uri.path(), response.headers());
+    let semantic_candidate = crate::decoy::semantic_not_found_candidate(
+        config,
+        source,
+        request,
+        response.status(),
+        response.headers(),
+        admin_access,
+    );
     let need_cc_dlp = config.limits.response_dlp.credit_card.is_active()
         && !config
             .limits
@@ -159,8 +175,8 @@ pub(crate) async fn inspect(
             .is_path_excluded(request.uri.path())
         && crate::response_dlp::should_buffer_for_dlp(response.headers());
     let need_email_dlp = match email_dlp_action {
-        EmailDlpAction::Skip => false,
-        EmailDlpAction::Mask => {
+        ResponseDlpAction::Skip => false,
+        ResponseDlpAction::Mask => {
             config.limits.response_dlp.email.is_active()
                 && !config
                     .limits
@@ -172,7 +188,7 @@ pub(crate) async fn inspect(
                     config.limits.response_dlp.email.include_sqlite_dump,
                 )
         }
-        EmailDlpAction::Block => {
+        ResponseDlpAction::Block => {
             config.limits.response_dlp.email.is_active()
                 && !config
                     .limits
@@ -185,9 +201,19 @@ pub(crate) async fn inspect(
                 )
         }
     };
-    let need_dlp_body = !skip_body_buffering && (need_cc_dlp || need_email_dlp);
-    let need_body = !skip_body_buffering && (config.has_response_body_rules() || need_dlp_body);
-    let buffered = if !need_body {
+    let need_user_directory_dlp = user_directory_dlp_action != ResponseDlpAction::Skip
+        && config.limits.response_dlp.user_directory.is_active()
+        && !config
+            .limits
+            .response_dlp
+            .user_directory
+            .is_path_excluded(request.uri.path())
+        && crate::response_dlp::should_buffer_for_user_directory(response.headers());
+    let need_dlp_body =
+        !skip_body_buffering && (need_cc_dlp || need_email_dlp || need_user_directory_dlp);
+    let need_body = !skip_body_buffering
+        && (config.has_response_body_rules() || need_dlp_body || semantic_candidate);
+    let mut buffered = if !need_body {
         let (parts, body) = response.into_parts();
         Buffered {
             parts,
@@ -290,7 +316,7 @@ pub(crate) async fn inspect(
     let mut body_truncated = buffered.truncated;
     let mut charset_checkable = true;
     let mut encoding_decodable = true;
-    let inspected_prefix: Cow<'_, [u8]> = match decoded_prefix {
+    let mut inspected_prefix: Cow<'_, [u8]> = match decoded_prefix {
         crate::decoding::DecodeOutcome::NotEncoded => Cow::Borrowed(&buffered.prefix),
         crate::decoding::DecodeOutcome::Decoded { body, complete } => {
             if !complete {
@@ -382,6 +408,10 @@ pub(crate) async fn inspect(
             inspected_prefix.len(),
             body_truncated,
         );
+
+    let semantic_not_found = semantic_candidate
+        && charset_checkable
+        && crate::decoy::body_looks_route_not_found(inspected_prefix.as_ref());
 
     let body_rules_exempt = config.is_content_route(&request.method, &request.uri);
     let request_body_targets = config.response_targets_request_body() && !body_rules_exempt;
@@ -503,8 +533,10 @@ pub(crate) async fn inspect(
             crate::config::Action::Allow,
         );
     }
+    let mut response_logged_counted = false;
     if !outcome.logs.is_empty() || !outcome.detections.is_empty() {
         metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+        response_logged_counted = true;
     }
     for record in &outcome.logs {
         crate::observations::rule_match(crate::console::model::Phase::Response, true);
@@ -531,9 +563,12 @@ pub(crate) async fn inspect(
         );
     }
 
+    let mut response_detected_counted = false;
     if !outcome.detections.is_empty() {
         metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+        response_detected_counted = true;
     }
+    let mut response_masked_counted = false;
 
     for record in &outcome.detections {
         crate::observations::rule_match(crate::console::model::Phase::Response, true);
@@ -652,7 +687,10 @@ pub(crate) async fn inspect(
             }
             crate::config::ResponseDlpMode::Block => {
                 dlp_detected = Some("credit-card-pan");
-                metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                if !response_detected_counted {
+                    metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                    response_detected_counted = true;
+                }
                 crate::observations::rule_match(crate::console::model::Phase::Response, true);
                 crate::observations::dimension_match(
                     crate::console::model::Phase::Response,
@@ -682,7 +720,10 @@ pub(crate) async fn inspect(
                 );
             }
             crate::config::ResponseDlpMode::Log => {
-                metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                if !response_logged_counted {
+                    metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                    response_logged_counted = true;
+                }
                 crate::observations::rule_match(crate::console::model::Phase::Response, true);
                 crate::observations::dimension_match(
                     crate::console::model::Phase::Response,
@@ -713,8 +754,70 @@ pub(crate) async fn inspect(
         }
     }
 
+    let detection_only = config.mode() == crate::config::EnforcementMode::Detection;
+    let mut user_directory_masked = false;
+
+    if need_user_directory_dlp
+        && !encoding_decodable
+        && user_directory_dlp_action != ResponseDlpAction::Skip
+        && config.limits.response_dlp.user_directory.mode == crate::config::ResponseDlpMode::Block
+        && !detection_only
+    {
+        crate::observations::rule_match(crate::console::model::Phase::Response, false);
+        crate::observations::dimension_match(
+            crate::console::model::Phase::Response,
+            "response-dlp",
+            "user-directory-bulk",
+            crate::config::Action::Block,
+        );
+        crate::observations::reject_rule(
+            crate::console::model::RejectionReason::ResponseRule,
+            "response-dlp",
+            "user-directory-bulk",
+        );
+        metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+        info!(
+            phase = "response",
+            category = "response-dlp",
+            rule = "user-directory-bulk",
+            action = "BLOCK",
+            kind = "undecodable_encoding",
+            records = 0,
+            scope = config.limits.response_dlp.user_directory.scope.as_str(),
+            client = %source.client_ip,
+            peer = %source.peer,
+            status = buffered.parts.status.as_u16(),
+            "response blocked"
+        );
+        let mut response = forward::block_response_with_stealth(
+            &crate::config::ResponseSpec::default(),
+            crate::error_page::accepts_html(&request.headers),
+            stealth_error,
+        );
+        response.extensions_mut().insert(RuleGenerated);
+        response.extensions_mut().insert(ResponseBlockInfo {
+            category: "response-dlp".to_owned(),
+            rule: "user-directory-bulk".to_owned(),
+            enforced: true,
+        });
+        return Ok(response);
+    }
+
+    let user_directory_finding =
+        if need_body && user_directory_dlp_action != ResponseDlpAction::Skip {
+            crate::response_dlp::inspect_user_directory(
+                &buffered.parts.headers,
+                inspected_prefix.as_ref(),
+                &config.limits.response_dlp.user_directory,
+                request.uri.path(),
+                body_truncated,
+            )
+        } else {
+            None
+        };
+
     let email_finding = if need_body
-        && email_dlp_action != EmailDlpAction::Skip
+        && email_dlp_action != ResponseDlpAction::Skip
         && let Some(inspection_result) = crate::response_dlp::inspect_emails_detailed(
             &buffered.parts.headers,
             inspected_prefix.as_ref(),
@@ -749,26 +852,254 @@ pub(crate) async fn inspect(
     } else {
         None
     };
+    let email_effective_action = email_finding.map(|finding| {
+        if finding.kind == crate::response_dlp::EmailFindingKind::SqliteDump || !encoding_decodable
+        {
+            ResponseDlpAction::Block
+        } else {
+            email_dlp_action
+        }
+    });
+    let email_enforced_block = email_finding.is_some()
+        && config.limits.response_dlp.email.mode == crate::config::ResponseDlpMode::Block
+        && !detection_only
+        && email_effective_action == Some(ResponseDlpAction::Block);
+
+    if let Some(finding) = user_directory_finding {
+        let scope = config.limits.response_dlp.user_directory.scope.as_str();
+        let action_label = match user_directory_dlp_action {
+            ResponseDlpAction::Mask => "MASK",
+            ResponseDlpAction::Block | ResponseDlpAction::Skip => "BLOCK",
+        };
+        match config.limits.response_dlp.user_directory.mode {
+            crate::config::ResponseDlpMode::Block
+                if !detection_only && user_directory_dlp_action == ResponseDlpAction::Mask =>
+            {
+                if email_enforced_block {
+                    // A stronger independent email DLP block applies below.
+                } else if !body_truncated
+                    && !finding.truncated
+                    && encoding_decodable
+                    && let Some((masked, masked_fields)) =
+                        crate::response_dlp::mask_user_directory_bytes(inspected_prefix.as_ref())
+                {
+                    if !response_masked_counted {
+                        metrics.response_masked.fetch_add(1, Ordering::Relaxed);
+                        response_masked_counted = true;
+                    }
+                    crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                    crate::observations::dimension_match(
+                        crate::console::model::Phase::Response,
+                        "response-dlp",
+                        "user-directory-bulk",
+                        crate::config::Action::Log,
+                    );
+                    crate::observations::rule_detail(
+                        crate::console::model::Phase::Response,
+                        "response-dlp",
+                        "user-directory-bulk",
+                        crate::console::model::Disposition::Log,
+                    );
+                    buffered.parts.headers.remove(CONTENT_ENCODING);
+                    buffered.parts.headers.remove(TRANSFER_ENCODING);
+                    buffered.parts.headers.remove(ETAG);
+                    buffered
+                        .parts
+                        .headers
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    if let Ok(len) = HeaderValue::from_str(&masked.len().to_string()) {
+                        buffered.parts.headers.insert(CONTENT_LENGTH, len);
+                    } else {
+                        buffered.parts.headers.remove(CONTENT_LENGTH);
+                    }
+                    inspected_prefix = Cow::Owned(masked);
+                    user_directory_masked = true;
+                    info!(
+                        phase = "response",
+                        category = "response-dlp",
+                        rule = "user-directory-bulk",
+                        action = "MASK",
+                        kind = "user_directory",
+                        records = finding.records,
+                        truncated = finding.truncated,
+                        masked_fields,
+                        scope,
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        status = buffered.parts.status.as_u16(),
+                        "response bulk user directory masked"
+                    );
+                } else {
+                    crate::observations::rule_match(crate::console::model::Phase::Response, false);
+                    crate::observations::dimension_match(
+                        crate::console::model::Phase::Response,
+                        "response-dlp",
+                        "user-directory-bulk",
+                        crate::config::Action::Block,
+                    );
+                    crate::observations::reject_rule(
+                        crate::console::model::RejectionReason::ResponseRule,
+                        "response-dlp",
+                        "user-directory-bulk",
+                    );
+                    metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        phase = "response",
+                        category = "response-dlp",
+                        rule = "user-directory-bulk",
+                        action = "BLOCK",
+                        kind = "user_directory",
+                        records = finding.records,
+                        truncated = finding.truncated,
+                        scope,
+                        client = %source.client_ip,
+                        peer = %source.peer,
+                        status = buffered.parts.status.as_u16(),
+                        "response blocked"
+                    );
+                    let mut response = forward::block_response_with_stealth(
+                        &crate::config::ResponseSpec::default(),
+                        crate::error_page::accepts_html(&request.headers),
+                        stealth_error,
+                    );
+                    response.extensions_mut().insert(RuleGenerated);
+                    response.extensions_mut().insert(ResponseBlockInfo {
+                        category: "response-dlp".to_owned(),
+                        rule: "user-directory-bulk".to_owned(),
+                        enforced: true,
+                    });
+                    return Ok(response);
+                }
+            }
+            crate::config::ResponseDlpMode::Block if !detection_only => {
+                crate::observations::rule_match(crate::console::model::Phase::Response, false);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "user-directory-bulk",
+                    crate::config::Action::Block,
+                );
+                crate::observations::reject_rule(
+                    crate::console::model::RejectionReason::ResponseRule,
+                    "response-dlp",
+                    "user-directory-bulk",
+                );
+                metrics.response_blocked.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "user-directory-bulk",
+                    action = "BLOCK",
+                    kind = "user_directory",
+                    records = finding.records,
+                    truncated = finding.truncated,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response blocked"
+                );
+                let mut response = forward::block_response_with_stealth(
+                    &crate::config::ResponseSpec::default(),
+                    crate::error_page::accepts_html(&request.headers),
+                    stealth_error,
+                );
+                response.extensions_mut().insert(RuleGenerated);
+                response.extensions_mut().insert(ResponseBlockInfo {
+                    category: "response-dlp".to_owned(),
+                    rule: "user-directory-bulk".to_owned(),
+                    enforced: true,
+                });
+                return Ok(response);
+            }
+            crate::config::ResponseDlpMode::Block => {
+                if dlp_detected.is_none() {
+                    dlp_detected = Some("user-directory-bulk");
+                }
+                if !response_detected_counted {
+                    metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                    response_detected_counted = true;
+                }
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "user-directory-bulk",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "user-directory-bulk",
+                    crate::console::model::Disposition::Observe,
+                );
+                info!(
+                    event = "response.detected",
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "user-directory-bulk",
+                    action = action_label,
+                    enforced = false,
+                    kind = "user_directory",
+                    records = finding.records,
+                    truncated = finding.truncated,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response would be blocked (detection-only mode)"
+                );
+            }
+            crate::config::ResponseDlpMode::Log => {
+                if !response_logged_counted {
+                    metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                    response_logged_counted = true;
+                }
+                crate::observations::rule_match(crate::console::model::Phase::Response, true);
+                crate::observations::dimension_match(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "user-directory-bulk",
+                    crate::config::Action::Log,
+                );
+                crate::observations::rule_detail(
+                    crate::console::model::Phase::Response,
+                    "response-dlp",
+                    "user-directory-bulk",
+                    crate::console::model::Disposition::Log,
+                );
+                info!(
+                    phase = "response",
+                    category = "response-dlp",
+                    rule = "user-directory-bulk",
+                    action = "LOG",
+                    disposition = action_label,
+                    kind = "user_directory",
+                    records = finding.records,
+                    truncated = finding.truncated,
+                    scope,
+                    client = %source.client_ip,
+                    peer = %source.peer,
+                    status = buffered.parts.status.as_u16(),
+                    "response rule matched"
+                );
+            }
+            crate::config::ResponseDlpMode::Off => {}
+        }
+    }
 
     if let Some(finding) = email_finding {
-        let detection_only = config.mode() == crate::config::EnforcementMode::Detection;
         let scope = config.limits.response_dlp.email.scope.as_str();
         // Binary SQLite dumps and undecodable Content-Encoding streams cannot
         // be text-masked safely; always fail closed to BLOCK.
-        let effective_action = if finding.kind == crate::response_dlp::EmailFindingKind::SqliteDump
-            || !encoding_decodable
-        {
-            EmailDlpAction::Block
-        } else {
-            email_dlp_action
-        };
+        let effective_action = email_effective_action.expect("email finding has an action");
         let action_label = match effective_action {
-            EmailDlpAction::Mask => "MASK",
-            EmailDlpAction::Block | EmailDlpAction::Skip => "BLOCK",
+            ResponseDlpAction::Mask => "MASK",
+            ResponseDlpAction::Block | ResponseDlpAction::Skip => "BLOCK",
         };
         match config.limits.response_dlp.email.mode {
             crate::config::ResponseDlpMode::Block
-                if !detection_only && effective_action == EmailDlpAction::Mask =>
+                if !detection_only && effective_action == ResponseDlpAction::Mask =>
             {
                 let encodings = if body_truncated {
                     crate::decoding::parse_content_encodings(&buffered.parts.headers)
@@ -776,7 +1107,9 @@ pub(crate) async fn inspect(
                     Some(Vec::new())
                 };
                 if let Some(encodings) = encodings {
-                    metrics.response_masked.fetch_add(1, Ordering::Relaxed);
+                    if !response_masked_counted {
+                        metrics.response_masked.fetch_add(1, Ordering::Relaxed);
+                    }
                     crate::observations::rule_match(crate::console::model::Phase::Response, true);
                     crate::observations::dimension_match(
                         crate::console::model::Phase::Response,
@@ -952,7 +1285,9 @@ pub(crate) async fn inspect(
                 if dlp_detected.is_none() {
                     dlp_detected = Some("email-bulk-exfiltration");
                 }
-                metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                if !response_detected_counted {
+                    metrics.response_detected.fetch_add(1, Ordering::Relaxed);
+                }
                 crate::observations::rule_match(crate::console::model::Phase::Response, true);
                 crate::observations::dimension_match(
                     crate::console::model::Phase::Response,
@@ -983,7 +1318,9 @@ pub(crate) async fn inspect(
                 );
             }
             crate::config::ResponseDlpMode::Log => {
-                metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                if !response_logged_counted {
+                    metrics.response_logged.fetch_add(1, Ordering::Relaxed);
+                }
                 crate::observations::rule_match(crate::console::model::Phase::Response, true);
                 crate::observations::dimension_match(
                     crate::console::model::Phase::Response,
@@ -1040,13 +1377,25 @@ pub(crate) async fn inspect(
 
     // Only the buffered bytes stay alive while the client drains the
     // response; release the rest of the worst-case reservation.
-    inspection.shrink_to(buffered.body.held_bytes());
-    let mut forwarded = Response::from_parts(
-        buffered.parts,
-        buffered.body.with_guard(Arc::new(inspection)).boxed(),
-    );
+    let mut forwarded = if user_directory_masked {
+        drop(buffered.body);
+        inspection.shrink_to(0);
+        Response::from_parts(
+            buffered.parts,
+            crate::proxy::full_body(Bytes::copy_from_slice(inspected_prefix.as_ref())),
+        )
+    } else {
+        inspection.shrink_to(buffered.body.held_bytes());
+        Response::from_parts(
+            buffered.parts,
+            buffered.body.with_guard(Arc::new(inspection)).boxed(),
+        )
+    };
     if spa_soft_404 {
         forwarded.extensions_mut().insert(SpaSoft404);
+    }
+    if semantic_not_found {
+        forwarded.extensions_mut().insert(SemanticNotFound);
     }
     if let Some(detected) = outcome.detections.first() {
         forwarded.extensions_mut().insert(ResponseBlockInfo {

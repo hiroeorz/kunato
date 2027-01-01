@@ -1462,6 +1462,113 @@ async fn decoy_ghost_replaces_an_upstream_404_and_keeps_normal_404s() {
 }
 
 #[tokio::test]
+async fn decoy_ghost_treats_500_unexpected_path_as_semantic_404() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
+                        let response = if path == "/api/v1/storage/env"
+                            || path == "/api/v1/storage/graphql"
+                        {
+                            Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "text/html; charset=utf-8")
+                                .body(Full::new(Bytes::from(format!(
+                                    "<html><head><title>Error: Unexpected path: {path}</title></head><body>Error: Unexpected path: {path}</body></html>"
+                                ))))
+                                .expect("unexpected path response")
+                        } else if path == "/real-error" {
+                            Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header("content-type", "text/html; charset=utf-8")
+                                .body(Full::new(Bytes::from_static(
+                                    b"<h1>Internal error: database unavailable</h1>",
+                                )))
+                                .expect("real error response")
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .expect("ok response")
+                        };
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let config = format!(
+        "{}\n",
+        scatter_config(addr).replace(
+            "  on_reuse: LOG\n",
+            "  on_reuse: LOG\n  camouflage: { mode: origin }\n"
+        )
+    );
+    let running = start_kunato(&config).await;
+
+    let (status, body, headers) =
+        request(running.addr, Method::GET, "/api/v1/storage/env", &[], &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, "{\"error\":\"not_found\"}\n");
+    assert!(!body.contains("Unexpected path"));
+    assert_eq!(
+        headers
+            .get("connection")
+            .and_then(|value| value.to_str().ok()),
+        Some("close")
+    );
+
+    let (status, body, headers) = request(
+        running.addr,
+        Method::POST,
+        "/api/v1/storage/graphql",
+        &[("content-type", "application/json")],
+        b"{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, "{\"error\":\"not_found\"}\n");
+    assert_eq!(
+        headers
+            .get("connection")
+            .and_then(|value| value.to_str().ok()),
+        Some("close")
+    );
+
+    let (status, body, _) = request(running.addr, Method::GET, "/real-error", &[], &[]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("database unavailable"));
+
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    running.stop().await;
+
+    // `ghost.upstream_404: false` disables semantic replacement and avoids buffering.
+    let disabled_config = config.replace("upstream_404: true", "upstream_404: false");
+    let disabled = start_kunato(&disabled_config).await;
+    let (status, body, headers) =
+        request(disabled.addr, Method::GET, "/api/v1/storage/env", &[], &[]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("Unexpected path"));
+    assert!(headers.get("connection").is_none());
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+    disabled.stop().await;
+}
+
+#[tokio::test]
 async fn decoy_discovery_only_replaces_missing_documents() {
     let (upstream, _) = scatter_receipts().await;
     let running = start_kunato(&scatter_config(upstream)).await;

@@ -15,8 +15,9 @@ Related documents:
 
 - Observe upstream response statuses after forwarding and keep a per-source,
   tumbling behavior window.
-- Flag a source for **enumeration** when it produces many `404`s on many
-  distinct non-static paths.
+- Flag a source for **enumeration** when it produces many missing/failure
+  responses (`404`, and by default `5xx` when `count_server_errors: true`) on
+  many distinct non-static paths.
 - Flag a source for **authentication abuse** when it produces many `401`/`403`
   responses on login/token/session/MFA/SSO paths.
 - Flag **distributed authentication abuse** when the global failure count over
@@ -134,10 +135,11 @@ on the YAML rule set.
   in the per-window counters. The continuity signal (F11) is the exception: it
   records those local rejections as separate evidence, because an attacker
   reacting to a block is exactly the behavior it looks for.
-- **F2 — Per-source enumeration signal.** Count `404` responses on non-static
-  paths and approximate the number of distinct `404` paths in a window. Flag the
-  source when the configured volume, ratio, and distinct-path thresholds are all
-  met.
+- **F2 — Per-source enumeration signal.** Count `404` responses and, when
+  `enumeration.count_server_errors` is true (default), `5xx` responses on
+  non-static paths as missing-path evidence, and approximate the number of
+  distinct missing paths in a window. Flag the source when the configured volume,
+  ratio, and distinct-path thresholds are all met.
 - **F3 — Per-source authentication signal.** Count `401`/`403` responses whose
   path matches an authentication-path pattern. Flag the source when the
   configured failure count is met.
@@ -236,12 +238,14 @@ this release.
 included in the denominator so that normal page loads dilute the ratio, while
 their `404`s are excluded from the numerator.
 
-**Enumeration (`not_found`).** A response with `404` whose path is not a static
-asset (Section 4.4).
+**Enumeration (`not_found`).** A response with `404` or, when
+`enumeration.count_server_errors` is true, `5xx` whose path is not a static
+asset (Section 4.4); an SPA `200 text/html` soft-404 also counts when
+`detect_spa_soft_404` is enabled.
 
 **Distinct enumeration paths (`distinct_404`).** Approximate cardinality of the
-set of normalized `404` paths in the window, computed from a 256-bit Bloom
-filter (Section 5.2). Query strings are not part of the hash; `?id=1` and
+set of normalized missing/failure paths in the window, computed from a 256-bit
+Bloom filter (Section 5.2). Query strings are not part of the hash; `?id=1` and
 `?id=2` count as the same path.
 
 **Authentication failure (`auth_failures`).** A response with `401` or `403`
@@ -288,6 +292,7 @@ Defaults are deliberately conservative:
 | `behavior.min_requests` | `30` | Avoids judging low-volume clients |
 | `enumeration.not_found_ratio` | `0.5` | The distinct-path threshold is primary; the ratio rejects normal browsing without being trivially diluted |
 | `enumeration.distinct_paths` | `40` | A burst of distinct missing paths is scanner-like |
+| `enumeration.count_server_errors` | `true` | Count `5xx` responses as missing-path evidence so scanners hitting apps that return 500 on unknown routes (e.g. Express `Unexpected path`) are still flagged; disable for an upstream with noisy 5xx across many paths |
 | `auth.min_failures` | `20` | Above the bundled login throttle's 10/60 s |
 | `global_auth.window` | `60s` | Matches the source window |
 | `global_auth.min_failures` | `100` | Distributed attempts only |
@@ -475,9 +480,9 @@ configuration block.
 struct BehaviorEntry {
     window_start: Instant,       // 16 bytes on the supported platforms
     requests: u32,               // denominator for the enumeration ratio
-    not_found: u32,              // 404s on non-static paths
+    not_found: u32,              // 404/5xx (when enabled) on non-static paths
     auth_failures: u32,          // 401/403 on authentication paths
-    not_found_paths: [u64; 4],   // 256-bit Bloom filter of 404 paths
+    not_found_paths: [u64; 4],   // 256-bit Bloom filter of missing/failure paths
     flags: u8,                   // bit 0: enumeration, bit 1: auth
 }
 ```
@@ -588,6 +593,7 @@ protection:
       action: BLOCK        # BLOCK (default) or LOG
       not_found_ratio: 0.5
       distinct_paths: 40
+      count_server_errors: true
     auth:
       enabled: true
       action: BLOCK        # BLOCK (default) or LOG
@@ -837,7 +843,10 @@ fn observe_response(ip, path, status, config) -> BehaviorOutcome:
 
     if enumeration_enabled:
         entry.behavior.requests += 1
-        if status == 404:
+        missing = status == 404 or (count_server_errors and status in 500..599)
+        if not missing and soft_404 and detect_spa_soft_404:
+            missing = true
+        if missing:
             norm_path = normalize_path(path)
             if !is_static_asset(norm_path):
                 entry.behavior.not_found += 1
@@ -941,7 +950,7 @@ New Prometheus counters:
 
 | Metric | Meaning |
 | --- | --- |
-| `kunato_behavior_not_found_total` | `404` observations on non-static paths |
+| `kunato_behavior_not_found_total` | `404`/`5xx` (when `count_server_errors`) observations on non-static paths |
 | `kunato_behavior_auth_failures_total` | `401`/`403` observations on authentication paths |
 | `kunato_behavior_enumeration_flags_total` | sources flagged for enumeration |
 | `kunato_behavior_auth_flags_total` | sources flagged for authentication abuse |
@@ -1007,6 +1016,7 @@ limits remain the primary controls.
 | --- | --- |
 | Missing static assets, source maps, or favicons | Static path exclusions from the enumeration numerator |
 | A SPA or API client that receives many `404`s for optional endpoints | `min_requests`, ratio, distinct-path thresholds |
+| A broken upstream returning `5xx` across many distinct paths | Set `enumeration.count_server_errors: false`, or lower the action to `LOG` while investigating |
 | Expired or invalid API tokens (`401` on every API call) | Auth paths are limited to login/token/session/MFA/SSO shapes; a general API `401` does not count |
 | Shared NAT or office egress with several failed logins | `auth.min_failures` is above the normal mistype rate; allowlist trusted egress |
 | Legitimate crawlers and link checkers | They are bot-like by definition; rate limits remain |

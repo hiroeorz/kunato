@@ -296,6 +296,16 @@ rule-set updates.
   parse fails closed in `strict` mode. `multi_assertion` defaults to `block`;
   `unsigned` defaults to `log` and can be raised to `block` when every identity
   provider signs. XML signature verification remains with the service provider.
+- `limits.response_dlp` is enabled by default with `credit_card` (blocks
+  unmasked PANs), `email` (`scope: tiered`: masks bulk emails for unengaged
+  non-operators and blocks confirmed attackers), and `user_directory`
+  (`scope: tiered`, `min_records: 100`: detects bulk user-directory JSON arrays
+  by record count and user-shaped fields, masks `email`/`username`/`role`/
+  tokens/login metadata to `"***"` for unengaged non-operators, and blocks
+  confirmed attackers). Operators (`protection.allowlist` or per-client
+  `admin_access open`) are exempt by default; `mode: log`,
+  `mode: off`, `scope: engaged`, `scope: all`, `exclude_paths`, and global
+  `mode: detection` behave as documented in `docs/development.md`.
 - `host` is always allowed. `allowed_hosts` adds other Host/authority names;
   when either is set, a missing, malformed, duplicate, or unlisted Host
   (HTTP/1.1) or `:authority` (HTTP/2 / HTTP/3) is rejected with `400`/`421`
@@ -368,7 +378,12 @@ rule-set updates.
   `allowed_hosts`. Decoys run after
   maintenance and `admin_access`, and are inactive when
   protection is disabled. Issuance, verification, inspection scratch, and logs
-  are bounded; local fallback paths never reach the upstream. The shipped and
+  are bounded; local fallback paths never reach the upstream. Upstream error
+  responses whose small HTML/JSON/plain body explicitly reports a missing route
+  (for example Express `500 Unexpected path: ...`, `Cannot GET /...`, or
+  `404 page not found`) are treated as semantic 404s when `ghost.upstream_404`
+  is enabled: matching lures are served, otherwise the site's camouflage 404 is
+  returned for any method instead of leaking the upstream error body. The shipped and
   generated configurations enable the dotenv, git-config, and wordpress-backup
   presets with `on_reuse: MIRAGE`, `token_ttl: 2h`, `camouflage.mode: origin`,
   `phantom.enabled: true`, `coupling.enabled: true` (`gravity` + `sequence`
@@ -460,8 +475,9 @@ rule-set updates.
   distributed route-level under-fire protection
   (`protection.behavior.under_fire`, `kunato_behavior_under_fire_flags_total`).
 - `protection.behavior` enables per-source behavioral detection over upstream
-  responses: enumeration (`404` ratio, SPA `200 text/html` root-shell soft-404
-  via `detect_spa_soft_404`, and distinct paths), authentication
+  responses: enumeration (`404` ratio, counted upstream `5xx` via
+  `count_server_errors` defaulting to true, SPA `200 text/html` root-shell
+  soft-404 via `detect_spa_soft_404`, and distinct paths), authentication
   failures (`401`/`403` on classic and SPA/meta-framework login/token/session/MFA/SSO paths), scraping (exempting SPA static assets and framework prefetch data routes), and
   sequence continuity, plus a global authentication-failure log for distributed
   attempts. Enumeration, authentication, global authentication, and sequence

@@ -1485,7 +1485,10 @@ impl ProtectionState {
             && (auth_enabled || global_enabled)
             && auth_path_matches(&behavior.auth.paths, path);
         let sequence_enabled = behavior.sequence.enabled;
-        let effective_not_found = status == StatusCode::NOT_FOUND
+        let enumeration_not_found = status == StatusCode::NOT_FOUND
+            || (behavior.enumeration.count_server_errors && status.is_server_error())
+            || (soft_404 && behavior.enumeration.detect_spa_soft_404);
+        let sequence_not_found = status == StatusCode::NOT_FOUND
             || (soft_404 && behavior.enumeration.detect_spa_soft_404);
 
         if !enumeration_enabled && !auth_failure && !scraping_enabled && !sequence_enabled {
@@ -1516,7 +1519,7 @@ impl ProtectionState {
                 let normalized = normalize_path(path);
                 let normalized = normalized.as_deref().unwrap_or(path);
                 if !all_path_forms_static(path) {
-                    if effective_not_found {
+                    if enumeration_not_found {
                         entry.behavior.not_found = entry.behavior.not_found.saturating_add(1);
                         entry.behavior.add_path(normalized);
                         outcome.observed_not_found = true;
@@ -1528,7 +1531,7 @@ impl ProtectionState {
 
             if scraping_enabled
                 && status == StatusCode::OK
-                && !effective_not_found
+                && !enumeration_not_found
                 && !framework_prefetch
                 && !all_path_forms_static(path)
             {
@@ -1620,7 +1623,7 @@ impl ProtectionState {
             }
 
             if sequence_enabled && entry.banned_until.is_none_or(|until| until <= now) {
-                let kind = if effective_not_found && !all_path_forms_static(path) {
+                let kind = if sequence_not_found && !all_path_forms_static(path) {
                     Some(SequenceKind::UpstreamNotFound)
                 } else if auth_failure {
                     Some(SequenceKind::UpstreamAuthFailure)
@@ -4184,6 +4187,7 @@ mod tests {
                 not_found_ratio: 0.5,
                 distinct_paths: 2,
                 detect_spa_soft_404: true,
+                count_server_errors: true,
             },
             auth: AuthConfig {
                 enabled: false,
@@ -4285,6 +4289,73 @@ mod tests {
         assert_eq!(flag.not_found, 3);
         assert!(flag.distinct_paths >= 2);
         assert!(flag.ban.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_error_scan_flags_enumeration_and_can_be_disabled() {
+        let mut config = config();
+        config.behavior = behavior_config();
+        let state = behavior_state(&config);
+        for path in ["/missing-a", "/missing-b", "/missing-c"] {
+            let outcome = state.observe_response(
+                ip("10.0.0.1"),
+                path,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &config,
+            );
+            if path == "/missing-c" {
+                let flag = outcome.source.expect("5xx enumeration flag");
+                assert_eq!(flag.signal, BehaviorSignal::Enumeration);
+                assert_eq!(flag.not_found, 3);
+            } else {
+                assert!(outcome.source.is_none());
+            }
+        }
+
+        let mut disabled = config;
+        disabled.behavior.enumeration.count_server_errors = false;
+        let state = behavior_state(&disabled);
+        for path in ["/missing-a", "/missing-b", "/missing-c"] {
+            let outcome = state.observe_response(
+                ip("10.0.0.2"),
+                path,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &disabled,
+            );
+            assert!(outcome.source.is_none());
+            assert!(!outcome.observed_not_found);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_errors_do_not_feed_sequence_not_found_evidence() {
+        let mut config = config();
+        let mut behavior = behavior_config();
+        behavior.enumeration.enabled = false;
+        behavior.enumeration.count_server_errors = true;
+        behavior.sequence.enabled = true;
+        behavior.sequence.threshold = 100.0;
+        behavior.sequence.min_windows = 1;
+        behavior.sequence.min_dimensions = 1;
+        config.behavior = behavior;
+        let state = behavior_state(&config);
+
+        let outcome = state.observe_response(
+            ip("10.0.0.1"),
+            "/missing-500",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &config,
+        );
+        assert!(!outcome.observed_sequence);
+        assert!(!outcome.observed_not_found);
+
+        let outcome = state.observe_response(
+            ip("10.0.0.1"),
+            "/missing-404",
+            StatusCode::NOT_FOUND,
+            &config,
+        );
+        assert!(outcome.observed_sequence);
     }
 
     #[tokio::test(start_paused = true)]

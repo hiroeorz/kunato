@@ -24,7 +24,7 @@ use std::collections::HashSet;
 
 use http::HeaderMap;
 
-use crate::config::{CreditCardDlp, EmailDlp};
+use crate::config::{CreditCardDlp, EmailDlp, UserDirectoryDlp};
 
 const MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_TRACKED_PANS: usize = 1024;
@@ -1046,6 +1046,442 @@ fn fnv1a_email_lowercase(local: &[u8], domain: &[u8]) -> u64 {
     hash
 }
 
+/// Normalized user/account field names used to recognize bulk user-directory
+/// JSON responses. Keys are compared case-insensitively with `_` and `-`
+/// removed so `last_login_ip`, `lastLoginIp`, and `LAST-LOGIN-IP` agree.
+const USER_DIRECTORY_FIELDS: &[&str] = &[
+    "email",
+    "emailaddress",
+    "username",
+    "login",
+    "password",
+    "passwordhash",
+    "passwd",
+    "role",
+    "roles",
+    "permissions",
+    "permission",
+    "deluxetoken",
+    "lastloginip",
+    "lastlogintime",
+    "totpsecret",
+    "name",
+    "fullname",
+    "firstname",
+    "lastname",
+    "displayname",
+    "phone",
+    "phonenumber",
+    "mobile",
+    "mobilenum",
+    "backupemail",
+    "recoveryemail",
+    "contactemail",
+    "secondaryemail",
+];
+
+fn normalize_field_name(key: &str) -> String {
+    key.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_user_directory_field(key: &str) -> bool {
+    let normalized = normalize_field_name(key);
+    USER_DIRECTORY_FIELDS.contains(&normalized.as_str())
+}
+
+fn user_record_field_count(value: &serde_json::Value) -> usize {
+    let Some(map) = value.as_object() else {
+        return 0;
+    };
+    let mut seen = HashSet::new();
+    for key in map.keys() {
+        if is_user_directory_field(key) {
+            seen.insert(normalize_field_name(key));
+        }
+    }
+    seen.len()
+}
+
+fn is_user_record(value: &serde_json::Value) -> bool {
+    user_record_field_count(value) >= 2
+}
+
+fn max_user_record_array_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => {
+            let direct = items.iter().filter(|item| is_user_record(item)).count();
+            let nested = items
+                .iter()
+                .map(max_user_record_array_len)
+                .max()
+                .unwrap_or(0);
+            direct.max(nested)
+        }
+        serde_json::Value::Object(map) => map
+            .values()
+            .map(max_user_record_array_len)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn mask_user_record_object(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    masked: &mut usize,
+) {
+    for (key, field) in map.iter_mut() {
+        if is_user_directory_field(key) {
+            *field = serde_json::Value::String("***".to_owned());
+            *masked += 1;
+        }
+    }
+}
+
+fn mask_user_record_values(
+    value: &mut serde_json::Value,
+    masked: &mut usize,
+    in_user_record: bool,
+) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let child_record = in_user_record || is_user_record(item);
+                mask_user_record_values(item, masked, child_record);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if in_user_record {
+                mask_user_record_object(map, masked);
+            }
+            for child in map.values_mut() {
+                mask_user_record_values(child, masked, in_user_record);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a response carries a JSON media type worth buffering for bulk
+/// user-directory DLP.
+pub fn should_buffer_for_user_directory(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media = normalize_media_type(content_type);
+    matches!(media.as_str(), "application/json" | "text/json") || media.ends_with("+json")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserDirectoryFinding {
+    pub records: usize,
+    pub truncated: bool,
+}
+
+fn has_enough_json_objects(body: &[u8], min_records: usize) -> bool {
+    let mut objects = 0usize;
+    for &byte in body {
+        if byte == b'{' {
+            objects += 1;
+            if objects >= min_records {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn user_directory_field_hints(body: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    while i < body.len() {
+        if body[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        while i < body.len() && body[i] != b'"' {
+            if body[i] == b'\\' {
+                i = i.saturating_add(2);
+            } else {
+                i += 1;
+            }
+        }
+        if i >= body.len() {
+            return seen.len();
+        }
+        if let Ok(key) = std::str::from_utf8(&body[start..i]) {
+            let normalized = normalize_field_name(key);
+            if USER_DIRECTORY_FIELDS.contains(&normalized.as_str()) && !seen.contains(&normalized) {
+                seen.push(normalized);
+                if seen.len() >= 2 {
+                    return seen.len();
+                }
+            }
+        }
+        i += 1;
+    }
+    seen.len()
+}
+
+const MAX_JSON_SCAN_DEPTH: usize = 128;
+
+struct UserDirectoryPrefixScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    min_records: usize,
+    best: usize,
+}
+
+impl<'a> UserDirectoryPrefixScanner<'a> {
+    fn new(bytes: &'a [u8], min_records: usize) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            min_records,
+            best: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn scan_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match byte {
+                b'\\' => {
+                    if self.peek().is_none() {
+                        return false;
+                    }
+                    self.pos += 1;
+                }
+                b'"' => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn scan_primitive(&mut self) -> bool {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}') {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn scan_value(&mut self, depth: usize) -> bool {
+        if depth > MAX_JSON_SCAN_DEPTH {
+            return false;
+        }
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'{') => self.scan_object(depth),
+            Some(b'[') => self.scan_array(depth),
+            Some(b'"') => self.scan_string(),
+            Some(_) => self.scan_primitive(),
+            None => false,
+        }
+    }
+
+    fn scan_object(&mut self, depth: usize) -> bool {
+        if depth > MAX_JSON_SCAN_DEPTH || self.peek() != Some(b'{') {
+            return false;
+        }
+        self.pos += 1;
+        self.skip_whitespace();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return true;
+        }
+        loop {
+            self.skip_whitespace();
+            if !self.scan_string() {
+                return false;
+            }
+            self.skip_whitespace();
+            if self.peek() != Some(b':') {
+                return false;
+            }
+            self.pos += 1;
+            if !self.scan_value(depth + 1) {
+                return false;
+            }
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn scan_array(&mut self, depth: usize) -> bool {
+        if depth > MAX_JSON_SCAN_DEPTH || self.peek() != Some(b'[') {
+            return false;
+        }
+        self.pos += 1;
+        self.skip_whitespace();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return true;
+        }
+        let mut count = 0usize;
+        loop {
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b'{') => {
+                    let start = self.pos;
+                    if !self.scan_object(depth + 1) {
+                        self.best = self.best.max(count);
+                        return false;
+                    }
+                    if let Ok(value) =
+                        serde_json::from_slice::<serde_json::Value>(&self.bytes[start..self.pos])
+                        && is_user_record(&value)
+                    {
+                        count += 1;
+                        self.best = self.best.max(count);
+                        if count >= self.min_records {
+                            return true;
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    if !self.scan_array(depth + 1) {
+                        self.best = self.best.max(count);
+                        return false;
+                    }
+                }
+                Some(_) => {
+                    if !self.scan_value(depth + 1) {
+                        self.best = self.best.max(count);
+                        return false;
+                    }
+                }
+                None => {
+                    self.best = self.best.max(count);
+                    return false;
+                }
+            }
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.best = self.best.max(count);
+                    return true;
+                }
+                _ => {
+                    self.best = self.best.max(count);
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn scan_user_directory_prefix(body: &[u8], min_records: usize) -> usize {
+    let mut scanner = UserDirectoryPrefixScanner::new(body, min_records);
+    scanner.scan_value(0);
+    scanner.best
+}
+
+/// Detect a bulk user-directory JSON response (for example a top-level or
+/// `data` array with `min_records` or more user-shaped objects). Complete JSON
+/// is parsed exactly; truncated prefixes (including responses larger than
+/// `max_response_body_bytes`) are scanned incrementally and fail closed when
+/// user-directory fields are visible even if fewer than `min_records`
+/// complete records fit in the prefix.
+pub fn inspect_user_directory(
+    headers: &HeaderMap,
+    body: &[u8],
+    policy: &UserDirectoryDlp,
+    uri_path: &str,
+    body_truncated: bool,
+) -> Option<UserDirectoryFinding> {
+    if !policy.is_active()
+        || policy.is_path_excluded(uri_path)
+        || !should_buffer_for_user_directory(headers)
+        || body.is_empty()
+    {
+        return None;
+    }
+    if !body_truncated {
+        if body.len() < policy.min_records.saturating_mul(4)
+            || !has_enough_json_objects(body, policy.min_records)
+        {
+            return None;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+            let records = max_user_record_array_len(&value);
+            return (records >= policy.min_records).then_some(UserDirectoryFinding {
+                records,
+                truncated: false,
+            });
+        }
+        let records = scan_user_directory_prefix(body, policy.min_records);
+        return (records >= policy.min_records).then_some(UserDirectoryFinding {
+            records,
+            truncated: false,
+        });
+    }
+    let records = scan_user_directory_prefix(body, policy.min_records);
+    if records >= policy.min_records {
+        return Some(UserDirectoryFinding {
+            records,
+            truncated: true,
+        });
+    }
+    if records > 0 || user_directory_field_hints(body) >= 2 {
+        return Some(UserDirectoryFinding {
+            records,
+            truncated: true,
+        });
+    }
+    None
+}
+
+/// Replace user-directory field values (`email`, `username`, `role`,
+/// `password`, tokens, login metadata, names, and phone numbers) in every
+/// user-shaped JSON object and its nested objects with `"***"`. Returns `None`
+/// when no fields were masked or the body is not valid JSON.
+pub fn mask_user_directory_bytes(body: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut masked = 0usize;
+    mask_user_record_values(&mut value, &mut masked, false);
+    if masked == 0 {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&value).ok()?;
+    Some((bytes, masked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,5 +1945,175 @@ mod tests {
                 "count mismatch at chunk_size={chunk_size}"
             );
         }
+    }
+
+    fn user_directory_policy(min_records: usize) -> UserDirectoryDlp {
+        UserDirectoryDlp {
+            mode: ResponseDlpMode::Block,
+            scope: crate::config::EmailDlpScope::Tiered,
+            exempt_operators: true,
+            min_records,
+            include_probing: true,
+            exclude_paths: Vec::new(),
+        }
+    }
+
+    fn user_directory_body(count: usize) -> Vec<u8> {
+        let users: Vec<serde_json::Value> = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "id": index + 1,
+                    "email": format!("user{index}@example.test"),
+                    "username": format!("user{index}"),
+                    "role": if index == 0 { "admin" } else { "customer" },
+                    "deluxeToken": format!("token{index}"),
+                    "lastLoginIp": "203.0.113.10",
+                    "isActive": true
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "status": "success", "data": users }))
+            .expect("json body")
+    }
+
+    #[test]
+    fn user_directory_detection_requires_shape_and_threshold() {
+        let policy = user_directory_policy(3);
+        let body = user_directory_body(3);
+        let finding = inspect_user_directory(&json_headers(), &body, &policy, "/api/Users", false)
+            .expect("bulk user directory");
+        assert_eq!(finding.records, 3);
+        assert!(!finding.truncated);
+
+        let small = user_directory_body(2);
+        assert_eq!(
+            inspect_user_directory(&json_headers(), &small, &policy, "/api/Users", false),
+            None
+        );
+
+        // Large collections without user-shaped objects do not match.
+        let products: Vec<serde_json::Value> = (0..10)
+            .map(|index| serde_json::json!({"id": index, "name": "juice", "price": 5}))
+            .collect();
+        let products = serde_json::to_vec(&products).expect("products json");
+        assert_eq!(
+            inspect_user_directory(&json_headers(), &products, &policy, "/api/Products", false),
+            None
+        );
+
+        let mut excluded_policy = user_directory_policy(3);
+        excluded_policy.exclude_paths =
+            vec![Regex::new("^/api/Users$").expect("excluded path regex")];
+        assert_eq!(
+            inspect_user_directory(
+                &json_headers(),
+                &body,
+                &excluded_policy,
+                "/api/Users",
+                false
+            ),
+            None
+        );
+        assert!(!should_buffer_for_user_directory(&{
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            headers
+        }));
+
+        // Truncated responses larger than the inspection limit still trigger
+        // from complete records or visible user-directory fields in the prefix.
+        let truncated_policy = user_directory_policy(5);
+        let truncated_body = user_directory_body(20);
+        let cut = truncated_body.len() * 2 / 3;
+        let finding = inspect_user_directory(
+            &json_headers(),
+            &truncated_body[..cut],
+            &truncated_policy,
+            "/api/Users",
+            true,
+        )
+        .expect("truncated bulk user directory");
+        assert!(finding.records >= 5, "records={}", finding.records);
+        assert!(finding.truncated);
+        let cut_early = truncated_body.len() / 8;
+        let early = inspect_user_directory(
+            &json_headers(),
+            &truncated_body[..cut_early],
+            &truncated_policy,
+            "/api/Users",
+            true,
+        )
+        .expect("truncated prefix fails closed on visible user fields");
+        assert!(early.truncated);
+
+        // Deep malformed JSON must be bounded without stack overflow.
+        let mut deep = vec![b'['; 2048];
+        deep.extend(std::iter::repeat_n(b'{', 100));
+        assert_eq!(
+            inspect_user_directory(
+                &json_headers(),
+                &deep,
+                &user_directory_policy(100),
+                "/api/Users",
+                false,
+            ),
+            None
+        );
+
+        // A large-record list can be truncated before min_records complete
+        // records fit; visible user fields still fail closed.
+        let big_rows: Vec<serde_json::Value> = (0..100)
+            .map(|index| {
+                serde_json::json!({
+                    "email": format!("big{index}@example.test"),
+                    "username": format!("big{index}"),
+                    "padding": "x".repeat(512)
+                })
+            })
+            .collect();
+        let big_body = serde_json::to_vec(&serde_json::json!({"data": big_rows}))
+            .expect("large user directory json");
+        let finding = inspect_user_directory(
+            &json_headers(),
+            &big_body[..big_body.len() / 2],
+            &user_directory_policy(100),
+            "/api/Users",
+            true,
+        )
+        .expect("truncated large user directory fails closed");
+        assert!(finding.truncated);
+        assert!(finding.records < 100);
+    }
+
+    #[test]
+    fn user_directory_masking_redacts_identity_fields_and_preserves_shape() {
+        let body = user_directory_body(3);
+        let (masked, count) = mask_user_directory_bytes(&body).expect("masked body");
+        assert_eq!(count, 15);
+        let value: serde_json::Value = serde_json::from_slice(&masked).expect("valid json");
+        let rows = value["data"].as_array().expect("data array");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["id"], 1);
+        assert_eq!(rows[0]["isActive"], true);
+        assert_eq!(rows[0]["email"], "***");
+        assert_eq!(rows[0]["username"], "***");
+        assert_eq!(rows[0]["role"], "***");
+        assert_eq!(rows[0]["deluxeToken"], "***");
+        assert_eq!(rows[0]["lastLoginIp"], "***");
+        assert!(!String::from_utf8_lossy(&masked).contains("@example.test"));
+        assert_eq!(mask_user_directory_bytes(b"{\"ok\":true}"), None);
+
+        let nested = br#"{"data":[{"email":"a@example.test","username":"alice","role":"admin","profile":{"email":"nested@example.test","phone":"555-0001","backupEmail":"backup@example.test"}}]}"#;
+        let (masked_nested, nested_count) =
+            mask_user_directory_bytes(nested).expect("masked nested body");
+        assert_eq!(nested_count, 6);
+        let nested_value: serde_json::Value =
+            serde_json::from_slice(&masked_nested).expect("valid nested json");
+        let profile = &nested_value["data"][0]["profile"];
+        assert_eq!(profile["email"], "***");
+        assert_eq!(profile["phone"], "***");
+        assert_eq!(profile["backupEmail"], "***");
+        assert!(!String::from_utf8_lossy(&masked_nested).contains("@example.test"));
+        assert!(!String::from_utf8_lossy(&masked_nested).contains("555-0001"));
     }
 }
