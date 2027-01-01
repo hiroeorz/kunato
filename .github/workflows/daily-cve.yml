@@ -86,8 +86,8 @@ jobs:
 
       - name: Install opencode
         env:
-          OPENCODE_VERSION: 1.0.180
-          OPENCODE_SHA256: d0fb7e00ecdcb0679d796396809b8725aa6f58955c79faa5fc56d6a0723dbebd
+          OPENCODE_VERSION: 2.7.0
+          OPENCODE_SHA256: da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60
         run: |
           set -euo pipefail
           install_dir="$HOME/.opencode/bin"
