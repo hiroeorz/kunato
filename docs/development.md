@@ -1925,9 +1925,9 @@ engaged` restores unmasked passthrough for unengaged traffic and `scope: all`
 blocks every non-operator client. See `docs/engaged-response-dlp.md`.
 
 `limits.response_dlp.user_directory` applies to complete JSON responses
-(`application/json`, `text/json`, or `+json`) and recognizes a bulk
-user-directory array when it contains at least `min_records` user-shaped
-objects. A user record has at least two normalized user-directory fields
+(`application/json`, `text/json`, or `+json`) and WebSocket server-to-client
+frames, and recognizes a bulk user-directory array when it contains at least
+`min_records` user-shaped objects. A user record has at least two normalized user-directory fields
 (`email`, `username`, `password`/`passwordHash`, `role`/`roles`,
 `deluxeToken`, `lastLoginIp`/`lastLoginTime`, `totpSecret`, names, phone,
 permissions, and similar keys). Under `scope: tiered`, unengaged non-operators

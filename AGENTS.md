@@ -300,9 +300,9 @@ rule-set updates.
   unmasked PANs), `email` (`scope: tiered`: masks bulk emails for unengaged
   non-operators and blocks confirmed attackers), and `user_directory`
   (`scope: tiered`, `min_records: 100`: detects bulk user-directory JSON arrays
-  by record count and user-shaped fields, masks `email`/`username`/`role`/
-  tokens/login metadata to `"***"` for unengaged non-operators, and blocks
-  confirmed attackers). Operators (`protection.allowlist` or per-client
+  on HTTP responses and WebSocket server-to-client frames by record count and
+  user-shaped fields, masks `email`/`username`/`role`/tokens/login metadata to
+  `"***"` for unengaged non-operators, and blocks confirmed attackers). Operators (`protection.allowlist` or per-client
   `admin_access open`) are exempt by default; `mode: log`,
   `mode: off`, `scope: engaged`, `scope: all`, `exclude_paths`, and global
   `mode: detection` behave as documented in `docs/development.md`.

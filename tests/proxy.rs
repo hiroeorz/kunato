@@ -14890,6 +14890,174 @@ categories: []
 }
 
 #[tokio::test]
+async fn user_directory_dlp_covers_websocket_server_frames() {
+    let mut users = Vec::new();
+    for index in 0..12 {
+        users.push(serde_json::json!({
+            "id": index + 1,
+            "email": format!("user{index}@example.test"),
+            "username": format!("user{index}"),
+            "role": "customer",
+            "profile": {
+                "phone": format!("555-{index:04}"),
+                "backupEmail": format!("backup{index}@example.test")
+            }
+        }));
+    }
+    let server_payload = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": users,
+        "contacts": [
+            "contact0@example.test",
+            "contact1@example.test",
+            "contact2@example.test",
+            "contact3@example.test",
+            "contact4@example.test",
+            "contact5@example.test"
+        ]
+    }))
+    .expect("server frame json");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws user-directory upstream");
+    let upstream = listener.local_addr().expect("upstream addr");
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_payload = server_payload.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |mut req: Request<Incoming>| {
+                    let server_payload = server_payload.clone();
+                    async move {
+                        assert_eq!(req.uri().path(), "/ws-users");
+                        let mut resp = Response::new(Full::new(Bytes::new()));
+                        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                        resp.headers_mut()
+                            .insert("connection", HeaderValue::from_static("Upgrade"));
+                        resp.headers_mut()
+                            .insert("upgrade", HeaderValue::from_static("websocket"));
+                        resp.headers_mut()
+                            .insert("sec-websocket-accept", HeaderValue::from_static("kunato"));
+                        let on_upgrade = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            let Ok(upgraded) = on_upgrade.await else {
+                                return;
+                            };
+                            let mut upgraded = TokioIo::new(upgraded);
+                            let frame = {
+                                let mut frame = vec![0x81];
+                                if server_payload.len() <= 125 {
+                                    frame.push(server_payload.len() as u8);
+                                } else {
+                                    frame.push(126);
+                                    frame.extend_from_slice(
+                                        &(server_payload.len() as u16).to_be_bytes(),
+                                    );
+                                }
+                                frame.extend_from_slice(&server_payload);
+                                frame
+                            };
+                            let _ = upgraded.write_all(&frame).await;
+                            let mut sink = [0u8; 64];
+                            let _ = upgraded.read(&mut sink).await;
+                        });
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(io, service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let config = format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+protection:
+  enabled: true
+  allowlist: [198.51.100.59]
+  requests_per_second: 1000
+  burst: 1000
+limits:
+  response_dlp:
+    user_directory: {{ min_records: 10 }}
+categories: []
+"
+    );
+    let running = start_kunato(&config).await;
+
+    let (handshake, mut operator_ws) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws-users",
+        &[("x-real-ip", "198.51.100.59")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut operator_ws).await;
+    assert_eq!(opcode, 0x1);
+    let raw = String::from_utf8(payload).expect("operator ws utf8");
+    assert!(raw.contains("user0@example.test"));
+    assert!(raw.contains("contact0@example.test"));
+
+    let (handshake, mut benign_ws) = websocket_handshake_with_headers(
+        running.addr,
+        "/ws-users",
+        &[("x-real-ip", "203.0.113.60")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut benign_ws).await;
+    assert_eq!(opcode, 0x1);
+    let masked = String::from_utf8(payload).expect("masked ws utf8");
+    assert!(!masked.contains("user0@example.test"));
+    assert!(!masked.contains("contact0@example.test"));
+    assert!(!masked.contains("backup0@example.test"));
+    assert!(masked.contains("***@***.invalid"));
+    assert!(masked.contains("\"phone\":\"***\""));
+    let parsed: serde_json::Value = serde_json::from_str(&masked).expect("valid masked ws json");
+    assert_eq!(parsed["data"][0]["email"], "***");
+    assert_eq!(parsed["data"][0]["profile"]["backupEmail"], "***");
+    assert_eq!(parsed["data"].as_array().expect("rows").len(), 12);
+    assert_eq!(running.metrics.response_masked.load(Ordering::Relaxed), 1);
+    running.stop().await;
+
+    let blocked = start_kunato(&format!(
+        "listen: 127.0.0.1:0
+upstream: http://{upstream}
+client_ip: {{ trusted_proxies: [127.0.0.1], header: x-real-ip }}
+limits:
+  response_dlp:
+    email: {{ mode: off }}
+    user_directory: {{ scope: all, min_records: 10 }}
+categories: []
+"
+    ))
+    .await;
+    let (handshake, mut blocked_ws) = websocket_handshake_with_headers(
+        blocked.addr,
+        "/ws-users",
+        &[("x-real-ip", "203.0.113.61")],
+    )
+    .await;
+    assert!(handshake.starts_with("HTTP/1.1 101"));
+    let (opcode, payload) = read_server_frame(&mut blocked_ws).await;
+    assert_eq!(opcode, 0x8, "expected WebSocket close frame");
+    assert_eq!(&payload[..2], &1008u16.to_be_bytes());
+    assert!(String::from_utf8_lossy(&payload[2..]).contains("response-dlp/user-directory-bulk"));
+    assert_eq!(blocked.metrics.response_blocked.load(Ordering::Relaxed), 1);
+    blocked.stop().await;
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn user_directory_dlp_composes_with_email_metrics_and_encoding_fail_closed() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
