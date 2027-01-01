@@ -1237,11 +1237,23 @@ categories:
       # quoted boolean literal with a SQL comment terminator.
       - name: quote-boolean-comment-taunts
         match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+|!|~)*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false)\s*\)*\s*(?:--(?:[\s+&;]|"(?:\s*[,}\]]|$)|$)|#|/\*)', in: [query, body, cookies, headers] }
+      # Balanced-quote truthy/falsy boolean expressions (`' OR 1 OR '`,
+      # `') OR 1 OR ('`, `' OR NOT 0 OR '`, `' OR true OR '`, `' OR 1 AND 1 OR '`)
+      # avoid comparison operators and comment terminators by wrapping the
+      # predicate between boolean operators and closing the string.
+      - name: quote-boolean-literal-taunts
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+)?[\(\s]*(?:0x[0-9a-f]+|0b[01]+|[xb][\x27"][0-9a-f]+[\x27"]|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?|\b(?:true|false)\b)[\)\s]*)+(?:or|and|xor|\|\||&&)\s*[\(\s]*[\x27"]', in: [query, body, cookies, headers] }
       # Quote breakout followed by a SQL boolean operator and a column/identifier
       # comparison (`' OR id IS 15--`, `' OR role='accounting'--`, `' OR id=15#`,
       # `' OR email IS NOT NULL--`) terminated by a SQL comment.
       - name: quote-column-predicate-comment
         match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+[a-z_][a-z0-9_.]{0,31}\s*(?:=|!=|<>|<=|>=|<|>|\bis(?:\s+not)?\b)\s*(?:0x[0-9a-f]+|0b[01]+|[+-]?\d+(?:\.\d+)?|true|false|null|[\x27"][^\x27"\r\n]{0,64}[\x27"])\s*\)*\s*(?:--(?:[\s+&;]|"(?:\s*[,}\]]|$)|$)|#|/\*)', in: [query, body, cookies, headers] }
+      # The balanced-quote counterpart of `quote-column-predicate-comment`:
+      # column predicates such as `' OR email IS NOT NULL OR '`,
+      # `' OR role='accounting' OR '`, or `' OR id=15 OR '` that close with
+      # another boolean operator and quote instead of a SQL comment.
+      - name: quote-column-predicate-sandwich
+        match: { regex: '(?i)[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+(?:not\s+)?[a-z_][a-z0-9_.]{0,31}\s*(?:is\s+(?:not\s+)?null|(?:<=|>=|<>|!=|<|>|=)\s*(?:0x[0-9a-f]+|0b[01]+|[xb][\x27"][0-9a-f]+[\x27"]|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true|false|null|[\x27"][^\x27"\r\n]{0,64}[\x27"]))\s*\)*\s*(?:or|and|xor|\|\||&&)\s*[\(\s]*[\x27"]', in: [query, body, cookies, headers] }
       # Quote-adjacent logical operators (`'OR'1'='1`, `"OR"1"="1`, `'XOR'0'='1`)
       # omit the whitespace/comment separator expected by `boolean-taunts` while
       # remaining valid MySQL string predicates.
@@ -1304,11 +1316,12 @@ categories:
       # used as blind SQL oracles in a boolean or quote-breakout context.
       - name: sql-if-conditional-oracle
         match: { regex: '(?i)(?:[\x27"]\s*\)*\s*(?:or|and|xor|\|\||&&)|\b(?:or|and|xor)\b)(?:\s|\+|\(|/\*(?:[^*]|\*[^/])*\*/)+\bif\s*\([^;&]{1,120},[^;&]{1,60},[^;&]{1,60}\)', in: [query, body, cookies, headers] }
-      # The same inference without a function call: a LIKE, REGEXP, or RLIKE
-      # test in a boolean context (including quote-breakout `&&`/`||`/`XOR` and
-      # literal left-hand operands such as `1' AND 'a' LIKE 'a'`).
+      # The same inference without a function call: a LIKE, REGEXP, RLIKE, or
+      # SQLite GLOB test in a boolean context (including quote-breakout
+      # `&&`/`||`/`XOR`, literal left-hand operands such as `1' AND 'a' LIKE 'a'`,
+      # `NOT GLOB` predicates, and row-selecting `' OR email GLOB 'a*' OR '`).
       - name: blind-inference-like
-        match: { regex: '(?i)(?:\b(?:and|or|xor)\s+(?:[a-z_][a-z0-9_.]*|[\x27"][a-z0-9_]{0,16}[\x27"]|[a-z_][a-z0-9_]*\s*\(\s*\))\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"])|[\x27"]\s*\)*\s*(?:and|or|xor|&&|\|\|)\s*(?:[\x27"][a-z0-9_]{0,16}[\x27"]|\d+|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:like|regexp|rlike)\s+(?:0x[0-9a-f]+|[\x27"]|\d+))', in: [query, body, cookies, headers] }
+        match: { regex: '(?i)(?:\b(?:and|or|xor)\s+(?:not\s+)?(?:[a-z_][a-z0-9_.]*|[\x27"][a-z0-9_]{0,16}[\x27"]|[a-z_][a-z0-9_]*\s*\(\s*\))\s+(?:not\s+)?(?:like|regexp|rlike|glob)\s+(?:0x[0-9a-f]+|[\x27"])|[\x27"]\s*\)*\s*(?:and|or|xor|&&|\|\|)\s*(?:not\s+)?(?:[\x27"][a-z0-9_]{0,16}[\x27"]|\d+|[a-z_][a-z0-9_.]*(?:\(\s*\))?)\s+(?:not\s+)?(?:like|regexp|rlike|glob)\s+(?:0x[0-9a-f]+|[\x27"]|\d+))', in: [query, body, cookies, headers] }
       # Quote-breakout blind SQL predicates using BETWEEN, IN (...), DIV, or
       # bare XOR without `=` (`1' AND 1 BETWEEN 0 AND 2`, `1' OR 1 IN (1,2)`,
       # `1' AND 1 DIV 1=1`, `1' XOR 0`).

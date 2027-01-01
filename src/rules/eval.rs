@@ -3338,6 +3338,187 @@ categories:
     }
 
     #[test]
+    fn bundled_sqli_rules_cover_quote_boolean_sandwiches_glob_and_preserve_benign() {
+        let config = config::parse(include_str!("../../rules.example.yaml"))
+            .expect("example configuration must parse");
+        let mut json_hdr = HeaderMap::new();
+        json_hdr.insert(
+            "content-type",
+            "application/json".parse().expect("header value"),
+        );
+        let login_uri: Uri = "/rest/user/login".parse().expect("valid URI");
+        let source = "198.51.100.9".parse().expect("valid IP");
+        for (body, expected_rule) in [
+            (
+                br#"{"email":"' OR 1 OR '","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"\u0027 OR 1 OR \u0027","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"') OR 1 OR ('","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"' OR NOT 0 OR '","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"' OR true OR '","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"' OR 1 AND 1 OR '","password":"x"}"#.as_slice(),
+                "quote-boolean-literal-taunts",
+            ),
+            (
+                br#"{"email":"' OR email IS NOT NULL OR '","password":"x"}"#.as_slice(),
+                "quote-column-predicate-sandwich",
+            ),
+            (
+                br#"{"email":"' OR role='accounting' OR '","password":"x"}"#.as_slice(),
+                "quote-column-predicate-sandwich",
+            ),
+            (
+                br#"{"email":"' OR id=15 OR '","password":"x"}"#.as_slice(),
+                "quote-column-predicate-sandwich",
+            ),
+            (
+                br#"{"email":"' OR email GLOB 'a*' OR '","password":"x"}"#.as_slice(),
+                "blind-inference-like",
+            ),
+            (
+                br#"{"email":"' OR email GLOB 'jim*' OR '","password":"x"}"#.as_slice(),
+                "blind-inference-like",
+            ),
+            (
+                br#"{"email":"' OR email GLOB 'a*' AND NOT email GLOB 'admin@juice-sh.op' OR '","password":"x"}"#.as_slice(),
+                "blind-inference-like",
+            ),
+            (
+                br#"{"email":"' OR email NOT GLOB 'a*' OR '","password":"x"}"#.as_slice(),
+                "blind-inference-like",
+            ),
+        ] {
+            let state = crate::protection::ProtectionState::new();
+            let view = RequestView::with_body_decoding(
+                &Method::POST,
+                &login_uri,
+                &json_hdr,
+                body,
+                source,
+                true,
+            );
+            let outcome = evaluate(&config, &view, Some(&state));
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some(expected_rule),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let form_hdr = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "content-type",
+                "application/x-www-form-urlencoded"
+                    .parse()
+                    .expect("header value"),
+            );
+            headers
+        };
+        let form_uri: Uri = "/login".parse().expect("valid URI");
+        let state = crate::protection::ProtectionState::new();
+        let form_view = RequestView::with_body_decoding(
+            &Method::POST,
+            &form_uri,
+            &form_hdr,
+            b"username=admin' OR 1 OR '&password=x",
+            source,
+            true,
+        );
+        let form_outcome = evaluate(&config, &form_view, Some(&state));
+        assert_eq!(
+            form_outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("quote-boolean-literal-taunts")
+        );
+
+        for uri in [
+            "/rest/products/search?q=%27%20OR%201%20OR%20%27",
+            "/rest/products/search?q=%27%29%20OR%201%20OR%20%28%27",
+        ] {
+            let outcome = evaluate_bundled_request(Method::GET, uri, &HeaderMap::new(), b"");
+            assert_eq!(
+                outcome.blocked.as_ref().map(|b| b.rule.as_str()),
+                Some("quote-boolean-literal-taunts"),
+                "{uri}"
+            );
+        }
+        let glob_query = evaluate_bundled_request(
+            Method::GET,
+            "/rest/products/search?q=%27%20OR%20email%20GLOB%20%27a*%27%20OR%20%27",
+            &HeaderMap::new(),
+            b"",
+        );
+        assert_eq!(
+            glob_query.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("blind-inference-like")
+        );
+
+        let mut glob_headers = HeaderMap::new();
+        glob_headers.insert(
+            "x-forwarded-for",
+            "' OR email GLOB 'a*' OR '".parse().expect("header value"),
+        );
+        let glob_header = evaluate_bundled_request(Method::GET, "/", &glob_headers, b"");
+        assert_eq!(
+            glob_header.blocked.as_ref().map(|b| b.rule.as_str()),
+            Some("blind-inference-like")
+        );
+
+        for body in [
+            br#"{"email":"o'brien@example.com","password":"correct-horse-battery-staple"}"#
+                .as_slice(),
+            br#"{"email":"alice@example.com","password":"or 1 or 2"}"#.as_slice(),
+            br#"{"email":"glob@example.com","password":"glob is a file pattern"}"#.as_slice(),
+            br#"{"note":"Use 'or' and 'glob' as SQL operators","status":"ok"}"#.as_slice(),
+        ] {
+            let state = crate::protection::ProtectionState::new();
+            let view = RequestView::with_body_decoding(
+                &Method::POST,
+                &login_uri,
+                &json_hdr,
+                body,
+                source,
+                true,
+            );
+            let outcome = evaluate(&config, &view, Some(&state));
+            assert!(
+                outcome.blocked.is_none(),
+                "benign JSON {} must pass (got {:?})",
+                String::from_utf8_lossy(body),
+                outcome.blocked
+            );
+        }
+
+        for uri in [
+            "/rest/products/search?q=o%27brien+apple+juice",
+            "/api/search?q=users+or+email+glob+pattern",
+            "/api/search?q=or+1+or+2+documentation",
+        ] {
+            let outcome = evaluate_bundled_request(Method::GET, uri, &HeaderMap::new(), b"");
+            assert!(
+                outcome.blocked.is_none(),
+                "benign query {uri} must pass (got {:?})",
+                outcome.blocked
+            );
+        }
+    }
+
+    #[test]
     fn bundled_sqli_rules_cover_parenthesized_quote_breakouts_and_preserve_benign() {
         for (uri, expected_rule) in [
             (

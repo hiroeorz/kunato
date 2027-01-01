@@ -1568,3 +1568,11 @@ GET /rest/products/search?q=%27foo%27+%7C%7C+%27bar%27
 GET /rest/products/search?q=O%27Reilly+%7C%7C+Smith
 GET /rest/products/search?q=1+%3D%3D+1
 GET /rest/products/search?q=%7C+%27col1%27+%7C+%27col2%27+%7C
+
+# --- Near-miss guards for balanced-quote SQLi and GLOB rules (2027-01-01) ---
+POST /api/search header="Content-Type: application/json" body="{\"email\":\"o'brien@example.com\",\"password\":\"correct-horse-battery-staple\"}"
+POST /api/search header="Content-Type: application/json" body="{\"email\":\"alice@example.com\",\"password\":\"or 1 or 2\"}"
+POST /api/search header="Content-Type: application/json" body="{\"email\":\"glob@example.com\",\"password\":\"glob is a file pattern\"}"
+POST /api/comments header="Content-Type: application/json" body="{\"note\":\"Use 'or' and 'glob' as SQL operators\",\"status\":\"ok\"}"
+GET /api/search?q=users+or+email+glob+pattern
+GET /api/search?q=or+1+or+2+documentation
