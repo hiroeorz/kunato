@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       model:
-        description: OpenCode model as provider/model
+        description: OpenCode model as provider/model or provider/model#variant
         required: false
         default: ""
       since:
@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
-      MODEL: ${{ inputs.model || 'opencode-go/deepseek-v4.1-flash' }}
+      MODEL: ${{ inputs.model || 'opencode-go/deepseek-v4.1-flash#max' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
