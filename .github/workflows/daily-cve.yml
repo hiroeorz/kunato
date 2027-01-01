@@ -108,6 +108,7 @@ jobs:
       - name: Run the daily CVE agent
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_CONFIG_CONTENT: '{"permissions":[{"action":"websearch","resource":"*","effect":"deny"}]}'
         run: |
           set -euo pipefail
           opencode run --auto --model "$MODEL" "$(cat .github/prompts/daily-cve.md)" 2>&1 \
